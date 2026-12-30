@@ -1,0 +1,2642 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! String patterns: `parse` turns source bytes into a `Pattern`.
+//!
+//! The syntax is the generator's (§1 of reports/Regex dialects.md):
+//! literals, `.`, classes, ASCII `\d\w\s` etc., also inside a class,
+//! `\xHH`, `\0ooo`, numbered `(...)` and `(?:...)`, `|` `*` `+` `?`
+//! `{m,n}`, edge `^...$`, full-match. Anything else is
+//! refused with its offset and a [`Fault`]; only allocation failure is
+//! `Memory`.
+//!
+//! An anchor inside the pattern (`^`, `$`, `\A`, `\z`, `\Z`) and a
+//! word boundary (`\b`, `\B`) are read where the pattern itself
+//! decides them. `^a$|^b$` is `a|b`, `\bcat\b` is `cat`, and in
+//! `a^b|c` only the `c` is left. Under `multi_line` a `^` also holds
+//! after a line feed and a `$` before one: `(?m)^a$\n^b$` is `a\nb`.
+//! Where the text would decide, as in `.*\bcat\b.*` or `a*^b`, the
+//! pattern is refused at that anchor: the matchers look at no
+//! neighbours. So is one where engines disagree: a `$` or a `\Z`
+//! that a line feed may follow, and an anchor of lines beside a
+//! carriage return. No quantifier counts an anchor. A search does
+//! look at the neighbours, so [`crate::search::Finder::parse`] takes
+//! all of these, and reads the last two as CPython does.
+//!
+//! What another engine would read as something else is refused, not
+//! read as plain text. An escaped letter that names nothing here
+//! (`\e`, `\h`, `\R`, `\Q`, `\u`) is no letter. A class may not start
+//! with `[`, and inside a class a POSIX form (`[:alpha:]`, `[.a.]`,
+//! `[=a=]`) and a doubled `&&`, `~~` or `||` are refused, and so are a
+//! doubled `--` and a `-` before a `[` anywhere but at the start of
+//! the class: they are classes inside classes, named classes and
+//! operations on classes in POSIX, Java, .NET and Rust. That covers
+//! everything CPython warns about in a class. A `[` later in a class
+//! is a plain byte, and a range that starts at a dash, `[--/]`, stays
+//! a range. A backslash before any of them gives the plain byte.
+//!
+//! Lazy quantifiers (`*?`, `+?`, `??`, `{m,n}?`) are read as the
+//! greedy ones: the same texts match, and only the spans of groups
+//! differ from those of an engine that knows lazy quantifiers. In a
+//! search they change the match, and there they are lazy.
+//! [`parse_with`] can refuse them instead, and says in its notes where
+//! it met one. It can also read brace forms as CPython's `re` reads
+//! them, where `{,n}` is a count and a count with nothing to repeat is
+//! refused; without that they are text, as in Go and JavaScript, and
+//! the notes say where such a form stands.
+//!
+//! Four options change what a pattern matches, and each can be set
+//! in the pattern too, as CPython's `re` reads it: `(?i)`, `(?m)`,
+//! `(?s)`, `(?x)` at the very start for the whole pattern, and
+//! `(?i:...)`, `(?-s:...)`, `(?x-i:...)` for a group. `multi_line`
+//! is for `^` and `$`, see above. `ignore_case` takes an ASCII
+//! letter in either case. `dot_all` lets `.` take a line break;
+//! without it, as in [`parse`] and in other engines, `.` is every byte
+//! but `\n`. `verbose` skips white
+//! space, and comments from `#` to the end of a line, between the
+//! parts of a pattern: not in a class, not after a backslash, and not
+//! inside `*?`, `(?:` or `{m,n}`. All four are worked out while the
+//! pattern is read, into classes of bytes and decided anchors: the
+//! matchers don't know of them.
+//!
+//! A group can have a name, written `(?P<name>...)`, `(?<name>...)` or
+//! `(?'name'...)`. It is numbered like any other group, and the notes
+//! of [`parse_with`] list each name with its number. `(?#...)` is a
+//! comment and stands for nothing. `\x{41}` is the byte 0x41, as
+//! `\x41` is. A count may be 1,000 at most, as in Go and RE2, and the
+//! pattern it makes has to fit the node budget. Each copy is read
+//! again as a slice of its own, which costs two nodes beside the
+//! atom: `a{500}` and `[0-9]{128}` fit, `a{501}` does not.
+//!
+//! There is no clone: a
+//! quantified atom reparses from its own span, so `{m,n}` and `+`
+//! cost repeated parses of a strictly smaller slice.
+//!
+//! Three limits keep the parser total. The node budget (one charge
+//! per built node, as the generator counts) refuses huge patterns;
+//! the reparse fuel (one per nesting level) ends recursion; the
+//! loop step counters end the two loops whose positions advance in
+//! helpers. Internal value contracts (counts under caps, numbers
+//! lining up, spans shrinking) hold by construction and are guarded
+//! by the differential oracle; what is proved is totality plus the
+//! error shape every function below carries.
+
+use crate::edge::{Edge, same_edge};
+use crate::{Fault, ParseError, Pattern, Problem, max_group_of, nullable};
+
+/// What [`parse_with`] lets through, how it reads what engines read
+/// differently, and what the pattern matches. [`ParseOptions::new`]
+/// gives the options of [`parse`]: `lazy_as_greedy` on, the others
+/// off.
+#[derive(Clone, Copy, Drop)]
+#[non_exhaustive]
+pub struct ParseOptions {
+    /// Brace forms as CPython's `re` reads them: `{,n}` is "up to n
+    /// times", `{,}` is "any number of times", and a count with
+    /// nothing to repeat, or after another quantifier, is refused.
+    /// Without this, such a brace is literal text, as in Go and
+    /// JavaScript, and [`ParseNotes::brace`] says where it stands.
+    /// Only braces are read differently: the two escapes that CPython
+    /// refuses and this parser reads, `\G` at the start and `\cA`, are
+    /// still read.
+    pub cpython: bool,
+    /// Take the lazy quantifiers `*?`, `+?`, `??` and `{m,n}?`, and
+    /// read each as the greedy one. The same texts match, but the
+    /// spans of groups are the greedy ones, not those of an engine
+    /// that knows lazy quantifiers. Switch it off to have a lazy
+    /// quantifier refused, when the spans have to be those of other
+    /// engines. A search doesn't ask: it knows lazy quantifiers.
+    pub lazy_as_greedy: bool,
+    /// An ASCII letter of the pattern matches in either case: `a` is
+    /// `[Aa]`, `[a-c]` is `[A-Ca-c]`, and `[^a]` leaves out both `a`
+    /// and `A`. Other bytes are untouched, the letters of other
+    /// alphabets among them. The flag `i` in the pattern sets it.
+    pub ignore_case: bool,
+    /// `.` takes every byte, a line break too. Off, which is how
+    /// [`parse`] and other engines read it when nothing is said, `.`
+    /// is every byte but `\n`; a `\r` is taken. The flag `s` in the
+    /// pattern sets it: `(?s)` at its start, or `(?s:...)` for a group.
+    pub dot_all: bool,
+    /// White space between the parts of the pattern is skipped, and a
+    /// `#` starts a comment that runs to the end of its line, as
+    /// CPython's `re.X` reads it. White space is a space and
+    /// `\t \n \v \f \r`. In a class, and after a backslash, both
+    /// stand for themselves. It may stand before a quantifier (`a *`)
+    /// but not inside one: `a* ?` is refused and `a{2, 3}` is text. The
+    /// flag `x` in the pattern sets it.
+    pub verbose: bool,
+    /// `^` also holds after a line feed and `$` before one, so each
+    /// stands at the start or the end of a line: `^a$\n^b$` is the two
+    /// lines `a` and `b`. Off, `^` holds at the start of the text only
+    /// and `$` at its end. Either way the pattern has to decide the
+    /// anchor, see the top of this file. A line ends at `\n` alone, as
+    /// in CPython, Go and Rust: an anchor beside a `\r` is refused,
+    /// because Java and JavaScript end a line there too. `\A`, `\z`
+    /// and `\Z` stay the edges of the text. The flag `m` in the
+    /// pattern sets it.
+    pub multi_line: bool,
+}
+
+impl ParseOptions {
+    /// The options of [`parse`]: `lazy_as_greedy` on, the others off.
+    pub fn new() -> ParseOptions {
+        ParseOptions {
+            cpython: false,
+            lazy_as_greedy: true,
+            ignore_case: false,
+            dot_all: false,
+            verbose: false,
+            multi_line: false,
+        }
+    }
+}
+
+/// A group with a name: its number, and where the name stands in the
+/// source of the pattern.
+#[derive(Clone, Copy, Drop)]
+#[non_exhaustive]
+pub struct GroupName {
+    /// The group's number: named groups are numbered with the others,
+    /// by the order of their opening parentheses.
+    pub number: u16,
+    /// The offset of the name's first byte in the source.
+    pub start: usize,
+    /// The offset after its last byte.
+    pub end: usize,
+}
+
+/// What [`parse_with`] came across that the caller may want to know:
+/// the names of groups, and the places where another engine would
+/// read the same source differently. None of the latter makes the
+/// pattern wrong.
+#[derive(Drop)]
+pub struct ParseNotes {
+    /// The offset of the first brace that CPython reads otherwise than
+    /// it was read here: `{,n}` or `{,}` read as text, or a count with
+    /// nothing to repeat read as text. Never set with
+    /// [`ParseOptions::cpython`].
+    pub brace: Option<usize>,
+    /// The offset of the `?` of the first lazy quantifier. It was read
+    /// as greedy, but not in a search.
+    pub lazy: Option<usize>,
+    /// The offset of the first white space or `#` inside a class that
+    /// was read under `verbose`. It stands for itself there, as in
+    /// CPython and PCRE; Java and Rust skip it.
+    pub blank: Option<usize>,
+    /// The offset of the first anchor or word boundary: `^`, `$`, `\b`.
+    /// The pattern around it decides it, so it is left out of the
+    /// pattern that a whole text is matched against. In a search the
+    /// text can decide it, see [`crate::search::Finder::parse`].
+    pub anchor: Option<usize>,
+    /// The named groups, by their numbers. [`ParseNotes::number_of`]
+    /// looks a name up.
+    pub names: Vec<GroupName>,
+    /// The offset of the first group's name, when the pattern has
+    /// groups with a name and groups without. They are numbered
+    /// together, by their opening parentheses, as in CPython, PCRE,
+    /// Java and Go. .NET numbers the ones without a name first.
+    pub mixed: Option<usize>,
+    /// Whether an anchor at the end of the whole pattern leaves a mark as any other does, for [`parse_edges`].
+    edges: bool,
+}
+
+impl ParseNotes {
+    /// The number of the group with this name, or `None`. `source`
+    /// has to be the bytes that these notes are of.
+    pub fn number_of(&self, source: &[u8], name: &[u8]) -> Option<u16> {
+        group_number(&self.names[..], source, name)
+    }
+}
+
+/// The largest `{m,n}` upper bound, mirroring the generator's cap.
+const MAX_REPEAT: u32 = 1000;
+/// The largest count the digit scan keeps: past it every braced
+/// form refuses, as an upper bound past `MAX_REPEAT` or a lower
+/// bound the node budget cannot hold.
+const MAX_COUNT: u32 = 2000;
+/// The largest pattern, in built nodes, mirroring the generator.
+const MAX_NODES: usize = 2000;
+/// The largest group count: one per node at most, like the budget.
+const MAX_GROUPS: u16 = 2000;
+
+/// One open group (or the top level): finished branches and the open run.
+#[derive(Drop)]
+struct Frame {
+    alts: Vec<Pattern>,
+    seq: Vec<Pattern>,
+    /// Offset of the `(` (the slice start for the top level).
+    start: usize,
+    /// Group counter just before the `(` (at the slice start up top).
+    gstart: u16,
+    /// Budget just before the `(` (at the slice start up top).
+    bstart: usize,
+    /// How many marks of anchors there were just before the `(`.
+    mstart: usize,
+    /// This group's number when `numbered`.
+    num: u16,
+    numbered: bool,
+    /// The options outside the group, which come back at its `)`.
+    outer: ParseOptions,
+}
+
+fn oom(r: Result<Pattern, Problem>) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(ParseError::Memory),
+    }
+}
+
+fn charge(budget: usize, pos: usize) -> Result<usize, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if budget == 0 {
+        Err(ParseError::Syntax { at: pos, why: Fault::TooLarge })
+    } else {
+        Ok(budget - 1)
+    }
+}
+
+fn range_of(lo: u8, hi: u8, pos: usize) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    match Pattern::range(lo, hi) {
+        Ok(p) => Ok(p),
+        Err(Problem::Memory) => Err(ParseError::Memory),
+        Err(Problem::Backwards) => Err(ParseError::Syntax { at: pos, why: Fault::Backwards }),
+        // Ranges never come from the builder; unreachable.
+        Err(Problem::TooManyGroups) => Err(ParseError::Memory),
+    }
+}
+
+fn push_pat(v: &mut Vec<Pattern>, p: Pattern) -> Result<(), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    match v.try_push(p) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(ParseError::Memory),
+    }
+}
+
+fn push_frame(v: &mut Vec<Frame>, f: Frame) -> Result<(), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    match v.try_push(f) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(ParseError::Memory),
+    }
+}
+
+/// Marks `lo..=hi` in the class bitmap.
+fn mark_range(marked: &mut [bool; 256], lo: u8, hi: u8) -> Result<(), ParseError>
+    requires { lo ≤ hi }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut c = lo;
+    while c < hi {
+        marked[c as usize] = true;
+        c += 1;
+    }
+    marked[hi as usize] = true;
+    Ok(())
+}
+
+/// One hex digit's value, or 16 for a non-digit.
+fn hex_digit(c: u8) -> u8
+    ensures small { result ≤ 16 }
+{
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 16,
+    }
+}
+
+/// Two hex digits at `pos + 1` and `pos + 2`: `\xHH`'s byte value.
+/// `pos` is the `x`, and `back` the backslash, which a refusal names.
+fn hex2(bytes: &[u8], pos: usize, hi: usize, back: usize) -> Result<(u8, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos + 2 >= hi {
+        return Err(ParseError::Syntax { at: back, why: Fault::Escape });
+    }
+    let d1 = hex_digit(bytes[pos + 1]);
+    let d2 = hex_digit(bytes[pos + 2]);
+    if d1 > 15 || d2 > 15 {
+        return Err(ParseError::Syntax { at: back, why: Fault::Escape });
+    }
+    Ok((d1 * 16 + d2, pos + 3))
+}
+
+/// The byte that a hex escape names, with `pos` at its `x`: two hex
+/// digits, or any number of them in braces, as Perl, PCRE, Go and
+/// Rust write it. In braces too the value has to be a byte: `\x{100}`
+/// is refused. `back` is the backslash, which a refusal names.
+fn hex_any(bytes: &[u8], pos: usize, hi: usize, back: usize) -> Result<(u8, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos + 1 < hi && bytes[pos + 1] == b'{' {
+        let mut at = pos + 2;
+        let mut val: u32 = 0;
+        let mut any = false;
+        'digits: while at < hi && hex_digit(bytes[at]) <= 15 {
+            val = val * 16 + (hex_digit(bytes[at]) as u32);
+            if val > 255 {
+                return Err(ParseError::Syntax { at: back, why: Fault::Escape });
+            }
+            any = true;
+            at += 1;
+        }
+        if !any || at >= hi || bytes[at] != b'}' {
+            return Err(ParseError::Syntax { at: back, why: Fault::Escape });
+        }
+        return Ok(((val % 256) as u8, at + 1));
+    }
+    hex2(bytes, pos, hi, back)
+}
+
+/// Up to three octal digits from `pos` on: `\0ooo`'s byte value.
+/// `pos` is the first digit (the `0` that led here), and `back` the
+/// backslash. Values past a byte refuse, like the generator.
+fn octal_val(bytes: &[u8], pos: usize, hi: usize, back: usize) -> Result<(u8, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut val: u32 = 0;
+    let mut end = pos;
+    let mut count: u32 = 0;
+    while end < hi && count < 3 && bytes[end] >= b'0' && bytes[end] <= b'7' {
+        if val > 31 {
+            return Err(ParseError::Syntax { at: back, why: Fault::Escape });
+        }
+        val = val * 8 + (bytes[end] - b'0') as u32;
+        end += 1;
+        count += 1;
+    }
+    if val > 255 {
+        return Err(ParseError::Syntax { at: back, why: Fault::Escape });
+    }
+    Ok(((val % 256) as u8, end))
+}
+
+/// Whether `verbose` skips this byte: a space or one of
+/// `\t \n \v \f \r`.
+fn blank(c: u8) -> bool {
+    c == b' ' || (c >= 9 && c <= 13)
+}
+
+/// The offset after the line that a `#` comment at `at` runs to: after
+/// its line break, or the end of the slice.
+fn line_end(bytes: &[u8], at: usize, hi: usize) -> usize
+    requires { at ≤ hi }
+    requires { hi ≤ length bytes.now }
+{
+    let mut k = at;
+    'line: while k < hi && bytes[k] != b'\n' {
+        k += 1;
+    }
+    if k < hi { k + 1 } else { k }
+}
+
+/// The offset after a comment group that opens at `at`, `(?#...)`, or
+/// `at` itself when none stands there. A comment ends at the first
+/// `)`. One with a backslash in it is not taken, and so is refused
+/// where it stands: CPython lets the backslash escape a `)` there, and
+/// other engines don't.
+fn comment_end(bytes: &[u8], at: usize, hi: usize) -> usize
+    requires { at ≤ hi }
+    requires { hi ≤ length bytes.now }
+{
+    if at + 2 >= hi || bytes[at] != b'(' || bytes[at + 1] != b'?' || bytes[at + 2] != b'#' {
+        return at;
+    }
+    let mut k = at + 3;
+    'comment: while k < hi && bytes[k] != b')' && bytes[k] != b'\\' {
+        k += 1;
+    }
+    if k < hi && bytes[k] == b')' { k + 1 } else { at }
+}
+
+/// The offset after one thing that stands for nothing at `at`, or `at`
+/// when none stands there: a comment group always, and under `verbose`
+/// one byte of white space or a comment from `#` to the end of its
+/// line.
+fn skip_one(bytes: &[u8], at: usize, hi: usize, verbose: bool) -> usize
+    requires { hi ≤ length bytes.now }
+{
+    if at >= hi {
+        return at;
+    }
+    let c = bytes[at];
+    if verbose && blank(c) {
+        return at + 1;
+    }
+    if verbose && c == b'#' {
+        return line_end(bytes, at, hi);
+    }
+    if c == b'(' {
+        return comment_end(bytes, at, hi);
+    }
+    at
+}
+
+/// Where the pattern goes on from `pos`: after comment groups, and
+/// under `verbose` after white space and comments.
+fn skip_blank(bytes: &[u8], pos: usize, hi: usize, verbose: bool) -> usize
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+{
+    let mut at = pos;
+    let mut next = skip_one(bytes, at, hi, verbose);
+    'skip: while next > at && next <= hi {
+        at = next;
+        next = skip_one(bytes, at, hi, verbose);
+    }
+    at
+}
+
+/// The same place, never before `pos` and never after `hi`; `pos`
+/// itself when nothing there stands for nothing.
+fn after_blank(bytes: &[u8], pos: usize, hi: usize, verbose: bool) -> usize
+    requires { hi ≤ length bytes.now }
+{
+    if pos >= hi {
+        return pos;
+    }
+    let at = skip_blank(bytes, pos, hi, verbose);
+    if at < pos {
+        pos
+    } else if at > hi {
+        hi
+    } else {
+        at
+    }
+}
+
+/// Whether two runs of bytes are the same: `a[a_lo..a_hi]` and
+/// `b[b_lo..b_hi]`. A run that is no run of its slice is the same as
+/// nothing.
+fn same(a: &[u8], a_lo: usize, a_hi: usize, b: &[u8], b_lo: usize, b_hi: usize) -> bool {
+    if a_lo > a_hi || b_lo > b_hi || a_hi > a.len() || b_hi > b.len() {
+        return false;
+    }
+    if a_hi - a_lo != b_hi - b_lo {
+        return false;
+    }
+    let n = a_hi - a_lo;
+    let mut k = 0;
+    'same: while k < n {
+        if a[a_lo + k] != b[b_lo + k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The number of the group that has this name in the source, by the
+/// names that were noted when it was parsed.
+fn group_number(names: &[GroupName], source: &[u8], name: &[u8]) -> Option<u16> {
+    let mut i = 0;
+    let mut left = names.len();
+    'names: while i < names.len() && left > 0 {
+        let seen = names[i];
+        if same(source, seen.start, seen.end, name, 0, name.len()) {
+            return Some(seen.number);
+        }
+        i += 1;
+        left -= 1;
+    }
+    None
+}
+
+/// Notes a group's name. A group that is read again, for the copies
+/// of a count, stands at the same place and is noted once. The same
+/// name at another place is refused, as in CPython, PCRE and Java;
+/// .NET would give both groups one number.
+fn note_name(names: &mut Vec<GroupName>, bytes: &[u8], start: usize, end: usize, number: u16)
+    -> Result<(), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut i = 0;
+    let mut left = names.len();
+    'seen: while i < names.len() && left > 0 {
+        let other = names[i];
+        if other.start == start {
+            return Ok(());
+        }
+        if same(bytes, other.start, other.end, bytes, start, end) {
+            return Err(ParseError::Syntax { at: start, why: Fault::Name });
+        }
+        i += 1;
+        left -= 1;
+    }
+    match names.try_push(GroupName { number: number, start: start, end: end }) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(ParseError::Memory),
+    }
+}
+
+/// The name of a named group that opens at `pos`, where a `(?` stands:
+/// `(?P<name>`, `(?<name>` or `(?'name'`. A name is a letter or `_`,
+/// then letters, digits and `_`, as in CPython. Gives where the name
+/// starts and ends, and the offset after the mark that closes it.
+/// Anything else that opens so is refused: a reference to a group by
+/// its name, a look-behind, a balancing group of .NET.
+fn group_name(bytes: &[u8], pos: usize, hi: usize) -> Result<(usize, usize, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos + 3 >= hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::OpenGroup });
+    }
+    let mark = bytes[pos + 2];
+    let mut start = pos + 3;
+    let mut close = b'>';
+    if mark == b'P' {
+        if bytes[pos + 3] != b'<' {
+            // `(?P=name)` is the text that the group took, once more.
+            let why = if bytes[pos + 3] == b'=' { Fault::Backreference } else { Fault::GroupForm };
+            return Err(ParseError::Syntax { at: pos, why });
+        }
+        start = pos + 4;
+    } else if mark == b'\'' {
+        close = b'\'';
+    } else if mark != b'<' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::GroupForm });
+    }
+    let mut at = start;
+    'name: while at < hi
+        && (letter(bytes[at]) || bytes[at] == b'_' || (at > start && bytes[at] >= b'0' && bytes[at] <= b'9'))
+    {
+        at += 1;
+    }
+    if at == start || at >= hi || bytes[at] != close {
+        // `(?<=a)` and `(?<!a)` look behind them.
+        if at == start && at < hi && (bytes[at] == b'=' || bytes[at] == b'!') {
+            return Err(ParseError::Syntax { at: pos, why: Fault::GroupForm });
+        }
+        return Err(ParseError::Syntax { at: start, why: Fault::Name });
+    }
+    Ok((start, at, at + 1))
+}
+
+/// Notes the first white space or `#` that stands in a class under
+/// `verbose`.
+fn note_blank(notes: &mut ParseNotes, at: usize) {
+    if notes.blank.is_none() {
+        notes.blank = Some(at);
+    }
+}
+
+/// Makes a class blind to case: a letter marked in one case is marked
+/// in the other too.
+fn fold_case(marked: &mut [bool; 256]) {
+    let mut c: usize = 65;
+    'fold: while c <= 90 {
+        if marked[c] || marked[c + 32] {
+            marked[c] = true;
+            marked[c + 32] = true;
+        }
+        c += 1;
+    }
+}
+
+/// The flags of a group that opens with `(?` at `pos`: letters of
+/// `i`, `m`, `s`, `x` switched on, then after one `-` switched off, up to
+/// a `:` (for this group) or a `)` (for the whole pattern). Gives the
+/// options with these flags, the offset after that mark, and its
+/// kind: 0 for `:`, 1 for `)`, 2 for `)` after a dash. As in CPython,
+/// a letter can't be switched on and off at once, a dash needs a
+/// letter after it, and `(?)` is nothing. Any other letter refuses:
+/// `u`, `U`, `n` are flags this parser lacks, and `=`, `!`, `<`,
+/// `P`, `#` open groups it lacks.
+fn group_flags(bytes: &[u8], pos: usize, hi: usize, options: ParseOptions)
+    -> Result<(ParseOptions, usize, u8), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut out = options;
+    if pos + 2 > hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::OpenGroup });
+    }
+    let mut at = pos + 2;
+    let mut off = false;
+    let mut any_off = false;
+    let mut on_i = false;
+    let mut on_s = false;
+    let mut on_x = false;
+    let mut on_m = false;
+    'letters: while at < hi && bytes[at] != b':' && bytes[at] != b')' {
+        let c = bytes[at];
+        if c == b'-' {
+            if off {
+                return Err(ParseError::Syntax { at, why: Fault::Flags });
+            }
+            off = true;
+        } else if c == b'i' {
+            if off && on_i {
+                return Err(ParseError::Syntax { at, why: Fault::Flags });
+            }
+            out.ignore_case = !off;
+            if off { any_off = true; } else { on_i = true; }
+        } else if c == b's' {
+            if off && on_s {
+                return Err(ParseError::Syntax { at, why: Fault::Flags });
+            }
+            out.dot_all = !off;
+            if off { any_off = true; } else { on_s = true; }
+        } else if c == b'x' {
+            if off && on_x {
+                return Err(ParseError::Syntax { at, why: Fault::Flags });
+            }
+            out.verbose = !off;
+            if off { any_off = true; } else { on_x = true; }
+        } else if c == b'm' {
+            if off && on_m {
+                return Err(ParseError::Syntax { at, why: Fault::Flags });
+            }
+            out.multi_line = !off;
+            if off { any_off = true; } else { on_m = true; }
+        } else {
+            // Right behind the `?` it says what kind of group this is, and later it is one flag among others.
+            if at == pos + 2 {
+                return Err(ParseError::Syntax { at: pos, why: Fault::GroupForm });
+            }
+            return Err(ParseError::Syntax { at, why: Fault::Flags });
+        }
+        at += 1;
+    }
+    if at >= hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::OpenGroup });
+    }
+    if off && !any_off {
+        return Err(ParseError::Syntax { at, why: Fault::Flags });
+    }
+    if bytes[at] == b':' {
+        return Ok((out, at + 1, 0));
+    }
+    if off {
+        return Ok((out, at + 1, 2));
+    }
+    if !on_i && !on_s && !on_x && !on_m {
+        return Err(ParseError::Syntax { at, why: Fault::Flags });
+    }
+    Ok((out, at + 1, 1))
+}
+
+/// One class item's byte: a literal, or an escape's value.
+/// Class escapes (`\d` etc.) are no byte and refuse here: the class
+/// loop takes them before it asks for a byte, so this is reached only
+/// for the end of a range. `\p \P` and the anchor escapes refuse;
+/// `\b` is backspace and `\cX` is a control byte. Any other escaped
+/// letter refuses; an escaped byte that is no letter is itself.
+fn class_byte(bytes: &[u8], pos: usize, hi: usize) -> Result<(u8, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos >= hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::OpenClass });
+    }
+    let c = bytes[pos];
+    if c >= 0x80 {
+        // A byte of a letter that has more than one: the class would hold the bytes and not the letter.
+        return Err(ParseError::Syntax { at: pos, why: Fault::NotAscii });
+    }
+    if c != b'\\' {
+        return Ok((c, pos + 1));
+    }
+    if pos + 1 >= hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    let e = bytes[pos + 1];
+    if e >= 0x80 {
+        return Err(ParseError::Syntax { at: pos, why: Fault::NotAscii });
+    }
+    if e == b'x' {
+        let (v, end) = hex_any(bytes, pos + 1, hi, pos)?;
+        return Ok((v, end));
+    }
+    if e == b'n' {
+        return Ok((10, pos + 2));
+    }
+    if e == b't' {
+        return Ok((9, pos + 2));
+    }
+    if e == b'r' {
+        return Ok((13, pos + 2));
+    }
+    if e == b'f' {
+        return Ok((12, pos + 2));
+    }
+    if e == b'v' {
+        return Ok((11, pos + 2));
+    }
+    if e == b'a' {
+        return Ok((7, pos + 2));
+    }
+    if e == b'0' {
+        let (v, end) = octal_val(bytes, pos + 1, hi, pos)?;
+        return Ok((v, end));
+    }
+    if e >= b'1' && e <= b'9' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    if e == b'd' || e == b'D' || e == b'w' || e == b'W' || e == b's' || e == b'S' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::ClassForm });
+    }
+    if e == b'b' {
+        return Ok((8, pos + 2));
+    }
+    if e == b'p' || e == b'P' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    if e == b'A' || e == b'Z' || e == b'z' || e == b'G' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    if e == b'c' {
+        let (v, end) = control_val(bytes, pos + 1, hi, pos)?;
+        return Ok((v, end));
+    }
+    if letter(e) {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    Ok((e, pos + 2))
+}
+
+/// Whether the byte is an ASCII letter. An escaped letter either names
+/// something or is refused: `\e`, `\h`, `\R`, `\N`, `\X`, `\K`,
+/// `\Q` and `\u` mean something in other engines, and none of them
+/// means that letter.
+fn letter(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+
+/// Whether the two bytes at `at` are one mark twice that other engines
+/// read as an operation on classes: `&&` (both), `--` (all but),
+/// `~~` (one of the two) or `||` (either).
+fn doubled(bytes: &[u8], at: usize, hi: usize) -> bool
+    requires { hi ≤ length bytes.now }
+{
+    if at >= hi {
+        return false;
+    }
+    if at + 1 >= hi {
+        return false;
+    }
+    let c = bytes[at];
+    (c == b'&' || c == b'-' || c == b'~' || c == b'|') && bytes[at + 1] == c
+}
+
+/// Whether the `[` at `pos`, inside a class, opens a POSIX form:
+/// `[:name:]`, `[.x.]` or `[=x=]`. It does when the first `]` after it
+/// stands right after the same mark that follows the `[`.
+fn bracket_form(bytes: &[u8], pos: usize, hi: usize) -> bool
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+{
+    if pos + 1 >= hi {
+        return false;
+    }
+    let mark = bytes[pos + 1];
+    if mark != b':' && mark != b'.' && mark != b'=' {
+        return false;
+    }
+    let mut at = pos + 2;
+    'seek: while at < hi && bytes[at] != b']' {
+        at += 1;
+    }
+    at < hi && at >= pos + 3 && bytes[at - 1] == mark
+}
+
+/// The byte `\cX` names: letters (either case) give upper & 31,
+/// `?` gives DEL, `@[\]^_` give their C0 codes; anything else,
+/// or a missing X, refuses at `at`.
+fn control_val(bytes: &[u8], pos: usize, hi: usize, at: usize) -> Result<(u8, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos + 1 >= hi {
+        return Err(ParseError::Syntax { at, why: Fault::Escape });
+    }
+    let mut c = bytes[pos + 1];
+    if c >= b'a' && c <= b'z' {
+        c = c - 32;
+    }
+    if c == b'?' {
+        return Ok((127, pos + 2));
+    }
+    if (c >= b'A' && c <= b'Z') || c == b'@' || c == b'[' || c == b'\\' || c == b']' || c == b'^' || c == b'_' {
+        return Ok((c & 31, pos + 2));
+    }
+    Err(ParseError::Syntax { at, why: Fault::Escape })
+}
+
+/// Marks the bytes of a class escape inside a bracket class: the
+/// digits for `\d`, the word bytes for `\w`, the white space for `\s`,
+/// and all the other bytes for `\D`, `\W`, `\S`. `false`, with nothing
+/// marked, when `e` is none of the six.
+fn mark_short(marked: &mut [bool; 256], e: u8) -> Result<bool, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut set: [bool; 256] = [false; 256];
+    let mut others = false;
+    if e == b'd' || e == b'D' {
+        mark_range(&mut set, 48, 57)?;
+        others = e == b'D';
+    } else if e == b'w' || e == b'W' {
+        mark_range(&mut set, 48, 57)?;
+        mark_range(&mut set, 65, 90)?;
+        mark_range(&mut set, 95, 95)?;
+        mark_range(&mut set, 97, 122)?;
+        others = e == b'W';
+    } else if e == b's' || e == b'S' {
+        mark_range(&mut set, 9, 13)?;
+        mark_range(&mut set, 32, 32)?;
+        others = e == b'S';
+    } else {
+        return Ok(false);
+    }
+    let mut c: usize = 0;
+    'fill: while c < 256 {
+        if set[c] != others {
+            marked[c] = true;
+        }
+        c += 1;
+    }
+    Ok(true)
+}
+
+/// The pattern for a finished bitmap: runs of wanted bytes as
+/// `Byte`/`Range`, alt-chained; `Never` when no byte is wanted.
+fn class_pattern(marked: [bool; 256], negate: bool, budget: usize, pos: usize)
+    -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut budget = budget;
+    let mut parts: Vec<Pattern> = Vec::new();
+    let mut c: usize = 0;
+    while c < 256 {
+        if marked[c] != negate {
+            let lo = c;
+            let mut run_hi = c;
+            c += 1;
+            while c < 256 && marked[c] != negate {
+                run_hi = c;
+                c += 1;
+            }
+            budget = charge(budget, pos)?;
+            let node = if lo == run_hi {
+                Pattern::byte((lo % 256) as u8)
+            } else {
+                range_of((lo % 256) as u8, (run_hi % 256) as u8, pos)?
+            };
+            push_pat(&mut parts, node)?;
+        } else {
+            c += 1;
+        }
+    }
+    if parts.len() == 0 {
+        budget = charge(budget, pos)?;
+        Ok((Pattern::never(), budget))
+    } else {
+        chain_alt(parts, budget, pos)
+    }
+}
+
+/// The pattern of one byte of the source: the byte, or under `fold`
+/// a letter in both its cases.
+fn byte_node(v: u8, fold: bool, budget: usize, pos: usize) -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if fold && letter(v) {
+        let mut marked: [bool; 256] = [false; 256];
+        marked[v as usize] = true;
+        fold_case(&mut marked);
+        class_pattern(marked, false, budget, pos)
+    } else {
+        let budget = charge(budget, pos)?;
+        Ok((Pattern::byte(v), budget))
+    }
+}
+
+/// The pattern of a `.`: every byte, or every byte but `\n` when
+/// `dot_all` is off.
+fn dot_node(dot_all: bool, budget: usize, pos: usize) -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if dot_all {
+        let budget = charge(budget, pos)?;
+        Ok((Pattern::any(), budget))
+    } else {
+        let mut marked: [bool; 256] = [false; 256];
+        marked[10] = true;
+        class_pattern(marked, true, budget, pos)
+    }
+}
+
+/// The atom an escape stands for: a byte pattern, or a whole
+/// class pattern for `\d\D\w\W\s\S`. An escaped letter that names
+/// nothing refuses; an escaped byte that is no letter is itself.
+/// Under `fold`, a letter written as `\xHH` matches in either case,
+/// as a plain letter does. An octal escape names no letter: it takes
+/// two digits after its `0`, so `\077` is its largest.
+fn parse_escape(bytes: &[u8], pos: usize, hi: usize, budget: usize, fold: bool)
+    -> Result<(Pattern, usize, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut budget = budget;
+    if pos + 1 >= hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    let e = bytes[pos + 1];
+    if e == b'x' {
+        let (v, end) = hex_any(bytes, pos + 1, hi, pos)?;
+        let (node, budget2) = byte_node(v, fold, budget, pos)?;
+        return Ok((node, end, budget2));
+    }
+    if e == b'n' {
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(10), pos + 2, budget));
+    }
+    if e == b't' {
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(9), pos + 2, budget));
+    }
+    if e == b'r' {
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(13), pos + 2, budget));
+    }
+    if e == b'f' {
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(12), pos + 2, budget));
+    }
+    if e == b'v' {
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(11), pos + 2, budget));
+    }
+    if e == b'a' {
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(7), pos + 2, budget));
+    }
+    if e == b'0' {
+        let (v, end) = octal_val(bytes, pos + 1, hi, pos)?;
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(v), end, budget));
+    }
+    if e >= b'1' && e <= b'9' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Backreference });
+    }
+    if e == b'b' || e == b'B' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Anchor });
+    }
+    if e == b'p' || e == b'P' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    if e == b'A' || e == b'Z' || e == b'z' || e == b'G' {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Anchor });
+    }
+    if e == b'c' {
+        let (v, end) = control_val(bytes, pos + 1, hi, pos)?;
+        budget = charge(budget, pos)?;
+        return Ok((Pattern::byte(v), end, budget));
+    }
+    if e == b'd' {
+        budget = charge(budget, pos)?;
+        let node = range_of(48, 57, pos)?;
+        return Ok((node, pos + 2, budget));
+    }
+    if e == b'D' {
+        let mut marked: [bool; 256] = [false; 256];
+        mark_range(&mut marked, 48, 57)?;
+        let (node, budget2) = class_pattern(marked, true, budget, pos)?;
+        return Ok((node, pos + 2, budget2));
+    }
+    if e == b'w' {
+        let mut marked: [bool; 256] = [false; 256];
+        mark_range(&mut marked, 48, 57)?;
+        mark_range(&mut marked, 65, 90)?;
+        mark_range(&mut marked, 95, 95)?;
+        mark_range(&mut marked, 97, 122)?;
+        let (node, budget2) = class_pattern(marked, false, budget, pos)?;
+        return Ok((node, pos + 2, budget2));
+    }
+    if e == b'W' {
+        let mut marked: [bool; 256] = [false; 256];
+        mark_range(&mut marked, 48, 57)?;
+        mark_range(&mut marked, 65, 90)?;
+        mark_range(&mut marked, 95, 95)?;
+        mark_range(&mut marked, 97, 122)?;
+        let (node, budget2) = class_pattern(marked, true, budget, pos)?;
+        return Ok((node, pos + 2, budget2));
+    }
+    if e == b's' {
+        let mut marked: [bool; 256] = [false; 256];
+        mark_range(&mut marked, 9, 13)?;
+        mark_range(&mut marked, 32, 32)?;
+        let (node, budget2) = class_pattern(marked, false, budget, pos)?;
+        return Ok((node, pos + 2, budget2));
+    }
+    if e == b'S' {
+        let mut marked: [bool; 256] = [false; 256];
+        mark_range(&mut marked, 9, 13)?;
+        mark_range(&mut marked, 32, 32)?;
+        let (node, budget2) = class_pattern(marked, true, budget, pos)?;
+        return Ok((node, pos + 2, budget2));
+    }
+    if letter(e) {
+        return Err(ParseError::Syntax { at: pos, why: Fault::Escape });
+    }
+    budget = charge(budget, pos)?;
+    Ok((Pattern::byte(e), pos + 2, budget))
+}
+
+/// A `[...]` class from the `[`: the marked bitmap becomes runs.
+/// The step counter ends the loop; every iteration eats a byte,
+/// so it cannot die with the class still open.
+///
+/// A `[` inside is a plain byte, as in CPython, PCRE, Go and
+/// JavaScript, but not as the first byte: `[[a-z]&&[^b]]` and
+/// `[[a-z][0-9]]` are classes inside a class in Java and Rust, and
+/// here the class would end at the first `]`. Also refused is what
+/// POSIX, Java, .NET or Rust read as a named class or as an operation
+/// on classes: a POSIX form ([`bracket_form`]), a doubled mark
+/// ([`doubled`]), and a `-` before a `[` (.NET takes `[a-z-[aeiou]]`
+/// as "all but"). A `-` that is the first byte of the class is exempt
+/// from the last two: `[--/]` is the range from a dash, and `[-[\]]`
+/// is a dash and two brackets.
+///
+/// Under `options.ignore_case` a letter in the class brings its other
+/// case, before a `^` turns the class over. Under `options.verbose`
+/// white space and `#` still stand for themselves here, and the first
+/// of them is noted.
+fn parse_class(bytes: &[u8], pos: usize, hi: usize, budget: usize, options: ParseOptions, notes: &mut ParseNotes)
+    -> Result<(Pattern, usize, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut budget = budget;
+    let mut marked: [bool; 256] = [false; 256];
+    let mut end = pos + 1;
+    let mut negate = false;
+    if end < hi && bytes[end] == b'^' {
+        negate = true;
+        end += 1;
+    }
+    let mut first = true;
+    let mut closed = false;
+    let mut steps = hi - pos;
+    while end < hi && !closed && steps > 0 {
+        let c = bytes[end];
+        if c == b']' && !first {
+            end += 1;
+            closed = true;
+        } else {
+            let mut short = false;
+            if c == b'\\' && end + 1 < hi {
+                short = mark_short(&mut marked, bytes[end + 1])?;
+            }
+            if short {
+                end += 2;
+                first = false;
+                // A class escape is no end of a range, as in CPython:
+                // `[\w-a]` is refused, `[\w-]` and `[\w.-]` are not.
+                if end + 1 < hi && bytes[end] == b'-' && bytes[end + 1] != b']' {
+                    return Err(ParseError::Syntax { at: end, why: Fault::ClassForm });
+                }
+            } else {
+                if options.verbose && (blank(c) || c == b'#') {
+                    note_blank(notes, end);
+                }
+                if doubled(bytes, end, hi) && (c != b'-' || !first) {
+                    return Err(ParseError::Syntax { at: end, why: Fault::ClassForm });
+                }
+                if c == b'[' && (end == pos + 1 || bracket_form(bytes, end, hi)) {
+                    return Err(ParseError::Syntax { at: end, why: Fault::ClassForm });
+                }
+                if c == b'-' && !first && end + 1 < hi && bytes[end + 1] == b'[' {
+                    return Err(ParseError::Syntax { at: end, why: Fault::ClassForm });
+                }
+                let from = end;
+                let (lo, end2) = class_byte(bytes, end, hi)?;
+                end = end2;
+                first = false;
+                if end < hi && bytes[end] == b'-' && end + 1 < hi && bytes[end + 1] != b']' {
+                    if bytes[end + 1] == b'[' || doubled(bytes, end, hi) || doubled(bytes, end + 1, hi) {
+                        return Err(ParseError::Syntax { at: end, why: Fault::ClassForm });
+                    }
+                    if options.verbose && (blank(bytes[end + 1]) || bytes[end + 1] == b'#') {
+                        note_blank(notes, end + 1);
+                    }
+                    let (hi_b, end3) = class_byte(bytes, end + 1, hi)?;
+                    if hi_b < lo {
+                        return Err(ParseError::Syntax { at: from, why: Fault::Backwards });
+                    }
+                    mark_range(&mut marked, lo, hi_b)?;
+                    end = end3;
+                } else {
+                    marked[lo as usize] = true;
+                }
+            }
+        }
+        steps -= 1;
+    }
+    if steps == 0 && end < hi && !closed {
+        return Err(ParseError::Syntax { at: end, why: Fault::TooLarge });
+    }
+    if !closed {
+        return Err(ParseError::Syntax { at: pos, why: Fault::OpenClass });
+    }
+    if options.ignore_case {
+        fold_case(&mut marked);
+    }
+    let (node, budget2) = class_pattern(marked, negate, budget, pos)?;
+    Ok((node, end, budget2))
+}
+
+/// A decimal count, or `None` when the bytes hold no digits.
+/// Counts past the cap refuse, at `back`: the brace before them.
+fn parse_digits(bytes: &[u8], pos: usize, hi: usize, back: usize) -> Result<(Option<u32>, usize), ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut val: u32 = 0;
+    let mut end = pos;
+    let mut any = false;
+    while end < hi && bytes[end] >= b'0' && bytes[end] <= b'9' {
+        if val > MAX_COUNT {
+            return Err(ParseError::Syntax { at: back, why: Fault::Count });
+        }
+        val = val * 10 + (bytes[end] - b'0') as u32;
+        end += 1;
+        any = true;
+    }
+    if any {
+        Ok((Some(val), end))
+    } else {
+        Ok((None, pos))
+    }
+}
+
+/// Whether CPython reads a count at `pos`: `{`, digits or none, then
+/// `}`, or a comma, digits or none, and `}`. `{}` alone is none.
+fn counted_in_cpython(bytes: &[u8], pos: usize, hi: usize) -> bool
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+{
+    if pos >= hi || bytes[pos] != b'{' {
+        return false;
+    }
+    let mut at = pos + 1;
+    let mut any = false;
+    'low: while at < hi && bytes[at] >= b'0' && bytes[at] <= b'9' {
+        at += 1;
+        any = true;
+    }
+    if at < hi && bytes[at] == b',' {
+        at += 1;
+        'high: while at < hi && bytes[at] >= b'0' && bytes[at] <= b'9' {
+            at += 1;
+        }
+        at < hi && bytes[at] == b'}'
+    } else {
+        any && at < hi && bytes[at] == b'}'
+    }
+}
+
+/// Keeps the first offset of a brace that CPython reads otherwise.
+fn note_brace(notes: &mut ParseNotes, at: usize) {
+    if notes.brace.is_none() {
+        notes.brace = Some(at);
+    }
+}
+
+/// The end of a quantifier that ends at `end`: past a `?` that follows
+/// it, when lazy quantifiers are let through, and `end` otherwise. And
+/// whether the quantifier is to be lazy: with such a `?`, in a pattern
+/// for a search. There lazy quantifiers are always let through.
+fn past_lazy(bytes: &[u8], end: usize, hi: usize, options: ParseOptions, notes: &mut ParseNotes) -> (usize, bool)
+    requires { hi ≤ length bytes.now }
+{
+    if (options.lazy_as_greedy || notes.edges) && end < hi && bytes[end] == b'?' {
+        if notes.lazy.is_none() {
+            notes.lazy = Some(end);
+        }
+        (end + 1, notes.edges)
+    } else {
+        (end, false)
+    }
+}
+
+/// `inner` none or more times.
+fn repeated(inner: Pattern, lazy: bool) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if lazy { oom(Pattern::lazy(inner)) } else { oom(Pattern::star(inner)) }
+}
+
+/// `inner` or nothing: a lazy one tries nothing first.
+fn optional(inner: Pattern, lazy: bool) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if lazy { oom(Pattern::alt(Pattern::empty(), inner)) } else { oom(Pattern::alt(inner, Pattern::empty())) }
+}
+
+/// `base`, which counts some turns, with one more turn that may be left
+/// out. A lazy count nests: `a{0,2}?` is `(|a(|a))`, since after one
+/// turn the end comes before a second one, and that before another way
+/// through the first. For a greedy one `(a|)(a|)` has the same order.
+fn one_more(base: Pattern, copy: Pattern, lazy: bool) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if lazy {
+        let turns = oom(Pattern::seq(copy, base))?;
+        optional(turns, true)
+    } else {
+        let turn = optional(copy, false)?;
+        oom(Pattern::seq(base, turn))
+    }
+}
+
+/// The end of the letter at `pos`. One beyond ASCII has two to four
+/// bytes in UTF-8, and a quantifier behind it counts the whole letter.
+/// A byte that starts no such letter stands for itself.
+fn letter_end(bytes: &[u8], pos: usize, hi: usize) -> usize
+    requires { pos < hi }
+    requires { hi ≤ length bytes.now }
+    ensures { pos < result × result ≤ hi }
+{
+    let lead = bytes[pos];
+    let more = if lead >= 0xF0 && lead <= 0xF4 {
+        3
+    } else if lead >= 0xE0 && lead < 0xF0 {
+        2
+    } else if lead >= 0xC2 && lead < 0xE0 {
+        1
+    } else {
+        0
+    };
+    if more >= hi - pos {
+        return pos + 1;
+    }
+    let mut k = 1;
+    'tail: while k <= more {
+        let next = bytes[pos + k];
+        if next < 0x80 || next > 0xBF {
+            return pos + 1;
+        }
+        k += 1;
+    }
+    pos + 1 + more
+}
+
+/// `lead`, the first byte of a letter, and then its other bytes, which
+/// stand from `from` up to `end`.
+fn rest_of_letter(bytes: &[u8], lead: Pattern, from: usize, end: usize, budget: usize) -> Result<(Pattern, usize), ParseError>
+    requires { from ≤ end }
+    requires { end ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut letter = lead;
+    let mut left = budget;
+    let mut at = from;
+    while at < end {
+        left = charge(left, from)?;
+        left = charge(left, from)?;
+        let byte = Pattern::byte(bytes[at]);
+        letter = oom(Pattern::seq(letter, byte))?;
+        at += 1;
+    }
+    Ok((letter, left))
+}
+
+/// Whether a quantifier may stand at `pos`, or behind white space there
+/// under `verbose`.
+fn quantified(bytes: &[u8], pos: usize, hi: usize, verbose: bool) -> bool
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+{
+    let at = after_blank(bytes, pos, hi, verbose);
+    at < hi && (bytes[at] == b'*' || bytes[at] == b'+' || bytes[at] == b'?' || bytes[at] == b'{')
+}
+
+/// A `{m}`, `{m,}`, or `{m,n}` quantifier at `pos`, or `None` for a literal `{`.
+/// The upper bound is `None` for `{m,}`. With `loose`, as CPython reads
+/// it, the lower bound may be left out before a comma: `{,n}` and `{,}`.
+fn try_braced(bytes: &[u8], pos: usize, hi: usize, loose: bool)
+    -> Result<Option<(u32, Option<u32>, usize)>, ParseError>
+    requires { pos ≤ hi }
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos >= hi || bytes[pos] != b'{' {
+        return Ok(None);
+    }
+    let (lo_opt, after_lo) = parse_digits(bytes, pos + 1, hi, pos)?;
+    let lo = match lo_opt {
+        Some(v) => v,
+        None => {
+            if loose && after_lo < hi && bytes[after_lo] == b',' {
+                0
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    if after_lo < hi && bytes[after_lo] == b',' {
+        let (hi_opt, after_hi) = parse_digits(bytes, after_lo + 1, hi, pos)?;
+        if after_hi >= hi || bytes[after_hi] != b'}' {
+            return Ok(None);
+        }
+        match hi_opt {
+            Some(hi_n) => {
+                if lo > hi_n {
+                    return Err(ParseError::Syntax { at: pos, why: Fault::Count });
+                }
+                if hi_n > MAX_REPEAT {
+                    return Err(ParseError::Syntax { at: pos, why: Fault::Count });
+                }
+                Ok(Some((lo, Some(hi_n), after_hi + 1)))
+            }
+            None => Ok(Some((lo, None, after_hi + 1))),
+        }
+    } else {
+        if after_lo >= hi || bytes[after_lo] != b'}' {
+            return Ok(None);
+        }
+        if lo > MAX_REPEAT {
+            return Err(ParseError::Syntax { at: pos, why: Fault::Count });
+        }
+        Ok(Some((lo, Some(lo), after_lo + 1)))
+    }
+}
+
+/// An anchor that the parser met: its kind, and its offset in the
+/// source for the refusal.
+#[derive(Clone, Copy, Drop)]
+struct Mark {
+    kind: Edge,
+    at: usize,
+}
+
+/// The number of the group that stands for the first mark. A group of
+/// the pattern has a number up to `MAX_GROUPS`.
+const MARK_BASE: u16 = 30000;
+/// More marks than the node budget can hold: each costs two nodes.
+const MAX_MARKS: usize = 2000;
+
+/// What may stand right before a place in a pattern, or right after
+/// it: the edge of the text, a word byte (`[0-9A-Za-z_]`), a line
+/// feed, a carriage return, any other byte. An anchor looks at
+/// nothing else.
+#[derive(Clone, Copy, Drop)]
+struct Beside {
+    edge: bool,
+    word: bool,
+    feed: bool,
+    carriage: bool,
+    other: bool,
+}
+
+/// Nothing: no text reaches the place.
+fn beside_none() -> Beside {
+    Beside { edge: false, word: false, feed: false, carriage: false, other: false }
+}
+
+/// The edge of the text and nothing else.
+fn beside_edge() -> Beside {
+    Beside { edge: true, word: false, feed: false, carriage: false, other: false }
+}
+
+/// What either of the two allows.
+fn either(a: Beside, b: Beside) -> Beside {
+    Beside {
+        edge: a.edge || b.edge,
+        word: a.word || b.word,
+        feed: a.feed || b.feed,
+        carriage: a.carriage || b.carriage,
+        other: a.other || b.other,
+    }
+}
+
+/// Whether some byte from `lo` to `hi` is one from `first` to `last`.
+fn meets(lo: u8, hi: u8, first: u8, last: u8) -> bool {
+    lo <= last && first <= hi
+}
+
+/// What the bytes from `lo` to `hi` are.
+fn beside_bytes(lo: u8, hi: u8) -> Beside {
+    Beside {
+        edge: false,
+        word: meets(lo, hi, b'0', b'9')
+            || meets(lo, hi, b'A', b'Z')
+            || meets(lo, hi, b'_', b'_')
+            || meets(lo, hi, b'a', b'z'),
+        feed: meets(lo, hi, b'\n', b'\n'),
+        carriage: meets(lo, hi, b'\r', b'\r'),
+        other: meets(lo, hi, 0x00, b'\t')
+            || meets(lo, hi, 0x0B, 0x0C)
+            || meets(lo, hi, 0x0E, b'/')
+            || meets(lo, hi, b':', b'@')
+            || meets(lo, hi, b'[', b'^')
+            || meets(lo, hi, b'`', b'`')
+            || meets(lo, hi, b'{', 0xFF),
+    }
+}
+
+/// What a match of the pattern can start with. A mark stands for no
+/// byte, and counts as a part that can match nothing, so what comes
+/// after it is looked at too. The answer may allow more than the
+/// pattern does, never less.
+fn first_beside(pattern: &Pattern) -> Beside {
+    match pattern {
+        Pattern::Never => beside_none(),
+        Pattern::Empty => beside_none(),
+        Pattern::Byte(b) => beside_bytes(*b, *b),
+        Pattern::Any => beside_bytes(0x00, 0xFF),
+        Pattern::Range(low, high) => beside_bytes(*low, *high),
+        Pattern::Seq(left, right) => {
+            if nullable(left) {
+                either(first_beside(left), first_beside(right))
+            } else {
+                first_beside(left)
+            }
+        }
+        Pattern::Alt(left, right) => either(first_beside(left), first_beside(right)),
+        Pattern::Star(inner) => first_beside(inner),
+        Pattern::Lazy(inner) => first_beside(inner),
+        Pattern::Look(_) => beside_none(),
+        Pattern::Group(_, inner) => first_beside(inner),
+    }
+}
+
+/// What a match of the pattern can end with: [`first_beside`] from
+/// the other side.
+fn last_beside(pattern: &Pattern) -> Beside {
+    match pattern {
+        Pattern::Never => beside_none(),
+        Pattern::Empty => beside_none(),
+        Pattern::Byte(b) => beside_bytes(*b, *b),
+        Pattern::Any => beside_bytes(0x00, 0xFF),
+        Pattern::Range(low, high) => beside_bytes(*low, *high),
+        Pattern::Seq(left, right) => {
+            if nullable(right) {
+                either(last_beside(left), last_beside(right))
+            } else {
+                last_beside(right)
+            }
+        }
+        Pattern::Alt(left, right) => either(last_beside(left), last_beside(right)),
+        Pattern::Star(inner) => last_beside(inner),
+        Pattern::Lazy(inner) => last_beside(inner),
+        Pattern::Look(_) => beside_none(),
+        Pattern::Group(_, inner) => last_beside(inner),
+    }
+}
+
+/// What a pattern says of one of its anchors.
+#[derive(Clone, Copy, Drop)]
+enum Verdict {
+    /// It holds wherever a text reaches it: it stands for nothing.
+    Holds,
+    /// It holds nowhere: no text gets past it.
+    Fails,
+    /// One text gets past it and another does not.
+    Text,
+}
+
+/// Whether nothing at all may stand there.
+fn nothing(side: Beside) -> bool {
+    !side.edge && !side.word && !side.feed && !side.carriage && !side.other
+}
+
+/// An anchor that needs the edge of the text on this side.
+fn at_edge(side: Beside) -> Verdict {
+    if !side.edge {
+        Verdict::Fails
+    } else if !side.word && !side.feed && !side.carriage && !side.other {
+        Verdict::Holds
+    } else {
+        Verdict::Text
+    }
+}
+
+/// An anchor that needs the edge of the text or a line feed on this
+/// side. With a carriage return there the text decides: a line ends
+/// at one in Java and JavaScript, and not in CPython, Go and Rust.
+fn at_line(side: Beside) -> Verdict {
+    if !side.edge && !side.feed && !side.carriage {
+        Verdict::Fails
+    } else if !side.word && !side.carriage && !side.other {
+        Verdict::Holds
+    } else {
+        Verdict::Text
+    }
+}
+
+/// A `$` outside `multi_line`: it holds at the end of the text, and
+/// never before a byte that is no line break. Before a line break
+/// engines disagree, so the text decides.
+fn at_dollar(after: Beside) -> Verdict {
+    if !after.edge && !after.feed && !after.carriage {
+        Verdict::Fails
+    } else if !after.word && !after.feed && !after.carriage && !after.other {
+        Verdict::Holds
+    } else {
+        Verdict::Text
+    }
+}
+
+/// A word boundary (`wanted`) or none (`!wanted`) between the two
+/// sides. The edge of the text is no word byte.
+fn at_word(before: Beside, after: Beside, wanted: bool) -> Verdict {
+    let before_rest = before.edge || before.feed || before.carriage || before.other;
+    let after_rest = after.edge || after.feed || after.carriage || after.other;
+    if (before.word && before_rest) || (after.word && after_rest) {
+        Verdict::Text
+    } else if (before.word != after.word) == wanted {
+        Verdict::Holds
+    } else {
+        Verdict::Fails
+    }
+}
+
+/// Whether the anchor holds at a place with these two sides.
+fn decide(kind: Edge, before: Beside, after: Beside) -> Verdict {
+    if nothing(before) || nothing(after) {
+        return Verdict::Fails;
+    }
+    match kind {
+        // Taken for an edge of the whole pattern.
+        Edge::Free => Verdict::Holds,
+        Edge::Start => at_edge(before),
+        Edge::End => at_edge(after),
+        Edge::Dollar => at_dollar(after),
+        Edge::LineStart => at_line(before),
+        Edge::LineEnd => at_line(after),
+        Edge::Word => at_word(before, after, true),
+        Edge::NotWord => at_word(before, after, false),
+    }
+}
+
+/// The mark that stands for an anchor until [`settle`] decides it: a
+/// group with a number that no group of a pattern has, which says
+/// where in `marks` the anchor is. It counts as two nodes.
+fn mark_node(marks: &mut Vec<Mark>, kind: Edge, at: usize, budget: usize) -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let index = marks.len();
+    if index >= MAX_MARKS {
+        return Err(ParseError::Syntax { at, why: Fault::TooLarge });
+    }
+    let budget = charge(budget, at)?;
+    let budget = charge(budget, at)?;
+    match marks.try_push(Mark { kind: kind, at: at }) {
+        Ok(()) => {}
+        Err(_) => return Err(ParseError::Memory),
+    }
+    let node = oom(Pattern::group(MARK_BASE + (index as u16), Pattern::empty()))?;
+    Ok((node, budget))
+}
+
+/// Refuses a count after an anchor, which has nothing to repeat:
+/// `^{2}`, and `{,2}` too, which is a count in CPython. Under
+/// `verbose` white space may stand between them. A `*`, `+` or `?`
+/// there is refused when the parser comes to it.
+fn no_count(bytes: &[u8], pos: usize, hi: usize, verbose: bool) -> Result<(), ParseError>
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if pos >= hi {
+        return Ok(());
+    }
+    let at = after_blank(bytes, pos, hi, verbose);
+    if at <= hi && counted_in_cpython(bytes, at, hi) {
+        Err(ParseError::Syntax { at, why: Fault::NothingToRepeat })
+    } else {
+        Ok(())
+    }
+}
+
+/// Notes an anchor at the end of the whole pattern, which leaves no
+/// mark, unless there is one before it.
+fn note_edge(notes: &mut ParseNotes, marks: &[Mark], at: usize) {
+    if marks.len() == 0 && notes.anchor.is_none() {
+        notes.anchor = Some(at);
+    }
+}
+
+/// The pattern with every anchor decided: `Empty` in place of a mark
+/// that holds wherever a text reaches it, `Never` in place of one that
+/// holds nowhere, and the rest as it was. `before` and `after` say
+/// what may stand on the two sides of the whole pattern. A part of a
+/// sequence has the other part's ends beside it, and the sequence's
+/// own neighbours where that part can match nothing; a turn of a star
+/// has another turn beside it, or the star's neighbours. Where the
+/// text decides an anchor, it stays an edge inside the pattern if
+/// `keeps` is set, and else the pattern is refused at its offset.
+fn settle(pattern: &Pattern, before: Beside, after: Beside, marks: &[Mark], keeps: bool) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    match pattern {
+        Pattern::Never => Ok(Pattern::Never),
+        Pattern::Empty => Ok(Pattern::Empty),
+        Pattern::Byte(b) => Ok(Pattern::Byte(*b)),
+        Pattern::Any => Ok(Pattern::Any),
+        Pattern::Range(low, high) => Ok(Pattern::Range(*low, *high)),
+        Pattern::Seq(left, right) => {
+            let after_left = if nullable(right) { either(first_beside(right), after) } else { first_beside(right) };
+            let before_right = if nullable(left) { either(last_beside(left), before) } else { last_beside(left) };
+            let first = settle(left, before, after_left, marks, keeps)?;
+            let second = settle(right, before_right, after, marks, keeps)?;
+            oom(Pattern::seq(first, second))
+        }
+        Pattern::Alt(left, right) => {
+            let first = settle(left, before, after, marks, keeps)?;
+            let second = settle(right, before, after, marks, keeps)?;
+            oom(Pattern::alt(first, second))
+        }
+        Pattern::Star(inner) => {
+            let turn = settle(inner, either(before, last_beside(inner)), either(after, first_beside(inner)), marks, keeps)?;
+            oom(Pattern::star(turn))
+        }
+        Pattern::Lazy(inner) => {
+            let turn = settle(inner, either(before, last_beside(inner)), either(after, first_beside(inner)), marks, keeps)?;
+            oom(Pattern::lazy(turn))
+        }
+        Pattern::Look(edge) => Ok(Pattern::Look(*edge)),
+        Pattern::Group(number, inner) => {
+            if *number >= MARK_BASE {
+                let index = (*number - MARK_BASE) as usize;
+                if index < marks.len() {
+                    let mark = marks[index];
+                    match decide(mark.kind, before, after) {
+                        Verdict::Holds => Ok(Pattern::Empty),
+                        Verdict::Fails => Ok(Pattern::Never),
+                        Verdict::Text => {
+                            if keeps {
+                                Ok(Pattern::Look(mark.kind))
+                            } else {
+                                Err(ParseError::Syntax { at: mark.at, why: Fault::Anchor })
+                            }
+                        }
+                    }
+                } else {
+                    // Every mark's number points into the table.
+                    Err(ParseError::Syntax { at: 0, why: Fault::Anchor })
+                }
+            } else {
+                let body = settle(inner, before, after, marks, keeps)?;
+                oom(Pattern::group(*number, body))
+            }
+        }
+    }
+}
+
+/// Left-nested `Seq` over the parts, `Empty` for none: the builder's `seq_of`.
+fn chain_seq(parts: Vec<Pattern>, budget: usize, pos: usize) -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut budget = charge(budget, pos)?;
+    let mut node = Pattern::empty();
+    for p in parts {
+        budget = charge(budget, pos)?;
+        node = oom(Pattern::seq(node, p))?;
+    }
+    Ok((node, budget))
+}
+
+/// Left-nested `Alt` over the parts, `Never` for none (which never
+/// happens: every finished frame holds a branch).
+fn chain_alt(parts: Vec<Pattern>, budget: usize, pos: usize) -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut budget = budget;
+    let mut node = Pattern::never();
+    let mut first = true;
+    for p in parts {
+        if first {
+            node = p;
+            first = false;
+        } else {
+            budget = charge(budget, pos)?;
+            node = oom(Pattern::alt(node, p))?;
+        }
+    }
+    Ok((node, budget))
+}
+
+/// The pattern a finished frame stands for: its run, then its branches, then its group.
+fn finish_frame(frame: Frame, budget: usize, pos: usize) -> Result<(Pattern, usize), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let Frame { mut alts, seq, num, numbered, .. } = frame;
+    let (last, budget) = chain_seq(seq, budget, pos)?;
+    push_pat(&mut alts, last)?;
+    let (inner, budget) = chain_alt(alts, budget, pos)?;
+    if numbered {
+        let budget = charge(budget, pos)?;
+        let grouped = oom(Pattern::group(num, inner))?;
+        Ok((grouped, budget))
+    } else {
+        Ok((inner, budget))
+    }
+}
+
+/// One quantifier after an atom: `*?+{m,n}` from `ahi` on, or the
+/// atom itself. Copies reparse the atom's span from its own base
+/// number, so numbering matches the generator's aliasing; the
+/// reparses' counters are discarded for the same reason.
+/// `atom_budget` is the budget from before the atom, restored when
+/// `{0,0}` drops the atom (the generator never counted it), and
+/// `atom_marks` is how many marks there were then: the marks of a
+/// dropped atom go with it.
+/// Under `verbose` the quantifier may stand after white space and
+/// comments; the atom's span for the copies stays `alo..ahi`.
+fn apply_quant(
+    bytes: &[u8],
+    hi: usize,
+    atom: Pattern,
+    alo: usize,
+    ahi: usize,
+    abase: u16,
+    budget: usize,
+    atom_budget: usize,
+    atom_marks: usize,
+    fuel1: usize,
+    options: ParseOptions,
+    notes: &mut ParseNotes,
+    marks: &mut Vec<Mark>,
+) -> Result<(Pattern, usize, usize), ParseError>
+    requires { alo ≤ ahi }
+    requires { ahi ≤ hi }
+    requires { hi ≤ length bytes.now }
+    requires { abase ≤ 2000 }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut budget = budget;
+    if ahi >= hi {
+        return Ok((atom, ahi, budget));
+    }
+    let qat = after_blank(bytes, ahi, hi, options.verbose);
+    if qat >= hi {
+        return Ok((atom, ahi, budget));
+    }
+    let q = bytes[qat];
+    if q == b'*' {
+        budget = charge(budget, ahi)?;
+        let (end, lazy) = past_lazy(bytes, qat + 1, hi, options, notes);
+        return Ok((repeated(atom, lazy)?, end, budget));
+    }
+    if q == b'?' {
+        budget = charge(budget, ahi)?;
+        budget = charge(budget, ahi)?;
+        let (end, lazy) = past_lazy(bytes, qat + 1, hi, options, notes);
+        return Ok((optional(atom, lazy)?, end, budget));
+    }
+    if q == b'+' {
+        budget = charge(budget, ahi)?;
+        budget = charge(budget, ahi)?;
+        let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+        budget = budget2;
+        let (end, lazy) = past_lazy(bytes, qat + 1, hi, options, notes);
+        let starred = repeated(copy, lazy)?;
+        let both = oom(Pattern::seq(atom, starred))?;
+        return Ok((both, end, budget));
+    }
+    if q != b'{' {
+        return Ok((atom, ahi, budget));
+    }
+    let braced = try_braced(bytes, qat, hi, options.cpython)?;
+    let (lo, hi_opt, end) = match braced {
+        Some(t) => t,
+        // Text here. Where CPython reads a count, `{,n}` or `{,}`, the
+        // caller notes it when it meets this brace as a byte.
+        None => return Ok((atom, ahi, budget)),
+    };
+    let (end, lazy) = past_lazy(bytes, end, hi, options, notes);
+    match hi_opt {
+        None => {
+            if lo == 0 {
+                let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                budget = budget2;
+                budget = charge(budget, ahi)?;
+                let starred = repeated(copy, lazy)?;
+                Ok((starred, end, budget))
+            } else {
+                let mut base = atom;
+                let mut i: u32 = 1;
+                while i < lo {
+                    let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                    budget = budget2;
+                    budget = charge(budget, ahi)?;
+                    base = oom(Pattern::seq(base, copy))?;
+                    i += 1;
+                }
+                let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                budget = budget2;
+                budget = charge(budget, ahi)?;
+                let starred = repeated(copy, lazy)?;
+                budget = charge(budget, ahi)?;
+                let both = oom(Pattern::seq(base, starred))?;
+                Ok((both, end, budget))
+            }
+        }
+        Some(hi_n) => {
+            if lo == 0 && hi_n == 0 {
+                budget = charge(atom_budget, ahi)?;
+                marks.truncate(atom_marks);
+                Ok((Pattern::empty(), end, budget))
+            } else if lo == 0 {
+                let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                budget = budget2;
+                budget = charge(budget, ahi)?;
+                budget = charge(budget, ahi)?;
+                let mut base = optional(copy, lazy)?;
+                let mut i: u32 = 1;
+                while i < hi_n {
+                    let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                    budget = budget2;
+                    budget = charge(budget, ahi)?;
+                    budget = charge(budget, ahi)?;
+                    budget = charge(budget, ahi)?;
+                    base = one_more(base, copy, lazy)?;
+                    i += 1;
+                }
+                Ok((base, end, budget))
+            } else {
+                let mut base = atom;
+                let mut i: u32 = 1;
+                while i < lo {
+                    let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                    budget = budget2;
+                    budget = charge(budget, ahi)?;
+                    base = oom(Pattern::seq(base, copy))?;
+                    i += 1;
+                }
+                let mut tail = Pattern::empty();
+                let mut j: u32 = if lo <= hi_n { lo } else { hi_n };
+                while j < hi_n {
+                    let (copy, budget2) = parse_range(bytes, alo, ahi, abase, budget, fuel1, options, notes, marks)?;
+                    budget = budget2;
+                    budget = charge(budget, ahi)?;
+                    budget = charge(budget, ahi)?;
+                    budget = charge(budget, ahi)?;
+                    if lazy {
+                        tail = one_more(tail, copy, true)?;
+                    } else {
+                        base = one_more(base, copy, false)?;
+                    }
+                    j += 1;
+                }
+                if lazy && lo < hi_n {
+                    budget = charge(budget, ahi)?;
+                    base = oom(Pattern::seq(base, tail))?;
+                }
+                Ok((base, end, budget))
+            }
+        }
+    }
+}
+
+/// One slice of pattern source: alternation over concatenation over
+/// atoms, groups on an explicit stack, `+`/`{m,n}` by reparse.
+/// `groups` counts the `(` seen so far (1-based numbers); `budget`
+/// counts the nodes left; `fuel` bounds the reparse depth. The 2000
+/// below is `MAX_GROUPS`. An anchor leaves a mark in the pattern and
+/// in `marks`, for [`settle`].
+fn parse_range(
+    bytes: &[u8],
+    lo: usize,
+    hi: usize,
+    groups: u16,
+    budget: usize,
+    fuel: usize,
+    options: ParseOptions,
+    notes: &mut ParseNotes,
+    marks: &mut Vec<Mark>,
+) -> Result<(Pattern, usize), ParseError>
+    requires { lo ≤ hi }
+    requires { hi ≤ length bytes.now }
+    requires { groups ≤ 2000 }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    if fuel == 0 {
+        return Err(ParseError::Syntax { at: lo, why: Fault::TooLarge });
+    }
+    let fuel1 = fuel - 1;
+    let mut budget = budget;
+    let mut groups = groups;
+    let mut options = options;
+    let mut pos = lo;
+    let mut steps = hi - lo;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut cur = Frame {
+        alts: Vec::new(),
+        seq: Vec::new(),
+        start: lo,
+        gstart: groups,
+        bstart: budget,
+        mstart: marks.len(),
+        num: 0,
+        numbered: false,
+        outer: options,
+    };
+    while pos < hi && steps > 0 {
+        let atom_budget = budget;
+        let atom_marks = marks.len();
+        let b = bytes[pos];
+        match b {
+            b'(' => {
+                let question = pos + 1 < hi && bytes[pos + 1] == b'?';
+                let third = if question && pos + 2 < hi { bytes[pos + 2] } else { 0 };
+                if question && third == b'#' {
+                    // A comment group stands for nothing. One that
+                    // can't be taken, for a backslash in it or for no
+                    // `)`, is refused.
+                    let end = comment_end(bytes, pos, hi);
+                    if end > pos {
+                        pos = end;
+                    } else {
+                        return Err(ParseError::Syntax { at: pos, why: Fault::OpenGroup });
+                    }
+                } else {
+                    let named = question && (third == b'P' || third == b'<' || third == b'\'');
+                    let plain = question && !named;
+                    let mut inner = options;
+                    let mut body = pos + 1;
+                    let mut name_lo = 0;
+                    let mut name_hi = 0;
+                    if plain {
+                        // `(?:`, or flags for this group: `(?i:`, `(?s-x:`.
+                        // Flags for the whole pattern stand at its start.
+                        let (flagged, end, kind) = group_flags(bytes, pos, hi, options)?;
+                        if kind != 0 {
+                            return Err(ParseError::Syntax { at: pos, why: Fault::Flags });
+                        }
+                        inner = flagged;
+                        body = end;
+                    } else {
+                        if groups == MAX_GROUPS {
+                            return Err(ParseError::Syntax { at: pos, why: Fault::TooLarge });
+                        }
+                        if named {
+                            let (lo2, hi2, end) = group_name(bytes, pos, hi)?;
+                            name_lo = lo2;
+                            name_hi = hi2;
+                            body = end;
+                        }
+                    }
+                    let gstart = groups;
+                    if !plain {
+                        groups += 1;
+                    }
+                    if named {
+                        note_name(&mut notes.names, bytes, name_lo, name_hi, groups)?;
+                    }
+                    let fresh = Frame {
+                        alts: Vec::new(),
+                        seq: Vec::new(),
+                        start: pos,
+                        gstart: gstart,
+                        bstart: budget,
+                        mstart: atom_marks,
+                        num: if plain { 0 } else { groups },
+                        numbered: !plain,
+                        outer: options,
+                    };
+                    push_frame(&mut stack, cur)?;
+                    cur = fresh;
+                    options = inner;
+                    pos = if body > pos { body } else { pos + 1 };
+                }
+            }
+            b')' => {
+                let parent = match stack.pop() {
+                    Some(p) => p,
+                    None => return Err(ParseError::Syntax { at: pos, why: Fault::CloseGroup }),
+                };
+                let gspan = if cur.start <= pos { cur.start } else { pos };
+                let gbase = if cur.gstart <= MAX_GROUPS { cur.gstart } else { 0 };
+                let gbudget = cur.bstart;
+                let gmarks = cur.mstart;
+                // The options of outside come back, for the quantifier
+                // after the `)` and for the copies it asks for.
+                options = cur.outer;
+                let (inner, budget2) = finish_frame(cur, budget, pos)?;
+                budget = budget2;
+                cur = parent;
+                let close_end = pos + 1;
+                let (node, new_pos, budget3) =
+                    apply_quant(
+                        bytes, hi, inner, gspan, close_end, gbase, budget, gbudget, gmarks, fuel1, options, notes,
+                        marks,
+                    )?;
+                budget = budget3;
+                push_pat(&mut cur.seq, node)?;
+                pos = new_pos;
+            }
+            b'|' => {
+                let start = cur.start;
+                let gstart = cur.gstart;
+                let bstart = cur.bstart;
+                let mstart = cur.mstart;
+                let num = cur.num;
+                let numbered = cur.numbered;
+                let outer = cur.outer;
+                let Frame { mut alts, seq, .. } = cur;
+                let (branch, budget2) = chain_seq(seq, budget, pos)?;
+                budget = budget2;
+                push_pat(&mut alts, branch)?;
+                cur = Frame {
+                    alts: alts,
+                    seq: Vec::new(),
+                    start: start,
+                    gstart: gstart,
+                    bstart: bstart,
+                    mstart: mstart,
+                    num: num,
+                    numbered: numbered,
+                    outer: outer,
+                };
+                pos = pos + 1;
+            }
+            b'*' => {
+                return Err(ParseError::Syntax { at: pos, why: Fault::NothingToRepeat });
+            }
+            b'+' => {
+                return Err(ParseError::Syntax { at: pos, why: Fault::NothingToRepeat });
+            }
+            b'?' => {
+                // Behind a quantifier it makes that lazy, which the options may refuse.
+                let lazy = !options.lazy_as_greedy
+                    && pos > lo
+                    && (bytes[pos - 1] == b'*'
+                        || bytes[pos - 1] == b'+'
+                        || bytes[pos - 1] == b'?'
+                        || bytes[pos - 1] == b'}');
+                let why = if lazy { Fault::Lazy } else { Fault::NothingToRepeat };
+                return Err(ParseError::Syntax { at: pos, why });
+            }
+            b'^' => {
+                let kind = if options.multi_line { Edge::LineStart } else { Edge::Start };
+                let (node, budget1) = mark_node(marks, kind, pos, budget)?;
+                budget = budget1;
+                no_count(bytes, pos + 1, hi, options.verbose)?;
+                push_pat(&mut cur.seq, node)?;
+                pos = pos + 1;
+            }
+            b'$' => {
+                // As the last thing of the whole pattern, outside every
+                // group, it changes nothing in a match of the whole
+                // text. Anywhere else it is an anchor to decide.
+                let after = after_blank(bytes, pos + 1, hi, options.verbose);
+                if stack.len() == 0 && after >= hi && !notes.edges {
+                    note_edge(notes, &marks[..], pos);
+                    pos = hi;
+                } else {
+                    let kind = if options.multi_line { Edge::LineEnd } else { Edge::Dollar };
+                    let (node, budget1) = mark_node(marks, kind, pos, budget)?;
+                    budget = budget1;
+                    no_count(bytes, pos + 1, hi, options.verbose)?;
+                    push_pat(&mut cur.seq, node)?;
+                    pos = pos + 1;
+                }
+            }
+            b'.' => {
+                let abase = groups;
+                let (dot, budget1) = dot_node(options.dot_all, budget, pos)?;
+                budget = budget1;
+                let (node, new_pos, budget2) =
+                    apply_quant(
+                        bytes, hi, dot, pos, pos + 1, abase, budget, atom_budget, atom_marks, fuel1, options,
+                        notes, marks,
+                    )?;
+                budget = budget2;
+                push_pat(&mut cur.seq, node)?;
+                pos = new_pos;
+            }
+            b'[' => {
+                let abase = groups;
+                let (pat, end, budget2) = parse_class(bytes, pos, hi, budget, options, notes)?;
+                budget = budget2;
+                let ahi = if end < pos { pos } else if end > hi { hi } else { end };
+                let (node, new_pos, budget3) =
+                    apply_quant(
+                        bytes, hi, pat, pos, ahi, abase, budget, atom_budget, atom_marks, fuel1, options, notes,
+                        marks,
+                    )?;
+                budget = budget3;
+                push_pat(&mut cur.seq, node)?;
+                pos = new_pos;
+            }
+            b'\\' => {
+                let e = if pos + 1 < hi { bytes[pos + 1] } else { 0 };
+                let mut last = false;
+                if stack.len() == 0 && !notes.edges && (e == b'z' || e == b'Z') {
+                    // `\z` or `\Z` as the end of the whole pattern, with
+                    // a `$` after it at most, changes nothing.
+                    let mut after = after_blank(bytes, pos + 2, hi, options.verbose);
+                    if after < hi && bytes[after] == b'$' {
+                        after = after_blank(bytes, after + 1, hi, options.verbose);
+                    }
+                    last = after >= hi;
+                }
+                if e >= 0x80 {
+                    // A letter beyond ASCII means itself, with a
+                    // backslash or without one.
+                    pos = pos + 1;
+                } else if last {
+                    note_edge(notes, &marks[..], pos);
+                    pos = hi;
+                } else if e == b'b' || e == b'B' || e == b'A' || e == b'z' || e == b'Z' {
+                    // An anchor to decide. `\G` is none of them: inside
+                    // a pattern it is refused with the other letters.
+                    let kind = if e == b'b' {
+                        Edge::Word
+                    } else if e == b'B' {
+                        Edge::NotWord
+                    } else if e == b'A' {
+                        Edge::Start
+                    } else if e == b'z' || (notes.edges && options.cpython) {
+                        // A `\Z` is the end alone in CPython.
+                        Edge::End
+                    } else {
+                        Edge::Dollar
+                    };
+                    let (node, budget1) = mark_node(marks, kind, pos, budget)?;
+                    budget = budget1;
+                    no_count(bytes, pos + 2, hi, options.verbose)?;
+                    push_pat(&mut cur.seq, node)?;
+                    pos = pos + 2;
+                } else {
+                    let abase = groups;
+                    let (pat, end, budget2) = parse_escape(bytes, pos, hi, budget, options.ignore_case)?;
+                    budget = budget2;
+                    let ahi = if end < pos { pos } else if end > hi { hi } else { end };
+                    let (node, new_pos, budget3) =
+                        apply_quant(
+                            bytes, hi, pat, pos, ahi, abase, budget, atom_budget, atom_marks, fuel1, options, notes,
+                            marks,
+                        )?;
+                    budget = budget3;
+                    push_pat(&mut cur.seq, node)?;
+                    pos = new_pos;
+                }
+            }
+            _ => {
+                if b == b'{' && counted_in_cpython(bytes, pos, hi) {
+                    // A count with nothing to repeat, or after another
+                    // quantifier: CPython refuses it, and elsewhere it
+                    // is text.
+                    if options.cpython {
+                        return Err(ParseError::Syntax { at: pos, why: Fault::NothingToRepeat });
+                    }
+                    note_brace(notes, pos);
+                }
+                if options.verbose && (blank(b) || b == b'#') {
+                    // White space or a comment between two parts of the
+                    // pattern: nothing to match.
+                    let next = after_blank(bytes, pos, hi, true);
+                    pos = if next > pos { next } else { pos + 1 };
+                } else {
+                    let (first, budget1) = byte_node(b, options.ignore_case, budget, pos)?;
+                    budget = budget1;
+                    let mut lit = first;
+                    let mut ahi = pos + 1;
+                    let end = letter_end(bytes, pos, hi);
+                    if end > pos + 1 && quantified(bytes, end, hi, options.verbose) {
+                        // A letter of more than one byte is counted as one.
+                        let (whole, budget1) = rest_of_letter(bytes, lit, pos + 1, end, budget)?;
+                        budget = budget1;
+                        lit = whole;
+                        ahi = end;
+                    }
+                    let abase = groups;
+                    let (node, new_pos, budget2) =
+                        apply_quant(
+                            bytes, hi, lit, pos, ahi, abase, budget, atom_budget, atom_marks, fuel1,
+                            options, notes, marks,
+                        )?;
+                    budget = budget2;
+                    push_pat(&mut cur.seq, node)?;
+                    pos = new_pos;
+                }
+            }
+        }
+        steps -= 1;
+    }
+    if steps == 0 && pos < hi {
+        return Err(ParseError::Syntax { at: pos, why: Fault::TooLarge });
+    }
+    match stack.pop() {
+        // The stack holds the groups around the innermost open one, which is `cur`.
+        Some(_) => Err(ParseError::Syntax { at: cur.start, why: Fault::OpenGroup }),
+        None => {
+            let (pat, budget2) = finish_frame(cur, budget, hi)?;
+            Ok((pat, budget2))
+        }
+    }
+}
+
+/// Flags for the whole pattern, at its very start: `(?i)`, `(?msx)`,
+/// one after another. Under `verbose`, also when one of them sets it,
+/// white space may stand before each. Gives the options with them and
+/// the offset after the last. A group with flags of its own, `(?i:`,
+/// is left for the pattern, and a flag for the whole pattern can't be
+/// switched off, as in CPython.
+fn leading_flags(bytes: &[u8], hi: usize, options: ParseOptions) -> Result<(ParseOptions, usize), ParseError>
+    requires { hi ≤ length bytes.now }
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut out = options;
+    let mut lo: usize = 0;
+    let mut open = true;
+    let mut steps = hi;
+    'flags: while open && steps > 0 {
+        steps -= 1;
+        let mut at = after_blank(bytes, lo, hi, out.verbose);
+        if at < lo || at > hi {
+            at = lo;
+        }
+        let named = at + 2 < hi && (bytes[at + 2] == b'P' || bytes[at + 2] == b'<' || bytes[at + 2] == b'\'');
+        if at + 1 < hi && bytes[at] == b'(' && bytes[at + 1] == b'?' && !named {
+            let (flagged, end, kind) = group_flags(bytes, at, hi, out)?;
+            if kind == 0 {
+                open = false;
+            } else if kind == 2 {
+                return Err(ParseError::Syntax { at, why: Fault::Flags });
+            } else {
+                out = flagged;
+                if end > at && end <= hi {
+                    lo = end;
+                } else {
+                    open = false;
+                }
+            }
+        } else {
+            open = false;
+        }
+    }
+    Ok((out, lo))
+}
+
+/// The pattern the source bytes name, read as `options` say, with
+/// what the parser noticed on the way; or why they name none.
+/// Flags for the whole pattern come first: `(?i)`, `(?m)`, `(?s)`,
+/// `(?x)`. Then `^`, `\A`, `\G` at the start and `$`, `\z`, `\Z` at
+/// the end are edges and change nothing. Anywhere else an anchor, and
+/// a `\b` or `\B`, is decided by the pattern around it, or the
+/// pattern is refused at its offset: see the top of this file. A `\G`
+/// anywhere else refuses. An escaped `$` at the end is a dollar, and a
+/// `z` after an escaped backslash is a letter.
+pub fn parse_with(bytes: &[u8], options: ParseOptions) -> Result<(Pattern, ParseNotes), ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let mut notes = ParseNotes { brace: None, lazy: None, blank: None, anchor: None, names: Vec::new(), mixed: None, edges: false };
+    if bytes.len() == 0 {
+        return Ok((Pattern::empty(), notes));
+    }
+    let mut hi = bytes.len();
+    let (options, start) = leading_flags(bytes, hi, options)?;
+    let mut lo = if start > hi { hi } else { start };
+    let first = after_blank(bytes, lo, hi, options.verbose);
+    if first > lo && first <= hi {
+        lo = first;
+    }
+    if lo < hi && bytes[lo] == b'^' {
+        notes.anchor = Some(lo);
+        lo += 1;
+        let next = after_blank(bytes, lo, hi, options.verbose);
+        if next > lo && next <= hi {
+            lo = next;
+        }
+    }
+    'strip: while lo + 2 <= hi && bytes[lo] == b'\\' && (bytes[lo + 1] == b'A' || bytes[lo + 1] == b'G') {
+        if notes.anchor.is_none() {
+            notes.anchor = Some(lo);
+        }
+        lo += 2;
+        let next = after_blank(bytes, lo, hi, options.verbose);
+        if next > lo && next <= hi {
+            lo = next;
+        }
+    }
+    if hi < lo {
+        hi = lo;
+    }
+    let mut marks: Vec<Mark> = Vec::new();
+    let (read, _) = parse_range(bytes, lo, hi, 0, MAX_NODES, bytes.len(), options, &mut notes, &mut marks)?;
+    let mut pat = read;
+    if marks.len() > 0 {
+        if notes.anchor.is_none() {
+            notes.anchor = Some(marks[0].at);
+        }
+        pat = settle(&pat, beside_edge(), beside_edge(), &marks[..], false)?;
+    }
+    if notes.names.len() > 0 && notes.names.len() < max_group_of(&pat) {
+        notes.mixed = Some(notes.names[0].start);
+    }
+    Ok((pat, notes))
+}
+
+/// The pattern the source bytes name, or why they name none: what
+/// [`parse_with`] gives with [`ParseOptions::new`], without the notes.
+/// A `.` is every byte but `\n`, as in other engines; `(?s)` at the
+/// start of the pattern makes it every byte. A flag in the pattern
+/// counts here too: `(?i)abc`, `(?s:a.b)`, `(?m)^a$\n^b$`.
+/// A lazy quantifier is read as the greedy one: the
+/// same texts match, and the spans that `capture` gives are the greedy
+/// ones. `(.*?),(.*)` on `a,b,c` gives `a,b` and `c`, where an engine
+/// with lazy quantifiers gives `a` and `b,c`. A brace form that
+/// CPython reads otherwise is text.
+pub fn parse(bytes: &[u8]) -> Result<Pattern, ParseError>
+    ensures fails {
+        (e : types.ParseError) → result ≡ Err e →
+            e ≡ types.Memory ⊎ (at : ℕ) × (why : types.Fault) × (e ≡ types.Syntax at why)
+    }
+{
+    let (pattern, _) = parse_with(bytes, ParseOptions::new())?;
+    Ok(pattern)
+}
+
+/// A pattern between its edges, as [`parse_edges`] reads it.
+#[derive(Drop)]
+pub(crate) struct EdgeRead {
+    pub(crate) front: Edge,
+    pub(crate) pattern: Pattern,
+    pub(crate) back: Edge,
+    pub(crate) notes: ParseNotes,
+}
+
+/// What stands at one end of a pattern.
+#[derive(Clone, Copy, Drop)]
+enum Rim {
+    /// Nothing at all: what is next to it counts.
+    Bare,
+    /// This anchor, in every alternative.
+    Marked(Edge),
+    /// Something that takes a byte, or not the same in every alternative.
+    Other,
+}
+
+/// What stands at the front of a pattern with marks, or at its back.
+fn rim(pattern: &Pattern, at_front: bool, marks: &[Mark]) -> Rim {
+    match pattern {
+        Pattern::Empty => Rim::Bare,
+        Pattern::Seq(left, right) => {
+            let near = if at_front { rim(left, at_front, marks) } else { rim(right, at_front, marks) };
+            match near {
+                Rim::Bare => if at_front { rim(right, at_front, marks) } else { rim(left, at_front, marks) },
+                Rim::Marked(kind) => Rim::Marked(kind),
+                Rim::Other => Rim::Other,
+            }
+        }
+        Pattern::Alt(left, right) => match rim(left, at_front, marks) {
+            Rim::Marked(one) => match rim(right, at_front, marks) {
+                Rim::Marked(other) => if same_edge(one, other) { Rim::Marked(one) } else { Rim::Other },
+                _ => Rim::Other,
+            },
+            _ => Rim::Other,
+        },
+        Pattern::Group(number, inner) => {
+            if *number >= MARK_BASE {
+                let index = (*number - MARK_BASE) as usize;
+                if index < marks.len() {
+                    match marks[index].kind {
+                        // Taken already, from the other end.
+                        Edge::Free => Rim::Bare,
+                        kind => Rim::Marked(kind),
+                    }
+                } else {
+                    Rim::Other
+                }
+            } else {
+                rim(inner, at_front, marks)
+            }
+        }
+        _ => Rim::Other,
+    }
+}
+
+/// Takes the anchors at that end out of the pattern: their marks hold everywhere from now on. To be called where
+/// [`rim`] found one.
+fn take_rim(pattern: &Pattern, at_front: bool, marks: &mut [Mark]) {
+    match pattern {
+        Pattern::Seq(left, right) => {
+            let near = if at_front { rim(left, at_front, marks) } else { rim(right, at_front, marks) };
+            let first = match near {
+                Rim::Bare => false,
+                _ => true,
+            };
+            if first == at_front {
+                take_rim(left, at_front, marks);
+            } else {
+                take_rim(right, at_front, marks);
+            }
+        }
+        Pattern::Alt(left, right) => {
+            take_rim(left, at_front, marks);
+            take_rim(right, at_front, marks);
+        }
+        Pattern::Group(number, inner) => {
+            if *number >= MARK_BASE {
+                let index = (*number - MARK_BASE) as usize;
+                if index < marks.len() {
+                    marks[index].kind = Edge::Free;
+                }
+            } else {
+                take_rim(inner, at_front, marks);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What may stand beside a match, at an end where this edge holds: the end of the text alone, that or a line feed, or
+/// anything.
+fn beside_edge_of(edge: Edge) -> Beside {
+    match edge {
+        Edge::Start | Edge::End => beside_edge(),
+        Edge::LineStart | Edge::LineEnd | Edge::Dollar => {
+            Beside { edge: true, word: false, feed: true, carriage: false, other: false }
+        }
+        _ => Beside { edge: true, word: true, feed: true, carriage: true, other: true },
+    }
+}
+
+/// What may stand before a match with this edge at its front.
+fn before_match(front: Edge) -> Beside {
+    match front {
+        Edge::Start | Edge::LineStart => beside_edge_of(front),
+        _ => beside_edge_of(Edge::Free),
+    }
+}
+
+/// What may stand behind a match with this edge at its back.
+fn behind_match(back: Edge) -> Beside {
+    match back {
+        Edge::End | Edge::Dollar | Edge::LineEnd => beside_edge_of(back),
+        _ => beside_edge_of(Edge::Free),
+    }
+}
+
+/// The pattern that the source bytes name, to be searched for: an anchor or a word boundary at its front or at its back
+/// becomes an edge, also one at that end of every alternative, as in `^a|^b`. Any other is decided by the pattern around
+/// it, as [`parse_with`] does it, but for a match that may stand anywhere in a text; where the text decides, it stays an
+/// edge inside the pattern. A `\G` is no anchor here.
+pub(crate) fn parse_edges(bytes: &[u8], options: ParseOptions) -> Result<EdgeRead, ParseError> {
+    let mut notes =
+        ParseNotes { brace: None, lazy: None, blank: None, anchor: None, names: Vec::new(), mixed: None, edges: true };
+    let hi = bytes.len();
+    let (options, start) = match leading_flags(bytes, hi, options) {
+        Ok(read) => read,
+        Err(e) => return Err(e),
+    };
+    let lo = if start > hi { hi } else { start };
+    let mut marks: Vec<Mark> = Vec::new();
+    let pattern = match parse_range(bytes, lo, hi, 0, MAX_NODES, bytes.len() + 1, options, &mut notes, &mut marks) {
+        Ok((read, _)) => read,
+        Err(e) => return Err(e),
+    };
+    if marks.len() == 0 {
+        return Ok(EdgeRead { front: Edge::Free, pattern, back: Edge::Free, notes });
+    }
+    let mut front = Edge::Free;
+    if let Rim::Marked(kind) = rim(&pattern, true, &marks[..]) {
+        front = kind;
+        take_rim(&pattern, true, &mut marks[..]);
+    }
+    let mut back = Edge::Free;
+    if let Rim::Marked(kind) = rim(&pattern, false, &marks[..]) {
+        back = kind;
+        take_rim(&pattern, false, &mut marks[..]);
+    }
+    match settle(&pattern, before_match(front), behind_match(back), &marks[..], true) {
+        Ok(settled) => Ok(EdgeRead { front, pattern: settled, back, notes }),
+        Err(e) => Err(e),
+    }
+}
