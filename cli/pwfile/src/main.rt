@@ -1,0 +1,239 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `pwfile`: opens and makes files that are encrypted with a password, in the format of `openssl enc -pbkdf2`: the word
+//! `Salted__`, 8 bytes of salt, and the text in CBC. PBKDF2 makes the key and CBC's first block out of the password.
+//!
+//! It makes files with AES-256 only. It opens those with AES of any strength, and old ones with Triple DES and RC2.
+//!
+//! **The format has no MAC,** so nobody can tell whether a file was changed on its way: sign it as well, or use another
+//! format where that matters.
+//!
+//! The password is in a file, since other users of the computer can see a command line. The result goes to standard
+//! output. It exits with 0 if all went well, 1 if the password is wrong or a file can't be read, and 2 if the command line
+//! is wrong.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): ask for random bytes, open and read files and standard
+//! input, write to descriptors 1 and 2, and grow the heap. It never panics, whatever is in the files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use aes::Aes;
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Takes};
+use des::Des3;
+use files::{read_input, write_all};
+use hashes::Hash;
+use rc2::Rc2;
+use std::os::linux as sys;
+
+const HELP: usize = 0;
+const PASSWORD: usize = 1;
+const MAKE: usize = 2;
+const CIPHER: usize = 3;
+const ROUNDS: usize = 4;
+
+const CIPHERS: &[&[u8]] = &[b"aes-256-cbc", b"aes-192-cbc", b"aes-128-cbc", b"des-ede3-cbc", b"rc2-cbc"];
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-p", b"--password-file"], takes: Takes::Value(b"FILE"), check: Check::Any, required: true, repeats: false, stops: false, help: b"the file whose first line is the password" },
+    Opt { names: &[b"-e", b"--encrypt"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"encrypt FILE with AES-256, instead of opening it" },
+    Opt { names: &[b"-c", b"--cipher"], takes: Takes::Value(b"NAME"), check: Check::OneOf(CIPHERS), required: false, repeats: false, stops: false, help: b"what the file to open is encrypted with (aes-256-cbc if not given)" },
+    Opt { names: &[b"-r", b"--rounds"], takes: Takes::Value(b"COUNT"), check: Check::Number { least: 1, most: 100000000 }, required: false, repeats: false, stops: false, help: b"PBKDF2's rounds (600000 if not given; openssl enc has 10000 without -iter)" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"FILE", check: Check::Any, required: true, repeats: false, help: b"the file to open or to encrypt, or - for standard input" },
+];
+
+const COMMAND: Command = Command {
+    program: b"pwfile",
+    summary: b"Opens and makes files that are encrypted with a password, as openssl enc -pbkdf2 does.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"pwfile --help",
+};
+
+/// What a file starts with.
+const MAGIC: &[u8; 8] = b"Salted__";
+
+/// A line on standard error, after the program's name.
+fn complain(what: &[u8], detail: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(2, b"pwfile: ");
+    let _ = write_all(2, what);
+    let _ = write_all(2, detail);
+    let _ = write_all(2, b"\n");
+}
+
+/// The first line, without its end.
+fn first_line(text: &[u8]) -> &[u8] {
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            let end = if i > 0 && text[i - 1] == b'\r' { i - 1 } else { i };
+            return &text[..end];
+        }
+    }
+    text
+}
+
+/// Encrypts the text with AES-256 in CBC. The salt is random, and new for every file, so that the same password never
+/// makes the same key twice. `None` if there is no memory.
+fn encrypt(password: &[u8], salt: &[u8; 8], rounds: u32, text: &[u8]) -> Option<Vec<u8>> {
+    // The key, then the first block.
+    let mut made = [0u8; 48];
+    if !pbkdf::pbkdf2(Hash::Sha256, password, salt, rounds, &mut made) {
+        return None;
+    }
+    let mut data = Vec::new();
+    // Room for the padding too.
+    let room = text.len().checked_add(16)?;
+    data.try_reserve(room).ok()?;
+    for i in 0..room {
+        data.push_within_capacity(if i < text.len() { text[i] } else { 0 }).ok()?;
+    }
+    let mut start = [0u8; 16];
+    start.copy_from_slice(&made[32..]);
+    let end = Aes::new(&made[..32])?.encrypt_cbc_padded(&start, &mut data, text.len())?;
+    data.truncate(end);
+    Some(data)
+}
+
+/// Decrypts the text in place, and returns how long it is. `None` if the password or the cipher is another.
+fn decrypt(cipher: &[u8], password: &[u8], salt: &[u8], rounds: u32, data: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some len ↦ len ≤ length data.new | None ↦ ⊤ ] }
+{
+    let (key, block): (usize, usize) = if cipher.eq_ignore_ascii_case(b"aes-192-cbc") {
+        (24, 16)
+    } else if cipher.eq_ignore_ascii_case(b"aes-128-cbc") {
+        (16, 16)
+    } else if cipher.eq_ignore_ascii_case(b"des-ede3-cbc") {
+        (24, 8)
+    } else if cipher.eq_ignore_ascii_case(b"rc2-cbc") {
+        (16, 8)
+    } else {
+        (32, 16)
+    };
+    let mut made = [0u8; 48];
+    if !pbkdf::pbkdf2(Hash::Sha256, password, salt, rounds, &mut made[..key + block]) {
+        return None;
+    }
+    if block == 16 {
+        let mut start = [0u8; 16];
+        start.copy_from_slice(&made[key..key + 16]);
+        return Aes::new(&made[..key])?.decrypt_cbc_padded(&start, data);
+    }
+    let mut start = [0u8; 8];
+    start.copy_from_slice(&made[key..key + 8]);
+    if key == 24 {
+        Des3::new(&made[..24])?.decrypt_cbc_padded(&start, data)
+    } else {
+        Rc2::new(&made[..16], 128)?.decrypt_cbc_padded(&start, data)
+    }
+}
+
+/// Makes an encrypted file on standard output.
+fn make(password: &[u8], rounds: u32, text: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut salt = [0u8; 8];
+    if sys::getrandom(&mut salt, 0) != 8 {
+        complain(b"the system gives no random bytes", b"");
+        return 1;
+    }
+    let Some(data) = encrypt(password, &salt, rounds, text) else {
+        complain(b"out of memory", b"");
+        return 1;
+    };
+    if write_all(1, MAGIC) && write_all(1, &salt) && write_all(1, &data) { 0 } else { 1 }
+}
+
+/// Opens an encrypted file, and writes the text to standard output.
+fn open(cipher: &[u8], password: &[u8], rounds: u32, file: &mut [u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if file.len() < 16 || &file[..8] != MAGIC {
+        complain(b"this isn't a file of openssl enc: it doesn't start with Salted__", b"");
+        return 1;
+    }
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&file[8..16]);
+    let data = &mut file[16..];
+    match decrypt(cipher, password, &salt, rounds, data) {
+        Some(len) => if write_all(1, &data[..len]) { 0 } else { 1 },
+        None => {
+            complain(b"another password, cipher or count of rounds opens this, or the file is damaged", b"");
+            1
+        }
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return 0;
+    }
+    let (Some(path), Some(password_path)) = (m.positional(0), m.value(PASSWORD)) else { return 2 };
+    if m.has(MAKE) && m.value(CIPHER).is_some() {
+        complain(b"--encrypt is with AES-256 always; leave out --cipher", b"");
+        return 2;
+    }
+    let mut rounds = 600000u32;
+    if let Some(digits) = m.value(ROUNDS) {
+        rounds = 0;
+        for &c in digits {
+            rounds = rounds.wrapping_mul(10).wrapping_add(c.wrapping_sub(b'0') as u32);
+        }
+    }
+    let Ok(secret) = read_input(password_path) else {
+        complain(b"can't read ", password_path);
+        return 1;
+    };
+    let password = first_line(&secret);
+    if password.is_empty() {
+        complain(b"there is no password in the first line of ", password_path);
+        return 1;
+    }
+    let Ok(mut file) = read_input(path) else {
+        complain(b"can't read ", path);
+        return 1;
+    };
+    if m.has(MAKE) {
+        make(password, rounds, &file)
+    } else {
+        open(m.value(CIPHER).unwrap_or(b"aes-256-cbc"), password, rounds, &mut file)
+    }
+}
