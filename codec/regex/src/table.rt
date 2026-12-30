@@ -1,0 +1,1261 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A pattern made into a table once, then matched with one table read
+//! for each byte of the text.
+//!
+//! [`Table::new`] works out every state that matching can be in: what is
+//! left to match after each byte, with the parts that change nothing
+//! taken out, so that the same state is found again and their number
+//! stays small. [`Table::matches`] then walks the text through the table.
+//! It takes no memory and cannot fail, and its time is the length of the
+//! text, whatever the pattern. What it says is what [`crate::matches`]
+//! says, in both directions.
+//!
+//! A table is for whole-text matching only. It knows nothing of groups.
+//! A pattern with more than [`MAX_STATES`] states is refused when the
+//! table is made, never while matching: fall back to [`crate::matches`].
+//!
+//! Making a table costs one derivative for each state and each class of
+//! bytes: bytes that no part of the pattern tells apart, such as all the
+//! letters of `[a-z]`, share one. A pattern of a few bytes and ranges has
+//! a handful of classes, where there are 256 bytes. A derivative that
+//! matches nothing copies nothing, and a state is looked up by a hash of
+//! its pattern before patterns are compared.
+//!
+//! A pattern that is one fixed text, bytes in a row with or without
+//! groups, gets no states at all. Its table keeps the text, and matching
+//! compares the bytes.
+//!
+//! Neither does a pattern of one shape, whose texts all have one length
+//! and a class of bytes at each place: `[0-9]{4}-[0-9]{2}-[0-9]{2}`, or 32
+//! hexadecimal digits. Its table keeps one row for each place, which says
+//! of each byte whether the place takes it, and matching looks each byte
+//! up in its place's row. Making such a table takes no derivative. A shape
+//! of at most 64 places whose classes are each at most four ranges of
+//! bytes is also laid out for 32 bytes at once, which [`Table::match_from`]
+//! and the walks of [`crate::batch`] use for many items: one read of 32
+//! bytes for a shape of at most 32 places, two for a longer one.
+//!
+//! A fixed text of at most 64 bytes is of one shape too, each place's
+//! class being one byte, so many items are asked against it 32 bytes at
+//! once as well. Its layout is read straight from the text, with no look
+//! at its rows, so making its table costs little more than keeping the
+//! text.
+//!
+//! A table of at most 16 states is also walked from a text's end, where
+//! the text has [`NARROW_FROM`] bytes or more: one byte shuffle for each
+//! byte, where the walk from the front has a read from the table
+//! ([`crate::narrow`]). It gets a column of 16 bytes for each byte value
+//! for that, 4 KB in all. Most patterns that need states at all stay
+//! under 16.
+//!
+//! A table also knows what lengths a text of its pattern can have, and
+//! refuses any other text without reading it: the shortest length, the
+//! longest when there is one, and for a pattern that repeats nothing and
+//! stays under [`LENGTHS`] bytes, each length by itself. `(hello|hi)[0-9]{10}`
+//! takes texts of 12 and of 15 bytes and no others.
+
+use core::marker::Model;
+
+use bit_set::BitSet;
+
+use crate::edge::{mark_edge, number_of, same_edge};
+use crate::internals::{max_len_of, min_len_of};
+use crate::narrow::{walk, walk_one};
+use crate::shape::{MAX_SHAPE, agrees, fits, shape, spread, wide_long, wide_short};
+use crate::{Pattern, Problem, derive, nullable, rebuild};
+
+ghost {
+    from Rattle.regex.specs.Automaton use
+        AcceptOk, Alike, BothTo, Built, EntryOk, IsText, Kept, LengthsOk, RowsOk, SameSoFar, SizesOk, Sub, SumsAt,
+        SumsTo, Unmarked
+};
+ghost { from Rattle.regex.specs.Batch use Filled, Right };
+ghost { from Rattle.regex.specs.Narrow use ColsOk, ColsPart, LanesPart, MarksPart, WalkedOnly };
+ghost { from Rattle.regex.specs.Shape use ShapeOk };
+ghost { from Rattle.regex.specs.Wide use LongOk, WideOk };
+ghost { from native.List use drop };
+ghost { from std.List use reverse };
+
+/// The most states that a pattern may need to be made ready. A state takes 512 bytes.
+pub const MAX_STATES: usize = 512;
+
+/// The shortest text that a table of at most 16 states walks from its
+/// end. Below it the walk from the front is faster: the other has a
+/// vector to load and to read out.
+pub const NARROW_FROM: usize = 12;
+
+/// How long the first items of a batch have to be on average for the
+/// batch to be walked from its items' ends. It is more than
+/// [`NARROW_FROM`]: a batch walks every item one way, the short ones
+/// too, and items of 5 to 23 bytes were a tenth slower that way.
+const BATCH_FROM: usize = 16;
+
+/// A table knows each length by itself for a pattern whose texts are all
+/// shorter than this, and that repeats nothing. For any other pattern it
+/// knows the shortest length, and the longest when there is one.
+pub const LENGTHS: usize = 128;
+
+/// Why a pattern can't be made ready, as a [`crate::Matcher`] or a [`crate::search::Finder`].
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MakeProblem {
+    /// There was no memory for it.
+    Memory,
+    /// The pattern needs more than [`MAX_STATES`] states.
+    TooManyStates,
+}
+
+/// A pattern as a table of states: where each state goes on each byte,
+/// and which states accept. A pattern that is one fixed text has that
+/// text in place of states. In a contract a table is its pattern.
+#[derive(Drop)]
+pub struct Table {
+    pattern: Pattern,
+    states: Vec<Pattern>,
+    next: Vec<[u16; 256]>,
+    accept: Vec<bool>,
+    /// Whether the pattern matches `text` and nothing else.
+    whole: bool,
+    text: Vec<u8>,
+    /// No text of the pattern is shorter than this.
+    least: usize,
+    /// Whether no text of the pattern is longer than `most`.
+    bounded: bool,
+    most: usize,
+    /// Whether every text of the pattern has one of the lengths in `sizes`.
+    sized: bool,
+    sizes: BitSet<2>,
+    /// Whether the pattern is of one shape: `rows` then has a row for each
+    /// place of its texts, which says of each byte whether the place takes it.
+    shaped: bool,
+    rows: Vec<[bool; 256]>,
+    /// Whether the shape is also laid out for 32 bytes at once: each
+    /// place's class as `ranges` ranges of bytes, range `r` of place `p`
+    /// from `lows[r][p]` on, `spans[r][p]` bytes more.
+    wide: bool,
+    ranges: usize,
+    lows: [[u8; 32]; 4],
+    spans: [[u8; 32]; 4],
+    /// Whether a shape of 33 to 64 places is laid out for two reads of 32
+    /// bytes: its first 32 places in `head_lows` and `head_spans`, its
+    /// last 32 in `tail_lows` and `tail_spans`, each with `long_ranges`
+    /// ranges for a place.
+    long: bool,
+    long_ranges: usize,
+    head_lows: [[u8; 32]; 4],
+    head_spans: [[u8; 32]; 4],
+    tail_lows: [[u8; 32]; 4],
+    tail_spans: [[u8; 32]; 4],
+    /// Whether the table has at most 16 states and so the columns for the
+    /// walk from a text's end: lane `s` of `cols[b]` is where state `s`
+    /// goes on byte `b`, and lane `s` of `reach` is set when state `s`
+    /// accepts.
+    narrow: bool,
+    cols: Vec<[u8; 16]>,
+    reach: [u8; 16],
+    ghost built: { Kept pattern states next accept whole shaped text },
+    ghost lengths: { LengthsOk pattern least bounded most sized sizes },
+    ghost shape: { ShapeOk pattern shaped rows },
+    ghost laid: { WideOk rows wide ranges lows spans },
+    ghost laid_long: { LongOk rows long long_ranges head_lows head_spans tail_lows tail_spans },
+    ghost columns: { ColsOk next accept narrow cols reach },
+    ghost walked: { WalkedOnly narrow whole shaped },
+}
+
+impl Model for Table {
+    ghost Value = { types.Pattern };
+    ghost Table = {
+        λ pattern states next accept whole text least bounded most sized sizes shaped rows wide ranges lows spans
+            long long_ranges head_lows head_spans tail_lows tail_spans narrow cols reach.
+            pattern
+    };
+}
+
+/// The set of one length.
+fn only(n: usize) -> BitSet<2>
+    requires { n < 128 }
+    ensures { result n ≡ true }
+{
+    let mut set: BitSet<2> = BitSet::new();
+    set.insert(n);
+    set
+}
+
+/// The lengths of one set, of the other, and no more.
+fn both(a: &BitSet<2>, b: &BitSet<2>) -> BitSet<2>
+    ensures all { BothTo a.now b.now result 128 }
+{
+    let mut out = *a;
+    let mut at: usize = 0;
+    'take: while at < LENGTHS {
+        match b.next(at) {
+            None => {
+                at = LENGTHS;
+            }
+            Some(k) => {
+                out.insert(k);
+                at = k + 1;
+            }
+        }
+    }
+    out
+}
+
+/// Every sum of a length of one set and a length of the other, when
+/// all of them are under [`LENGTHS`].
+fn sums(a: &BitSet<2>, b: &BitSet<2>) -> Option<BitSet<2>>
+    ensures all { (set : ℕ → Bool) → result ≡ Some set → SumsTo a.now b.now set 128 }
+{
+    let mut out: BitSet<2> = BitSet::new();
+    let mut from: usize = 0;
+    'left: while from < LENGTHS {
+        match a.next(from) {
+            None => {
+                from = LENGTHS;
+            }
+            Some(i) => {
+                let mut at: usize = 0;
+                'right: while at < LENGTHS {
+                    match b.next(at) {
+                        None => {
+                            at = LENGTHS;
+                        }
+                        Some(j) => {
+                            if i + j >= LENGTHS {
+                                return None;
+                            }
+                            out.insert(i + j);
+                            at = j + 1;
+                        }
+                    }
+                }
+                from = i + 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The lengths that a text of the pattern can have, each by itself:
+/// for a pattern that repeats nothing and whose texts are all shorter
+/// than [`LENGTHS`]. `None` says only that the lengths are not known
+/// this way.
+fn sizes(pattern: &Pattern) -> Option<BitSet<2>>
+    ensures all { (set : ℕ → Bool) → result ≡ Some set → SizesOk pattern.now set }
+{
+    match pattern {
+        Pattern::Never => Some(BitSet::new()),
+        Pattern::Empty => Some(only(0)),
+        Pattern::Byte(_) => Some(only(1)),
+        Pattern::Any => Some(only(1)),
+        Pattern::Range(_, _) => Some(only(1)),
+        Pattern::Seq(left, right) => {
+            let a = sizes(left)?;
+            let b = sizes(right)?;
+            sums(&a, &b)
+        }
+        Pattern::Alt(left, right) => {
+            let a = sizes(left)?;
+            let b = sizes(right)?;
+            Some(both(&a, &b))
+        }
+        Pattern::Star(_) => None,
+        Pattern::Lazy(_) => None,
+        Pattern::Look(_) => Some(BitSet::new()),
+        Pattern::Group(_, inner) => sizes(inner),
+    }
+}
+
+/// Adds to `out` the text of a pattern that matches one text and no
+/// other: bytes in a row, with or without groups around them. It
+/// answers `false` for any other pattern, and `out` then holds whatever
+/// was added before that was seen.
+fn fixed(pattern: &Pattern, out: &mut Vec<u8>) -> Result<bool, MakeProblem>
+    ensures yes {
+        result ≡ Ok true → (bytes : List ℕ) × (out.new ≡ out.old ++ bytes) × IsText pattern.now bytes
+    }
+    ensures fails { (e : types.table-MakeProblem) → result ≡ Err e → e ≡ types.Memory }
+{
+    match pattern {
+        Pattern::Empty => Ok(true),
+        Pattern::Byte(b) => match out.try_push(*b) {
+            Ok(()) => Ok(true),
+            Err(_) => Err(MakeProblem::Memory),
+        },
+        Pattern::Seq(left, right) => {
+            if fixed(left, out)? {
+                fixed(right, out)
+            } else {
+                Ok(false)
+            }
+        }
+        Pattern::Group(_, inner) => fixed(inner, out),
+        _ => Ok(false),
+    }
+}
+
+/// Whether two texts are the same bytes.
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures yes { result ≡ true → a.now ≡ b.now }
+    ensures no { result ≡ false → a.now ≡ b.now → ⊥ }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    'same: while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether two patterns are the same tree.
+pub(crate) fn pat_eq(a: &Pattern, b: &Pattern) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+{
+    match (a, b) {
+        (Pattern::Never, Pattern::Never) => true,
+        (Pattern::Empty, Pattern::Empty) => true,
+        (Pattern::Byte(x), Pattern::Byte(y)) => *x == *y,
+        (Pattern::Any, Pattern::Any) => true,
+        (Pattern::Range(lo1, hi1), Pattern::Range(lo2, hi2)) => *lo1 == *lo2 && *hi1 == *hi2,
+        (Pattern::Seq(l1, r1), Pattern::Seq(l2, r2)) => pat_eq(l1, l2) && pat_eq(r1, r2),
+        (Pattern::Alt(l1, r1), Pattern::Alt(l2, r2)) => pat_eq(l1, l2) && pat_eq(r1, r2),
+        (Pattern::Star(i1), Pattern::Star(i2)) => pat_eq(i1, i2),
+        (Pattern::Lazy(i1), Pattern::Lazy(i2)) => pat_eq(i1, i2),
+        (Pattern::Look(e1), Pattern::Look(e2)) => same_edge(*e1, *e2),
+        (Pattern::Group(n1, i1), Pattern::Group(n2, i2)) => *n1 == *n2 && pat_eq(i1, i2),
+        _ => false,
+    }
+}
+
+/// Whether `one` is among the alternatives that `all` is made of.
+fn holds(all: &Pattern, one: &Pattern) -> bool
+    ensures within { result ≡ true → Sub one.now all.now }
+{
+    match all {
+        Pattern::Alt(left, right) => holds(left, one) || holds(right, one),
+        _ => pat_eq(all, one),
+    }
+}
+
+/// Whether every alternative of `part` is among those of `all`.
+fn within(part: &Pattern, all: &Pattern) -> bool
+    ensures within { result ≡ true → Sub part.now all.now }
+{
+    match part {
+        Pattern::Alt(left, right) => within(left, all) && within(right, all),
+        _ => holds(all, part),
+    }
+}
+
+/// `left` then `right`, without what changes nothing: after or before
+/// a pattern that matches nothing there is nothing, and the empty text
+/// adds nothing.
+fn seq_of(left: Pattern, right: Pattern) -> Result<Pattern, Problem>
+    ensures keeps { (made : types.Pattern) → result ≡ Ok made → Sub made (types.Seq left right) }
+    ensures takes { (made : types.Pattern) → result ≡ Ok made → Sub (types.Seq left right) made }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match left {
+        Pattern::Never => Ok(Pattern::Never),
+        Pattern::Empty => Ok(right),
+        _ => match right {
+            Pattern::Never => Ok(Pattern::Never),
+            Pattern::Empty => Ok(left),
+            _ => Pattern::seq(left, right),
+        },
+    }
+}
+
+/// `left` or `right`, without what changes nothing: a pattern that
+/// matches nothing adds nothing, and an alternative is kept once.
+fn alt_of(left: Pattern, right: Pattern) -> Result<Pattern, Problem>
+    ensures keeps { (made : types.Pattern) → result ≡ Ok made → Sub made (types.Alt left right) }
+    ensures takes { (made : types.Pattern) → result ≡ Ok made → Sub (types.Alt left right) made }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match left {
+        Pattern::Never => Ok(right),
+        _ => match right {
+            Pattern::Never => Ok(left),
+            _ => {
+                if within(&left, &right) {
+                    Ok(right)
+                } else if within(&right, &left) {
+                    Ok(left)
+                } else {
+                    Pattern::alt(left, right)
+                }
+            }
+        },
+    }
+}
+
+/// `head` then a copy of `rest`, without what changes nothing. When
+/// `head` matches nothing, neither does the whole, and `rest` is not
+/// copied: after most bytes most of a pattern is dead, and the copy was
+/// most of the cost of a derivative.
+fn seq_with(head: Pattern, rest: &Pattern) -> Result<Pattern, Problem>
+    ensures keeps { (made : types.Pattern) → result ≡ Ok made → Sub made (types.Seq head rest.now) }
+    ensures takes { (made : types.Pattern) → result ≡ Ok made → Sub (types.Seq head rest.now) made }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match head {
+        Pattern::Never => Ok(Pattern::Never),
+        _ => seq_of(head, rebuild(rest)?),
+    }
+}
+
+/// What is left to match after one byte, without what changes nothing,
+/// and whether the pattern itself matches the empty text. A sequence
+/// asks the second of its left side at every level. Given here, it is
+/// worked out once for each part of a pattern, and not once more for
+/// each sequence around that part: the parser nests sequences to the
+/// left, so asking afresh cost the square of a pattern's length.
+fn step_both(pattern: &Pattern, byte: u8) -> Result<(Pattern, bool), Problem>
+    ensures keeps {
+        (made : types.Pattern) (empty : Bool) → result ≡ Ok (made, empty) → Sub made (specs.derive pattern.now byte)
+    }
+    ensures takes {
+        (made : types.Pattern) (empty : Bool) → result ≡ Ok (made, empty) → Sub (specs.derive pattern.now byte) made
+    }
+    ensures empty {
+        (made : types.Pattern) (empty : Bool) → result ≡ Ok (made, empty) → empty ≡ specs.nullable pattern.now
+    }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match pattern {
+        Pattern::Seq(left, right) => {
+            let (head, left_empty) = step_both(left, byte)?;
+            let first = seq_with(head, right)?;
+            if left_empty {
+                let (tail, right_empty) = step_both(right, byte)?;
+                let made = alt_of(first, tail)?;
+                Ok((made, right_empty))
+            } else {
+                Ok((first, false))
+            }
+        }
+        Pattern::Alt(left, right) => {
+            let (one, one_empty) = step_both(left, byte)?;
+            let (other, other_empty) = step_both(right, byte)?;
+            let made = alt_of(one, other)?;
+            Ok((made, one_empty || other_empty))
+        }
+        Pattern::Star(inner) => {
+            let (head, _) = step_both(inner, byte)?;
+            // What follows is the repetition itself.
+            let made = seq_with(head, pattern)?;
+            Ok((made, true))
+        }
+        Pattern::Lazy(inner) => {
+            let (head, _) = step_both(inner, byte)?;
+            let made = seq_with(head, pattern)?;
+            Ok((made, true))
+        }
+        Pattern::Group(_, inner) => step_both(inner, byte),
+        _ => {
+            let made = derive(pattern, byte)?;
+            Ok((made, nullable(pattern)))
+        }
+    }
+}
+
+/// What is left to match after one byte, without what changes nothing.
+/// It matches the same texts as the derivative, and it leaves groups
+/// out, since a table only says whether a text matches. [`crate::matches`]
+/// takes this step too, so that what is left stays small as a text goes by.
+pub(crate) fn step(pattern: &Pattern, byte: u8) -> Result<Pattern, Problem>
+    ensures keeps { (made : types.Pattern) → result ≡ Ok made → Sub made (specs.derive pattern.now byte) }
+    ensures takes { (made : types.Pattern) → result ≡ Ok made → Sub (specs.derive pattern.now byte) made }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    let (made, _) = step_both(pattern, byte)?;
+    Ok(made)
+}
+
+/// Marks this byte and the one after it, as [`mark`] does for a pattern that is this byte.
+pub(crate) fn mark_byte(byte: u8, marks: &mut [bool; 257])
+    ensures kept { (k : ℕ) → specs.get_elem? marks.old k ≡ Some true → specs.get_elem? marks.new k ≡ Some true }
+    ensures told { (c : ℕ) → Unmarked marks.new c → Alike (types.Byte byte) (c - 1) c }
+{
+    marks[byte as usize] = true;
+    marks[byte as usize + 1] = true;
+}
+
+/// Marks the first byte of a range and the one after its last, as [`mark`] does for a pattern that is this range.
+pub(crate) fn mark_bytes(low: u8, high: u8, marks: &mut [bool; 257])
+    ensures kept { (k : ℕ) → specs.get_elem? marks.old k ≡ Some true → specs.get_elem? marks.new k ≡ Some true }
+    ensures told { (c : ℕ) → Unmarked marks.new c → Alike (types.Range low high) (c - 1) c }
+{
+    marks[low as usize] = true;
+    marks[high as usize + 1] = true;
+}
+
+/// Marks each byte that some part of the pattern may tell from the
+/// byte before it: a byte of the pattern and the one after it, the
+/// first byte of a range and the one after its last. A byte without a
+/// mark goes wherever the byte before it goes, in every state. The
+/// marks have one place more than there are bytes, for the byte after
+/// the last.
+pub(crate) fn mark(pattern: &Pattern, marks: &mut [bool; 257])
+    ensures kept { (k : ℕ) → specs.get_elem? marks.old k ≡ Some true → specs.get_elem? marks.new k ≡ Some true }
+    ensures told { (c : ℕ) → Unmarked marks.new c → Alike pattern.now (c - 1) c }
+{
+    match pattern {
+        Pattern::Byte(b) => mark_byte(*b, marks),
+        Pattern::Range(low, high) => mark_bytes(*low, *high, marks),
+        Pattern::Seq(left, right) => {
+            mark(left, marks);
+            mark(right, marks);
+        }
+        Pattern::Alt(left, right) => {
+            mark(left, marks);
+            mark(right, marks);
+        }
+        Pattern::Star(inner) => mark(inner, marks),
+        Pattern::Lazy(inner) => mark(inner, marks),
+        Pattern::Look(edge) => mark_edge(*edge, marks),
+        Pattern::Group(_, inner) => mark(inner, marks),
+        _ => {}
+    }
+}
+
+/// Stirs one more number into a hash.
+pub(crate) fn mix(hash: u64, more: u64) -> u64 {
+    let stirred = (hash ^ more).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    stirred ^ (stirred >> 32)
+}
+
+/// A number for a pattern, the same for the same tree whatever its
+/// groups are numbered. [`find`] uses it to pass over the states that
+/// can't be the one it looks for. Nothing is proved of it, and nothing
+/// rests on it: two patterns with the same number are still compared,
+/// and a state that is not found is only kept twice.
+pub(crate) fn hash_of(pattern: &Pattern) -> u64 {
+    match pattern {
+        Pattern::Never => 1,
+        Pattern::Empty => 2,
+        Pattern::Any => 3,
+        Pattern::Byte(b) => mix(4, *b as u64),
+        Pattern::Range(low, high) => mix(mix(5, *low as u64), *high as u64),
+        Pattern::Seq(left, right) => mix(mix(6, hash_of(left)), hash_of(right)),
+        Pattern::Alt(left, right) => mix(mix(7, hash_of(left)), hash_of(right)),
+        Pattern::Star(inner) => mix(8, hash_of(inner)),
+        Pattern::Lazy(inner) => mix(10, hash_of(inner)),
+        Pattern::Look(edge) => mix(11, number_of(*edge)),
+        Pattern::Group(_, inner) => mix(9, hash_of(inner)),
+    }
+}
+
+/// The state that is this pattern, if there is one already. `hashes`
+/// has the hash of each state and `hash` that of the pattern: only a
+/// state with the same hash is compared with it.
+fn find(states: &[Pattern], hashes: &[u64; MAX_STATES], want: &Pattern, hash: u64) -> Option<usize>
+    ensures found { (j : ℕ) → result ≡ Some j → specs.get_elem? states.now j ≡ Some want.now }
+{
+    let mut j = 0;
+    'find: while j < states.len() && j < MAX_STATES {
+        if hashes[j] == hash && pat_eq(&states[j], want) {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The rows of a pattern of one shape, and whether it is one. A pattern
+/// that isn't gets no rows.
+fn shape_of(pattern: &Pattern) -> Result<(bool, Vec<[bool; 256]>), MakeProblem>
+    ensures made {
+        (shaped : Bool) (rows : List (List Bool)) → result ≡ Ok (shaped, rows) → ShapeOk pattern.now shaped rows
+    }
+    ensures fails { (e : types.table-MakeProblem) → result ≡ Err e → e ≡ types.Memory }
+{
+    let mut rows: Vec<[bool; 256]> = Vec::new();
+    match shape(pattern, &mut rows) {
+        Ok(true) => Ok((true, rows)),
+        Ok(false) => Ok((false, Vec::new())),
+        Err(_) => Err(MakeProblem::Memory),
+    }
+}
+
+/// The rows of a shape laid out for 32 bytes at once, and whether that
+/// could be done: the shape has at most 32 places, each place's class is
+/// at most four ranges of bytes, and the ranges that were found take
+/// exactly what the rows take.
+fn layout(shape: &Vec<[bool; 256]>) -> (bool, usize, [[u8; 32]; 4], [[u8; 32]; 4])
+    ensures laid { WideOk shape.now result.0 result.1 result.2 result.3 }
+{
+    let rows = &shape[..];
+    // A lane past the shape takes every byte.
+    let mut lows = [[0u8; 32]; 4];
+    let mut spans = [[255u8; 32]; 4];
+    let ranges = spread(rows, &mut lows, &mut spans);
+    let mut wide = false;
+    if ranges > 0 {
+        if rows.len() <= 32 {
+            wide = agrees(rows, &lows, &spans, ranges);
+        }
+    }
+    (wide, ranges, lows, spans)
+}
+
+/// The columns of a table of at most 16 states, for the walk from a
+/// text's end ([`crate::narrow`]), and whether the table has them: lane
+/// `s` of column `b` is where state `s` goes on byte `b`, and lane `s` of
+/// the marks is set when state `s` accepts. A table of more states gets
+/// none.
+fn columns(next: &Vec<[u16; 256]>, accept: &Vec<bool>) -> Result<(bool, Vec<[u8; 16]>, [u8; 16]), MakeProblem>
+    ensures made {
+        (narrow : Bool) (cols : List (List ℕ)) (marks : List ℕ) → result ≡ Ok (narrow, cols, marks)
+          → ColsOk next.now accept.now narrow cols marks
+    }
+    ensures fails { (e : types.table-MakeProblem) → result ≡ Err e → e ≡ types.Memory }
+{
+    let rows = &next[..];
+    let ends = &accept[..];
+    let n = rows.len();
+    let mut cols: Vec<[u8; 16]> = Vec::new();
+    let mut marks = [0u8; 16];
+    if n > 16 {
+        return Ok((false, cols, marks));
+    }
+    // Every state has its mark.
+    if ends.len() != n {
+        return Ok((false, cols, marks));
+    }
+    let mut b: usize = 0;
+    'cols: while b < 256 {
+        let mut col = [0u8; 16];
+        let mut s = 0;
+        'lanes: while s < n {
+            let to = rows[s][b];
+            // An entry names a state, so it is below 16 here. Asking is what lets it be a lane.
+            if to >= 16 {
+                return Ok((false, cols, marks));
+            }
+            col[s] = to as u8;
+            s += 1;
+        }
+        match cols.try_push(col) {
+            Ok(()) => {}
+            Err(_) => return Err(MakeProblem::Memory),
+        }
+        b += 1;
+    }
+    let mut s = 0;
+    'marks: while s < n {
+        if ends[s] {
+            marks[s] = 1;
+        } else {
+            marks[s] = 0;
+        }
+        s += 1;
+    }
+    Ok((true, cols, marks))
+}
+
+/// Whether the first items of a batch, up to eight of them, are
+/// [`BATCH_FROM`] bytes long or more on average. A batch asks this once,
+/// to choose its walk.
+fn mostly_long(bounds: &[(u32, u32)], from: usize, count: usize) -> bool
+    requires inside { from + count ≤ length bounds.now }
+{
+    let some = if count < 8 { count } else { 8 };
+    let mut total: usize = 0;
+    let mut k = 0;
+    'some: while k < some {
+        let (first, end) = bounds[from + k];
+        if first <= end {
+            total += (end - first) as usize;
+        }
+        k += 1;
+    }
+    total >= BATCH_FROM * some
+}
+
+/// The layout of a fixed text of at most 32 bytes, read straight from
+/// the text: place `p` takes the byte `text[p]` and no other, and a lane
+/// past the text takes every byte. [`layout`] gets the same by going
+/// over each row for its ranges and then asking every lane about every
+/// byte. Here nothing is asked: the rows are the shape of a pattern that
+/// matches this text and no other, so each has one mark, at the text's
+/// byte.
+fn layout_text(pattern: &Pattern, shape: &Vec<[bool; 256]>, shaped: bool, text: &Vec<u8>) -> (bool, usize, [[u8; 32]; 4], [[u8; 32]; 4])
+    requires rows { ShapeOk pattern.now shaped shape.now }
+    requires one { IsText pattern.now text.now }
+    ensures laid { WideOk shape.now result.0 result.1 result.2 result.3 }
+{
+    let rows = &shape[..];
+    let bytes = &text[..];
+    let n = bytes.len();
+    // A lane past the text takes every byte.
+    let mut low = [0u8; 32];
+    let mut span = [255u8; 32];
+    if !shaped {
+        return (false, 0, [low, low, low, low], [span, span, span, span]);
+    }
+    if n == 0 {
+        return (false, 0, [low, low, low, low], [span, span, span, span]);
+    }
+    if n > 32 {
+        return (false, 0, [low, low, low, low], [span, span, span, span]);
+    }
+    // A shape has a row for each byte of its text.
+    if rows.len() != n {
+        return (false, 0, [low, low, low, low], [span, span, span, span]);
+    }
+    let mut p = 0;
+    'put: while p < n {
+        low[p] = bytes[p];
+        span[p] = 0;
+        p += 1;
+    }
+    // One range for each place, so the other three rows are never asked.
+    (true, 1, [low, low, low, low], [span, span, span, span])
+}
+
+/// The layout of a fixed text of 33 to 64 bytes for two reads of 32
+/// bytes, read straight from the text as [`layout_text`] does it: the
+/// lanes of the first read take the text's first 32 bytes, those of the
+/// second its last 32.
+fn layout_text_long(pattern: &Pattern, shape: &Vec<[bool; 256]>, shaped: bool, text: &Vec<u8>) -> (bool, usize, [[u8; 32]; 4], [[u8; 32]; 4], [[u8; 32]; 4], [[u8; 32]; 4])
+    requires rows { ShapeOk pattern.now shaped shape.now }
+    requires one { IsText pattern.now text.now }
+    ensures laid { LongOk shape.now result.0 result.1 result.2 result.3 result.4 result.5 }
+{
+    let rows = &shape[..];
+    let bytes = &text[..];
+    let n = bytes.len();
+    let mut head = [0u8; 32];
+    let mut tail = [0u8; 32];
+    // Every lane is a place of the text, and takes one byte.
+    let none = [0u8; 32];
+    if !shaped {
+        return (false, 0, [head, head, head, head], [none, none, none, none], [tail, tail, tail, tail], [none, none, none, none]);
+    }
+    if n <= 32 {
+        return (false, 0, [head, head, head, head], [none, none, none, none], [tail, tail, tail, tail], [none, none, none, none]);
+    }
+    if n > 64 {
+        return (false, 0, [head, head, head, head], [none, none, none, none], [tail, tail, tail, tail], [none, none, none, none]);
+    }
+    // A shape has a row for each byte of its text.
+    if rows.len() != n {
+        return (false, 0, [head, head, head, head], [none, none, none, none], [tail, tail, tail, tail], [none, none, none, none]);
+    }
+    let mut p = 0;
+    'put: while p < 32 {
+        head[p] = bytes[p];
+        tail[p] = bytes[n - 32 + p];
+        p += 1;
+    }
+    (true, 1, [head, head, head, head], [none, none, none, none], [tail, tail, tail, tail], [none, none, none, none])
+}
+
+/// The rows of a shape of 33 to 64 places laid out for two reads of 32
+/// bytes, and whether that could be done: the first 32 places and the
+/// last 32 are each laid out as [`layout`] does it, with one number of
+/// ranges for both, and each layout takes exactly what its rows take.
+fn layout_long(shape: &Vec<[bool; 256]>) -> (bool, usize, [[u8; 32]; 4], [[u8; 32]; 4], [[u8; 32]; 4], [[u8; 32]; 4])
+    ensures laid { LongOk shape.now result.0 result.1 result.2 result.3 result.4 result.5 }
+{
+    let rows = &shape[..];
+    let n = rows.len();
+    let mut head_lows = [[0u8; 32]; 4];
+    let mut head_spans = [[255u8; 32]; 4];
+    let mut tail_lows = [[0u8; 32]; 4];
+    let mut tail_spans = [[255u8; 32]; 4];
+    if n <= 32 {
+        return (false, 0, head_lows, head_spans, tail_lows, tail_spans);
+    }
+    if n > 64 {
+        return (false, 0, head_lows, head_spans, tail_lows, tail_spans);
+    }
+    let head = spread(&rows[..32], &mut head_lows, &mut head_spans);
+    let tail = spread(&rows[n - 32..], &mut tail_lows, &mut tail_spans);
+    if head == 0 {
+        return (false, 0, head_lows, head_spans, tail_lows, tail_spans);
+    }
+    if tail == 0 {
+        return (false, 0, head_lows, head_spans, tail_lows, tail_spans);
+    }
+    // A place with fewer ranges has its first one again, so the greater number serves both.
+    let ranges = if head > tail { head } else { tail };
+    if !agrees(&rows[..32], &head_lows, &head_spans, ranges) {
+        return (false, ranges, head_lows, head_spans, tail_lows, tail_spans);
+    }
+    let long = agrees(&rows[n - 32..], &tail_lows, &tail_spans, ranges);
+    (long, ranges, head_lows, head_spans, tail_lows, tail_spans)
+}
+
+/// A memory failure of the pattern builders, as a table's.
+pub(crate) fn lift(built: Result<Pattern, Problem>) -> Result<Pattern, MakeProblem>
+    ensures ok { (p : types.Pattern) → result ≡ Ok p → built ≡ Ok p }
+    ensures fails { (e : types.table-MakeProblem) → result ≡ Err e → e ≡ types.Memory }
+{
+    match built {
+        Ok(p) => Ok(p),
+        Err(_) => Err(MakeProblem::Memory),
+    }
+}
+
+impl Table {
+    /// The table of a pattern.
+    ///
+    /// It refuses a pattern that needs more than [`MAX_STATES`] states,
+    /// and fails when memory runs out. Both happen here and never
+    /// while matching.
+    pub fn new(pattern: &Pattern) -> Result<Table, MakeProblem>
+        ensures made { (table : types.Pattern) → result ≡ Ok table → table ≡ pattern.now }
+        ensures fails {
+            (e : types.table-MakeProblem) → result ≡ Err e → e ≡ types.Memory ⊎ e ≡ types.TooManyStates
+        }
+    {
+        let mut states: Vec<Pattern> = Vec::new();
+        let mut next: Vec<[u16; 256]> = Vec::new();
+        let mut accept: Vec<bool> = Vec::new();
+        // A pattern that is one text needs no states: the text is kept.
+        let mut text: Vec<u8> = Vec::new();
+        if fixed(pattern, &mut text)? {
+            let own = lift(rebuild(pattern))?;
+            // Comparing looks at the length first: nothing more to know.
+            if text.len() > MAX_SHAPE {
+                // Too long for a shape: one call compares, and so does a batch.
+                return Ok(Table {
+                    pattern: own,
+                    states,
+                    next,
+                    accept,
+                    whole: true,
+                    text,
+                    least: 0,
+                    bounded: false,
+                    most: 0,
+                    sized: false,
+                    sizes: BitSet::new(),
+                    shaped: false,
+                    rows: Vec::new(),
+                    wide: false,
+                    ranges: 0,
+                    lows: [[0u8; 32]; 4],
+                    spans: [[0u8; 32]; 4],
+                    long: false,
+                    long_ranges: 0,
+                    head_lows: [[0u8; 32]; 4],
+                    head_spans: [[0u8; 32]; 4],
+                    tail_lows: [[0u8; 32]; 4],
+                    tail_spans: [[0u8; 32]; 4],
+                    narrow: false,
+                    cols: Vec::new(),
+                    reach: [0u8; 16],
+                });
+            }
+            // A fixed text is of one shape too, so many items are asked 32 bytes at once. Its layout is read
+            // straight from the text: going over its rows, as for any other shape, would cost ten to a
+            // hundred times what keeping the text does.
+            let (shaped, rows) = shape_of(pattern)?;
+            let (wide, ranges, lows, spans) = layout_text(pattern, &rows, shaped, &text);
+            let (long, long_ranges, head_lows, head_spans, tail_lows, tail_spans) =
+                layout_text_long(pattern, &rows, shaped, &text);
+            return Ok(Table {
+                pattern: own,
+                states,
+                next,
+                accept,
+                whole: true,
+                text,
+                least: 0,
+                bounded: false,
+                most: 0,
+                sized: false,
+                sizes: BitSet::new(),
+                shaped,
+                rows,
+                wide,
+                ranges,
+                lows,
+                spans,
+                long,
+                long_ranges,
+                head_lows,
+                head_spans,
+                tail_lows,
+                tail_spans,
+                narrow: false,
+                cols: Vec::new(),
+                reach: [0u8; 16],
+            });
+        }
+        // A pattern of one shape gets a row for each place.
+        let (shaped, rows) = shape_of(pattern)?;
+        let (wide, ranges, lows, spans) = layout(&rows);
+        let (long, long_ranges, head_lows, head_spans, tail_lows, tail_spans) = layout_long(&rows);
+        if shaped {
+            // A pattern of one shape needs no states either: its rows say all.
+            let own = lift(rebuild(pattern))?;
+            return Ok(Table {
+                pattern: own,
+                states,
+                next,
+                accept,
+                whole: false,
+                text: Vec::new(),
+                least: 0,
+                bounded: false,
+                most: 0,
+                sized: false,
+                sizes: BitSet::new(),
+                shaped,
+                rows,
+                wide,
+                ranges,
+                lows,
+                spans,
+                long,
+                long_ranges,
+                head_lows,
+                head_spans,
+                tail_lows,
+                tail_spans,
+                narrow: false,
+                cols: Vec::new(),
+                reach: [0u8; 16],
+            });
+        }
+        // The hash of each state, for the search.
+        let mut hashes = [0u64; MAX_STATES];
+        let first = lift(rebuild(pattern))?;
+        hashes[0] = hash_of(&first);
+        match states.try_push(first) {
+            Ok(()) => {}
+            Err(_) => return Err(MakeProblem::Memory),
+        }
+        // The first byte starts a class, and so does each byte with a mark.
+        let mut marks = [false; 257];
+        marks[0] = true;
+        mark(pattern, &mut marks);
+        let mut i = 0;
+        'rows: while i < states.len() {
+            let mut row = [0u16; 256];
+            let mut c: usize = 0;
+            'bytes: while c < 256 {
+                if marks[c] {
+                    let after = lift(step(&states[i], c as u8))?;
+                    let hash = hash_of(&after);
+                    let to = match find(&states, &hashes, &after, hash) {
+                        Some(j) => j,
+                        None => {
+                            if states.len() >= MAX_STATES {
+                                return Err(MakeProblem::TooManyStates);
+                            }
+                            let fresh = states.len();
+                            hashes[fresh] = hash;
+                            match states.try_push(after) {
+                                Ok(()) => {}
+                                Err(_) => return Err(MakeProblem::Memory),
+                            }
+                            fresh
+                        }
+                    };
+                    row[c] = to as u16;
+                } else {
+                    // The same class as the byte before: the same state.
+                    row[c] = row[c - 1];
+                }
+                c += 1;
+            }
+            match next.try_push(row) {
+                Ok(()) => {}
+                Err(_) => return Err(MakeProblem::Memory),
+            }
+            match accept.try_push(nullable(&states[i])) {
+                Ok(()) => {}
+                Err(_) => return Err(MakeProblem::Memory),
+            }
+            i += 1;
+        }
+        // What lengths a text can have: each one where that is known, else the ends.
+        let least = match min_len_of(pattern) {
+            Some(n) => n,
+            None => 0,
+        };
+        let mut bounded = false;
+        let mut most: usize = 0;
+        match max_len_of(pattern) {
+            Some(n) => {
+                bounded = true;
+                most = n;
+            }
+            None => {}
+        }
+        let mut sized = false;
+        let mut set: BitSet<2> = BitSet::new();
+        match sizes(pattern) {
+            Some(found) => {
+                sized = true;
+                set = found;
+            }
+            None => {}
+        }
+        // A table of at most 16 states is also walked from a text's end, by shuffles.
+        let (narrow, cols, reach) = columns(&next, &accept)?;
+        let own = lift(rebuild(pattern))?;
+        Ok(Table {
+            pattern: own,
+            states,
+            next,
+            accept,
+            whole: false,
+            text: Vec::new(),
+            least,
+            bounded,
+            most,
+            sized,
+            sizes: set,
+            shaped,
+            rows,
+            wide,
+            ranges,
+            lows,
+            spans,
+            long,
+            long_ranges,
+            head_lows,
+            head_spans,
+            tail_lows,
+            tail_spans,
+            narrow,
+            cols,
+            reach,
+        })
+    }
+
+    /// Whether the pattern matches the whole text.
+    ///
+    /// One table read for each byte, or one comparison of the text with
+    /// the pattern's own when it has only one. A text of a length that
+    /// the pattern can't have is refused before it is read. A table of at
+    /// most 16 states walks a text of [`NARROW_FROM`] bytes or more from
+    /// its end, one byte shuffle for each byte ([`crate::narrow`]). No
+    /// memory, no failure.
+    pub fn matches(&self, text: &[u8]) -> bool
+        ensures hit { result ≡ true → specs.Matches self.now text.now }
+        ensures miss { result ≡ false → ¬ specs.Matches self.now text.now }
+    {
+        if self.whole {
+            return same(text, &self.text[..]);
+        }
+        if self.shaped {
+            return fits(&self.rows[..], text);
+        }
+        if self.sized {
+            if !self.sizes.contains(text.len()) {
+                return false;
+            }
+        } else {
+            if text.len() < self.least {
+                return false;
+            }
+            if self.bounded && text.len() > self.most {
+                return false;
+            }
+        }
+        if self.narrow {
+            if text.len() >= NARROW_FROM {
+                // At most 16 states and a text long enough to gain by it: walked from its end, by shuffles.
+                return walk_one(&self.cols[..], &self.reach, text);
+            }
+        }
+        let mut state: usize = 0;
+        let mut i = 0;
+        'run: while i < text.len() {
+            state = self.next[state][text[i] as usize] as usize;
+            i += 1;
+        }
+        self.accept[state]
+    }
+
+    /// [`Table::matches`] without the walk from the end: what a batch's
+    /// loop asks of each item, put into that loop. A batch chooses its
+    /// walk once for all its items, so this has no choice in it.
+    #[inline(always)]
+    fn plain(&self, text: &[u8]) -> bool
+        ensures hit { result ≡ true → specs.Matches self.now text.now }
+        ensures miss { result ≡ false → ¬ specs.Matches self.now text.now }
+    {
+        if self.whole {
+            return same(text, &self.text[..]);
+        }
+        if self.shaped {
+            return fits(&self.rows[..], text);
+        }
+        if self.sized {
+            if !self.sizes.contains(text.len()) {
+                return false;
+            }
+        } else {
+            if text.len() < self.least {
+                return false;
+            }
+            if self.bounded && text.len() > self.most {
+                return false;
+            }
+        }
+        let mut state: usize = 0;
+        let mut i = 0;
+        'run: while i < text.len() {
+            state = self.next[state][text[i] as usize] as usize;
+            i += 1;
+        }
+        self.accept[state]
+    }
+
+    /// Whether the text has a length that the pattern's texts can have.
+    #[inline(always)]
+    fn length_fits(&self, text: &[u8]) -> bool
+        ensures no { result ≡ false → ¬ specs.Matches self.now text.now }
+    {
+        if self.sized {
+            if !self.sizes.contains(text.len()) {
+                return false;
+            }
+        } else {
+            if text.len() < self.least {
+                return false;
+            }
+            if self.bounded && text.len() > self.most {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// [`Table::plain`] for a batch that walks its items from their ends:
+    /// a table that has columns asks them, whatever the text's length.
+    #[inline(always)]
+    fn back(&self, text: &[u8]) -> bool
+        ensures hit { result ≡ true → specs.Matches self.now text.now }
+        ensures miss { result ≡ false → ¬ specs.Matches self.now text.now }
+    {
+        if !self.narrow {
+            return self.plain(text);
+        }
+        if !self.length_fits(text) {
+            return false;
+        }
+        walk(&self.cols[..], &self.reach, text)
+    }
+
+    /// [`Table::good`] with [`Table::back`] for the text.
+    #[inline(always)]
+    fn good_back(&self, bytes: &[u8], first: u32, end: u32) -> bool
+        ensures { Right self.now bytes.now (first, end) result }
+    {
+        let first = first as usize;
+        let end = end as usize;
+        if first <= end && end <= bytes.len() {
+            self.back(&bytes[first..end])
+        } else {
+            false
+        }
+    }
+
+    /// Whether the bound lies in the bytes and the pattern matches the text there.
+    #[inline(always)]
+    fn good(&self, bytes: &[u8], first: u32, end: u32) -> bool
+        ensures { Right self.now bytes.now (first, end) result }
+    {
+        let first = first as usize;
+        let end = end as usize;
+        if first <= end && end <= bytes.len() {
+            self.plain(&bytes[first..end])
+        } else {
+            false
+        }
+    }
+
+    /// The verdicts of a batch: `verdicts[k]` says whether the pattern
+    /// matches item `from + k`, the bytes from `bounds[from + k].0` up to
+    /// `bounds[from + k].1`. A bound that doesn't lie in the bytes names
+    /// no text and never matches.
+    ///
+    /// It fills as many verdicts as there are, or as items are left from
+    /// `from` on, and says how many that was. The verdicts past that
+    /// number are left as they were.
+    ///
+    /// For a pattern of one shape of at most 32 places, an item is asked
+    /// with 32 bytes read at once and a handful of instructions, whatever
+    /// its bytes, and for a shape of 33 to 64 places with two such reads.
+    /// Each verdict is still what [`Table::matches`] says.
+    pub fn match_from(&self, bytes: &[u8], bounds: &[(u32, u32)], from: usize, verdicts: &mut [bool]) -> usize
+        ensures count { result ≡ min (length verdicts.old) (length bounds.now - from) }
+        ensures right { Filled self.now bytes.now bounds.now from result verdicts.new }
+        ensures same { length verdicts.new ≡ length verdicts.old }
+    {
+        let left = if from < bounds.len() { bounds.len() - from } else { 0 };
+        let count = if left < verdicts.len() { left } else { verdicts.len() };
+        if count > 0 && self.shaped && self.wide {
+            // A pattern of one shape: 32 bytes at once for each item.
+            let late = wide_short(
+                &self.lows,
+                &self.spans,
+                self.ranges,
+                self.rows.len(),
+                bytes,
+                bounds,
+                from,
+                verdicts,
+                count,
+            );
+            // The items at the end of the bytes that had no 32 bytes to read, one by one.
+            let mut k = late;
+            'late: while k < count {
+                let (first, end) = bounds[from + k];
+                if first as usize + 32 > bytes.len() {
+                    verdicts[k] = self.good(bytes, first, end);
+                }
+                k += 1;
+            }
+        } else if count > 0 && self.shaped && self.long {
+            // A shape of 33 to 64 places: two reads of 32 bytes for each item.
+            wide_long(
+                &self.head_lows,
+                &self.head_spans,
+                &self.tail_lows,
+                &self.tail_spans,
+                self.long_ranges,
+                self.rows.len(),
+                bytes,
+                bounds,
+                from,
+                verdicts,
+                count,
+            );
+        } else if count > 0 && self.narrow && mostly_long(bounds, from, count) {
+            // At most 16 states, and items long enough to gain by it: every item is walked from its end, by
+            // shuffles. The choice is made here, once for the batch, and not for each item.
+            let mut k = 0;
+            'back: while k < count {
+                let (first, end) = bounds[from + k];
+                verdicts[k] = self.good_back(bytes, first, end);
+                k += 1;
+            }
+        } else {
+            let mut k = 0;
+            'fill: while k < count {
+                let (first, end) = bounds[from + k];
+                verdicts[k] = self.good(bytes, first, end);
+                k += 1;
+            }
+        }
+        count
+    }
+}

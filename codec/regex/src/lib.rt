@@ -1,0 +1,701 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Regular expressions on bytes: whether a whole text matches a pattern, and where in a text one is found.
+//!
+//! - [`Matcher`] says whether a pattern matches a whole text.
+//! - [`search::Finder`] finds a pattern inside a text: the first match, all of them, how many there are, and the text
+//!   with each replaced. It also tells what the groups took in a match.
+//! - [`batch::each`] asks many texts against one matcher.
+//!
+//! Each of them is made once, from source text such as `[0-9]{4}-[0-9]{2}` or from a [`Pattern`], and then reads a text
+//! in one pass and in no memory of its own. What they say is proved to be what `specs.Matches` means, in both
+//! directions, so a miss can be trusted as much as a hit. Only a finder's groups take more, see there.
+//!
+//! [`parse`] reads a pattern from source text and lists what it knows: classes, counts, groups with and without names,
+//! `|`, flags, and anchors where the pattern decides them. A search also takes anchors that the text decides, and it
+//! knows lazy quantifiers. There are no references back to a group and no look-around.
+//! What it doesn't know it refuses, and says what is wrong and where. A pattern can also be built from its parts:
+//! [`Pattern::seq`], [`Pattern::alt`], [`Pattern::star`] and the rest.
+//!
+//! [`matches`] and [`capture`] take a pattern as it is, with nothing made ready. The first is for one short text, or a
+//! pattern too large for a [`Matcher`]. The second tells what the groups took in a whole text.
+//!
+//! Everything works on bytes, so a letter outside ASCII is more than one [`Pattern::any`]. Memory that the allocator
+//! refuses is an error, not a panic. An operating system that promises more memory than it has can still end the
+//! program, as with any other.
+//!
+//! Building a pattern, making it ready, and [`matches`] and [`capture`] call themselves as deep as the pattern is
+//! nested. [`parse`] keeps that below a limit. If someone else builds patterns from parts for you, keep them shallow:
+//! running out of stack is outside every verdict, as usual. A [`Matcher`] and a finder don't call themselves when they
+//! read a text.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::marker::Model;
+use spans::Ran;
+use std::alloc::Global;
+
+ghost { from Rattle.regex.specs use viewed };
+ghost { from Rattle.regex.specs.Captures use lookup_span, max_group };
+ghost { from Rattle.regex.specs.Machine use hit_spans, no_spans, out_of_steps };
+ghost { from Rattle.regex.specs.Spans use Within, seen_by, spans as spans_of, spans_at, spans_in };
+ghost { from native.List use drop, get_elem? };
+ghost { from native.List use replicate };
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod parse_tests;
+
+#[cfg(test)]
+mod face_tests;
+
+#[cfg(test)]
+mod order_tests;
+
+#[cfg(test)]
+mod table_tests;
+
+#[cfg(test)]
+mod batch_tests;
+
+#[cfg(test)]
+mod growth_tests;
+
+#[cfg(test)]
+mod search_tests;
+
+mod behind;
+mod edge;
+mod guide;
+mod marks;
+mod parse;
+
+mod matcher;
+mod narrow;
+mod shape;
+mod signs;
+mod skip;
+mod spans;
+mod spots;
+mod stops;
+mod table;
+mod trail;
+
+pub mod batch;
+pub mod internals;
+pub mod search;
+
+pub use matcher::Matcher;
+pub use parse::{GroupName, ParseNotes, ParseOptions, parse, parse_with};
+pub use table::{MAX_STATES, MakeProblem};
+
+/// Why a pattern can't be built, or a text can't be matched.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Problem {
+    /// There was no memory for it.
+    Memory,
+    /// A range whose end comes before its start, as in `[z-a]`.
+    Backwards,
+    /// The builder ran past group 2000, matching `parse`.
+    TooManyGroups,
+}
+
+/// Why [`parse`] refused its source text.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseError {
+    /// The source names no pattern that this crate has.
+    Syntax {
+        /// The offset in the source where the part begins that is wrong: the open parenthesis of a group that is
+        /// not closed, the backslash of a sequence that has no meaning.
+        at: usize,
+        /// What is wrong there.
+        why: Fault,
+    },
+    /// There was no memory for it.
+    Memory,
+}
+
+/// What is wrong with the source text of a pattern. [`Fault::text`] says it in words.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Fault {
+    /// A `(` that is never closed, or a comment.
+    OpenGroup,
+    /// A `)` with no `(` before it.
+    CloseGroup,
+    /// A `[` that is never closed.
+    OpenClass,
+    /// A class that other engines read in ways of their own: `[[:alpha:]]`, `[a&&b]`, `[a-\d]`.
+    ClassForm,
+    /// A letter beyond ASCII in a class, such as `[ж]`: the class would hold its bytes, not the letter. A byte written
+    /// `\xd0` can stand in one.
+    NotAscii,
+    /// A range that runs backwards, such as `[z-a]`.
+    Backwards,
+    /// A quantifier with nothing before it to repeat, or one after another: `*a`, `a**`.
+    NothingToRepeat,
+    /// A count that runs backwards or is over 1,000: `a{3,2}`, `a{1001}`.
+    Count,
+    /// A lazy quantifier such as `*?`, where it can't be read as the greedy one.
+    Lazy,
+    /// A backslash before something that has no meaning here, or before nothing: `\p`, `\xg`.
+    Escape,
+    /// A reference to what a group took: `\1`. There are none in this crate.
+    Backreference,
+    /// An anchor or a word boundary at a place where the text would have to decide it: `a*^b`. A search takes it.
+    /// `\G` is refused so too, but at the start of a pattern for a whole text.
+    Anchor,
+    /// A group of a kind that this crate doesn't have, such as look-around: `(?=a)`, `(?<!a)`.
+    GroupForm,
+    /// A name of a group that is no name, or that another group has.
+    Name,
+    /// Flags that contradict themselves or stand behind the start of the pattern: `a(?i)`.
+    Flags,
+    /// More parts, groups, anchors or levels than a pattern may have.
+    TooLarge,
+}
+
+impl Fault {
+    /// The fault in a few words, to stand in a message before the offset.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Fault::OpenGroup => b"a group is not closed",
+            Fault::CloseGroup => b"a group is closed that was not opened",
+            Fault::OpenClass => b"a class is not closed",
+            Fault::ClassForm => b"a class of this form is not supported",
+            Fault::NotAscii => b"a class can't hold a letter beyond ASCII",
+            Fault::Backwards => b"a range runs backwards",
+            Fault::NothingToRepeat => b"there is nothing to repeat",
+            Fault::Count => b"a count runs backwards or is over 1000",
+            Fault::Lazy => b"a lazy quantifier is not supported",
+            Fault::Escape => b"a backslash sequence has no meaning",
+            Fault::Backreference => b"a reference to a group is not supported",
+            Fault::Anchor => b"an anchor is not supported at this place",
+            Fault::GroupForm => b"a group of this kind is not supported",
+            Fault::Name => b"a group's name is wrong or taken",
+            Fault::Flags => b"flags are wrong or not at the start",
+            Fault::TooLarge => b"the pattern is too large",
+        }
+    }
+}
+
+/// Why something can't be made ready from source text.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceProblem {
+    /// The source names no pattern.
+    Source(ParseError),
+    /// The pattern it names can't be made ready.
+    Make(MakeProblem),
+}
+
+/// A regular expression on bytes, built from its parts.
+///
+/// The functions of this type build one, [`Builder`] numbers its groups, and
+/// [`parse`] reads one from source text. [`Pattern::view`] shows its parts.
+/// Another crate can't write a variant with parts itself, so each pattern
+/// that it has was checked when it was built.
+#[derive(Drop)]
+#[total]
+#[non_exhaustive]
+pub enum Pattern {
+    /// Matches nothing.
+    Never,
+    /// Matches only the empty text.
+    Empty,
+    /// Matches this byte.
+    #[non_exhaustive]
+    Byte(u8),
+    /// Matches any one byte.
+    Any,
+    /// Matches one byte from `low` to `high`.
+    #[non_exhaustive]
+    Range(u8, u8),
+    /// Matches the left pattern, then the right one.
+    #[non_exhaustive]
+    Seq(Box<Pattern>, Box<Pattern>),
+    /// Matches what either pattern matches.
+    #[non_exhaustive]
+    Alt(Box<Pattern>, Box<Pattern>),
+    /// Matches the pattern none or more times.
+    #[non_exhaustive]
+    Star(Box<Pattern>),
+    /// Matches the pattern none or more times, and as few times as it can.
+    ///
+    /// It matches the same texts as [`Pattern::Star`]. Only a search and `capture` tell them apart: they try the end of
+    /// the repetition before one more turn.
+    #[non_exhaustive]
+    Lazy(Box<Pattern>),
+    /// Takes no byte, and asks for this edge at the place where it stands: a `^`, a `$` or a `\b` inside a pattern.
+    ///
+    /// Only a search knows the bytes around a place, so only [`search::Finder::parse`] makes one. To anything that is
+    /// given a whole text and nothing else, it matches nothing.
+    #[non_exhaustive]
+    Look(edge::Edge),
+    /// Matches the inner pattern, recording its span as group `number`.
+    ///
+    /// Groups never change whether a pattern matches, only what
+    /// `capture` reports: the byte range the inner pattern matched.
+    #[non_exhaustive]
+    Group(u16, Box<Pattern>),
+}
+
+/// The outermost part of a pattern, with the patterns inside it: what [`Pattern::view`] gives.
+#[derive(Clone, Copy, Drop)]
+#[non_exhaustive]
+pub enum View<'a> {
+    /// Matches nothing.
+    Never,
+    /// Matches only the empty text.
+    Empty,
+    /// Matches this byte.
+    Byte(u8),
+    /// Matches any one byte.
+    Any,
+    /// Matches one byte from the first to the second.
+    Range(u8, u8),
+    /// Matches the left pattern, then the right one.
+    Seq(&'a Pattern, &'a Pattern),
+    /// Matches what either pattern matches.
+    Alt(&'a Pattern, &'a Pattern),
+    /// Matches the pattern none or more times.
+    Star(&'a Pattern),
+    /// Matches the pattern none or more times, and as few times as it can.
+    Lazy(&'a Pattern),
+    /// Takes no byte, and asks for this edge at the place where it stands.
+    Look(edge::Edge),
+    /// Matches the pattern, as the group with this number.
+    Group(u16, &'a Pattern),
+}
+
+/// A pattern on the heap.
+fn boxed(pattern: Pattern) -> Result<Box<Pattern>, Problem>
+    ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ pattern }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match Box::try_new_in(pattern, Global) {
+        Ok(own) => Ok(own),
+        Err(_) => Err(Problem::Memory),
+    }
+}
+
+impl Pattern {
+    /// A pattern that matches nothing.
+    pub fn never() -> Pattern
+        ensures { result ≡ types.Never }
+    {
+        Pattern::Never
+    }
+
+    /// A pattern that matches only the empty text.
+    pub fn empty() -> Pattern
+        ensures { result ≡ types.Empty }
+    {
+        Pattern::Empty
+    }
+
+    /// A pattern that matches this byte.
+    pub fn byte(byte: u8) -> Pattern
+        ensures { result ≡ types.Byte byte }
+    {
+        Pattern::Byte(byte)
+    }
+
+    /// A pattern that matches any one byte.
+    pub fn any() -> Pattern
+        ensures { result ≡ types.Any }
+    {
+        Pattern::Any
+    }
+
+    /// A pattern that matches one byte from `low` to `high`.
+    pub fn range(low: u8, high: u8) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → (made ≡ types.Range low high) × (specs.range_ok low high ≡ true) }
+        ensures refused { (cause : types.Problem) → result ≡ Err cause → specs.range_ok low high ≡ false }
+    {
+        if low > high {
+            Err(Problem::Backwards)
+        } else {
+            Ok(Pattern::Range(low, high))
+        }
+    }
+
+    /// A pattern that matches `left`, then `right`.
+    pub fn seq(left: Pattern, right: Pattern) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ types.Seq left right }
+        ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+    {
+        Ok(Pattern::Seq(boxed(left)?, boxed(right)?))
+    }
+
+    /// A pattern that matches what either pattern matches.
+    pub fn alt(left: Pattern, right: Pattern) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ types.Alt left right }
+        ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+    {
+        Ok(Pattern::Alt(boxed(left)?, boxed(right)?))
+    }
+
+    /// A pattern that matches the pattern none or more times.
+    pub fn star(inner: Pattern) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ types.Star inner }
+        ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+    {
+        Ok(Pattern::Star(boxed(inner)?))
+    }
+
+    /// A pattern that matches the pattern none or more times, and as few times as it can: `a*?`.
+    pub fn lazy(inner: Pattern) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ types.Lazy inner }
+        ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+    {
+        Ok(Pattern::Lazy(boxed(inner)?))
+    }
+
+    /// A pattern that matches the inner pattern, recording its span as group `number`.
+    ///
+    /// Numbers are assigned by the caller, in opening-paren order; see
+    /// `capture`. A repeated number keeps the last span written, as does
+    /// a group inside a star, which keeps its last turn.
+    pub fn group(number: u16, inner: Pattern) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ types.Group number inner }
+        ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+    {
+        Ok(Pattern::Group(number, boxed(inner)?))
+    }
+
+    /// The outermost part of the pattern, and the patterns inside it.
+    pub fn view(&self) -> View<'_>
+        ensures { viewed result ≡ self.now }
+    {
+        match self {
+            Pattern::Never => View::Never,
+            Pattern::Empty => View::Empty,
+            Pattern::Byte(byte) => View::Byte(*byte),
+            Pattern::Any => View::Any,
+            Pattern::Range(low, high) => View::Range(*low, *high),
+            Pattern::Seq(left, right) => View::Seq(left, right),
+            Pattern::Alt(left, right) => View::Alt(left, right),
+            Pattern::Star(inner) => View::Star(inner),
+            Pattern::Lazy(inner) => View::Lazy(inner),
+            Pattern::Look(edge) => View::Look(*edge),
+            Pattern::Group(number, inner) => View::Group(*number, inner),
+        }
+    }
+}
+
+/// Builds patterns with group numbers assigned in call order, from 1.
+///
+/// `Pattern::group` takes its number from the caller; a `Builder`
+/// hands them out instead, so a built pattern can neither mis-number
+/// nor duplicate a group. Numbers stop at 2000, matching `parse`:
+/// anything a builder makes, `parse` can read back. Do not mix one
+/// builder's groups with hand-numbered ones.
+#[derive(Clone, Copy, Drop)]
+pub struct Builder {
+    next: u16,
+}
+
+impl Builder {
+    /// A builder whose first group is 1.
+    pub fn new() -> Builder
+        ensures { result.next ≡ 1 }
+    {
+        Builder { next: 1 }
+    }
+
+    /// A pattern matching `inner`, numbered with the next number.
+    pub fn group(&mut self, inner: Pattern) -> Result<Pattern, Problem>
+        ensures made { (made : types.Pattern) → result ≡ Ok made → (made ≡ types.Group self.old.next inner) × (self.new.next ≡ self.old.next + 1) }
+        ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory ⊎ cause ≡ types.TooManyGroups }
+    {
+        if self.next > 2000 {
+            return Err(Problem::TooManyGroups);
+        }
+        let number = self.next;
+        self.next += 1;
+        Ok(Pattern::Group(number, boxed(inner)?))
+    }
+}
+
+/// Whether the pattern matches the empty text.
+pub(crate) fn nullable(pattern: &Pattern) -> bool
+    ensures { result ≡ specs.nullable pattern.now }
+{
+    match pattern {
+        Pattern::Never => false,
+        Pattern::Empty => true,
+        Pattern::Byte(_) => false,
+        Pattern::Any => false,
+        Pattern::Range(_, _) => false,
+        Pattern::Seq(left, right) => nullable(left) && nullable(right),
+        Pattern::Alt(left, right) => nullable(left) || nullable(right),
+        Pattern::Star(_) => true,
+        Pattern::Lazy(_) => true,
+        Pattern::Look(_) => false,
+        Pattern::Group(_, inner) => nullable(inner),
+    }
+}
+
+/// What is left to match after one byte.
+fn derive(pattern: &Pattern, byte: u8) -> Result<Pattern, Problem>
+    ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ specs.derive pattern.now byte }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match pattern {
+        Pattern::Never => Ok(Pattern::never()),
+        Pattern::Empty => Ok(Pattern::never()),
+        Pattern::Byte(b) => {
+            if *b == byte {
+                Ok(Pattern::empty())
+            } else {
+                Ok(Pattern::never())
+            }
+        }
+        Pattern::Any => Ok(Pattern::empty()),
+        Pattern::Range(low, high) => {
+            if *low <= byte && byte <= *high {
+                Ok(Pattern::empty())
+            } else {
+                Ok(Pattern::never())
+            }
+        }
+        Pattern::Seq(left, right) => {
+            let first = Pattern::seq(derive(left, byte)?, rebuild(right)?)?;
+            if nullable(left) {
+                Pattern::alt(first, derive(right, byte)?)
+            } else {
+                Pattern::alt(first, Pattern::never())
+            }
+        }
+        Pattern::Alt(left, right) => Pattern::alt(derive(left, byte)?, derive(right, byte)?),
+        Pattern::Star(inner) => Pattern::seq(derive(inner, byte)?, Pattern::star(rebuild(inner)?)?),
+        Pattern::Lazy(inner) => Pattern::seq(derive(inner, byte)?, Pattern::lazy(rebuild(inner)?)?),
+        Pattern::Look(_) => Ok(Pattern::never()),
+        Pattern::Group(number, inner) => Pattern::group(*number, derive(inner, byte)?),
+    }
+}
+
+/// The same pattern, owned.
+fn rebuild(pattern: &Pattern) -> Result<Pattern, Problem>
+    ensures made { (made : types.Pattern) → result ≡ Ok made → made ≡ pattern.now }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    match pattern {
+        Pattern::Never => Ok(Pattern::Never),
+        Pattern::Empty => Ok(Pattern::Empty),
+        Pattern::Byte(b) => Ok(Pattern::Byte(*b)),
+        Pattern::Any => Ok(Pattern::Any),
+        Pattern::Range(low, high) => Ok(Pattern::Range(*low, *high)),
+        Pattern::Seq(left, right) => Pattern::seq(rebuild(left)?, rebuild(right)?),
+        Pattern::Alt(left, right) => Pattern::alt(rebuild(left)?, rebuild(right)?),
+        Pattern::Star(inner) => Pattern::star(rebuild(inner)?),
+        Pattern::Lazy(inner) => Pattern::lazy(rebuild(inner)?),
+        Pattern::Look(edge) => Ok(Pattern::Look(*edge)),
+        Pattern::Group(number, inner) => Pattern::group(*number, rebuild(inner)?),
+    }
+}
+
+/// Whether the pattern matches the whole text.
+///
+/// This takes every pattern, and makes nothing ready first. That is
+/// right for one short text. For many texts, or a long one, make a
+/// [`Matcher`] once: it reads a byte in a nanosecond, where this can
+/// take microseconds for a byte.
+///
+/// Cheap checks of the length, of the first and last bytes and of the
+/// bytes that every match has refuse what they can before that.
+pub fn matches(pattern: &Pattern, text: &[u8]) -> Result<bool, Problem>
+    ensures hit { (hit : Bool) → result ≡ Ok hit → hit ≡ true → specs.Matches pattern.now text.now }
+    ensures miss { (hit : Bool) → result ≡ Ok hit → hit ≡ false → ¬ specs.Matches pattern.now text.now }
+    ensures fails { (cause : types.Problem) → result ≡ Err cause → cause ≡ types.Memory }
+{
+    let (hit, _) = internals::match_stage(pattern, text)?;
+    Ok(hit)
+}
+
+/// Whether the pattern matches some text.
+///
+/// A backwards range matches nothing, like [`Pattern::never`]: building
+/// one is refused, but the value can still appear inside a bigger
+/// pattern, and then the whole match is empty.
+pub fn satisfiable(pattern: &Pattern) -> bool
+    ensures { result ≡ specs.satisfiable pattern.now }
+{
+    match pattern {
+        Pattern::Never => false,
+        Pattern::Empty => true,
+        Pattern::Byte(_) => true,
+        Pattern::Any => true,
+        Pattern::Range(low, high) => *low <= *high,
+        Pattern::Seq(left, right) => satisfiable(left) && satisfiable(right),
+        Pattern::Alt(left, right) => satisfiable(left) || satisfiable(right),
+        Pattern::Star(_) => true,
+        Pattern::Lazy(_) => true,
+        Pattern::Look(_) => false,
+        Pattern::Group(_, inner) => satisfiable(inner),
+    }
+}
+
+/// Why it can't be told what the groups took.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CaptureProblem {
+    /// There was no memory for it.
+    Memory,
+    /// It takes more than ten million steps. Nothing else ends with this, by a theorem of [`capture`].
+    OutOfFuel,
+}
+
+/// What the groups of a pattern took in a match, each as the offset of its first byte and the offset after its last.
+///
+/// In a contract it is a list with one entry for each number up to the highest that the pattern has.
+#[derive(Drop)]
+pub struct Groups {
+    slots: Vec<Option<(usize, usize)>>,
+}
+
+impl Model for Groups {
+    ghost Value = { List (Option (ℕ × ℕ)) };
+    ghost Groups = { λ slots. slots };
+}
+
+impl Groups {
+    /// What the group with this number took, or `None` when it sat out or the pattern has no such group.
+    ///
+    /// Groups are numbered from 1, by their opening parentheses. Number 0 is not the whole match, as it is in other
+    /// engines: whoever asks for the groups has that already.
+    pub fn get(&self, number: u16) -> Option<(usize, usize)>
+        ensures { result ≡ lookup_span self.now number }
+    {
+        let at = number as usize;
+        if at < self.slots.len() {
+            self.slots[at]
+        } else {
+            None
+        }
+    }
+
+    /// What every group took, in the order of their numbers: the first is group 1.
+    pub fn all(&self) -> &[Option<(usize, usize)>]
+        ensures { result.now ≡ drop 1 self.now }
+    {
+        if self.slots.len() == 0 { &[] } else { &self.slots[1..] }
+    }
+}
+
+/// The highest group number in the pattern, for sizing slots.
+pub(crate) fn max_group_of(pattern: &Pattern) -> usize
+    ensures { result ≡ max_group pattern.now }
+{
+    match pattern {
+        Pattern::Never => 0,
+        Pattern::Empty => 0,
+        Pattern::Byte(_) => 0,
+        Pattern::Any => 0,
+        Pattern::Range(_, _) => 0,
+        Pattern::Seq(left, right) => max_group_of(left).max(max_group_of(right)),
+        Pattern::Alt(left, right) => max_group_of(left).max(max_group_of(right)),
+        Pattern::Star(inner) => max_group_of(inner),
+        Pattern::Lazy(inner) => max_group_of(inner),
+        Pattern::Look(_) => 0,
+        Pattern::Group(number, inner) => (*number as usize).max(max_group_of(inner)),
+    }
+}
+
+/// How many steps [`capture`] takes at most.
+const CAPTURE_FUEL: usize = 10_000_000;
+
+/// What the groups took, if the pattern matches the whole text, and `None` if it doesn't.
+///
+/// When a text can match in more than one way, it is the first way in
+/// the order that Perl, PCRE, Python, Go and RE2 share: the left
+/// alternative before the right one, one more turn of a star before
+/// none, and a later way only when an earlier one fails together with
+/// all that follows it. So `(a|ab)(b?)` on `ab` gives group 1 as `a`.
+///
+/// Where those engines differ among themselves, it is the way of
+/// Python's `re`. A turn of a star that matches the empty text is
+/// taken once, as in Perl and Python; Go and RE2 leave such a turn out.
+/// A group that sits out a later turn of a star around it keeps the
+/// span it had, as in Python, Go and RE2; Perl forgets it. When two
+/// groups have the same number, the last one to match counts. A count
+/// is read as that many copies, as in Go. So for a range of counts
+/// around something that can match nothing, such as `(a|b?){0,3}`,
+/// the groups can differ from Python's.
+///
+/// It tries one way after another, so a pattern can send it back and
+/// forth for long: it stops after ten million steps, with
+/// [`CaptureProblem::OutOfFuel`], and never sooner: the theorem says
+/// that the specification has no answer in ten million steps either.
+/// Each byte that a star takes costs three steps or more, so that is a
+/// text of about one to three million bytes. Until then it keeps up to
+/// about 200 bytes of memory for each of those bytes. Whether the text
+/// matches at all, a [`Matcher`] says without such a limit and in no
+/// memory.
+pub fn capture(pattern: &Pattern, text: &[u8]) -> Result<Option<Groups>, CaptureProblem>
+    ensures hit { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → spans_of pattern.now text.now 10000000 ≡ hit_spans slots }
+    ensures matched { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → specs.Matches pattern.now text.now }
+    ensures within { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → Within 0 (length text.now) slots }
+    ensures miss { result ≡ Ok None → spans_of pattern.now text.now 10000000 ≡ no_spans }
+    ensures unmatched { result ≡ Ok None → ¬ specs.Matches pattern.now text.now }
+    ensures stopped { result ≡ Err types.OutOfFuel → spans_of pattern.now text.now 10000000 ≡ out_of_steps }
+{
+    capture_at(pattern, text, 0)
+}
+
+/// [`capture`] on the text from the offset `at` to its end. The spans are offsets of the whole text.
+pub(crate) fn capture_at(pattern: &Pattern, text: &[u8], at: usize) -> Result<Option<Groups>, CaptureProblem>
+    requires inside { at ≤ length text.now }
+    ensures hit { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → spans_at pattern.now text.now at 10000000 ≡ hit_spans slots }
+    ensures matched { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → specs.Matches pattern.now (drop at text.now) }
+    ensures within { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → Within at (length text.now) slots }
+    ensures miss { result ≡ Ok None → spans_at pattern.now text.now at 10000000 ≡ no_spans }
+    ensures unmatched { result ≡ Ok None → ¬ specs.Matches pattern.now (drop at text.now) }
+    ensures stopped { result ≡ Err types.OutOfFuel → spans_at pattern.now text.now at 10000000 ≡ out_of_steps }
+{
+    capture_in(pattern, text, at, text, false)
+}
+
+/// The groups of a match inside a text: what they took of `text` from the offset `at` to its end. An edge inside the
+/// pattern looks at `whole`, whose front `text` is, or holds nowhere unless `sees` is set.
+pub(crate) fn capture_in(pattern: &Pattern, text: &[u8], at: usize, whole: &[u8], sees: bool) -> Result<Option<Groups>, CaptureProblem>
+    requires inside { at ≤ length text.now }
+    ensures hit { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → spans_in (seen_by sees whole.now) pattern.now text.now at 10000000 ≡ hit_spans slots }
+    ensures within { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (Some slots) → Within at (length text.now) slots }
+    ensures miss { result ≡ Ok None → spans_in (seen_by sees whole.now) pattern.now text.now at 10000000 ≡ no_spans }
+    ensures stopped { result ≡ Err types.OutOfFuel → spans_in (seen_by sees whole.now) pattern.now text.now at 10000000 ≡ out_of_steps }
+{
+    match capture_from(pattern, text, at, whole, sees) {
+        Ok(Ran::Found(slots)) => Ok(Some(Groups { slots })),
+        Ok(Ran::NotFound) => Ok(None),
+        Ok(Ran::Stopped) => Err(CaptureProblem::OutOfFuel),
+        Err(_) => Err(CaptureProblem::Memory),
+    }
+}
+
+/// The run of the machine behind [`capture_in`].
+fn capture_from(pattern: &Pattern, text: &[u8], at: usize, whole: &[u8], sees: bool) -> Result<Ran, Problem>
+    requires inside { at ≤ length text.now }
+    ensures found { (slots : List (Option (ℕ × ℕ))) → result ≡ Ok (types.Found slots) → spans_in (seen_by sees whole.now) pattern.now text.now at 10000000 ≡ hit_spans slots }
+    ensures none { result ≡ Ok types.NotFound → spans_in (seen_by sees whole.now) pattern.now text.now at 10000000 ≡ no_spans }
+    ensures cut { result ≡ Ok types.Stopped → spans_in (seen_by sees whole.now) pattern.now text.now at 10000000 ≡ out_of_steps }
+{
+    let highest = max_group_of(pattern);
+    let mut slots = Vec::new();
+    let mut i = 0;
+    'init: while i <= highest {
+        match slots.try_push(None) {
+            Ok(()) => {}
+            Err(_) => return Err(Problem::Memory),
+        }
+        i += 1;
+    }
+    spans::walk(pattern, text, at, slots, CAPTURE_FUEL, whole, sees)
+}
