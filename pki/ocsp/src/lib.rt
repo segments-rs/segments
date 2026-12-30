@@ -1,0 +1,431 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Asking an authority about one certificate (OCSP, RFC 6960). `request` writes the question, which a program sends to the
+//! address in the certificate, and `read` takes the answer apart.
+//!
+//! ```
+//! let question = ocsp::request(&certificate, issuer.key, Naming::Sha1, None)?;
+//! // Sent with HTTP, as application/ocsp-request.
+//! let Reply::Answer(answer) = ocsp::read(reply)? else { return };
+//! let about = answer.find(&certificate, issuer.key)?;
+//! ```
+//!
+//! **An answer is worth nothing until its signer is checked:** `revocation` does that. This crate only says what it says.
+//! `State::Good` means that the authority knows of no reason against the certificate. Some authorities say it about
+//! certificates that they never issued.
+//!
+//! An answer names the certificate by hashes of its issuer's name and key. All of SHA-1, SHA-2, GOST 34.311 and Kupyna-256 are
+//! understood, and a DSTU 4145 key may be hashed with or without the OCTET STRING around it: responders do either.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub use crl::Why;
+pub use signature::{Hash, National};
+
+use certificate::{name, Certificate, MOST};
+use refusals::{one, only, Id, Refusal};
+
+const BASIC: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x30\x01\x01";
+const NONCE: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x30\x01\x02";
+/// Which kinds of answers a client understands, how old lists the responder goes back to, and which algorithms are liked.
+const KNOWN: [&[u8]; 6] = [
+    b"\x2b\x06\x01\x05\x05\x07\x30\x01\x03", b"\x2b\x06\x01\x05\x05\x07\x30\x01\x04", b"\x2b\x06\x01\x05\x05\x07\x30\x01\x06",
+    b"\x2b\x06\x01\x05\x05\x07\x30\x01\x07", b"\x2b\x06\x01\x05\x05\x07\x30\x01\x08", b"\x2b\x06\x01\x05\x05\x07\x30\x01\x09",
+];
+const ARCHIVE: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x30\x01\x06";
+/// CertHash, by which a German responder shows that it knows the certificate (Common PKI).
+const CERT_HASH: &[u8] = b"\x2b\x24\x08\x03\x0d";
+
+/// What came back.
+#[derive(Clone, Copy, Drop)]
+pub enum Reply<'a> {
+    Answer(Answer<'a>),
+    /// The responder doesn't answer, for a reason that nobody signed.
+    Refused(Status),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Status {
+    MalformedRequest,
+    InternalError,
+    TryLater,
+    /// The request has to be signed.
+    NeedsSignature,
+    Unauthorized,
+}
+
+impl Status {
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Status::MalformedRequest => b"the responder couldn't read the request",
+            Status::InternalError => b"the responder has a fault",
+            Status::TryLater => b"the responder is busy",
+            Status::NeedsSignature => b"the responder only answers signed requests",
+            Status::Unauthorized => b"the responder doesn't answer this, often because the certificate isn't one of its authority's",
+        }
+    }
+}
+
+/// Who signed an answer.
+#[derive(Clone, Copy, Drop)]
+pub enum Responder<'a> {
+    /// The contents of a Name.
+    Name(&'a [u8]),
+    /// The hash of a key.
+    Key(&'a [u8]),
+}
+
+/// A signed answer.
+#[derive(Clone, Copy, Drop)]
+pub struct Answer<'a> {
+    /// All of it, a BasicOCSPResponse.
+    pub der: &'a [u8],
+    /// The part that is signed.
+    pub signed: &'a [u8],
+    /// The contents of the signature's AlgorithmIdentifier.
+    pub algorithm: &'a [u8],
+    pub signature: &'a [u8],
+    pub responder: Responder<'a>,
+    /// When it was made, in seconds since 1970.
+    pub made: u64,
+    /// What it says, one certificate after another. `find` reads them.
+    pub all: &'a [u8],
+    /// The certificates that came with it, one after another, for `certificate::read_all`. Whoever answered chose them.
+    pub certificates: &'a [u8],
+    /// What the request had, so that nobody can send an old answer again.
+    pub nonce: Option<&'a [u8]>,
+    /// The first critical extension that isn't known here. Such an answer must not be relied on.
+    pub unknown: Option<Id>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum State {
+    Good,
+    /// Since when, and why.
+    Revoked(u64, Option<Why>),
+    /// The responder doesn't know the certificate.
+    Unknown,
+}
+
+/// What an answer says about one certificate.
+#[derive(Clone, Copy, Drop)]
+pub struct About<'a> {
+    pub state: State,
+    /// When that was known, and until when it is good.
+    pub at: u64,
+    pub next: Option<u64>,
+    /// The hash of the certificate, if the responder shows that it knows it: the contents of an AlgorithmIdentifier, and the hash.
+    pub proof: Option<(&'a [u8], &'a [u8])>,
+    /// Since when the responder also keeps certificates that have ended (archiveCutoff, RFC 6960 section 4.4.4).
+    pub keeps_since: Option<u64>,
+    pub unknown: Option<Id>,
+}
+
+/// Takes a reply apart.
+pub fn read<'a>(der: &'a [u8]) -> Result<Reply<'a>, Refusal> {
+    let inside = only(der, der::SEQUENCE)?;
+    let (status, rest) = one(inside, der::ENUMERATED)?;
+    let status = match der::small(status) {
+        Some(0) => None,
+        Some(1) => Some(Status::MalformedRequest),
+        Some(2) => Some(Status::InternalError),
+        Some(3) => Some(Status::TryLater),
+        Some(5) => Some(Status::NeedsSignature),
+        Some(6) => Some(Status::Unauthorized),
+        _ => return Err(Refusal::Malformed),
+    };
+    if let Some(status) = status {
+        return Ok(Reply::Refused(status));
+    }
+    let (kind, basic) = one(only(only(rest, der::context(0, true))?, der::SEQUENCE)?, der::OBJECT_IDENTIFIER)?;
+    if kind != BASIC {
+        return Err(Refusal::Unsupported(Id::new(kind)));
+    }
+    Ok(Reply::Answer(basic_answer(only(basic, der::OCTET_STRING)?)?))
+}
+
+/// Takes a BasicOCSPResponse apart. Signed documents keep answers in this form.
+pub fn basic_answer<'a>(der: &'a [u8]) -> Result<Answer<'a>, Refusal> {
+    let inside = only(der, der::SEQUENCE)?;
+    let (signed_part, rest) = one(inside, der::SEQUENCE)?;
+    if rest.len() > inside.len() {
+        return Err(Refusal::Malformed);
+    }
+    let signed = &inside[..inside.len() - rest.len()];
+    let (algorithm, rest) = one(rest, der::SEQUENCE)?;
+    let (bits, rest) = one(rest, der::BIT_STRING)?;
+    let Some((0, signature)) = der::bits(bits) else { return Err(Refusal::Malformed) };
+    let certificates = match der::expect(rest, der::context(0, true)) {
+        Some((list, after)) => {
+            if !after.is_empty() {
+                return Err(Refusal::Malformed);
+            }
+            only(list, der::SEQUENCE)?
+        }
+        None => if rest.is_empty() { rest } else { return Err(Refusal::Malformed) },
+    };
+    // The version is 1. Some responders write it out, which DER doesn't allow.
+    let rest = match der::expect(signed_part, der::context(0, true)) {
+        Some((n, rest)) => if der::small(only(n, der::INTEGER)?) == Some(0) { rest } else { return Err(Refusal::Malformed) },
+        None => signed_part,
+    };
+    let (responder, rest) = match der::expect(rest, der::context(1, true)) {
+        Some((n, rest)) => (Responder::Name(only(n, der::SEQUENCE)?), rest),
+        None => {
+            let (key, rest) = one(rest, der::context(2, true))?;
+            (Responder::Key(only(key, der::OCTET_STRING)?), rest)
+        }
+    };
+    let (made, rest) = certificate::time(rest)?;
+    let (all, rest) = one(rest, der::SEQUENCE)?;
+    let mut answer = Answer { der, signed, algorithm, signature, responder, made, all, certificates, nonce: None, unknown: None };
+    if rest.is_empty() {
+        return Ok(answer);
+    }
+    let extensions = only(only(rest, der::context(1, true))?, der::SEQUENCE)?;
+    let mut left = extensions;
+    for _ in 0..MOST {
+        if left.is_empty() {
+            return Ok(answer);
+        }
+        let (this, after) = certificate::next(left)?;
+        left = after;
+        if this.id == NONCE {
+            // RFC 8954 wants an OCTET STRING, and before that some put the bare bytes here.
+            answer.nonce = Some(match der::expect(this.value, der::OCTET_STRING) {
+                Some((n, rest)) => if rest.is_empty() { n } else { this.value },
+                None => this.value,
+            });
+        } else if this.critical && !is_known(this.id) && answer.unknown.is_none() {
+            answer.unknown = Some(Id::new(this.id));
+        }
+    }
+    Err(Refusal::TooLarge)
+}
+
+fn is_known(id: &[u8]) -> bool {
+    for known in KNOWN {
+        if known == id {
+            return true;
+        }
+    }
+    id == CERT_HASH
+}
+
+/// What an answer calls a certificate.
+#[derive(Clone, Copy, Drop)]
+struct Named<'a> {
+    hash: &'a [u8],
+    name: &'a [u8],
+    key: &'a [u8],
+    serial: &'a [u8],
+}
+
+fn named<'a>(b: &'a [u8]) -> Result<(Named<'a>, &'a [u8]), Refusal> {
+    let (inside, rest) = one(b, der::SEQUENCE)?;
+    let (algorithm, inside) = one(inside, der::SEQUENCE)?;
+    let (hash, _) = signature::algorithm(algorithm)?;
+    let (name, inside) = one(inside, der::OCTET_STRING)?;
+    let (key, inside) = one(inside, der::OCTET_STRING)?;
+    Ok((Named { hash, name, key, serial: only(inside, der::INTEGER)? }, rest))
+}
+
+/// Whether `own` is the hash of `data` with the hash of this identifier.
+fn is_hash(id: &[u8], data: &[u8], own: &[u8]) -> bool {
+    match signature::national_named(id) {
+        Some(National::Gost34311) => return &gost34311::digest(data)[..] == own,
+        Some(National::Kupyna256) => return &kupyna::kupyna256(data)[..] == own,
+        Some(_) => return false,
+        None => {}
+    }
+    match signature::hash_named(id) {
+        Ok(hash) => hash.digest(data).bytes() == own,
+        Err(_) => false,
+    }
+}
+
+/// 1.2.804.2.1.1.1.1.3: DSTU 4145, whichever hash or basis comes after it.
+const DSTU: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x03";
+
+/// The public key's bits in the contents of a SubjectPublicKeyInfo, and for DSTU 4145 what is in the OCTET STRING there. A
+/// point of ECDSA's begins with 04 too, and one in 256 looks as if it were an OCTET STRING.
+fn key_bits<'a>(key: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Refusal> {
+    let (algorithm, rest) = one(key, der::SEQUENCE)?;
+    let (id, _) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    let Some((_, bits)) = der::bits(only(rest, der::BIT_STRING)?) else { return Err(Refusal::Malformed) };
+    if id.len() < DSTU.len() || &id[..DSTU.len()] != DSTU {
+        return Ok((bits, bits));
+    }
+    Ok((bits, match der::expect(bits, der::OCTET_STRING) {
+        Some((inside, rest)) => if rest.is_empty() { inside } else { bits },
+        None => bits,
+    }))
+}
+
+/// A Name's whole element, from its contents.
+fn whole(name: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    if der::write(&mut out, der::SEQUENCE, name) { Ok(out) } else { Err(Refusal::NoMemory) }
+}
+
+impl<'a> Answer<'a> {
+    /// What it says about a certificate, whose issuer has this key (the contents of a SubjectPublicKeyInfo). `None` if it says
+    /// nothing about that one. If it says several things, the newest counts.
+    pub fn find(&self, c: &Certificate, issuer_key: &[u8]) -> Result<Option<About<'a>>, Refusal> {
+        let name = whole(c.issuer)?;
+        let (bits, inner) = key_bits(issuer_key)?;
+        let mut rest = self.all;
+        let mut found: Option<About<'a>> = None;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                return Ok(found);
+            }
+            let (single, after) = one(rest, der::SEQUENCE)?;
+            rest = after;
+            let (id, more) = named(single)?;
+            if id.serial != c.serial || !is_hash(id.hash, name.as_slice(), id.name) || !(is_hash(id.hash, bits, id.key) || is_hash(id.hash, inner, id.key)) {
+                continue;
+            }
+            let this = about(more)?;
+            let newer = match &found {
+                Some(other) => this.at >= other.at,
+                None => true,
+            };
+            if newer {
+                found = Some(this);
+            }
+        }
+        Err(Refusal::TooLarge)
+    }
+
+    /// Whether this certificate may be the signer's, by its name or its key's hash. Only the signature shows that it is.
+    pub fn may_be_by(&self, c: &Certificate) -> bool {
+        match self.responder {
+            Responder::Name(n) => name::same(n, c.subject),
+            Responder::Key(id) => c.has_key_id(id),
+        }
+    }
+}
+
+/// What follows a certificate's name.
+fn about<'a>(b: &'a [u8]) -> Result<About<'a>, Refusal> {
+    let Some(e) = der::read(b) else { return Err(Refusal::Malformed) };
+    let state = if e.tag == der::context(0, false) && e.contents.is_empty() {
+        State::Good
+    } else if e.tag == der::context(2, false) && e.contents.is_empty() {
+        State::Unknown
+    } else if e.tag == der::context(1, true) {
+        let (at, rest) = certificate::time(e.contents)?;
+        let why = if rest.is_empty() {
+            None
+        } else {
+            match der::small(only(only(rest, der::context(0, true))?, der::ENUMERATED)?) {
+                Some(n) => match Why::read(n) {
+                    Some(why) => Some(why),
+                    None => return Err(Refusal::Malformed),
+                },
+                None => return Err(Refusal::Malformed),
+            }
+        };
+        State::Revoked(at, why)
+    } else {
+        return Err(Refusal::Malformed);
+    };
+    let (at, rest) = certificate::time(e.rest)?;
+    let mut out = About { state, at, next: None, proof: None, keeps_since: None, unknown: None };
+    let mut rest = rest;
+    if let Some((t, after)) = der::expect(rest, der::context(0, true)) {
+        let (next, more) = certificate::time(t)?;
+        if !more.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        out.next = Some(next);
+        rest = after;
+    }
+    if rest.is_empty() {
+        return Ok(out);
+    }
+    let mut left = only(only(rest, der::context(1, true))?, der::SEQUENCE)?;
+    for _ in 0..MOST {
+        if left.is_empty() {
+            return Ok(out);
+        }
+        let (this, after) = certificate::next(left)?;
+        left = after;
+        if this.id == CERT_HASH {
+            let (algorithm, hash) = one(only(this.value, der::SEQUENCE)?, der::SEQUENCE)?;
+            out.proof = Some((algorithm, only(hash, der::OCTET_STRING)?));
+        } else if this.id == ARCHIVE {
+            out.keeps_since = Some(certificate::time(this.value)?.0);
+        } else if this.critical && !is_known(this.id) && out.unknown.is_none() {
+            // An extension of a list's entry may stand here too, but then it isn't critical.
+            out.unknown = Some(Id::new(this.id));
+        }
+    }
+    Err(Refusal::TooLarge)
+}
+
+impl<'a> About<'a> {
+    /// Whether the responder shows that it knows this very certificate. `None` if it says nothing about that.
+    pub fn knows(&self, c: &Certificate) -> Option<bool> {
+        let (algorithm, own) = self.proof?;
+        match signature::algorithm(algorithm) {
+            Ok((id, _)) => Some(is_hash(id, c.der, own)),
+            Err(_) => Some(false),
+        }
+    }
+}
+
+/// The hashes that a request may name a certificate with. Most responders only know SHA-1, which is safe for this: the answer
+/// is about a certificate that the asker already has. Ukraine's know GOST 34.311.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Naming {
+    Sha1,
+    Sha256,
+    Gost34311,
+    Kupyna256,
+}
+
+fn put_hash(out: &mut Vec<u8>, naming: Naming, data: &[u8]) -> bool {
+    match naming {
+        Naming::Sha1 => der::write(out, der::OCTET_STRING, Hash::Sha1.digest(data).bytes()),
+        Naming::Sha256 => der::write(out, der::OCTET_STRING, Hash::Sha256.digest(data).bytes()),
+        Naming::Gost34311 => der::write(out, der::OCTET_STRING, &gost34311::digest(data)),
+        Naming::Kupyna256 => der::write(out, der::OCTET_STRING, &kupyna::kupyna256(data)),
+    }
+}
+
+/// Writes the question about one certificate, whose issuer has this key (the contents of a SubjectPublicKeyInfo). A nonce of up
+/// to 32 random bytes makes the responder sign a new answer, if it knows what that is.
+pub fn request(c: &Certificate, issuer_key: &[u8], naming: Naming, nonce: Option<&[u8]>) -> Result<Vec<u8>, Refusal> {
+    let name = whole(c.issuer)?;
+    let (_, key) = key_bits(issuer_key)?;
+    let id: &[u8] = match naming {
+        Naming::Sha1 => b"\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00",
+        Naming::Sha256 => b"\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00",
+        Naming::Gost34311 => b"\x30\x0c\x06\x0a\x2a\x86\x24\x02\x01\x01\x01\x01\x02\x01",
+        Naming::Kupyna256 => b"\x30\x0d\x06\x0b\x2a\x86\x24\x02\x01\x01\x01\x01\x02\x02\x01",
+    };
+    let mut out = Vec::new();
+    // Each SEQUENCE is put around what it has: the certificate's name, a request, the list, then all of it.
+    let mut done = der::append(&mut out, id) && put_hash(&mut out, naming, name.as_slice()) && put_hash(&mut out, naming, key)
+        && der::write(&mut out, der::INTEGER, c.serial);
+    for _ in 0..3usize {
+        done = done && der::enclose(&mut out, 0, der::SEQUENCE);
+    }
+    if let Some(n) = nonce {
+        let start = out.len();
+        done = done && der::write(&mut out, der::OBJECT_IDENTIFIER, NONCE);
+        let value = out.len();
+        done = done && der::write(&mut out, der::OCTET_STRING, n) && der::enclose(&mut out, value, der::OCTET_STRING)
+            && der::enclose(&mut out, start, der::SEQUENCE) && der::enclose(&mut out, start, der::SEQUENCE)
+            && der::enclose(&mut out, start, der::context(2, true));
+    }
+    done = done && der::enclose(&mut out, 0, der::SEQUENCE) && der::enclose(&mut out, 0, der::SEQUENCE);
+    if done { Ok(out) } else { Err(Refusal::NoMemory) }
+}
