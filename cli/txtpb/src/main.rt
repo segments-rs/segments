@@ -1,0 +1,886 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `txtpb`: checks protobuf text files (`.txtpb`) and protobuf's JSON by a schema, and turns them into the message's
+//! bytes and back.
+//!
+//! The schema is a `.proto` file, which it compiles itself with all that the file imports, or what
+//! `protoc --include_imports --descriptor_set_out=FILE` writes. `check` reads any number of files and says what is wrong
+//! with each, with the line and the column. `edit` changes single fields of a text, and leaves its comments, order and all
+//! else as they are. `encode` writes the message's bytes to standard output, and `decode` writes a
+//! message's text, or its JSON with `--json`. `schema` compiles `.proto` files to the bytes that protoc would write. It
+//! exits with 0 if all went well, 1 if a file is wrong or can't be read, and 2 if the command line is wrong.
+//!
+//! `edit --write` changes the file itself: it writes a new one beside it, gives that the old one's owner and permissions, and
+//! then its name. It does so only if nobody changed the file meanwhile.
+//!
+//! `main` carries a whole-program allowlist (`specs.replacing`): open and read files and standard input, write to
+//! descriptors, and grow the heap, and for `edit --write` also ask what a file is, set a file's owner and permissions, wait
+//! for the disk, and rename. All that isn't for `edit --write` keeps to the shorter `specs.allowed`. It never deletes a file.
+//! It never panics, whatever is in the files, and what it shows of a wrong text
+//! has none of ASCII's control characters (`specs.no_controls`).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod save;
+
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Slot, Takes};
+use files::{read_input, write_all, Trouble};
+use proto_files::{Problem as Unschemed, is_source};
+use protobuf_text::edit::{Op, Rules, edit, update};
+use protobuf_text::{Fault, Message, Schema, SchemaFault, Unknown, WriteFault, line, read, write};
+use save::{NotSaved, beside, replace};
+
+const HELP: usize = 0;
+const SCHEMA: usize = 1;
+const MESSAGE: usize = 2;
+const UNKNOWN: usize = 3;
+const JSON: usize = 4;
+const INCLUDE: usize = 5;
+const SET: usize = 6;
+const ADD: usize = 7;
+const CLEAR: usize = 8;
+const TO: usize = 9;
+const RULES: usize = 10;
+const WRITE: usize = 11;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-s", b"--schema"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the schema: a .proto file, or what protoc --include_imports --descriptor_set_out=FILE writes. Every command but schema needs it" },
+    Opt { names: &[b"-m", b"--message"], takes: Takes::Value(b"NAME"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the message's type with its package, as in shop.Till. A text can name it itself, in a line '# proto-message: shop.Till' at its top" },
+    Opt { names: &[b"-u", b"--unknown"], takes: Takes::Value(b"HOW"), check: Check::OneOf(UNKNOWNS), required: false, repeats: false, stops: false, help: b"with decode or --json: what to do about a field not in the schema. refuse is the default, omit leaves it out, show writes its number, which can't be read back" },
+    Opt { names: &[b"-j", b"--json"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: false, stops: false, help: b"the text is JSON, as protobuf's JSON format has it. It takes a --message, since JSON can't name one" },
+    Opt { names: &[b"-I", b"--include"], takes: Takes::Value(b"DIR"), check: Check::Any, required: false, repeats: true, stops: false, help: b"where to look for what .proto files import. It can be given again. The current folder is the default, and google/protobuf/*.proto are built in" },
+    Opt { names: &[b"--set"], takes: Takes::Value(b"PATH=VALUE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"with edit: give a field a value, as in server.timeout.seconds=30, 'backend[name=\"eu\"].port=81' or 'labels[\"tier\"]=gold'" },
+    Opt { names: &[b"--add"], takes: Takes::Value(b"PATH=VALUE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"with edit: add a value to the end of a list, as in hosts=c or 'backend={ name: \"ap\" }'" },
+    Opt { names: &[b"--clear"], takes: Takes::Value(b"PATH"), check: Check::Any, required: false, repeats: true, stops: false, help: b"with edit: take a field away, or a value of a list as in 'hosts[2]'. It is commented out if it has a comment" },
+    Opt { names: &[b"--to"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"with edit: make the text say what this other text says, or JSON with --json" },
+    Opt { names: &[b"--rules"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"with edit: rules for where new fields go and what becomes of removed ones, as a text of re.qed.txtpb.v1.Rules" },
+    Opt { names: &[b"-w", b"--write"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: false, stops: false, help: b"with edit: change the file itself, all at once, and don't write the new text to standard output" },
+];
+
+const UNKNOWNS: &[&[u8]] = &[b"refuse", b"omit", b"show"];
+
+const COMMAND_AT: usize = 0;
+const FILE_AT: usize = 1;
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"COMMAND", check: Check::OneOf(&[b"check", b"encode", b"decode", b"edit", b"schema"]), required: true, repeats: false, help: b"check says what is wrong with texts, encode makes bytes of a text, decode a text of bytes, edit changes fields and keeps comments, schema compiles .proto files" },
+    Positional { name: b"FILE", check: Check::Any, required: true, repeats: true, help: b"the file to read, or - for standard input. check and schema take several" },
+];
+
+const COMMAND: Command = Command {
+    program: b"txtpb",
+    summary: b"Checks protobuf text files (.txtpb) and protobuf's JSON by a schema, and turns them into the message's bytes and back.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"txtpb --help",
+};
+
+/// The most bytes that a decoded text may have.
+const TEXT_MOST: usize = 0xffff_ffff;
+
+/// A longer line isn't shown with what is wrong in it.
+const SHOWN_MOST: usize = 200;
+
+const NO_ROOM: &[u8] = b": the message doesn't fit in memory";
+const NO_FIELD: &[u8] = b"there is no such field or type";
+const REPEATED: &[u8] = b"this field, or another one of its oneof, is there already";
+const NO_VALUE: &[u8] = b"the field can't have this value";
+const LACKS: &[u8] = b"the message that starts here lacks a required field";
+
+/// A line on standard error, after the program's name.
+fn complain(what: &[u8], detail: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(2, b"txtpb: ");
+    let _ = write_all(2, what);
+    let _ = write_all(2, detail);
+    let _ = write_all(2, b"\n");
+}
+
+/// A number in decimal, in the end of `text`.
+fn decimal(n: usize, text: &mut [u8; 20]) -> &[u8] {
+    let mut rest = n;
+    let mut from = 20usize;
+    for i in 0..20usize {
+        let at = 19 - i;
+        text[at] = b'0' + (rest % 10) as u8;
+        rest = rest / 10;
+        if rest == 0 {
+            from = at;
+            break;
+        }
+    }
+    match text.get(from..) {
+        Some(digits) => digits,
+        None => b"",
+    }
+}
+
+/// Where the line starts and ends that has the byte at `at`.
+fn around(text: &[u8], at: usize) -> (usize, usize) {
+    let at = if at < text.len() { at } else { text.len() };
+    let mut from = at;
+    while from > 0 && text[from - 1] != b'\n' {
+        from -= 1;
+    }
+    let mut to = at;
+    while to < text.len() && text[to] != b'\n' {
+        to += 1;
+    }
+    (from, to)
+}
+
+/// Whether a character that starts with these bytes of UTF-8 is a control character, or hides or turns around the text
+/// near it. `0` stands for a byte that isn't there.
+fn misleads(a: u8, b: u8, c: u8) -> bool {
+    (a == 0xc2 && (b < 0xa0 || b == 0xad))
+        || (a == 0xd8 && b == 0x9c)
+        || (a == 0xe2 && b == 0x80 && ((c >= 0x8b && c <= 0x8f) || (c >= 0xa8 && c <= 0xae)))
+        || (a == 0xe2 && b == 0x81 && c >= 0xa0 && c <= 0xaf)
+        || (a == 0xef && b == 0xbb && c == 0xbf)
+}
+
+/// A line as it may go to a terminal: `?` stands for what the terminal would obey, or what would mislead a reader, and a
+/// space for a tab. If memory runs out, the rest is missing.
+fn visible(line: &[u8]) -> Vec<u8>
+    ensures { specs.no_controls result }
+{
+    let is_text = str::from_utf8(line).is_ok();
+    let mut out = Vec::new();
+    // How many bytes are left of a character that doesn't show.
+    let mut hidden = 0usize;
+    'bytes: for i in 0..line.len() {
+        let a = line[i];
+        let mut shown = a;
+        if a < 0x80 {
+            hidden = 0;
+            if a == b'\t' {
+                shown = b' ';
+            } else if a < 0x20 || a == 0x7f {
+                shown = b'?';
+            }
+        } else if !is_text {
+            shown = b'?';
+        } else if a < 0xc0 {
+            if hidden > 0 {
+                hidden -= 1;
+                continue;
+            }
+        } else {
+            let b = match line.get(i + 1) { Some(b) => *b, None => 0 };
+            let c = match line.get(i + 2) { Some(c) => *c, None => 0 };
+            if misleads(a, b, c) {
+                shown = b'?';
+                hidden = if a < 0xe0 { 1 } else { 2 };
+            } else {
+                hidden = 0;
+            }
+        }
+        if out.try_reserve(1).is_err() || out.push_within_capacity(shown).is_err() {
+            break;
+        }
+    }
+    out
+}
+
+/// Says what is wrong at a place in a text, as compilers do: `FILE:LINE:COLUMN: WHY`, and then the line itself.
+/// The column counts bytes, from 1.
+fn point(path: &[u8], text: &[u8], at: usize, why: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (from, to) = around(text, at);
+    let mut digits = [0u8; 20];
+    let _ = write_all(2, path);
+    let _ = write_all(2, b":");
+    let _ = write_all(2, decimal(line(text, at), &mut digits));
+    let _ = write_all(2, b":");
+    let _ = write_all(2, decimal(at.saturating_sub(from).saturating_add(1), &mut digits));
+    let _ = write_all(2, b": ");
+    let _ = write_all(2, why);
+    let _ = write_all(2, b"\n");
+    if let Some(wrong) = text.get(from..to) {
+        if wrong.len() > 0 && wrong.len() <= SHOWN_MOST {
+            let _ = write_all(2, b"    ");
+            let _ = write_all(2, &visible(wrong));
+            let _ = write_all(2, b"\n");
+        }
+    }
+}
+
+/// Where a text is wrong, and why.
+fn place_and_reason(fault: Fault) -> (usize, &'static [u8]) {
+    match fault {
+        Fault::Memory => (0, b"it doesn't fit in memory"),
+        Fault::Encoding(at) => (at, b"this is not UTF-8"),
+        Fault::Syntax(at) => (at, b"this is not how a text is written"),
+        Fault::Unknown(at) => (at, NO_FIELD),
+        Fault::Repeated(at) => (at, REPEATED),
+        Fault::Value(at) => (at, NO_VALUE),
+        Fault::Missing(at) => (at, LACKS),
+        Fault::TooDeep(at) => (at, b"too many messages stand inside one another"),
+        Fault::NotUtf8(at) => (at, b"this string is not UTF-8"),
+    }
+}
+
+fn explain(path: &[u8], text: &[u8], fault: Fault)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if fault == Fault::Memory {
+        complain(path, NO_ROOM);
+        return;
+    }
+    let (at, why) = place_and_reason(fault);
+    point(path, text, at, why)
+}
+
+fn explain_json(path: &[u8], text: &[u8], fault: protobuf_json::Fault)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (at, why): (usize, &[u8]) = match fault {
+        protobuf_json::Fault::Memory => {
+            complain(path, NO_ROOM);
+            return;
+        }
+        protobuf_json::Fault::Syntax => {
+            complain(path, b": this is not JSON, or more than 63 objects and lists stand inside one another");
+            return;
+        }
+        protobuf_json::Fault::Unknown(at) => (at, b"there is no such field, type or name of a value"),
+        protobuf_json::Fault::Repeated(at) => (at, REPEATED),
+        protobuf_json::Fault::Value(at) => (at, NO_VALUE),
+        protobuf_json::Fault::Missing(at) => (at, LACKS),
+    };
+    point(path, text, at, why)
+}
+
+/// Why a message has no JSON, and the number of the field, or 0 if it is about none.
+fn explain_no_json(fault: protobuf_json::WriteFault) -> (&'static [u8], u32) {
+    match fault {
+        protobuf_json::WriteFault::Memory => explain_bytes(WriteFault::Memory),
+        protobuf_json::WriteFault::Malformed => explain_bytes(WriteFault::Malformed),
+        protobuf_json::WriteFault::Unknown(number) => (b"the schema doesn't have this field. --unknown omit leaves it out", number),
+        protobuf_json::WriteFault::Missing => explain_bytes(WriteFault::Missing),
+        protobuf_json::WriteFault::TooDeep => explain_bytes(WriteFault::TooDeep),
+        protobuf_json::WriteFault::NotUtf8(number) => explain_bytes(WriteFault::NotUtf8(number)),
+        protobuf_json::WriteFault::Type => (b"an Any holds a type that the schema doesn't have", 0),
+        protobuf_json::WriteFault::Value => (b"a Timestamp, a Duration, a FieldMask or a Value in it isn't valid", 0),
+    }
+}
+
+/// Why a message has no text, and the number of the field, or 0 if it is about none.
+fn explain_bytes(fault: WriteFault) -> (&'static [u8], u32) {
+    match fault {
+        WriteFault::Memory => (b"the text doesn't fit in memory", 0),
+        WriteFault::Malformed => (b"it is not such a message", 0),
+        WriteFault::Unknown(number) => (b"the schema doesn't have this field. --unknown show writes its number, and --unknown omit leaves it out", number),
+        WriteFault::Missing => (b"a message lacks a required field", 0),
+        WriteFault::TooDeep => (b"too many messages stand inside one another", 0),
+        WriteFault::NotUtf8(number) => (b"this string is not UTF-8", number),
+        WriteFault::TooLong => (b"the text would be longer than 4 GiB", 0),
+    }
+}
+
+/// `line` without the blanks around it.
+fn trim(line: &[u8]) -> &[u8] {
+    let mut from = 0;
+    while from < line.len() && (line[from] == b' ' || line[from] == b'\t') {
+        from += 1;
+    }
+    let mut to = line.len();
+    while to > from && (line[to - 1] == b' ' || line[to - 1] == b'\t' || line[to - 1] == b'\r') {
+        to -= 1;
+    }
+    match line.get(from..to) {
+        Some(rest) => rest,
+        None => b"",
+    }
+}
+
+/// What follows `start` in `line`, if it starts so.
+fn after<'a>(line: &'a [u8], start: &[u8]) -> Option<&'a [u8]> {
+    if line.len() < start.len() {
+        return None;
+    }
+    for i in 0..start.len() {
+        if line[i] != start[i] {
+            return None;
+        }
+    }
+    line.get(start.len()..)
+}
+
+/// The type that a text names in the comments at its top, as in `# proto-message: shop.Till`.
+fn named(text: &[u8]) -> Option<&[u8]> {
+    let mut from = 0;
+    while from < text.len() {
+        let mut to = from;
+        while to < text.len() && text[to] != b'\n' {
+            to += 1;
+        }
+        let line = trim(text.get(from..to)?);
+        if line.len() > 0 {
+            let comment = trim(after(line, b"#")?);
+            if let Some(name) = after(comment, b"proto-message:") {
+                return Some(trim(name));
+            }
+        }
+        if to >= text.len() {
+            return None;
+        }
+        from = to + 1;
+    }
+    None
+}
+
+/// The file's contents, or a complaint.
+fn load(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    match read_input(path) {
+        Ok(input) => Some(input),
+        Err(why) => {
+            complain(path, unread(why));
+            None
+        }
+    }
+}
+
+fn unread(why: Trouble) -> &'static [u8] {
+    match why {
+        Trouble::BadPath => b": no such path can be",
+        Trouble::CantOpen(-2) => b": there is no such file",
+        Trouble::CantOpen(-13) => b": this file may not be read",
+        Trouble::CantOpen(_) => b": it can't be opened",
+        Trouble::CantRead(-21) => b": it is a folder",
+        Trouble::CantRead(_) => b": reading it failed",
+        Trouble::NoMemory => b": it doesn't fit in memory",
+    }
+}
+
+/// Says why a file is not changed.
+fn explain_save(path: &[u8], fault: NotSaved)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let (why, is_left): (&[u8], bool) = match fault {
+        NotSaved::Unread(Trouble::CantOpen(-13)) => (b": this file may not be read and changed", false),
+        NotSaved::Unread(Trouble::CantOpen(-30)) => (b": it is in a place that can only be read", false),
+        NotSaved::Unread(why) => (unread(why), false),
+        NotSaved::Link => (b": it is a symbolic link. Name the file that it leads to", false),
+        NotSaved::NoFile => (b": it is a folder or another thing that is no file", false),
+        NotSaved::ManyNames => (b": it has other names (hard links), and those would keep the old text", false),
+        NotSaved::Busy => (b": it isn't changed, since somebody else is changing it just now. Try again", false),
+        NotSaved::CantMake => (b": no new file can be made in its folder", false),
+        NotSaved::IsThere => (b": it isn't changed. Another edit runs, or one was cut off and left its new text here: ", true),
+        NotSaved::CantWrite => (b": it isn't changed, since writing failed. This is left, and you can delete it: ", true),
+        NotSaved::CantKeep => (b": it isn't changed, since a new file can't have its owner and permissions. The new text is here: ", true),
+        NotSaved::Changed => (b": it isn't changed, since somebody else changed it just now. The new text is here: ", true),
+        NotSaved::CantRename => (b": it isn't changed, since it can't be replaced. The new text is here: ", true),
+    };
+    let _ = write_all(2, b"txtpb: ");
+    let _ = write_all(2, path);
+    let _ = write_all(2, why);
+    if is_left {
+        if let Some(new) = beside(path) {
+            let _ = write_all(2, &new);
+        }
+    }
+    let _ = write_all(2, b"\n");
+}
+
+/// The schema that `.proto` files make, or a complaint.
+fn compile(paths: &[&[u8]], folders: &[&[u8]]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    match proto_files::read(paths, folders) {
+        Ok(set) => Some(set),
+        Err(it) => {
+            let Unschemed { path, text, at, why, is_unread } = it;
+            if is_unread {
+                let _ = write_all(2, b"txtpb: ");
+                let _ = write_all(2, &path);
+                let _ = write_all(2, b": ");
+                let _ = write_all(2, why);
+                let _ = write_all(2, b"\n");
+            } else {
+                point(&path, &text, at, why);
+            }
+            None
+        }
+    }
+}
+
+/// The schema's message of this name, or a complaint.
+fn find(schema: &Schema, path: &[u8], name: Option<&[u8]>) -> Option<Message>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(name) = name else {
+        complain(path, b": which message is it? Give its type with --message, or in the text's first lines, as in # proto-message: shop.Till");
+        return None;
+    };
+    let found = match str::from_utf8(name) {
+        Ok(name) => schema.message(name),
+        Err(_) => None,
+    };
+    if found.is_none() {
+        let _ = write_all(2, b"txtpb: ");
+        let _ = write_all(2, path);
+        let _ = write_all(2, b": the schema has no message ");
+        let _ = write_all(2, &visible(name));
+        let _ = write_all(2, b". The name needs its package, as in shop.Till\n");
+    }
+    found
+}
+
+/// Reads one text, or JSON if `json` says what to do about unknown fields, and writes the message's bytes if `is_wanted`.
+/// Returns whether all went well.
+fn encode(schema: &Schema, path: &[u8], name: Option<&[u8]>, json: Option<protobuf_json::Unknown>, is_wanted: bool) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(text) = load(path) else { return false };
+    let name = match name {
+        Some(name) => Some(name),
+        None => named(&text),
+    };
+    let Some(message) = find(schema, path, name) else { return false };
+    if let Some(unknown) = json {
+        return match protobuf_json::read(schema, message, &text, unknown) {
+            Ok(bytes) => !is_wanted || put(&bytes),
+            Err(fault) => {
+                explain_json(path, &text, fault);
+                false
+            }
+        };
+    }
+    match read(schema, message, &text) {
+        Ok(bytes) => !is_wanted || put(&bytes),
+        Err(fault) => {
+            explain(path, &text, fault);
+            false
+        }
+    }
+}
+
+/// Reads one message, and writes its text, or JSON if `json` says what to do about unknown fields.
+fn decode(schema: &Schema, path: &[u8], name: Option<&[u8]>, json: Option<protobuf_json::Unknown>, unknown: Unknown) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(message) = find(schema, path, name) else { return false };
+    let Some(bytes) = load(path) else { return false };
+    let made = match json {
+        Some(unknown) => match protobuf_json::write(schema, message, &bytes, unknown) {
+            Ok(text) => Ok(text),
+            Err(fault) => Err(explain_no_json(fault)),
+        },
+        None => match write(schema, message, &bytes, unknown, TEXT_MOST) {
+            Ok(text) => Ok(text),
+            Err(fault) => Err(explain_bytes(fault)),
+        },
+    };
+    match made {
+        // JSON is one line, and gets its end here.
+        Ok(text) => put(&text) && (json.is_none() || put(b"\n")),
+        Err((why, number)) => {
+            let mut digits = [0u8; 20];
+            let _ = write_all(2, b"txtpb: ");
+            let _ = write_all(2, path);
+            if number > 0 {
+                let _ = write_all(2, b": field ");
+                let _ = write_all(2, decimal(number as usize, &mut digits));
+            }
+            let _ = write_all(2, b": ");
+            let _ = write_all(2, why);
+            let _ = write_all(2, b"\n");
+            false
+        }
+    }
+}
+
+/// Why a text is wrong, without the place.
+fn reason(fault: Fault) -> &'static [u8] {
+    place_and_reason(fault).1
+}
+
+/// What a change of one field is called on the command line, and where its path ends and its value starts.
+fn parted(given: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    for i in 0..given.len() {
+        let c = given[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if depth > 0 && (c == b'"' || c == b'\'') {
+            quote = c;
+        } else if c == b'[' {
+            depth = depth.saturating_add(1);
+        } else if c == b']' {
+            depth = depth.saturating_sub(1);
+        } else if c == b'=' && depth == 0 {
+            return Some((given.get(..i)?, given.get(i + 1..)?));
+        }
+    }
+    None
+}
+
+/// Says why a change can't be made.
+fn explain_edit(path: &[u8], text: &[u8], option: &[u8], field: &[u8], value: &[u8], fault: protobuf_text::edit::Fault)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    use protobuf_text::edit::Fault as Why;
+    match fault {
+        Why::Memory => complain(path, NO_ROOM),
+        Why::Text(fault) => explain(path, text, fault),
+        Why::Message(fault) => complain(path, explain_bytes(fault).0),
+        Why::Value(fault) => {
+            let (at, why) = place_and_reason(fault);
+            point(option, value, at, why)
+        }
+        Why::Path(at) => point(option, field, at, b"there is no such field or value here, or a list or map needs [..] to pick one of its values"),
+        Why::Result(fault) => {
+            let _ = write_all(2, b"txtpb: ");
+            let _ = write_all(2, option);
+            let _ = write_all(2, b" ");
+            let _ = write_all(2, &visible(field));
+            let _ = write_all(2, b": the text would be wrong then: ");
+            let _ = write_all(2, reason(fault));
+            let _ = write_all(2, b"\n");
+        }
+        Why::Frozen(at) => point(path, text, at, b"a rule says that this stays as it is"),
+        Why::Directive(at) => point(path, text, at, b"this is no rule. It takes a field of re.qed.txtpb.v1.Rule, as in # txtpb: order: ORDER_NAME"),
+        Why::Unfaithful => complain(path, b": the change can't be made without changing something else. This is a fault of txtpb"),
+    }
+}
+
+/// Changes a text, and writes it to standard output or to the file itself.
+fn change(schema: &Schema, path: &[u8], name: Option<&[u8]>, given: &args::Matches, json: Option<protobuf_json::Unknown>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.replacing) this-clauses run }
+{
+    if !given.has(WRITE) {
+        let Some(text) = load(path) else { return false };
+        return match changed(schema, path, &text, name, given, json) {
+            Some(new) => put(&new),
+            None => false,
+        };
+    }
+    let old = match save::open(path) {
+        Ok(old) => old,
+        Err(fault) => {
+            explain_save(path, fault);
+            return false;
+        }
+    };
+    let Some(new) = changed(schema, path, &old.text, name, given, json) else { return false };
+    // A file that already says it isn't touched.
+    if new.as_slice() == old.text.as_slice() {
+        return true;
+    }
+    match replace(path, &old, &new) {
+        Ok(_) => true,
+        Err(fault) => {
+            explain_save(path, fault);
+            false
+        }
+    }
+}
+
+/// The text with the changes that the command line asks for, or a complaint.
+fn changed(
+    schema: &Schema,
+    path: &[u8],
+    old: &[u8],
+    name: Option<&[u8]>,
+    given: &args::Matches,
+    json: Option<protobuf_json::Unknown>,
+) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let name = match name {
+        Some(name) => Some(name),
+        None => named(old),
+    };
+    let Some(message) = find(schema, path, name) else { return None };
+    let mut rules = Rules::new();
+    if let Some(rules_path) = given.value(RULES) {
+        let Some(said) = load(rules_path) else { return None };
+        rules = match Rules::read(&said) {
+            Ok(rules) => rules,
+            Err(fault) => {
+                explain(rules_path, &said, fault);
+                return None;
+            }
+        };
+    }
+    if let Some(to) = given.value(TO) {
+        let Some(new) = load(to) else { return None };
+        let made = match json {
+            Some(unknown) => match protobuf_json::read(schema, message, &new, unknown) {
+                Ok(bytes) => Some(bytes),
+                Err(fault) => {
+                    explain_json(to, &new, fault);
+                    None
+                }
+            },
+            None => match read(schema, message, &new) {
+                Ok(bytes) => Some(bytes),
+                Err(fault) => {
+                    explain(to, &new, fault);
+                    None
+                }
+            },
+        };
+        let Some(bytes) = made else { return None };
+        return match update(schema, message, old, &bytes, &rules) {
+            Ok(new) => Some(new),
+            Err(fault) => {
+                explain_edit(path, old, b"--to", to, b"", fault);
+                None
+            }
+        };
+    }
+    let mut text = Vec::new();
+    if !der::append(&mut text, old) {
+        complain(path, b": it doesn't fit in memory");
+        return None;
+    }
+    for k in 0..given.len() {
+        let Some(found) = given.get(k) else { break };
+        let (option, is_change): (&[u8], bool) = match found.slot {
+            Slot::Option(SET) => (b"--set", true),
+            Slot::Option(ADD) => (b"--add", true),
+            Slot::Option(CLEAR) => (b"--clear", true),
+            _ => (b"", false),
+        };
+        if !is_change {
+            continue;
+        }
+        let (field, value) = match found.slot {
+            Slot::Option(CLEAR) => (found.value, b"" as &[u8]),
+            _ => match parted(found.value) {
+                Some(it) => it,
+                None => {
+                    point(option, found.value, found.value.len(), b"it takes PATH=VALUE");
+                    return None;
+                }
+            },
+        };
+        let op = match found.slot {
+            Slot::Option(SET) => Op::Set { path: field, value },
+            Slot::Option(ADD) => Op::Add { path: field, value },
+            _ => Op::Clear { path: field },
+        };
+        // One by one, so that a fault's place is in the text as it is then.
+        match edit(schema, message, &text, &[op], &rules) {
+            Ok(new) => text = new,
+            Err(fault) => {
+                explain_edit(path, &text, option, field, value, fault);
+                return None;
+            }
+        }
+    }
+    Some(text)
+}
+
+/// Writes the result to standard output.
+fn put(bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let good = write_all(1, bytes);
+    if !good {
+        complain(b"writing the result failed", b"");
+    }
+    good
+}
+
+/// A mistake in the command line that the table can't say.
+fn misuse(why: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    complain(why, b". See txtpb --help");
+    2
+}
+
+fn is_stdin(path: &[u8]) -> bool {
+    path.len() == 1 && path[0] == b'-'
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.replacing) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return 0;
+    }
+    // `parse` took only the words of the table, in any case. Their first letters differ, but for edit, which is `m` here.
+    let command = match m.positional(COMMAND_AT) {
+        Some(word) if word.len() == 4 => b'm',
+        Some(word) if word.len() > 0 => word[0] | 0x20,
+        _ => return 2,
+    };
+    let mut folders: Vec<&[u8]> = Vec::new();
+    let mut inputs: Vec<&[u8]> = Vec::new();
+    for k in 0..m.len() {
+        if let Some(found) = m.get(k) {
+            let went_well = match found.slot {
+                Slot::Option(INCLUDE) => folders.try_push(found.value).is_ok(),
+                Slot::Positional(FILE_AT) => inputs.try_push(found.value).is_ok(),
+                _ => true,
+            };
+            if !went_well {
+                complain(b"the command line doesn't fit in memory", b"");
+                return 1;
+            }
+        }
+    }
+    let is_change = m.has(SET) || m.has(ADD) || m.has(CLEAR);
+    if command != b'm' && (is_change || m.has(TO) || m.has(RULES) || m.has(WRITE)) {
+        return misuse(b"--set, --add, --clear, --to, --rules and --write are for edit");
+    }
+    if command == b'm' && is_change == m.has(TO) {
+        return misuse(b"edit takes --set, --add and --clear, or else --to");
+    }
+    if command == b'm' && m.has(JSON) && !m.has(TO) {
+        return misuse(b"edit changes a text. --json is about the file of --to");
+    }
+    if command == b's' {
+        if m.has(SCHEMA) || m.has(MESSAGE) || m.has(UNKNOWN) || m.has(JSON) {
+            return misuse(b"schema takes only .proto files and --include");
+        }
+        return match compile(&inputs, &folders) {
+            Some(set) if put(&set) => 0,
+            _ => 1,
+        };
+    }
+    let Some(schema_path) = m.value(SCHEMA) else {
+        return misuse(b"--schema is missing: a .proto file, or what protoc --include_imports --descriptor_set_out=FILE writes");
+    };
+    let name = m.value(MESSAGE);
+    let is_json = m.has(JSON);
+    let unknown = match m.value(UNKNOWN) {
+        Some(_) if command != b'd' && !is_json => return misuse(b"--unknown is for decode, or for JSON"),
+        Some(how) if how.len() > 0 && how[0] | 0x20 == b'o' => Unknown::Omit,
+        Some(how) if how.len() > 0 && how[0] | 0x20 == b's' => Unknown::Show,
+        _ => Unknown::Refuse,
+    };
+    let json = if !is_json {
+        None
+    } else {
+        match unknown {
+            Unknown::Refuse => Some(protobuf_json::Unknown::Refuse),
+            Unknown::Omit => Some(protobuf_json::Unknown::Omit),
+            Unknown::Show => return misuse(b"JSON can't show an unknown field. --unknown takes refuse or omit with --json"),
+        }
+    };
+    if command != b'c' && m.times(Slot::Positional(FILE_AT)) != 1 {
+        return misuse(b"encode, decode and edit take one FILE");
+    }
+    let mut from_stdin = is_stdin(schema_path);
+    for option in [TO, RULES] {
+        if let Some(path) = m.value(option) {
+            if is_stdin(path) {
+                if from_stdin {
+                    return misuse(b"only one file can be - (standard input)");
+                }
+                from_stdin = true;
+            }
+        }
+    }
+    for k in 0..m.len() {
+        if let Some(found) = m.get(k) {
+            if let Slot::Positional(FILE_AT) = found.slot {
+                if is_stdin(found.value) {
+                    if m.has(WRITE) {
+                        return misuse(b"--write changes a file, and standard input is none");
+                    }
+                    if from_stdin {
+                        return misuse(b"only one file can be - (standard input)");
+                    }
+                    from_stdin = true;
+                }
+            }
+        }
+    }
+    let made = if is_source(schema_path) { compile(&[schema_path], &folders) } else { load(schema_path) };
+    let Some(set) = made else { return 1 };
+    let schema = match Schema::read(&set) {
+        Ok(schema) => schema,
+        Err(fault) => {
+            let why: &[u8] = match fault {
+                SchemaFault::Memory => b": the schema doesn't fit in memory",
+                SchemaFault::Malformed => b": this is no schema. It takes a .proto file, or what protoc --descriptor_set_out=FILE writes",
+                SchemaFault::Edition => b": it has an edition that this program doesn't know",
+                SchemaFault::Unresolved => b": a type is missing. protoc needs --include_imports to write them all",
+            };
+            complain(schema_path, why);
+            return 1;
+        }
+    };
+    let mut good = true;
+    for k in 0..m.len() {
+        if let Some(found) = m.get(k) {
+            if let Slot::Positional(FILE_AT) = found.slot {
+                let went_well = if command == b'm' {
+                    change(&schema, found.value, name, &m, json)
+                } else if command == b'd' {
+                    if name.is_none() {
+                        return misuse(b"decode needs --message");
+                    }
+                    decode(&schema, found.value, name, json, unknown)
+                } else {
+                    if is_json && name.is_none() {
+                        return misuse(b"--json needs --message");
+                    }
+                    encode(&schema, found.value, name, json, command == b'e')
+                };
+                if !went_well {
+                    good = false;
+                }
+            }
+        }
+    }
+    if good { 0 } else { 1 }
+}
