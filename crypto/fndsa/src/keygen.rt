@@ -1,0 +1,1526 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// It follows Falcon's reference code, Copyright (c) 2017-2019 Falcon Project, under the MIT License: see LICENSES.txt.
+
+//! Key generation (the reference's keygen.c): f and g from a discrete Gaussian, rejected until (g, -f) and its
+//! Gram-Schmidt vector are short and f is invertible mod q, then F and G with fG - gF = q from the NTRU solver.
+//!
+//! The solver works over big integers in residue number systems (31-bit primes p = 1 mod 2048, with NTTs mod
+//! each) and in plain form (31-bit words, two's complement), descending from degree n to 1 by field norms, then
+//! lifting the solution back up with a Babai reduction in floating point at each level. As in the reference,
+//! the big integers live in one u32 workspace at the reference's offsets; its floating-point arrays, which the
+//! reference carves out of the same buffer, are in the signing workspace instead, and its reduction
+//! coefficients k in an array of their own, so that no value the reference keeps is overwritten. The
+//! reference's recursions are loops over the depth already. Its `int` and `int64_t` values are u32 and u64
+//! two's complement patterns with wrapping arithmetic.
+
+use crate::fpr;
+use crate::sign::{self, at, put, Work, WLEN};
+use crate::tables::{PRIME_G, PRIME_P, PRIME_S, REV10};
+use keccak::Shake256Reader;
+
+/// The u32 workspace: the reference uses 7n words for n = 1024 (FALCON_KEYGEN_TEMP_10); 8192 makes the index
+/// reduction a mask.
+const TLEN: usize = 8192;
+type Tmp = [u32; TLEN];
+const MAX_N: usize = 1024;
+const NPRIMES: usize = 521;
+
+/// The word lengths of f and g at each depth (MAX_BL_SMALL), and of the unreduced F and G (MAX_BL_LARGE).
+const MAX_BL_SMALL: [usize; 11] = [1, 1, 2, 2, 4, 7, 14, 27, 53, 106, 209];
+const MAX_BL_LARGE: [usize; 10] = [2, 2, 5, 7, 12, 21, 40, 78, 157, 308];
+/// The average and standard deviation of the bit length of f and g's coefficients at each depth (BITLENGTH).
+const BITLENGTH_AVG: [usize; 11] = [4, 11, 24, 50, 102, 202, 401, 794, 1577, 3138, 6308];
+const BITLENGTH_STD: [usize; 11] = [0, 1, 1, 1, 1, 2, 4, 5, 8, 13, 25];
+/// Up to this depth, k·f and k·g are computed with NTTs.
+const DEPTH_INT_FG: usize = 4;
+
+fn rd(t: &Tmp, i: usize) -> u32 {
+    t[i % TLEN]
+}
+
+fn wr(t: &mut Tmp, i: usize, v: u32) {
+    t[i % TLEN] = v;
+}
+
+fn copy32(t: &mut Tmp, dst: usize, src: usize, count: usize) {
+    for u in 0..count {
+        let v = rd(t, src.wrapping_add(u));
+        wr(t, dst.wrapping_add(u), v);
+    }
+}
+
+/// memmove to a higher offset: back to front.
+fn copy32_up(t: &mut Tmp, dst: usize, src: usize, count: usize) {
+    for k in 0..count {
+        let u = count - 1 - k;
+        let v = rd(t, src.wrapping_add(u));
+        wr(t, dst.wrapping_add(u), v);
+    }
+}
+
+fn prime_p(u: usize) -> u32 {
+    PRIME_P[u % NPRIMES]
+}
+
+/// The u64 pattern of a signed 32-bit value.
+fn sx32(x: u32) -> u64 {
+    (x as u64 ^ 0x80000000).wrapping_sub(0x80000000)
+}
+
+/// The arithmetic right shift of a signed 64-bit pattern.
+fn sar64(x: u64, n: u32) -> u64 {
+    let s = (x >> 63).wrapping_neg();
+    ((x ^ s) >> (n % 64)) ^ s
+}
+
+/// The u32 pattern of a signed 8-bit value held in a u8.
+fn sx8(x: u8) -> u32 {
+    (x as u32 ^ 0x80).wrapping_sub(0x80)
+}
+
+// ---- Arithmetic mod a 31-bit prime p (2^30 < p < 2^31), Montgomery form with R = 2^31 ----
+
+/// A signed value x with -p < x < p, as a u32 pattern, mod p.
+fn modp_set(x: u32, p: u32) -> u32 {
+    x.wrapping_add(p & (x >> 31).wrapping_neg())
+}
+
+/// x mod p centered on 0, as a signed pattern.
+fn modp_norm(x: u32, p: u32) -> u32 {
+    x.wrapping_sub(p & ((x.wrapping_sub(p.wrapping_add(1) >> 1) >> 31).wrapping_sub(1)))
+}
+
+/// -1/p mod 2^31.
+fn modp_ninv31(p: u32) -> u32 {
+    let mut y = 2u32.wrapping_sub(p);
+    for _ in 0..4 {
+        y = y.wrapping_mul(2u32.wrapping_sub(p.wrapping_mul(y)));
+    }
+    0x7FFFFFFF & y.wrapping_neg()
+}
+
+/// 2^31 mod p.
+fn modp_r(p: u32) -> u32 {
+    (1u32 << 31).wrapping_sub(p)
+}
+
+fn modp_add(a: u32, b: u32, p: u32) -> u32 {
+    let d = a.wrapping_add(b).wrapping_sub(p);
+    d.wrapping_add(p & (d >> 31).wrapping_neg())
+}
+
+fn modp_sub(a: u32, b: u32, p: u32) -> u32 {
+    let d = a.wrapping_sub(b);
+    d.wrapping_add(p & (d >> 31).wrapping_neg())
+}
+
+fn modp_montymul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
+    let z = (a as u64).wrapping_mul(b as u64);
+    let w = (z.wrapping_mul(p0i as u64) & 0x7FFFFFFF).wrapping_mul(p as u64);
+    let d = ((z.wrapping_add(w) >> 31) % 4294967296) as u32;
+    let d = d.wrapping_sub(p);
+    d.wrapping_add(p & (d >> 31).wrapping_neg())
+}
+
+/// 2^62 mod p.
+fn modp_r2(p: u32, p0i: u32) -> u32 {
+    let mut z = modp_r(p);
+    z = modp_add(z, z, p);
+    for _ in 0..5 {
+        z = modp_montymul(z, z, p, p0i);
+    }
+    z.wrapping_add(p & (z & 1).wrapping_neg()) >> 1
+}
+
+/// 2^(31·x) mod p, for 1 <= x < 2^11 (a public length).
+fn modp_rx(x: usize, p: u32, p0i: u32, r2: u32) -> u32 {
+    let e = x.wrapping_sub(1);
+    let mut r = r2;
+    let mut z = modp_r(p);
+    for i in 0..12usize {
+        if (1usize << i) <= e {
+            if e & (1usize << i) != 0 {
+                z = modp_montymul(z, r, p, p0i);
+            }
+            r = modp_montymul(r, r, p, p0i);
+        }
+    }
+    z
+}
+
+/// a/b mod p, by b^(p-2) (0 if b is 0).
+fn modp_div(a: u32, b: u32, p: u32, p0i: u32, r: u32) -> u32 {
+    let e = p.wrapping_sub(2);
+    let mut z = r;
+    for k in 0..31u32 {
+        let i = 30 - k;
+        z = modp_montymul(z, z, p, p0i);
+        let z2 = modp_montymul(z, b, p, p0i);
+        z = z ^ ((z ^ z2) & ((e >> (i % 32)) & 1).wrapping_neg());
+    }
+    z = modp_montymul(z, 1, p, p0i);
+    modp_montymul(a, z, p, p0i)
+}
+
+/// The NTT's roots mod p, gm[rev(i)] = g^i and igm[rev(i)] = g^-i in Montgomery form, for degree 2^logn, g of
+/// order 2048 squared down (modp_mkgm2).
+fn modp_mkgm2(t: &mut Tmp, gm: usize, igm: usize, logn: u32, g: u32, p: u32, p0i: u32) {
+    let lg = logn % 11;
+    let n = 1usize << lg;
+    let r2 = modp_r2(p, p0i);
+    let mut g = modp_montymul(g, r2, p, p0i);
+    for k in 0..10u32 {
+        if k >= lg {
+            g = modp_montymul(g, g, p, p0i);
+        }
+    }
+    let ig = modp_div(r2, g, p, p0i, modp_r(p));
+    let k = (10 - lg) % 64;
+    let mut x1 = modp_r(p);
+    let mut x2 = modp_r(p);
+    for u in 0..n {
+        let v = REV10[(u << k) % 1024] as usize;
+        wr(t, gm.wrapping_add(v), x1);
+        wr(t, igm.wrapping_add(v), x2);
+        x1 = modp_montymul(x1, g, p, p0i);
+        x2 = modp_montymul(x2, ig, p, p0i);
+    }
+}
+
+/// The NTT mod p of the 2^logn values at a, a + stride, ... (modp_NTT2_ext). Level l pairs values ht =
+/// n/2^(l+1) apart within blocks, with root gm[2^l + block].
+fn modp_ntt2(t: &mut Tmp, a: usize, stride: usize, gm: usize, logn: u32, p: u32, p0i: u32) {
+    let lg = logn % 11;
+    let hn = (1usize << lg) >> 1;
+    for l in 0..lg {
+        let sh = lg.wrapping_sub(1).wrapping_sub(l) % 64;
+        let ht = 1usize << sh;
+        let m = 1usize << (l % 64);
+        for k in 0..hn {
+            let i = k >> sh;
+            let j = (i << ((sh + 1) % 64)) | (k & ht.wrapping_sub(1));
+            let s = rd(t, gm.wrapping_add(m).wrapping_add(i));
+            let r1 = a.wrapping_add(j.wrapping_mul(stride));
+            let r2 = r1.wrapping_add(ht.wrapping_mul(stride));
+            let x = rd(t, r1);
+            let y = modp_montymul(rd(t, r2), s, p, p0i);
+            wr(t, r1, modp_add(x, y, p));
+            wr(t, r2, modp_sub(x, y, p));
+        }
+    }
+}
+
+/// The inverse NTT mod p (modp_iNTT2_ext), with the division by n.
+fn modp_intt2(t: &mut Tmp, a: usize, stride: usize, igm: usize, logn: u32, p: u32, p0i: u32) {
+    let lg = logn % 11;
+    if lg == 0 {
+        return;
+    }
+    let n = 1usize << lg;
+    let hn = n >> 1;
+    for s in 0..lg {
+        let tt = 1usize << (s % 64);
+        let hm = n >> ((s + 1) % 64);
+        for k in 0..hn {
+            let i = k >> (s % 64);
+            let j = (i << ((s + 1) % 64)) | (k & tt.wrapping_sub(1));
+            let sv = rd(t, igm.wrapping_add(hm).wrapping_add(i));
+            let r1 = a.wrapping_add(j.wrapping_mul(stride));
+            let r2 = r1.wrapping_add(tt.wrapping_mul(stride));
+            let x = rd(t, r1);
+            let y = rd(t, r2);
+            wr(t, r1, modp_add(x, y, p));
+            wr(t, r2, modp_montymul(modp_sub(x, y, p), sv, p, p0i));
+        }
+    }
+    let ni = 1u32 << ((31 - lg) % 32);
+    for k in 0..n {
+        let r = a.wrapping_add(k.wrapping_mul(stride));
+        let v = modp_montymul(rd(t, r), ni, p, p0i);
+        wr(t, r, v);
+    }
+}
+
+/// f' = f0² - X·f1² in place, in NTT form (modp_poly_rec_res).
+fn modp_poly_rec_res(t: &mut Tmp, f: usize, logn: u32, p: u32, p0i: u32, r2: u32) {
+    let hn = 1usize << (logn.wrapping_sub(1) % 64);
+    for u in 0..hn {
+        let w0 = rd(t, f.wrapping_add(u << 1));
+        let w1 = rd(t, f.wrapping_add(u << 1).wrapping_add(1));
+        wr(t, f.wrapping_add(u), modp_montymul(modp_montymul(w0, w1, p, p0i), r2, p, p0i));
+    }
+}
+
+// ---- Big integers: arrays of 31-bit words, little-endian, two's complement ----
+
+/// a -= b if ctl is 1 (all accesses made either way); the borrow.
+fn zint_sub(t: &mut Tmp, a: usize, b: usize, len: usize, ctl: u32) -> u32 {
+    let mut cc = 0u32;
+    let m = ctl.wrapping_neg();
+    for u in 0..len {
+        let aw = rd(t, a.wrapping_add(u));
+        let w = aw.wrapping_sub(rd(t, b.wrapping_add(u))).wrapping_sub(cc);
+        cc = w >> 31;
+        wr(t, a.wrapping_add(u), aw ^ (((w & 0x7FFFFFFF) ^ aw) & m));
+    }
+    cc
+}
+
+/// m *= x (x < 2^31); the carry word.
+fn zint_mul_small(t: &mut Tmp, m: usize, mlen: usize, x: u32) -> u32 {
+    let mut cc = 0u32;
+    for u in 0..mlen {
+        let z = (rd(t, m.wrapping_add(u)) as u64).wrapping_mul(x as u64).wrapping_add(cc as u64);
+        wr(t, m.wrapping_add(u), ((z % 4294967296) as u32) & 0x7FFFFFFF);
+        cc = ((z >> 31) % 4294967296) as u32;
+    }
+    cc
+}
+
+/// An unsigned big integer mod p.
+fn zint_mod_small_unsigned(t: &Tmp, d: usize, dlen: usize, p: u32, p0i: u32, r2: u32) -> u32 {
+    let mut x = 0u32;
+    for k in 0..dlen {
+        let u = dlen.wrapping_sub(1).wrapping_sub(k);
+        x = modp_montymul(x, r2, p, p0i);
+        let mut w = rd(t, d.wrapping_add(u)).wrapping_sub(p);
+        w = w.wrapping_add(p & (w >> 31).wrapping_neg());
+        x = modp_add(x, w, p);
+    }
+    x
+}
+
+/// A signed big integer mod p, rx = 2^(31·dlen) mod p.
+fn zint_mod_small_signed(t: &Tmp, d: usize, dlen: usize, p: u32, p0i: u32, r2: u32, rx: u32) -> u32 {
+    if dlen == 0 {
+        return 0;
+    }
+    let z = zint_mod_small_unsigned(t, d, dlen, p, p0i, r2);
+    modp_sub(z, rx & (rd(t, d.wrapping_add(dlen).wrapping_sub(1)) >> 30).wrapping_neg(), p)
+}
+
+/// x += y·s, x growing to len + 1 words.
+fn zint_add_mul_small(t: &mut Tmp, x: usize, y: usize, len: usize, s: u32) {
+    let mut cc = 0u32;
+    for u in 0..len {
+        let z = (rd(t, y.wrapping_add(u)) as u64).wrapping_mul(s as u64)
+            .wrapping_add(rd(t, x.wrapping_add(u)) as u64).wrapping_add(cc as u64);
+        wr(t, x.wrapping_add(u), ((z % 4294967296) as u32) & 0x7FFFFFFF);
+        cc = ((z >> 31) % 4294967296) as u32;
+    }
+    wr(t, x.wrapping_add(len), cc);
+}
+
+/// x -= p if x > p/2 (zint_norm_zero), by masks.
+fn zint_norm_zero(t: &mut Tmp, x: usize, p: usize, len: usize) {
+    let mut r = 0u32;
+    let mut bb = 0u32;
+    for k in 0..len {
+        let u = len.wrapping_sub(1).wrapping_sub(k);
+        let wx = rd(t, x.wrapping_add(u));
+        let wp = (rd(t, p.wrapping_add(u)) >> 1) | (bb << 30);
+        bb = rd(t, p.wrapping_add(u)) & 1;
+        let mut cc = wp.wrapping_sub(wx);
+        cc = (cc.wrapping_neg() >> 31) | (cc >> 31).wrapping_neg();
+        r = r | (cc & (r & 1).wrapping_sub(1));
+    }
+    zint_sub(t, x, p, len, r >> 31);
+}
+
+/// `num` integers of xlen words, `xstride` apart from xx, from their residues mod the first xlen primes to
+/// plain form (zint_rebuild_CRT), centered if `normalize_signed`; tmp takes xlen words, the primes' product.
+fn zint_rebuild_crt(t: &mut Tmp, xx: usize, xlen: usize, xstride: usize, num: usize, normalize_signed: bool, tmp: usize) {
+    wr(t, tmp, prime_p(0));
+    for u in 1..xlen {
+        let p = prime_p(u);
+        let s = PRIME_S[u % NPRIMES];
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        let mut x = xx;
+        for _ in 0..num {
+            let xp = rd(t, x.wrapping_add(u));
+            let xq = zint_mod_small_unsigned(t, x, u, p, p0i, r2);
+            let xr = modp_montymul(s, modp_sub(xp, xq, p), p, p0i);
+            zint_add_mul_small(t, x, tmp, u, xr);
+            x = x.wrapping_add(xstride);
+        }
+        let c = zint_mul_small(t, tmp, u, p);
+        wr(t, tmp.wrapping_add(u), c);
+    }
+    if normalize_signed {
+        let mut x = xx;
+        for _ in 0..num {
+            zint_norm_zero(t, x, tmp, xlen);
+            x = x.wrapping_add(xstride);
+        }
+    }
+}
+
+/// a = -a if ctl is 1.
+fn zint_negate(t: &mut Tmp, a: usize, len: usize, ctl: u32) {
+    let mut cc = ctl;
+    let m = ctl.wrapping_neg() >> 1;
+    for u in 0..len {
+        let aw = (rd(t, a.wrapping_add(u)) ^ m).wrapping_add(cc);
+        wr(t, a.wrapping_add(u), aw & 0x7FFFFFFF);
+        cc = aw >> 31;
+    }
+}
+
+/// a = |(a·xa + b·xb)/2^31|, b = |(a·ya + b·yb)/2^31|; bit 0 set if a was negated, bit 1 if b was. The
+/// coefficients are signed 64-bit patterns.
+fn zint_co_reduce(t: &mut Tmp, a: usize, b: usize, len: usize, xa: u64, xb: u64, ya: u64, yb: u64) -> u32 {
+    let mut cca = 0u64;
+    let mut ccb = 0u64;
+    for u in 0..len {
+        let wa = rd(t, a.wrapping_add(u)) as u64;
+        let wb = rd(t, b.wrapping_add(u)) as u64;
+        let za = wa.wrapping_mul(xa).wrapping_add(wb.wrapping_mul(xb)).wrapping_add(cca);
+        let zb = wa.wrapping_mul(ya).wrapping_add(wb.wrapping_mul(yb)).wrapping_add(ccb);
+        if u > 0 {
+            wr(t, a.wrapping_add(u - 1), ((za % 4294967296) as u32) & 0x7FFFFFFF);
+            wr(t, b.wrapping_add(u - 1), ((zb % 4294967296) as u32) & 0x7FFFFFFF);
+        }
+        cca = sar64(za, 31);
+        ccb = sar64(zb, 31);
+    }
+    wr(t, a.wrapping_add(len).wrapping_sub(1), (cca % 4294967296) as u32);
+    wr(t, b.wrapping_add(len).wrapping_sub(1), (ccb % 4294967296) as u32);
+    let nega = ((cca >> 63) % 2) as u32;
+    let negb = ((ccb >> 63) % 2) as u32;
+    zint_negate(t, a, len, nega);
+    zint_negate(t, b, len, negb);
+    nega | (negb << 1)
+}
+
+/// The end of a Montgomery reduction mod m: a + m if neg, else a - m if a >= m.
+fn zint_finish_mod(t: &mut Tmp, a: usize, len: usize, m: usize, neg: u32) {
+    let mut cc = 0u32;
+    for u in 0..len {
+        cc = rd(t, a.wrapping_add(u)).wrapping_sub(rd(t, m.wrapping_add(u))).wrapping_sub(cc) >> 31;
+    }
+    let xm = neg.wrapping_neg() >> 1;
+    let ym = (neg | 1u32.wrapping_sub(cc)).wrapping_neg();
+    cc = neg;
+    for u in 0..len {
+        let mw = (rd(t, m.wrapping_add(u)) ^ xm) & ym;
+        let aw = rd(t, a.wrapping_add(u)).wrapping_sub(mw).wrapping_sub(cc);
+        wr(t, a.wrapping_add(u), aw & 0x7FFFFFFF);
+        cc = aw >> 31;
+    }
+}
+
+/// a = (a·xa + b·xb)/2^31 mod m, b = (a·ya + b·yb)/2^31 mod m, m odd, m0i = -1/m[0] mod 2^31.
+fn zint_co_reduce_mod(
+    t: &mut Tmp, a: usize, b: usize, m: usize, len: usize, m0i: u32, xa: u64, xb: u64, ya: u64, yb: u64,
+) {
+    let mut cca = 0u64;
+    let mut ccb = 0u64;
+    let a0 = rd(t, a);
+    let b0 = rd(t, b);
+    let fa = (a0.wrapping_mul((xa % 4294967296) as u32).wrapping_add(b0.wrapping_mul((xb % 4294967296) as u32)))
+        .wrapping_mul(m0i) & 0x7FFFFFFF;
+    let fb = (a0.wrapping_mul((ya % 4294967296) as u32).wrapping_add(b0.wrapping_mul((yb % 4294967296) as u32)))
+        .wrapping_mul(m0i) & 0x7FFFFFFF;
+    for u in 0..len {
+        let wa = rd(t, a.wrapping_add(u)) as u64;
+        let wb = rd(t, b.wrapping_add(u)) as u64;
+        let mu = rd(t, m.wrapping_add(u)) as u64;
+        let za = wa.wrapping_mul(xa).wrapping_add(wb.wrapping_mul(xb)).wrapping_add(mu.wrapping_mul(fa as u64))
+            .wrapping_add(cca);
+        let zb = wa.wrapping_mul(ya).wrapping_add(wb.wrapping_mul(yb)).wrapping_add(mu.wrapping_mul(fb as u64))
+            .wrapping_add(ccb);
+        if u > 0 {
+            wr(t, a.wrapping_add(u - 1), ((za % 4294967296) as u32) & 0x7FFFFFFF);
+            wr(t, b.wrapping_add(u - 1), ((zb % 4294967296) as u32) & 0x7FFFFFFF);
+        }
+        cca = sar64(za, 31);
+        ccb = sar64(zb, 31);
+    }
+    wr(t, a.wrapping_add(len).wrapping_sub(1), (cca % 4294967296) as u32);
+    wr(t, b.wrapping_add(len).wrapping_sub(1), (ccb % 4294967296) as u32);
+    zint_finish_mod(t, a, len, m, ((cca >> 63) % 2) as u32);
+    zint_finish_mod(t, b, len, m, ((ccb >> 63) % 2) as u32);
+}
+
+/// The binary extended GCD of the odd x and y (zint_bezout), in constant time: true if it is 1, with u and v
+/// such that x·u - y·v = 1. tmp takes 4·len words.
+fn zint_bezout(t: &mut Tmp, u: usize, v: usize, x: usize, y: usize, len: usize, tmp: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let u0 = u;
+    let v0 = v;
+    let u1 = tmp;
+    let v1 = u1.wrapping_add(len);
+    let a = v1.wrapping_add(len);
+    let b = a.wrapping_add(len);
+    let x0i = modp_ninv31(rd(t, x));
+    let y0i = modp_ninv31(rd(t, y));
+    copy32(t, a, x, len);
+    copy32(t, b, y, len);
+    wr(t, u0, 1);
+    for j in 1..len {
+        wr(t, u0.wrapping_add(j), 0);
+    }
+    for j in 0..len {
+        wr(t, v0.wrapping_add(j), 0);
+    }
+    copy32(t, u1, y, len);
+    copy32(t, v1, x, len);
+    let v10 = rd(t, v1).wrapping_sub(1);
+    wr(t, v1, v10);
+    // num = 62·len + 30, 32, ... down to 30 or more: 62·len/30 + 1 rounds of 31 steps.
+    for _ in 0..(len.wrapping_mul(62) / 30).wrapping_add(1) {
+        // The top two words of a and b (where either has a nonzero word), and their low words.
+        let mut c0 = 0xFFFFFFFFu32;
+        let mut c1 = 0xFFFFFFFFu32;
+        let mut a0 = 0u32;
+        let mut a1 = 0u32;
+        let mut b0 = 0u32;
+        let mut b1 = 0u32;
+        for k in 0..len {
+            let j = len.wrapping_sub(1).wrapping_sub(k);
+            let aw = rd(t, a.wrapping_add(j));
+            let bw = rd(t, b.wrapping_add(j));
+            a0 = a0 ^ ((a0 ^ aw) & c0);
+            a1 = a1 ^ ((a1 ^ aw) & c1);
+            b0 = b0 ^ ((b0 ^ bw) & c0);
+            b1 = b1 ^ ((b1 ^ bw) & c1);
+            c1 = c0;
+            c0 = c0 & (((aw | bw).wrapping_add(0x7FFFFFFF) >> 31).wrapping_sub(1));
+        }
+        a1 = a1 | (a0 & c1);
+        a0 = a0 & !c1;
+        b1 = b1 | (b0 & c1);
+        b0 = b0 & !c1;
+        let mut a_hi = ((a0 as u64) << 31).wrapping_add(a1 as u64);
+        let mut b_hi = ((b0 as u64) << 31).wrapping_add(b1 as u64);
+        let mut a_lo = rd(t, a);
+        let mut b_lo = rd(t, b);
+        let mut pa = 1u64;
+        let mut pb = 0u64;
+        let mut qa = 0u64;
+        let mut qb = 1u64;
+        for i in 0..31u32 {
+            let rz = b_hi.wrapping_sub(a_hi);
+            let rt = (((rz ^ ((a_hi ^ b_hi) & (a_hi ^ rz))) >> 63) % 2) as u32;
+            let oa = (a_lo >> i) & 1;
+            let ob = (b_lo >> i) & 1;
+            let c_ab = oa & ob & rt;
+            let c_ba = oa & ob & (rt ^ 1);
+            let c_a = c_ab | (oa ^ 1);
+            a_lo = a_lo.wrapping_sub(b_lo & c_ab.wrapping_neg());
+            a_hi = a_hi.wrapping_sub(b_hi & (c_ab as u64).wrapping_neg());
+            pa = pa.wrapping_sub(qa & (c_ab as u64).wrapping_neg());
+            pb = pb.wrapping_sub(qb & (c_ab as u64).wrapping_neg());
+            b_lo = b_lo.wrapping_sub(a_lo & c_ba.wrapping_neg());
+            b_hi = b_hi.wrapping_sub(a_hi & (c_ba as u64).wrapping_neg());
+            qa = qa.wrapping_sub(pa & (c_ba as u64).wrapping_neg());
+            qb = qb.wrapping_sub(pb & (c_ba as u64).wrapping_neg());
+            a_lo = a_lo.wrapping_add(a_lo & c_a.wrapping_sub(1));
+            pa = pa.wrapping_add(pa & (c_a as u64).wrapping_sub(1));
+            pb = pb.wrapping_add(pb & (c_a as u64).wrapping_sub(1));
+            a_hi = a_hi ^ ((a_hi ^ (a_hi >> 1)) & (c_a as u64).wrapping_neg());
+            b_lo = b_lo.wrapping_add(b_lo & c_a.wrapping_neg());
+            qa = qa.wrapping_add(qa & (c_a as u64).wrapping_neg());
+            qb = qb.wrapping_add(qb & (c_a as u64).wrapping_neg());
+            b_hi = b_hi ^ ((b_hi ^ (b_hi >> 1)) & (c_a as u64).wrapping_sub(1));
+        }
+        let r = zint_co_reduce(t, a, b, len, pa, pb, qa, qb);
+        pa = pa.wrapping_sub(pa.wrapping_add(pa) & ((r & 1) as u64).wrapping_neg());
+        pb = pb.wrapping_sub(pb.wrapping_add(pb) & ((r & 1) as u64).wrapping_neg());
+        qa = qa.wrapping_sub(qa.wrapping_add(qa) & ((r >> 1) as u64).wrapping_neg());
+        qb = qb.wrapping_sub(qb.wrapping_add(qb) & ((r >> 1) as u64).wrapping_neg());
+        zint_co_reduce_mod(t, u0, u1, y, len, y0i, pa, pb, qa, qb);
+        zint_co_reduce_mod(t, v0, v1, x, len, x0i, pa, pb, qa, qb);
+    }
+    let mut rc = rd(t, a) ^ 1;
+    for j in 1..len {
+        rc = rc | rd(t, a.wrapping_add(j));
+    }
+    ((1u32.wrapping_sub((rc | rc.wrapping_neg()) >> 31)) & rd(t, x) & rd(t, y) & 1) == 1
+}
+
+/// x += k·y·2^(31·sch + scl), y signed, x of xlen words (zint_add_scaled_mul_small); k a signed 32-bit pattern.
+fn zint_add_scaled_mul_small(t: &mut Tmp, x: usize, xlen: usize, y: usize, ylen: usize, k: u32, sch: usize, scl: u32) {
+    if ylen == 0 {
+        return;
+    }
+    let ysign = (rd(t, y.wrapping_add(ylen).wrapping_sub(1)) >> 30).wrapping_neg() >> 1;
+    let mut tw = 0u32;
+    let mut cc = 0u32;
+    let sl = scl % 32;
+    for u in sch..xlen {
+        let v = u - sch;
+        let wy = if v < ylen { rd(t, y.wrapping_add(v)) } else { ysign };
+        let wys = ((wy << sl) & 0x7FFFFFFF) | tw;
+        tw = wy >> ((31u32.wrapping_sub(sl)) % 32);
+        let z = (wys as u64).wrapping_mul(sx32(k)).wrapping_add(rd(t, x.wrapping_add(u)) as u64).wrapping_add(sx32(cc));
+        wr(t, x.wrapping_add(u), ((z % 4294967296) as u32) & 0x7FFFFFFF);
+        cc = ((z >> 31) % 4294967296) as u32;
+    }
+}
+
+/// x -= y·2^(31·sch + scl) (zint_sub_scaled).
+fn zint_sub_scaled(t: &mut Tmp, x: usize, xlen: usize, y: usize, ylen: usize, sch: usize, scl: u32) {
+    if ylen == 0 {
+        return;
+    }
+    let ysign = (rd(t, y.wrapping_add(ylen).wrapping_sub(1)) >> 30).wrapping_neg() >> 1;
+    let mut tw = 0u32;
+    let mut cc = 0u32;
+    let sl = scl % 32;
+    for u in sch..xlen {
+        let v = u - sch;
+        let wy = if v < ylen { rd(t, y.wrapping_add(v)) } else { ysign };
+        let wys = ((wy << sl) & 0x7FFFFFFF) | tw;
+        tw = wy >> ((31u32.wrapping_sub(sl)) % 32);
+        let w = rd(t, x.wrapping_add(u)).wrapping_sub(wys).wrapping_sub(cc);
+        wr(t, x.wrapping_add(u), w & 0x7FFFFFFF);
+        cc = w >> 31;
+    }
+}
+
+/// A one-word signed integer as a signed 32-bit pattern.
+fn zint_one_to_plain(t: &Tmp, x: usize) -> u32 {
+    let w = rd(t, x);
+    w | ((w & 0x40000000) << 1)
+}
+
+/// The 2^logn integers of flen words, fstride apart, as fprs at w[d..] (poly_big_to_fp).
+fn poly_big_to_fp(w: &mut Work, d: usize, t: &Tmp, f: usize, flen: usize, fstride: usize, logn: u32) {
+    let n = 1usize << (logn % 11);
+    let mut fu = f;
+    for u in 0..n {
+        let mut x = fpr::FPR_ZERO;
+        if flen > 0 {
+            let neg = (rd(t, fu.wrapping_add(flen).wrapping_sub(1)) >> 30).wrapping_neg();
+            let xm = neg >> 1;
+            let mut cc = neg & 1;
+            let mut fsc = fpr::FPR_ONE;
+            for v in 0..flen {
+                let mut ww = (rd(t, fu.wrapping_add(v)) ^ xm).wrapping_add(cc);
+                cc = ww >> 31;
+                ww = ww & 0x7FFFFFFF;
+                ww = ww.wrapping_sub((ww << 1) & neg);
+                x = fpr::add(x, fpr::mul(fpr::of(sx32(ww)), fsc));
+                fsc = fpr::mul(fsc, fpr::FPR_PTWO31);
+            }
+        }
+        put(w, d.wrapping_add(u), x);
+        fu = fu.wrapping_add(fstride);
+    }
+}
+
+/// F -= k·f·2^(31·sch + scl) in plain form, for depths past DEPTH_INT_FG (poly_sub_scaled).
+fn poly_sub_scaled(
+    t: &mut Tmp, cf: usize, cflen: usize, cfstride: usize, f: usize, flen: usize, fstride: usize, k: &[u32; MAX_N],
+    sch: usize, scl: u32, logn: u32,
+) {
+    let n = 1usize << (logn % 11);
+    for u in 0..n {
+        let mut kf = k[u % MAX_N].wrapping_neg();
+        let mut x = cf.wrapping_add(u.wrapping_mul(cfstride));
+        let mut y = f;
+        for v in 0..n {
+            zint_add_scaled_mul_small(t, x, cflen, y, flen, kf, sch, scl);
+            if u.wrapping_add(v) == n - 1 {
+                x = cf;
+                kf = kf.wrapping_neg();
+            } else {
+                x = x.wrapping_add(cfstride);
+            }
+            y = y.wrapping_add(fstride);
+        }
+    }
+}
+
+/// F -= k·f·2^(31·sch + scl), k·f by NTTs mod flen + 1 primes and rebuilt (poly_sub_scaled_ntt); tmp takes
+/// (flen + 4)·n words.
+fn poly_sub_scaled_ntt(
+    t: &mut Tmp, cf: usize, cflen: usize, cfstride: usize, f: usize, flen: usize, fstride: usize, k: &[u32; MAX_N],
+    sch: usize, scl: u32, logn: u32, tmp: usize,
+) {
+    let n = 1usize << (logn % 11);
+    let tlen = flen.wrapping_add(1);
+    let gm = tmp;
+    let igm = gm.wrapping_add(n);
+    let fk = igm.wrapping_add(n);
+    let t1 = fk.wrapping_add(n.wrapping_mul(tlen));
+    for u in 0..tlen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        let rx = modp_rx(flen, p, p0i, r2);
+        modp_mkgm2(t, gm, igm, logn, PRIME_G[u % NPRIMES], p, p0i);
+        for v in 0..n {
+            wr(t, t1.wrapping_add(v), modp_set(k[v % MAX_N], p));
+        }
+        modp_ntt2(t, t1, 1, gm, logn, p, p0i);
+        let mut y = f;
+        let mut x = fk.wrapping_add(u);
+        for _ in 0..n {
+            let r = zint_mod_small_signed(t, y, flen, p, p0i, r2, rx);
+            wr(t, x, r);
+            y = y.wrapping_add(fstride);
+            x = x.wrapping_add(tlen);
+        }
+        modp_ntt2(t, fk.wrapping_add(u), tlen, gm, logn, p, p0i);
+        let mut x = fk.wrapping_add(u);
+        for v in 0..n {
+            let r = modp_montymul(modp_montymul(rd(t, t1.wrapping_add(v)), rd(t, x), p, p0i), r2, p, p0i);
+            wr(t, x, r);
+            x = x.wrapping_add(tlen);
+        }
+        modp_intt2(t, fk.wrapping_add(u), tlen, igm, logn, p, p0i);
+    }
+    zint_rebuild_crt(t, fk, tlen, tlen, n, true, t1);
+    let mut x = cf;
+    let mut y = fk;
+    for _ in 0..n {
+        zint_sub_scaled(t, x, cflen, y, tlen, sch, scl);
+        x = x.wrapping_add(cfstride);
+        y = y.wrapping_add(tlen);
+    }
+}
+
+// ---- The Gaussian for f and g ----
+
+/// The reverse cumulative distribution of the Gaussian of σ = 1.17·sqrt(q/2048), scaled to 2^63
+/// (gauss_1024_12289).
+const GAUSS_1024_12289: [u64; 27] = [
+    1283868770400643928, 6416574995475331444, 4078260278032692663, 2353523259288686585, 1227179971273316331,
+    575931623374121527, 242543240509105209, 91437049221049666, 30799446349977173, 9255276791179340,
+    2478152334826140, 590642893610164, 125206034929641, 23590435911403, 3948334035941, 586753615614,
+    77391054539, 9056793210, 940121950, 86539696, 7062824, 510971, 32764, 1862, 94, 4, 0,
+];
+
+fn get_rng_u64(rng: &mut Shake256Reader) -> u64 {
+    let mut b = [0u8; 8];
+    rng.read(&mut b);
+    let mut v = 0u64;
+    for i in 0..8usize {
+        v = v | ((b[i] as u64) << (8 * i));
+    }
+    v
+}
+
+/// A coefficient of f or g: the sum of 2^(10-logn) samples of the table's Gaussian, each from 128 random bits
+/// by comparisons that are masks (mkgauss). A signed 32-bit pattern.
+fn mkgauss(rng: &mut Shake256Reader, logn: u32) -> u32 {
+    let g = 1usize << ((10u32.wrapping_sub(logn)) % 11);
+    let mut val = 0u32;
+    for _ in 0..g {
+        let mut r = get_rng_u64(rng);
+        let neg = ((r >> 63) % 2) as u32;
+        r = r & !(1u64 << 63);
+        let mut f = ((r.wrapping_sub(GAUSS_1024_12289[0]) >> 63) % 2) as u32;
+        let mut v = 0u32;
+        r = get_rng_u64(rng);
+        r = r & !(1u64 << 63);
+        for k in 1..27usize {
+            let tt = (((r.wrapping_sub(GAUSS_1024_12289[k]) >> 63) % 2) as u32) ^ 1;
+            v = v | ((k as u32) & (tt & (f ^ 1)).wrapping_neg());
+            f = f | tt;
+        }
+        v = (v ^ neg.wrapping_neg()).wrapping_add(neg);
+        val = val.wrapping_add(v);
+    }
+    val
+}
+
+/// The most times the last coefficient of f or g is drawn again for its parity. The reference redraws until
+/// the coefficients' sum is odd, probability 1/2 each time, so 128 draws all fail with probability 2^-128; the
+/// polynomial is then kept, its resultant is even, and the solver rejects it.
+const PARITY_DRAWS: usize = 128;
+
+/// f with coefficients from mkgauss and an odd sum, so that its resultant with X^n + 1 is odd
+/// (poly_small_mkgauss). The reference also redraws a coefficient outside [-127, 127]; for n >= 512 a
+/// coefficient is the sum of at most two samples below 27, so that never happens.
+fn poly_small_mkgauss(rng: &mut Shake256Reader, f: &mut [u8; MAX_N], logn: u32) {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut mod2 = 0u32;
+    for u in 0..n {
+        let mut s = mkgauss(rng, logn);
+        if u + 1 == n {
+            let mut done = (mod2 ^ (s & 1)) != 0;
+            for _ in 1..PARITY_DRAWS {
+                if !done {
+                    s = mkgauss(rng, logn);
+                    done = (mod2 ^ (s & 1)) != 0;
+                }
+            }
+        } else {
+            mod2 = mod2 ^ (s & 1);
+        }
+        f[u] = (s % 256) as u8;
+    }
+}
+
+// ---- The NTRU solver ----
+
+/// One step of make_fg: f and g of degree 2^logn at `data` (MAX_BL_SMALL[depth] words, RNS, NTT if `in_ntt`)
+/// to their field norms of half the degree (MAX_BL_SMALL[depth + 1] words), NTT if `out_ntt` (make_fg_step).
+fn make_fg_step(t: &mut Tmp, data: usize, logn: u32, depth: usize, in_ntt: bool, out_ntt: bool) {
+    let n = 1usize << (logn % 11);
+    let hn = n >> 1;
+    let slen = MAX_BL_SMALL[depth % 11];
+    let tlen = MAX_BL_SMALL[depth.wrapping_add(1) % 11];
+    let fd = data;
+    let gd = fd.wrapping_add(hn.wrapping_mul(tlen));
+    let fs = gd.wrapping_add(hn.wrapping_mul(tlen));
+    let gs = fs.wrapping_add(n.wrapping_mul(slen));
+    let gm = gs.wrapping_add(n.wrapping_mul(slen));
+    let igm = gm.wrapping_add(n);
+    let t1 = igm.wrapping_add(n);
+    copy32_up(t, fs, data, n.wrapping_mul(slen).wrapping_mul(2));
+    for u in 0..slen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        modp_mkgm2(t, gm, igm, logn, PRIME_G[u % NPRIMES], p, p0i);
+        for pass in 0..2usize {
+            let src = if pass == 0 { fs } else { gs };
+            let dst = if pass == 0 { fd } else { gd };
+            for v in 0..n {
+                let x = rd(t, src.wrapping_add(u).wrapping_add(v.wrapping_mul(slen)));
+                wr(t, t1.wrapping_add(v), x);
+            }
+            if !in_ntt {
+                modp_ntt2(t, t1, 1, gm, logn, p, p0i);
+            }
+            for v in 0..hn {
+                let w0 = rd(t, t1.wrapping_add(v << 1));
+                let w1 = rd(t, t1.wrapping_add(v << 1).wrapping_add(1));
+                let r = modp_montymul(modp_montymul(w0, w1, p, p0i), r2, p, p0i);
+                wr(t, dst.wrapping_add(u).wrapping_add(v.wrapping_mul(tlen)), r);
+            }
+            if in_ntt {
+                modp_intt2(t, src.wrapping_add(u), slen, igm, logn, p, p0i);
+            }
+        }
+        if !out_ntt {
+            modp_intt2(t, fd.wrapping_add(u), tlen, igm, logn.wrapping_sub(1), p, p0i);
+            modp_intt2(t, gd.wrapping_add(u), tlen, igm, logn.wrapping_sub(1), p, p0i);
+        }
+    }
+    zint_rebuild_crt(t, fs, slen, slen, n, true, gm);
+    zint_rebuild_crt(t, gs, slen, slen, n, true, gm);
+    for u in slen..tlen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        let rx = modp_rx(slen, p, p0i, r2);
+        modp_mkgm2(t, gm, igm, logn, PRIME_G[u % NPRIMES], p, p0i);
+        for pass in 0..2usize {
+            let src = if pass == 0 { fs } else { gs };
+            let dst = if pass == 0 { fd } else { gd };
+            for v in 0..n {
+                let x = zint_mod_small_signed(t, src.wrapping_add(v.wrapping_mul(slen)), slen, p, p0i, r2, rx);
+                wr(t, t1.wrapping_add(v), x);
+            }
+            modp_ntt2(t, t1, 1, gm, logn, p, p0i);
+            for v in 0..hn {
+                let w0 = rd(t, t1.wrapping_add(v << 1));
+                let w1 = rd(t, t1.wrapping_add(v << 1).wrapping_add(1));
+                let r = modp_montymul(modp_montymul(w0, w1, p, p0i), r2, p, p0i);
+                wr(t, dst.wrapping_add(u).wrapping_add(v.wrapping_mul(tlen)), r);
+            }
+        }
+        if !out_ntt {
+            modp_intt2(t, fd.wrapping_add(u), tlen, igm, logn.wrapping_sub(1), p, p0i);
+            modp_intt2(t, gd.wrapping_add(u), tlen, igm, logn.wrapping_sub(1), p, p0i);
+        }
+    }
+}
+
+/// f and g at `depth` (their field norms taken `depth` times), in RNS, NTT if `out_ntt` (make_fg).
+fn make_fg(t: &mut Tmp, data: usize, f: &[u8; MAX_N], g: &[u8; MAX_N], logn: u32, depth: usize, out_ntt: bool) {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let ft = data;
+    let gt = ft.wrapping_add(n);
+    let p0 = prime_p(0);
+    for u in 0..n {
+        wr(t, ft.wrapping_add(u), modp_set(sx8(f[u]), p0));
+        wr(t, gt.wrapping_add(u), modp_set(sx8(g[u]), p0));
+    }
+    if depth == 0 {
+        if out_ntt {
+            let p0i = modp_ninv31(p0);
+            let gm = gt.wrapping_add(n);
+            let igm = gm.wrapping_add(n);
+            modp_mkgm2(t, gm, igm, logn, PRIME_G[0], p0, p0i);
+            modp_ntt2(t, ft, 1, gm, logn, p0, p0i);
+            modp_ntt2(t, gt, 1, gm, logn, p0, p0i);
+        }
+    } else if depth == 1 {
+        make_fg_step(t, data, logn, 0, false, out_ntt);
+    } else {
+        make_fg_step(t, data, logn, 0, false, true);
+        for d in 1..depth.wrapping_sub(1) {
+            make_fg_step(t, data, logn.wrapping_sub((d % 11) as u32), d, true, true);
+        }
+        let d = depth.wrapping_sub(1);
+        make_fg_step(t, data, logn.wrapping_sub((d % 11) as u32), d, true, out_ntt);
+    }
+}
+
+/// The deepest level: the resultants of f and g with X^n + 1, and F, G with f·G - g·F = q by the extended GCD
+/// (solve_NTRU_deepest).
+fn solve_deepest(t: &mut Tmp, logn_top: u32, f: &[u8; MAX_N], g: &[u8; MAX_N]) -> bool {
+    let len = MAX_BL_SMALL[(logn_top % 11) as usize];
+    let cf = 0usize;
+    let cg = cf + len;
+    let fp = cg + len;
+    let gp = fp + len;
+    let t1 = gp + len;
+    make_fg(t, fp, f, g, logn_top, (logn_top % 11) as usize, false);
+    zint_rebuild_crt(t, fp, len, len, 2, false, t1);
+    if !zint_bezout(t, cg, cf, fp, gp, len, t1) {
+        return false;
+    }
+    zint_mul_small(t, cf, len, 12289) == 0 && zint_mul_small(t, cg, len, 12289) == 0
+}
+
+/// An intermediate level (solve_NTRU_intermediate): from F and G of degree n/2 at the start of the workspace,
+/// F and G of degree n = 2^(logn_top - depth), unreduced (F = F'(x²)·adj(g), G = G'(x²)·adj(f), mod enough
+/// primes), then reduced by Babai rounding against (f, g) in floating point, 25 bits a round; MAX_BL_SMALL[depth]
+/// words each at the start of the workspace. False if a reduction coefficient overflows.
+fn solve_intermediate(t: &mut Tmp, w: &mut Work, logn_top: u32, f: &[u8; MAX_N], g: &[u8; MAX_N], depth: usize) -> bool {
+    let d = depth % 10;
+    let logn = logn_top.wrapping_sub(d as u32) % 11;
+    let n = (1usize << logn) % (MAX_N + 1);
+    let hn = n >> 1;
+    let slen = MAX_BL_SMALL[d];
+    let dlen = MAX_BL_SMALL[d + 1];
+    let llen = MAX_BL_LARGE[d];
+    let fd0 = 0usize;
+    let ft0 = fd0.wrapping_add(dlen.wrapping_mul(n));
+    make_fg(t, ft0, f, g, logn_top, d, true);
+    let cft = 0usize;
+    let cgt = cft.wrapping_add(n.wrapping_mul(llen));
+    let mut t1 = cgt.wrapping_add(n.wrapping_mul(llen));
+    copy32_up(t, t1, ft0, n.wrapping_mul(slen).wrapping_mul(2));
+    let ft = t1;
+    let gt = ft.wrapping_add(slen.wrapping_mul(n));
+    t1 = gt.wrapping_add(slen.wrapping_mul(n));
+    copy32_up(t, t1, fd0, hn.wrapping_mul(dlen).wrapping_mul(2));
+    let cfd = t1;
+    let cgd = cfd.wrapping_add(hn.wrapping_mul(dlen));
+    // F' and G' mod each prime, into the first half of the slots of F and G.
+    for u in 0..llen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        let rx = modp_rx(dlen, p, p0i, r2);
+        for v in 0..hn {
+            let x = zint_mod_small_signed(t, cfd.wrapping_add(v.wrapping_mul(dlen)), dlen, p, p0i, r2, rx);
+            wr(t, cft.wrapping_add(u).wrapping_add(v.wrapping_mul(llen)), x);
+            let y = zint_mod_small_signed(t, cgd.wrapping_add(v.wrapping_mul(dlen)), dlen, p, p0i, r2, rx);
+            wr(t, cgt.wrapping_add(u).wrapping_add(v.wrapping_mul(llen)), y);
+        }
+    }
+    // F and G mod each prime.
+    for u in 0..llen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        if u == slen {
+            zint_rebuild_crt(t, ft, slen, slen, n, true, t1);
+            zint_rebuild_crt(t, gt, slen, slen, n, true, t1);
+        }
+        let gm = t1;
+        let igm = gm.wrapping_add(n);
+        let fx = igm.wrapping_add(n);
+        let gx = fx.wrapping_add(n);
+        modp_mkgm2(t, gm, igm, logn, PRIME_G[u % NPRIMES], p, p0i);
+        if u < slen {
+            for v in 0..n {
+                let x = rd(t, ft.wrapping_add(u).wrapping_add(v.wrapping_mul(slen)));
+                wr(t, fx.wrapping_add(v), x);
+                let y = rd(t, gt.wrapping_add(u).wrapping_add(v.wrapping_mul(slen)));
+                wr(t, gx.wrapping_add(v), y);
+            }
+            modp_intt2(t, ft.wrapping_add(u), slen, igm, logn, p, p0i);
+            modp_intt2(t, gt.wrapping_add(u), slen, igm, logn, p, p0i);
+        } else {
+            let rx = modp_rx(slen, p, p0i, r2);
+            for v in 0..n {
+                let x = zint_mod_small_signed(t, ft.wrapping_add(v.wrapping_mul(slen)), slen, p, p0i, r2, rx);
+                wr(t, fx.wrapping_add(v), x);
+                let y = zint_mod_small_signed(t, gt.wrapping_add(v.wrapping_mul(slen)), slen, p, p0i, r2, rx);
+                wr(t, gx.wrapping_add(v), y);
+            }
+            modp_ntt2(t, fx, 1, gm, logn, p, p0i);
+            modp_ntt2(t, gx, 1, gm, logn, p, p0i);
+        }
+        let fp = gx.wrapping_add(n);
+        let gp = fp.wrapping_add(hn);
+        for v in 0..hn {
+            let x = rd(t, cft.wrapping_add(u).wrapping_add(v.wrapping_mul(llen)));
+            wr(t, fp.wrapping_add(v), x);
+            let y = rd(t, cgt.wrapping_add(u).wrapping_add(v.wrapping_mul(llen)));
+            wr(t, gp.wrapping_add(v), y);
+        }
+        modp_ntt2(t, fp, 1, gm, logn.wrapping_sub(1), p, p0i);
+        modp_ntt2(t, gp, 1, gm, logn.wrapping_sub(1), p, p0i);
+        for v in 0..hn {
+            let x = cft.wrapping_add(u).wrapping_add(v.wrapping_mul(llen << 1));
+            let y = cgt.wrapping_add(u).wrapping_add(v.wrapping_mul(llen << 1));
+            let ft_a = rd(t, fx.wrapping_add(v << 1));
+            let ft_b = rd(t, fx.wrapping_add(v << 1).wrapping_add(1));
+            let gt_a = rd(t, gx.wrapping_add(v << 1));
+            let gt_b = rd(t, gx.wrapping_add(v << 1).wrapping_add(1));
+            let m_fp = modp_montymul(rd(t, fp.wrapping_add(v)), r2, p, p0i);
+            let m_gp = modp_montymul(rd(t, gp.wrapping_add(v)), r2, p, p0i);
+            wr(t, x, modp_montymul(gt_b, m_fp, p, p0i));
+            wr(t, x.wrapping_add(llen), modp_montymul(gt_a, m_fp, p, p0i));
+            wr(t, y, modp_montymul(ft_b, m_gp, p, p0i));
+            wr(t, y.wrapping_add(llen), modp_montymul(ft_a, m_gp, p, p0i));
+        }
+        modp_intt2(t, cft.wrapping_add(u), llen, igm, logn, p, p0i);
+        modp_intt2(t, cgt.wrapping_add(u), llen, igm, logn, p, p0i);
+    }
+    zint_rebuild_crt(t, cft, llen, llen, n, true, t1);
+    zint_rebuild_crt(t, cgt, llen, llen, n, true, t1);
+    // Babai reduction. fprs: rt3 = adj(f), rt4 = adj(g), rt5 = 1/(f·adj(f) + g·adj(g)), rt1 and rt2 scratch.
+    let rt3 = 0usize;
+    let rt4 = rt3 + n;
+    let rt5 = rt4 + n;
+    let rt1 = rt5 + hn;
+    let rt2 = rt1 + n;
+    let mut k = [0u32; MAX_N];
+    let rlen = if slen > 10 { 10 } else { slen };
+    poly_big_to_fp(w, rt3, t, ft.wrapping_add(slen - rlen), rlen, slen, logn);
+    poly_big_to_fp(w, rt4, t, gt.wrapping_add(slen - rlen), rlen, slen, logn);
+    let scale_fg = 31 * (slen - rlen);
+    let minbl_fg = BITLENGTH_AVG[d] - 6 * BITLENGTH_STD[d];
+    let maxbl_fg = BITLENGTH_AVG[d] + 6 * BITLENGTH_STD[d];
+    sign::fft(w, rt3, logn);
+    sign::fft(w, rt4, logn);
+    sign::poly_invnorm2_fft(w, rt5, rt3, rt4, logn);
+    sign::poly_adj_fft(w, rt3, logn);
+    sign::poly_adj_fft(w, rt4, logn);
+    let mut fglen = llen;
+    let mut maxbl_cfg = 31 * llen;
+    let mut scale_k = maxbl_cfg.wrapping_sub(minbl_fg);
+    let mut ok = true;
+    let mut done = false;
+    // scale_k starts below 31·308 and drops by 25 a round to 0: at most 384 rounds.
+    for _ in 0..384 {
+        if ok && !done {
+            let rl = if fglen > 10 { 10 } else { fglen };
+            let scale_cfg = 31usize.wrapping_mul(fglen.wrapping_sub(rl));
+            poly_big_to_fp(w, rt1, t, cft.wrapping_add(fglen).wrapping_sub(rl), rl, llen, logn);
+            poly_big_to_fp(w, rt2, t, cgt.wrapping_add(fglen).wrapping_sub(rl), rl, llen, logn);
+            sign::fft(w, rt1, logn);
+            sign::fft(w, rt2, logn);
+            sign::poly_mul_fft(w, rt1, rt3, logn);
+            sign::poly_mul_fft(w, rt2, rt4, logn);
+            sign::poly_add(w, rt2, rt1, logn);
+            sign::poly_mul_autoadj_fft(w, rt2, rt5, logn);
+            sign::ifft(w, rt2, logn);
+            // 2^-dc, dc = scale_k - scale_FG + scale_fg (public).
+            let up = scale_k.wrapping_add(scale_fg);
+            let (mut dc, mut pt) = if up < scale_cfg {
+                (scale_cfg - up, fpr::FPR_TWO)
+            } else {
+                (up - scale_cfg, fpr::FPR_ONEHALF)
+            };
+            let mut pdc = fpr::FPR_ONE;
+            for _ in 0..64 {
+                if dc != 0 {
+                    if dc & 1 != 0 {
+                        pdc = fpr::mul(pdc, pt);
+                    }
+                    dc = dc >> 1;
+                    pt = fpr::sqr(pt);
+                }
+            }
+            for u in 0..n {
+                let xv = fpr::mul(at(w, rt2.wrapping_add(u)), pdc);
+                if fpr::lt(fpr::FPR_MTWO31M1, xv) == 0 || fpr::lt(xv, fpr::FPR_PTWO31M1) == 0 {
+                    ok = false;
+                }
+                k[u % MAX_N] = (fpr::rint(xv) % 4294967296) as u32;
+            }
+            if ok {
+                let sch = scale_k / 31;
+                let scl = (scale_k % 31) as u32;
+                if d <= DEPTH_INT_FG {
+                    poly_sub_scaled_ntt(t, cft, fglen, llen, ft, slen, slen, &k, sch, scl, logn, t1);
+                    poly_sub_scaled_ntt(t, cgt, fglen, llen, gt, slen, slen, &k, sch, scl, logn, t1);
+                } else {
+                    poly_sub_scaled(t, cft, fglen, llen, ft, slen, slen, &k, sch, scl, logn);
+                    poly_sub_scaled(t, cgt, fglen, llen, gt, slen, slen, &k, sch, scl, logn);
+                }
+                let new_maxbl = scale_k.wrapping_add(maxbl_fg).wrapping_add(10);
+                if new_maxbl < maxbl_cfg {
+                    maxbl_cfg = new_maxbl;
+                    if fglen.wrapping_mul(31) >= maxbl_cfg.wrapping_add(31) {
+                        fglen = fglen.wrapping_sub(1);
+                    }
+                }
+                if scale_k == 0 {
+                    done = true;
+                } else if scale_k < 25 {
+                    scale_k = 0;
+                } else {
+                    scale_k = scale_k - 25;
+                }
+            }
+        }
+    }
+    if !ok {
+        return false;
+    }
+    if fglen < slen {
+        for u in 0..n {
+            for pass in 0..2usize {
+                let base = if pass == 0 { cft } else { cgt }.wrapping_add(u.wrapping_mul(llen));
+                let sw = (rd(t, base.wrapping_add(fglen).wrapping_sub(1)) >> 30).wrapping_neg() >> 1;
+                for v in fglen..slen {
+                    wr(t, base.wrapping_add(v), sw);
+                }
+            }
+        }
+    }
+    // F and G to slen words each, front to back.
+    for u in 0..(n << 1) {
+        copy32(t, u.wrapping_mul(slen), u.wrapping_mul(llen), slen);
+    }
+    true
+}
+
+/// Depth 1 (solve_NTRU_binary_depth1): as an intermediate level, with f and g at depth 1 computed from the
+/// top-level ones, and a single unscaled Babai round, since the unreduced F and G fit in 53 bits. F and G end
+/// one word each at the start of the workspace.
+fn solve_depth1(t: &mut Tmp, w: &mut Work, logn_top: u32, f: &[u8; MAX_N], g: &[u8; MAX_N]) -> bool {
+    let lt = logn_top % 11;
+    let n_top = (1usize << lt) % (MAX_N + 1);
+    let logn = lt.wrapping_sub(1) % 11;
+    let n = (1usize << logn) % (MAX_N + 1);
+    let hn = n >> 1;
+    // MAX_BL_SMALL[1], MAX_BL_SMALL[2], MAX_BL_LARGE[1].
+    let slen = 1usize;
+    let dlen = 2usize;
+    let llen = 2usize;
+    let cfd = 0usize;
+    let cgd = cfd + dlen * hn;
+    let cft0 = cgd + dlen * hn;
+    let cgt0 = cft0 + llen * n;
+    for u in 0..llen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        let rx = modp_rx(dlen, p, p0i, r2);
+        for v in 0..hn {
+            let x = zint_mod_small_signed(t, cfd + v * dlen, dlen, p, p0i, r2, rx);
+            wr(t, cft0 + u + v * llen, x);
+            let y = zint_mod_small_signed(t, cgd + v * dlen, dlen, p, p0i, r2, rx);
+            wr(t, cgt0 + u + v * llen, y);
+        }
+    }
+    copy32(t, 0, cft0, llen * n);
+    let cft = 0usize;
+    copy32(t, cft + llen * n, cgt0, llen * n);
+    let cgt = cft + llen * n;
+    let ft = cgt + llen * n;
+    let gt = ft + slen * n;
+    let t1 = gt + slen * n;
+    for u in 0..llen {
+        let p = prime_p(u);
+        let p0i = modp_ninv31(p);
+        let r2 = modp_r2(p, p0i);
+        let gm = t1;
+        let mut igm = gm + n_top;
+        let mut fx = igm + n;
+        let mut gx = fx + n_top;
+        modp_mkgm2(t, gm, igm, lt, PRIME_G[u % NPRIMES], p, p0i);
+        for v in 0..n_top {
+            wr(t, fx + v, modp_set(sx8(f[v % MAX_N]), p));
+            wr(t, gx + v, modp_set(sx8(g[v % MAX_N]), p));
+        }
+        modp_ntt2(t, fx, 1, gm, lt, p, p0i);
+        modp_ntt2(t, gx, 1, gm, lt, p, p0i);
+        for k in 0..11u32 {
+            let e = lt.wrapping_sub(k);
+            if k < lt && e > logn {
+                modp_poly_rec_res(t, fx, e, p, p0i, r2);
+                modp_poly_rec_res(t, gx, e, p, p0i, r2);
+            }
+        }
+        // Only degree-n tables from here: squeeze igm, fx and gx down.
+        copy32(t, gm + n, igm, n);
+        igm = gm + n;
+        copy32(t, igm + n, fx, n);
+        fx = igm + n;
+        copy32(t, fx + n, gx, n);
+        gx = fx + n;
+        let fp = gx + n;
+        let gp = fp + hn;
+        for v in 0..hn {
+            let x = rd(t, cft + u + v * llen);
+            wr(t, fp + v, x);
+            let y = rd(t, cgt + u + v * llen);
+            wr(t, gp + v, y);
+        }
+        modp_ntt2(t, fp, 1, gm, logn.wrapping_sub(1), p, p0i);
+        modp_ntt2(t, gp, 1, gm, logn.wrapping_sub(1), p, p0i);
+        for v in 0..hn {
+            let x = cft + u + v * (llen << 1);
+            let y = cgt + u + v * (llen << 1);
+            let ft_a = rd(t, fx + (v << 1));
+            let ft_b = rd(t, fx + (v << 1) + 1);
+            let gt_a = rd(t, gx + (v << 1));
+            let gt_b = rd(t, gx + (v << 1) + 1);
+            let m_fp = modp_montymul(rd(t, fp + v), r2, p, p0i);
+            let m_gp = modp_montymul(rd(t, gp + v), r2, p, p0i);
+            wr(t, x, modp_montymul(gt_b, m_fp, p, p0i));
+            wr(t, x + llen, modp_montymul(gt_a, m_fp, p, p0i));
+            wr(t, y, modp_montymul(ft_b, m_gp, p, p0i));
+            wr(t, y + llen, modp_montymul(ft_a, m_gp, p, p0i));
+        }
+        modp_intt2(t, cft + u, llen, igm, logn, p, p0i);
+        modp_intt2(t, cgt + u, llen, igm, logn, p, p0i);
+        if u < slen {
+            modp_intt2(t, fx, 1, igm, logn, p, p0i);
+            modp_intt2(t, gx, 1, igm, logn, p, p0i);
+            for v in 0..n {
+                let x = rd(t, fx + v);
+                wr(t, ft + u + v * slen, x);
+                let y = rd(t, gx + v);
+                wr(t, gt + u + v * slen, y);
+            }
+        }
+    }
+    zint_rebuild_crt(t, cft, llen, llen, n << 1, true, t1);
+    zint_rebuild_crt(t, ft, slen, slen, n << 1, true, t1);
+    let rt1 = 0usize;
+    let rt2 = rt1 + n;
+    let rt3 = rt2 + n;
+    let rt4 = rt3 + n;
+    poly_big_to_fp(w, rt1, t, cft, llen, llen, logn);
+    poly_big_to_fp(w, rt2, t, cgt, llen, llen, logn);
+    poly_big_to_fp(w, rt3, t, ft, slen, slen, logn);
+    poly_big_to_fp(w, rt4, t, gt, slen, slen, logn);
+    sign::fft(w, rt1, logn);
+    sign::fft(w, rt2, logn);
+    sign::fft(w, rt3, logn);
+    sign::fft(w, rt4, logn);
+    let rt5 = rt4 + n;
+    let rt6 = rt5 + n;
+    sign::poly_add_muladj_fft(w, rt5, rt1, rt2, rt3, rt4, logn);
+    sign::poly_invnorm2_fft(w, rt6, rt3, rt4, logn);
+    sign::poly_mul_autoadj_fft(w, rt5, rt6, logn);
+    sign::ifft(w, rt5, logn);
+    let mut ok = true;
+    for u in 0..n {
+        let z = at(w, rt5 + u);
+        if fpr::lt(z, fpr::FPR_PTWO63M1) == 0 || fpr::lt(fpr::FPR_MTWO63M1, z) == 0 {
+            ok = false;
+        }
+        put(w, rt5 + u, fpr::of(fpr::rint(z)));
+    }
+    if !ok {
+        return false;
+    }
+    sign::fft(w, rt5, logn);
+    sign::poly_mul_fft(w, rt3, rt5, logn);
+    sign::poly_mul_fft(w, rt4, rt5, logn);
+    sign::poly_sub(w, rt1, rt3, logn);
+    sign::poly_sub(w, rt2, rt4, logn);
+    sign::ifft(w, rt1, logn);
+    sign::ifft(w, rt2, logn);
+    for u in 0..n {
+        wr(t, u, (fpr::rint(at(w, rt1 + u)) % 4294967296) as u32);
+        wr(t, n + u, (fpr::rint(at(w, rt2 + u)) % 4294967296) as u32);
+    }
+    true
+}
+
+/// The top level (solve_NTRU_binary_depth0): everything fits mod the first prime; the Babai round's quotient
+/// (F·adj(f) + G·adj(g))/(f·adj(f) + g·adj(g)) is computed mod p, divided in floating point and rounded. F and
+/// G end one word each at the start of the workspace.
+fn solve_depth0(t: &mut Tmp, w: &mut Work, logn: u32, f: &[u8; MAX_N], g: &[u8; MAX_N]) {
+    let lg = logn % 11;
+    let n = (1usize << lg) % (MAX_N + 1);
+    let hn = n >> 1;
+    let p = prime_p(0);
+    let p0i = modp_ninv31(p);
+    let r2 = modp_r2(p, p0i);
+    let fp = 0usize;
+    let gp0 = fp + hn;
+    let ft = gp0 + hn;
+    let gt = ft + n;
+    let gm = gt + n;
+    let igm = gm + n;
+    modp_mkgm2(t, gm, igm, lg, PRIME_G[0], p, p0i);
+    for u in 0..hn {
+        let x = modp_set(zint_one_to_plain(t, fp + u), p);
+        wr(t, fp + u, x);
+        let y = modp_set(zint_one_to_plain(t, gp0 + u), p);
+        wr(t, gp0 + u, y);
+    }
+    modp_ntt2(t, fp, 1, gm, lg.wrapping_sub(1), p, p0i);
+    modp_ntt2(t, gp0, 1, gm, lg.wrapping_sub(1), p, p0i);
+    for u in 0..n {
+        wr(t, ft + u, modp_set(sx8(f[u]), p));
+        wr(t, gt + u, modp_set(sx8(g[u]), p));
+    }
+    modp_ntt2(t, ft, 1, gm, lg, p, p0i);
+    modp_ntt2(t, gt, 1, gm, lg, p, p0i);
+    for v in 0..hn {
+        let u = v << 1;
+        let ft_a = rd(t, ft + u);
+        let ft_b = rd(t, ft + u + 1);
+        let gt_a = rd(t, gt + u);
+        let gt_b = rd(t, gt + u + 1);
+        let m_fp = modp_montymul(rd(t, fp + v), r2, p, p0i);
+        let m_gp = modp_montymul(rd(t, gp0 + v), r2, p, p0i);
+        wr(t, ft + u, modp_montymul(gt_b, m_fp, p, p0i));
+        wr(t, ft + u + 1, modp_montymul(gt_a, m_fp, p, p0i));
+        wr(t, gt + u, modp_montymul(ft_b, m_gp, p, p0i));
+        wr(t, gt + u + 1, modp_montymul(ft_a, m_gp, p, p0i));
+    }
+    modp_intt2(t, ft, 1, igm, lg, p, p0i);
+    modp_intt2(t, gt, 1, igm, lg, p, p0i);
+    let gp = fp + n;
+    let t1 = gp + n;
+    copy32(t, fp, ft, 2 * n);
+    let t2 = t1 + n;
+    let t3 = t2 + n;
+    let t4 = t3 + n;
+    let t5 = t4 + n;
+    modp_mkgm2(t, t1, t2, lg, PRIME_G[0], p, p0i);
+    modp_ntt2(t, fp, 1, t1, lg, p, p0i);
+    modp_ntt2(t, gp, 1, t1, lg, p, p0i);
+    // t2 = F·adj(f) + G·adj(g), t3 = f·adj(f) + g·adj(g), in NTT form.
+    for pass in 0..2usize {
+        let src = if pass == 0 { f } else { g };
+        let first = modp_set(sx8(src[0]), p);
+        wr(t, t4, first);
+        wr(t, t5, first);
+        for u in 1..n {
+            wr(t, t4 + u, modp_set(sx8(src[u]), p));
+            wr(t, t5 + n - u, modp_set(sx8(src[u]).wrapping_neg(), p));
+        }
+        modp_ntt2(t, t4, 1, t1, lg, p, p0i);
+        modp_ntt2(t, t5, 1, t1, lg, p, p0i);
+        for u in 0..n {
+            let ww = modp_montymul(rd(t, t5 + u), r2, p, p0i);
+            if pass == 0 {
+                wr(t, t2 + u, modp_montymul(ww, rd(t, fp + u), p, p0i));
+                wr(t, t3 + u, modp_montymul(ww, rd(t, t4 + u), p, p0i));
+            } else {
+                let a = modp_add(rd(t, t2 + u), modp_montymul(ww, rd(t, gp + u), p, p0i), p);
+                wr(t, t2 + u, a);
+                let b = modp_add(rd(t, t3 + u), modp_montymul(ww, rd(t, t4 + u), p, p0i), p);
+                wr(t, t3 + u, b);
+            }
+        }
+    }
+    modp_mkgm2(t, t1, t4, lg, PRIME_G[0], p, p0i);
+    modp_intt2(t, t2, 1, t4, lg, p, p0i);
+    modp_intt2(t, t3, 1, t4, lg, p, p0i);
+    for u in 0..n {
+        let a = modp_norm(rd(t, t2 + u), p);
+        wr(t, t1 + u, a);
+        let b = modp_norm(rd(t, t3 + u), p);
+        wr(t, t2 + u, b);
+    }
+    // In floating point: rt2 = the real FFT of f·adj(f) + g·adj(g) (its first half), rt3 that of the
+    // numerator; k = round(rt3 / rt2).
+    let rt2 = 0usize;
+    let rt3 = hn;
+    for u in 0..n {
+        put(w, rt3 + u, fpr::of(sx32(rd(t, t2 + u))));
+    }
+    sign::fft(w, rt3, lg);
+    sign::copy(w, rt2, rt3, hn);
+    for u in 0..n {
+        put(w, rt3 + u, fpr::of(sx32(rd(t, t1 + u))));
+    }
+    sign::fft(w, rt3, lg);
+    sign::poly_div_autoadj_fft(w, rt3, rt2, lg);
+    sign::ifft(w, rt3, lg);
+    for u in 0..n {
+        let r = modp_set((fpr::rint(at(w, rt3 + u)) % 4294967296) as u32, p);
+        wr(t, t1 + u, r);
+    }
+    // F -= k·f, G -= k·g mod p, centered.
+    let t2 = t1 + n;
+    let t3 = t2 + n;
+    let t4 = t3 + n;
+    let t5 = t4 + n;
+    modp_mkgm2(t, t2, t3, lg, PRIME_G[0], p, p0i);
+    for u in 0..n {
+        wr(t, t4 + u, modp_set(sx8(f[u]), p));
+        wr(t, t5 + u, modp_set(sx8(g[u]), p));
+    }
+    modp_ntt2(t, t1, 1, t2, lg, p, p0i);
+    modp_ntt2(t, t4, 1, t2, lg, p, p0i);
+    modp_ntt2(t, t5, 1, t2, lg, p, p0i);
+    for u in 0..n {
+        let kw = modp_montymul(rd(t, t1 + u), r2, p, p0i);
+        let a = modp_sub(rd(t, fp + u), modp_montymul(kw, rd(t, t4 + u), p, p0i), p);
+        wr(t, fp + u, a);
+        let b = modp_sub(rd(t, gp + u), modp_montymul(kw, rd(t, t5 + u), p, p0i), p);
+        wr(t, gp + u, b);
+    }
+    modp_intt2(t, fp, 1, t3, lg, p, p0i);
+    modp_intt2(t, gp, 1, t3, lg, p, p0i);
+    for u in 0..n {
+        let a = modp_norm(rd(t, fp + u), p);
+        wr(t, fp + u, a);
+        let b = modp_norm(rd(t, gp + u), p);
+        wr(t, gp + u, b);
+    }
+}
+
+/// F and G with f·G - g·F = q and coefficients in [-127, 127] (solve_NTRU), or false. G is checked against
+/// the equation mod the first prime and then dropped, as the reference does.
+fn solve_ntru(t: &mut Tmp, w: &mut Work, logn: u32, f: &[u8; MAX_N], g: &[u8; MAX_N], cf: &mut [u8; MAX_N]) -> bool {
+    let lg = logn % 11;
+    let n = (1usize << lg) % (MAX_N + 1);
+    if !solve_deepest(t, lg, f, g) {
+        return false;
+    }
+    let mut ok = true;
+    for k in 0..10usize {
+        // Depths logn - 1 down to 2.
+        let depth = (lg as usize).wrapping_sub(1).wrapping_sub(k);
+        if ok && k + 3 <= lg as usize {
+            ok = solve_intermediate(t, w, lg, f, g, depth);
+        }
+    }
+    if !ok || !solve_depth1(t, w, lg, f, g) {
+        return false;
+    }
+    solve_depth0(t, w, lg, f, g);
+    let mut cg = [0u8; MAX_N];
+    let mut bad = 0u32;
+    for u in 0..n {
+        let zf = zint_one_to_plain(t, u);
+        let zg = zint_one_to_plain(t, n + u);
+        // Outside [-127, 127]: z + 127 above 254, unsigned.
+        bad = bad | ((254u64.wrapping_sub(zf.wrapping_add(127) as u64) >> 63) % 2) as u32;
+        bad = bad | ((254u64.wrapping_sub(zg.wrapping_add(127) as u64) >> 63) % 2) as u32;
+        cf[u] = (zf % 256) as u8;
+        cg[u] = (zg % 256) as u8;
+    }
+    if bad != 0 {
+        return false;
+    }
+    // f·G - g·F = q mod p, in the NTT.
+    let p = prime_p(0);
+    let p0i = modp_ninv31(p);
+    let cgt = 0usize;
+    let ft = cgt + n;
+    let gt = ft + n;
+    let cft = gt + n;
+    let gm = cft + n;
+    modp_mkgm2(t, gm, 0, lg, PRIME_G[0], p, p0i);
+    for u in 0..n {
+        wr(t, cgt + u, modp_set(sx8(cg[u]), p));
+    }
+    for u in 0..n {
+        wr(t, ft + u, modp_set(sx8(f[u]), p));
+        wr(t, gt + u, modp_set(sx8(g[u]), p));
+        wr(t, cft + u, modp_set(sx8(cf[u]), p));
+    }
+    modp_ntt2(t, ft, 1, gm, lg, p, p0i);
+    modp_ntt2(t, gt, 1, gm, lg, p, p0i);
+    modp_ntt2(t, cft, 1, gm, lg, p, p0i);
+    modp_ntt2(t, cgt, 1, gm, lg, p, p0i);
+    let r = modp_montymul(12289, 1, p, p0i);
+    let mut diff = 0u32;
+    for u in 0..n {
+        let z = modp_sub(
+            modp_montymul(rd(t, ft + u), rd(t, cgt + u), p, p0i),
+            modp_montymul(rd(t, gt + u), rd(t, cft + u), p, p0i),
+            p,
+        );
+        diff = diff | (z ^ r);
+    }
+    diff == 0
+}
+
+fn poly_small_sqnorm(f: &[u8; MAX_N], n: usize) -> u32 {
+    let mut s = 0u32;
+    let mut ng = 0u32;
+    for u in 0..n {
+        let z = sx8(f[u % MAX_N]);
+        s = s.wrapping_add(z.wrapping_mul(z));
+        ng = ng | s;
+    }
+    s | (ng >> 31).wrapping_neg()
+}
+
+/// The most (f, g) candidates key generation draws: about one in 10 (n = 512) or 18 (n = 1024) is kept (counted
+/// over 1000 keys of each from the reference), so 2048 all fail with probability below 2^-170.
+const KEYGEN_ATTEMPTS: usize = 2048;
+
+/// Falcon key generation from the SHAKE256 reader `rng` (keygen): f, g, F as signed 8-bit values in u8s, h as
+/// residues. False only if every candidate was rejected.
+pub(crate) fn keygen(
+    rng: &mut Shake256Reader, logn: u32, f: &mut [u8; MAX_N], g: &mut [u8; MAX_N], cf: &mut [u8; MAX_N],
+    h: &mut [u32; MAX_N],
+) -> bool {
+    let lg = logn % 11;
+    let n = (1usize << lg) % (MAX_N + 1);
+    let mut t = [0u32; TLEN];
+    let mut w = [0u64; WLEN];
+    let mut done = false;
+    for _ in 0..KEYGEN_ATTEMPTS {
+        if !done {
+            poly_small_mkgauss(rng, f, lg);
+            poly_small_mkgauss(rng, g, lg);
+            // Coefficients within the private key's encoding: |x| < 2^(bits - 1), 6 or 5 bits.
+            let lim = if lg == 10 { 16u32 } else { 32 };
+            let mut out = 0u32;
+            for u in 0..n {
+                let a = sx8(f[u]).wrapping_add(lim - 1);
+                let b = sx8(g[u]).wrapping_add(lim - 1);
+                out = out | (((2 * lim - 2) as u64).wrapping_sub(a as u64) >> 63) as u32;
+                out = out | (((2 * lim - 2) as u64).wrapping_sub(b as u64) >> 63) as u32;
+            }
+            // ‖(g, -f)‖² < 1.17²·q.
+            let normf = poly_small_sqnorm(f, n);
+            let normg = poly_small_sqnorm(g, n);
+            let norm = normf.wrapping_add(normg) | ((normf | normg) >> 31).wrapping_neg();
+            if out == 0 && norm < 16823 {
+                // The Gram-Schmidt vector's squared norm: ‖q·adj(f)/(f·adj(f) + g·adj(g))‖² + the same for g.
+                let rt1 = 0usize;
+                let rt2 = n;
+                let rt3 = 2 * n;
+                for u in 0..n {
+                    put(&mut w, rt1 + u, fpr::of(sx32(sx8(f[u]))));
+                    put(&mut w, rt2 + u, fpr::of(sx32(sx8(g[u]))));
+                }
+                sign::fft(&mut w, rt1, lg);
+                sign::fft(&mut w, rt2, lg);
+                sign::poly_invnorm2_fft(&mut w, rt3, rt1, rt2, lg);
+                sign::poly_adj_fft(&mut w, rt1, lg);
+                sign::poly_adj_fft(&mut w, rt2, lg);
+                sign::poly_mulconst(&mut w, rt1, fpr::FPR_Q, lg);
+                sign::poly_mulconst(&mut w, rt2, fpr::FPR_Q, lg);
+                sign::poly_mul_autoadj_fft(&mut w, rt1, rt3, lg);
+                sign::poly_mul_autoadj_fft(&mut w, rt2, rt3, lg);
+                sign::ifft(&mut w, rt1, lg);
+                sign::ifft(&mut w, rt2, lg);
+                let mut bnorm = fpr::FPR_ZERO;
+                for u in 0..n {
+                    bnorm = fpr::add(bnorm, fpr::sqr(at(&w, rt1 + u)));
+                    bnorm = fpr::add(bnorm, fpr::sqr(at(&w, rt2 + u)));
+                }
+                if fpr::lt(bnorm, fpr::FPR_BNORM_MAX) != 0 && crate::compute_public(f, g, lg, h) {
+                    done = solve_ntru(&mut t, &mut w, lg, f, g, cf);
+                }
+            }
+        }
+    }
+    done
+}

@@ -1,0 +1,713 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// It follows Falcon's reference code, Copyright (c) 2017-2019 Falcon Project, under the MIT License: see LICENSES.txt.
+
+//! Signing (the reference's sign.c, fft.c and rng.c): the FFT over emulated floating point, the ChaCha20-based
+//! PRNG, the discrete Gaussian sampler, and fast Fourier sampling over the basis [[g, -f], [G, -F]] computed
+//! afresh for each signature (sign_dyn).
+//!
+//! Polynomials live in one workspace of 9n values, at the offsets the reference uses in its `tmp` buffer, so
+//! that each step reads and overwrites the same values the reference does. The reference's recursive
+//! ffSampling_fft_dyntree is an explicit stack here, one frame per level.
+
+use crate::fpr;
+use crate::tables::{FPR_GM_TAB, FPR_P2_TAB};
+use keccak::Shake256Reader;
+
+/// The workspace: 9n values for n = 1024 (the reference's 72n bytes).
+pub(crate) const WLEN: usize = 9216;
+pub(crate) type Work = [u64; WLEN];
+const MAX_N: usize = 1024;
+
+pub(crate) fn at(w: &Work, i: usize) -> u64 {
+    w[i % WLEN]
+}
+
+pub(crate) fn put(w: &mut Work, i: usize, v: u64) {
+    w[i % WLEN] = v;
+}
+
+/// (a_re + i·a_im)(b_re + i·b_im) (FPC_MUL).
+fn cmul(a_re: u64, a_im: u64, b_re: u64, b_im: u64) -> (u64, u64) {
+    (
+        fpr::sub(fpr::mul(a_re, b_re), fpr::mul(a_im, b_im)),
+        fpr::add(fpr::mul(a_re, b_im), fpr::mul(a_im, b_re)),
+    )
+}
+
+/// (a_re + i·a_im) / (b_re + i·b_im) (FPC_DIV): a times the conjugate of b over |b|².
+fn cdiv(a_re: u64, a_im: u64, b_re: u64, b_im: u64) -> (u64, u64) {
+    let m = fpr::inv(fpr::add(fpr::sqr(b_re), fpr::sqr(b_im)));
+    cmul(a_re, a_im, fpr::mul(b_re, m), fpr::mul(fpr::neg(b_im), m))
+}
+
+fn gm(i: usize) -> u64 {
+    FPR_GM_TAB[i % 2048]
+}
+
+/// The FFT of the n values at `f`, in place (FFT): real parts in the first half, imaginary in the second. Level u
+/// (1 to logn - 1) pairs values ht = n/2^(u+1) apart within blocks of 2·ht, with root gm_tab[2^u + block].
+pub(crate) fn fft(w: &mut Work, f: usize, logn: u32) {
+    let lg = logn % 11;
+    let hn = (1usize << lg) >> 1;
+    for u in 1..lg {
+        let sh = lg.wrapping_sub(1).wrapping_sub(u) % 64;
+        let ht = 1usize << sh;
+        for k in 0..(hn >> 1) {
+            let i1 = k >> sh;
+            let r = ((1usize << (u % 64)).wrapping_add(i1)) << 1;
+            let s_re = gm(r);
+            let s_im = gm(r.wrapping_add(1));
+            let j = f.wrapping_add((i1 << ((sh + 1) % 64)) | (k & ht.wrapping_sub(1)));
+            let x_re = at(w, j);
+            let x_im = at(w, j.wrapping_add(hn));
+            let (y_re, y_im) = cmul(at(w, j.wrapping_add(ht)), at(w, j.wrapping_add(ht).wrapping_add(hn)), s_re, s_im);
+            put(w, j, fpr::add(x_re, y_re));
+            put(w, j.wrapping_add(hn), fpr::add(x_im, y_im));
+            put(w, j.wrapping_add(ht), fpr::sub(x_re, y_re));
+            put(w, j.wrapping_add(ht).wrapping_add(hn), fpr::sub(x_im, y_im));
+        }
+    }
+}
+
+/// The inverse FFT (iFFT), with the division by n/2 at the end.
+pub(crate) fn ifft(w: &mut Work, f: usize, logn: u32) {
+    let lg = logn % 11;
+    let n = 1usize << lg;
+    let hn = n >> 1;
+    for s in 0..lg.wrapping_sub(1) {
+        // t = 2^s, blocks of 2t, root gm_tab[n/2^(s+1) + block] conjugated.
+        let t = 1usize << (s % 64);
+        let hm = n >> ((s + 1) % 64);
+        for k in 0..(hn >> 1) {
+            let i1 = k >> (s % 64);
+            let r = hm.wrapping_add(i1) << 1;
+            let s_re = gm(r);
+            let s_im = fpr::neg(gm(r.wrapping_add(1)));
+            let j = f.wrapping_add((i1 << ((s + 1) % 64)) | (k & t.wrapping_sub(1)));
+            let x_re = at(w, j);
+            let x_im = at(w, j.wrapping_add(hn));
+            let y_re = at(w, j.wrapping_add(t));
+            let y_im = at(w, j.wrapping_add(t).wrapping_add(hn));
+            put(w, j, fpr::add(x_re, y_re));
+            put(w, j.wrapping_add(hn), fpr::add(x_im, y_im));
+            let (z_re, z_im) = cmul(fpr::sub(x_re, y_re), fpr::sub(x_im, y_im), s_re, s_im);
+            put(w, j.wrapping_add(t), z_re);
+            put(w, j.wrapping_add(t).wrapping_add(hn), z_im);
+        }
+    }
+    if lg > 0 {
+        let ni = FPR_P2_TAB[(lg % 11) as usize];
+        for u in 0..n {
+            let i = f.wrapping_add(u);
+            put(w, i, fpr::mul(at(w, i), ni));
+        }
+    }
+}
+
+pub(crate) fn poly_add(w: &mut Work, a: usize, b: usize, logn: u32) {
+    for u in 0..(1usize << (logn % 11)) {
+        let v = fpr::add(at(w, a.wrapping_add(u)), at(w, b.wrapping_add(u)));
+        put(w, a.wrapping_add(u), v);
+    }
+}
+
+pub(crate) fn poly_sub(w: &mut Work, a: usize, b: usize, logn: u32) {
+    for u in 0..(1usize << (logn % 11)) {
+        let v = fpr::sub(at(w, a.wrapping_add(u)), at(w, b.wrapping_add(u)));
+        put(w, a.wrapping_add(u), v);
+    }
+}
+
+pub(crate) fn poly_neg(w: &mut Work, a: usize, logn: u32) {
+    for u in 0..(1usize << (logn % 11)) {
+        let v = fpr::neg(at(w, a.wrapping_add(u)));
+        put(w, a.wrapping_add(u), v);
+    }
+}
+
+pub(crate) fn poly_mul_fft(w: &mut Work, a: usize, b: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let ar = a.wrapping_add(u);
+        let br = b.wrapping_add(u);
+        let (re, im) = cmul(at(w, ar), at(w, ar.wrapping_add(hn)), at(w, br), at(w, br.wrapping_add(hn)));
+        put(w, ar, re);
+        put(w, ar.wrapping_add(hn), im);
+    }
+}
+
+pub(crate) fn poly_muladj_fft(w: &mut Work, a: usize, b: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let ar = a.wrapping_add(u);
+        let br = b.wrapping_add(u);
+        let (re, im) = cmul(at(w, ar), at(w, ar.wrapping_add(hn)), at(w, br), fpr::neg(at(w, br.wrapping_add(hn))));
+        put(w, ar, re);
+        put(w, ar.wrapping_add(hn), im);
+    }
+}
+
+pub(crate) fn poly_mulselfadj_fft(w: &mut Work, a: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let ar = a.wrapping_add(u);
+        let v = fpr::add(fpr::sqr(at(w, ar)), fpr::sqr(at(w, ar.wrapping_add(hn))));
+        put(w, ar, v);
+        put(w, ar.wrapping_add(hn), fpr::FPR_ZERO);
+    }
+}
+
+pub(crate) fn poly_mulconst(w: &mut Work, a: usize, x: u64, logn: u32) {
+    for u in 0..(1usize << (logn % 11)) {
+        let v = fpr::mul(at(w, a.wrapping_add(u)), x);
+        put(w, a.wrapping_add(u), v);
+    }
+}
+
+pub(crate) fn poly_adj_fft(w: &mut Work, a: usize, logn: u32) {
+    let n = 1usize << (logn % 11);
+    for u in (n >> 1)..n {
+        let v = fpr::neg(at(w, a.wrapping_add(u)));
+        put(w, a.wrapping_add(u), v);
+    }
+}
+
+/// 1/(|a|² + |b|²) into the first half of d (poly_invnorm2_fft).
+pub(crate) fn poly_invnorm2_fft(w: &mut Work, d: usize, a: usize, b: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let ar = a.wrapping_add(u);
+        let br = b.wrapping_add(u);
+        let na = fpr::add(fpr::sqr(at(w, ar)), fpr::sqr(at(w, ar.wrapping_add(hn))));
+        let nb = fpr::add(fpr::sqr(at(w, br)), fpr::sqr(at(w, br.wrapping_add(hn))));
+        put(w, d.wrapping_add(u), fpr::inv(fpr::add(na, nb)));
+    }
+}
+
+/// d = F·adj(f) + G·adj(g) (poly_add_muladj_fft).
+pub(crate) fn poly_add_muladj_fft(w: &mut Work, d: usize, cf: usize, cg: usize, f: usize, g: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let (a_re, a_im) = cmul(
+            at(w, cf.wrapping_add(u)), at(w, cf.wrapping_add(u).wrapping_add(hn)),
+            at(w, f.wrapping_add(u)), fpr::neg(at(w, f.wrapping_add(u).wrapping_add(hn))),
+        );
+        let (b_re, b_im) = cmul(
+            at(w, cg.wrapping_add(u)), at(w, cg.wrapping_add(u).wrapping_add(hn)),
+            at(w, g.wrapping_add(u)), fpr::neg(at(w, g.wrapping_add(u).wrapping_add(hn))),
+        );
+        put(w, d.wrapping_add(u), fpr::add(a_re, b_re));
+        put(w, d.wrapping_add(u).wrapping_add(hn), fpr::add(a_im, b_im));
+    }
+}
+
+/// a times the self-adjoint b, whose FFT is real and kept in b's first half (poly_mul_autoadj_fft).
+pub(crate) fn poly_mul_autoadj_fft(w: &mut Work, a: usize, b: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let bv = at(w, b.wrapping_add(u));
+        let v = fpr::mul(at(w, a.wrapping_add(u)), bv);
+        put(w, a.wrapping_add(u), v);
+        let v = fpr::mul(at(w, a.wrapping_add(u).wrapping_add(hn)), bv);
+        put(w, a.wrapping_add(u).wrapping_add(hn), v);
+    }
+}
+
+/// a divided by the self-adjoint b (poly_div_autoadj_fft).
+pub(crate) fn poly_div_autoadj_fft(w: &mut Work, a: usize, b: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let ib = fpr::inv(at(w, b.wrapping_add(u)));
+        let v = fpr::mul(at(w, a.wrapping_add(u)), ib);
+        put(w, a.wrapping_add(u), v);
+        let v = fpr::mul(at(w, a.wrapping_add(u).wrapping_add(hn)), ib);
+        put(w, a.wrapping_add(u).wrapping_add(hn), v);
+    }
+}
+
+/// The LDL decomposition of the self-adjoint 2×2 matrix [[g00, g01], [adj(g01), g11]] in place (poly_LDL_fft):
+/// g01 becomes l10 = adj(g01)/g00 and g11 becomes d11 = g11 - l10·g01.
+fn poly_ldl_fft(w: &mut Work, g00: usize, g01: usize, g11: usize, logn: u32) {
+    let hn = (1usize << (logn % 11)) >> 1;
+    for u in 0..hn {
+        let a = g00.wrapping_add(u);
+        let b = g01.wrapping_add(u);
+        let c = g11.wrapping_add(u);
+        let g00_re = at(w, a);
+        let g00_im = at(w, a.wrapping_add(hn));
+        let g01_re = at(w, b);
+        let g01_im = at(w, b.wrapping_add(hn));
+        let g11_re = at(w, c);
+        let g11_im = at(w, c.wrapping_add(hn));
+        let (mu_re, mu_im) = cdiv(g01_re, g01_im, g00_re, g00_im);
+        let (p_re, p_im) = cmul(mu_re, mu_im, g01_re, fpr::neg(g01_im));
+        put(w, c, fpr::sub(g11_re, p_re));
+        put(w, c.wrapping_add(hn), fpr::sub(g11_im, p_im));
+        put(w, b, mu_re);
+        put(w, b.wrapping_add(hn), fpr::neg(mu_im));
+    }
+}
+
+/// f(x) = f0(x²) + x·f1(x²), in FFT form (poly_split_fft).
+pub(crate) fn poly_split_fft(w: &mut Work, f0: usize, f1: usize, f: usize, logn: u32) {
+    let n = 1usize << (logn % 11);
+    let hn = n >> 1;
+    let qn = hn >> 1;
+    let v = at(w, f);
+    put(w, f0, v);
+    let v = at(w, f.wrapping_add(hn));
+    put(w, f1, v);
+    for u in 0..qn {
+        let i = f.wrapping_add(u << 1);
+        let a_re = at(w, i);
+        let a_im = at(w, i.wrapping_add(hn));
+        let b_re = at(w, i.wrapping_add(1));
+        let b_im = at(w, i.wrapping_add(1).wrapping_add(hn));
+        put(w, f0.wrapping_add(u), fpr::half(fpr::add(a_re, b_re)));
+        put(w, f0.wrapping_add(u).wrapping_add(qn), fpr::half(fpr::add(a_im, b_im)));
+        let r = u.wrapping_add(hn) << 1;
+        let (t_re, t_im) = cmul(fpr::sub(a_re, b_re), fpr::sub(a_im, b_im), gm(r), fpr::neg(gm(r.wrapping_add(1))));
+        put(w, f1.wrapping_add(u), fpr::half(t_re));
+        put(w, f1.wrapping_add(u).wrapping_add(qn), fpr::half(t_im));
+    }
+}
+
+/// The inverse of poly_split_fft (poly_merge_fft).
+pub(crate) fn poly_merge_fft(w: &mut Work, f: usize, f0: usize, f1: usize, logn: u32) {
+    let n = 1usize << (logn % 11);
+    let hn = n >> 1;
+    let qn = hn >> 1;
+    let v = at(w, f0);
+    put(w, f, v);
+    let v = at(w, f1);
+    put(w, f.wrapping_add(hn), v);
+    for u in 0..qn {
+        let a_re = at(w, f0.wrapping_add(u));
+        let a_im = at(w, f0.wrapping_add(u).wrapping_add(qn));
+        let r = u.wrapping_add(hn) << 1;
+        let (b_re, b_im) = cmul(at(w, f1.wrapping_add(u)), at(w, f1.wrapping_add(u).wrapping_add(qn)), gm(r), gm(r.wrapping_add(1)));
+        let i = f.wrapping_add(u << 1);
+        put(w, i, fpr::add(a_re, b_re));
+        put(w, i.wrapping_add(hn), fpr::add(a_im, b_im));
+        put(w, i.wrapping_add(1), fpr::sub(a_re, b_re));
+        put(w, i.wrapping_add(1).wrapping_add(hn), fpr::sub(a_im, b_im));
+    }
+}
+
+/// `count` values from `src` to `dst`, front to back (memcpy, or memmove to a lower offset).
+pub(crate) fn copy(w: &mut Work, dst: usize, src: usize, count: usize) {
+    for u in 0..count {
+        let v = at(w, src.wrapping_add(u));
+        put(w, dst.wrapping_add(u), v);
+    }
+}
+
+/// `count` values from `src` to a higher offset `dst`, back to front (memmove).
+fn copy_up(w: &mut Work, dst: usize, src: usize, count: usize) {
+    for k in 0..count {
+        let u = count - 1 - k;
+        let v = at(w, src.wrapping_add(u));
+        put(w, dst.wrapping_add(u), v);
+    }
+}
+
+// ---- The PRNG (rng.c): ChaCha20 on a 48-byte state and a 64-bit counter, eight blocks interleaved by words. ----
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Prng {
+    buf: [u8; 512],
+    ptr: usize,
+    state: [u32; 12],
+    cc: u64,
+}
+
+const CW: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+
+fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a % 16] = s[a % 16].wrapping_add(s[b % 16]);
+    s[d % 16] = (s[d % 16] ^ s[a % 16]).rotate_left(16);
+    s[c % 16] = s[c % 16].wrapping_add(s[d % 16]);
+    s[b % 16] = (s[b % 16] ^ s[c % 16]).rotate_left(12);
+    s[a % 16] = s[a % 16].wrapping_add(s[b % 16]);
+    s[d % 16] = (s[d % 16] ^ s[a % 16]).rotate_left(8);
+    s[c % 16] = s[c % 16].wrapping_add(s[d % 16]);
+    s[b % 16] = (s[b % 16] ^ s[c % 16]).rotate_left(7);
+}
+
+impl Prng {
+    /// prng_init: 56 bytes from `src`, the state and the counter, little-endian.
+    pub(crate) fn new(src: &mut Shake256Reader) -> Prng {
+        let mut tmp = [0u8; 56];
+        src.read(&mut tmp);
+        let mut state = [0u32; 12];
+        for i in 0..12usize {
+            state[i] = tmp[4 * i] as u32 | ((tmp[4 * i + 1] as u32) << 8) | ((tmp[4 * i + 2] as u32) << 16)
+                | ((tmp[4 * i + 3] as u32) << 24);
+        }
+        let mut cc = 0u64;
+        for i in 0..8usize {
+            cc = cc | ((tmp[48 + i] as u64) << (8 * i));
+        }
+        let mut p = Prng { buf: [0u8; 512], ptr: 0, state: state, cc: cc };
+        p.refill();
+        p
+    }
+
+    fn refill(&mut self) {
+        for u in 0..8usize {
+            let mut s = [0u32; 16];
+            for v in 0..4usize {
+                s[v] = CW[v];
+            }
+            for v in 0..12usize {
+                s[4 + v] = self.state[v];
+            }
+            s[14] = s[14] ^ ((self.cc % 4294967296) as u32);
+            s[15] = s[15] ^ (((self.cc >> 32) % 4294967296) as u32);
+            for _ in 0..10 {
+                quarter(&mut s, 0, 4, 8, 12);
+                quarter(&mut s, 1, 5, 9, 13);
+                quarter(&mut s, 2, 6, 10, 14);
+                quarter(&mut s, 3, 7, 11, 15);
+                quarter(&mut s, 0, 5, 10, 15);
+                quarter(&mut s, 1, 6, 11, 12);
+                quarter(&mut s, 2, 7, 8, 13);
+                quarter(&mut s, 3, 4, 9, 14);
+            }
+            for v in 0..4usize {
+                s[v] = s[v].wrapping_add(CW[v]);
+            }
+            for v in 4..14usize {
+                s[v] = s[v].wrapping_add(self.state[v - 4]);
+            }
+            s[14] = s[14].wrapping_add(self.state[10] ^ ((self.cc % 4294967296) as u32));
+            s[15] = s[15].wrapping_add(self.state[11] ^ (((self.cc >> 32) % 4294967296) as u32));
+            self.cc = self.cc.wrapping_add(1);
+            for v in 0..16usize {
+                let o = (u << 2) + (v << 5);
+                self.buf[o % 512] = (s[v] % 256) as u8;
+                self.buf[(o + 1) % 512] = ((s[v] >> 8) % 256) as u8;
+                self.buf[(o + 2) % 512] = ((s[v] >> 16) % 256) as u8;
+                self.buf[(o + 3) % 512] = ((s[v] >> 24) % 256) as u8;
+            }
+        }
+        self.ptr = 0;
+    }
+
+    /// Eight bytes, little-endian; the buffer is refilled first when fewer than nine are left.
+    fn u64(&mut self) -> u64 {
+        if self.ptr >= 512 - 9 {
+            self.refill();
+        }
+        let u = self.ptr;
+        self.ptr = u.wrapping_add(8);
+        let mut v = 0u64;
+        for i in 0..8usize {
+            v = v | ((self.buf[u.wrapping_add(i) % 512] as u64) << (8 * i));
+        }
+        v
+    }
+
+    fn u8(&mut self) -> u32 {
+        let v = self.buf[self.ptr % 512] as u32;
+        self.ptr = self.ptr.wrapping_add(1);
+        if self.ptr >= 512 {
+            self.refill();
+        }
+        v
+    }
+}
+
+// ---- The sampler (sign.c) ----
+
+/// The half-Gaussian of σ0 = 1.8205's reverse cumulative distribution, 72-bit values in three 24-bit words, high
+/// first.
+const DIST: [u32; 54] = [
+    10745844, 3068844, 3741698, 5559083, 1580863, 8248194, 2260429, 13669192, 2736639, 708981, 4421575, 10046180,
+    169348, 7122675, 4136815, 30538, 13063405, 7650655, 4132, 14505003, 7826148, 417, 16768101, 11363290, 31,
+    8444042, 8086568, 1, 12844466, 265321, 0, 1232676, 13644283, 0, 38047, 9111839, 0, 870, 6138264, 0, 14,
+    12545723, 0, 0, 3104126, 0, 0, 28824, 0, 0, 198, 0, 0, 1,
+];
+
+/// A sample of the half-Gaussian: the number of table entries above 72 random bits, by borrow chains.
+fn gaussian0(p: &mut Prng) -> u32 {
+    let lo = p.u64();
+    let hi = p.u8();
+    let v0 = ((lo % 4294967296) as u32) & 0xFFFFFF;
+    let v1 = (((lo >> 24) % 4294967296) as u32) & 0xFFFFFF;
+    let v2 = (((lo >> 48) % 65536) as u32) | (hi << 16);
+    let mut z = 0u32;
+    for k in 0..18usize {
+        let w0 = DIST[3 * k + 2];
+        let w1 = DIST[3 * k + 1];
+        let w2 = DIST[3 * k];
+        let mut cc = v0.wrapping_sub(w0) >> 31;
+        cc = v1.wrapping_sub(w1).wrapping_sub(cc) >> 31;
+        cc = v2.wrapping_sub(w2).wrapping_sub(cc) >> 31;
+        z = z.wrapping_add(cc);
+    }
+    z
+}
+
+/// 1 with probability ccs·exp(-x) (BerExp): the 64-bit value 2^64·ccs·exp(-x) is compared byte by byte, high
+/// first, with random bytes, stopping at the first byte that differs, as the reference does.
+fn ber_exp(p: &mut Prng, x: u64, ccs: u64) -> u32 {
+    let s = (fpr::trunc(fpr::mul(x, fpr::FPR_INV_LOG2)) % 4294967296) as u32;
+    let r = fpr::sub(x, fpr::mul(fpr::of((s as u64 ^ 0x80000000).wrapping_sub(0x80000000)), fpr::FPR_LOG2));
+    // min(s, 63).
+    let sw = s ^ ((s ^ 63) & (63u32.wrapping_sub(s) >> 31).wrapping_neg());
+    let z = ((fpr::expm_p63(r, ccs) << 1).wrapping_sub(1)) >> (sw % 64);
+    let mut i = 64u32;
+    let mut w = 0u32;
+    let mut done = false;
+    for _ in 0..8 {
+        if !done {
+            i = i.wrapping_sub(8);
+            w = p.u8().wrapping_sub(((z >> (i % 64)) % 256) as u32);
+            if w != 0 || i == 0 {
+                done = true;
+            }
+        }
+    }
+    w >> 31
+}
+
+/// The most rounds of the sampler's rejection loop. The reference loops until a candidate is accepted; each
+/// round accepts with probability at least σ_min/σ0 > 0.7, so 128 rounds all reject with probability below
+/// 2^-222 (and the last candidate is then returned).
+const SAMPLER_ROUNDS: usize = 128;
+
+/// An integer from the discrete Gaussian of center mu and standard deviation 1/isigma (sampler): candidates from
+/// the half-Gaussian of σ0 with a random sign, accepted by BerExp. Returned as a signed 32-bit pattern.
+fn sampler(p: &mut Prng, sigma_min: u64, mu: u64, isigma: u64) -> u32 {
+    let s = (fpr::floor(mu) % 4294967296) as u32;
+    let r = fpr::sub(mu, fpr::of((s as u64 ^ 0x80000000).wrapping_sub(0x80000000)));
+    let dss = fpr::half(fpr::sqr(isigma));
+    let ccs = fpr::mul(isigma, sigma_min);
+    let mut out = 0u32;
+    let mut done = false;
+    for _ in 0..SAMPLER_ROUNDS {
+        if !done {
+            let z0 = gaussian0(p);
+            let b = p.u8() & 1;
+            // z = b + (2b - 1)·z0: -z0 for b = 0, 1 + z0 for b = 1.
+            let z = b.wrapping_add((b << 1).wrapping_sub(1).wrapping_mul(z0));
+            let zs = (z as u64 ^ 0x80000000).wrapping_sub(0x80000000);
+            let mut x = fpr::mul(fpr::sqr(fpr::sub(fpr::of(zs), r)), dss);
+            x = fpr::sub(x, fpr::mul(fpr::of(z0.wrapping_mul(z0) as u64), fpr::FPR_INV_2SQRSIGMA0));
+            out = s.wrapping_add(z);
+            if ber_exp(p, x, ccs) != 0 {
+                done = true;
+            }
+        }
+    }
+    out
+}
+
+fn sample_fpr(p: &mut Prng, sigma_min: u64, mu: u64, isigma: u64) -> u64 {
+    let v = sampler(p, sigma_min, mu, isigma);
+    fpr::of((v as u64 ^ 0x80000000).wrapping_sub(0x80000000))
+}
+
+/// ffSampling_fft_dyntree on the workspace: the target (t0, t1) and the Gram matrix (g00, g01, g11) at the given
+/// offsets, scratch from `tmp`, for degree 2^logn. The reference recurses twice per level; here frame d (level
+/// logn - d) keeps its offsets and its phase: 0 entering, 1 after the first half (on t1), 2 after the second (on
+/// t0). A tree of degree n has 2n - 1 frames visited 4n - 3 times in all.
+pub(crate) fn ff_sampling(
+    w: &mut Work, p: &mut Prng, logn: u32, t0: usize, t1: usize, g00: usize, g01: usize, g11: usize, tmp: usize,
+) {
+    let top = logn % 11;
+    let inv_sigma = if top == 10 { fpr::FPR_INV_SIGMA_1024 } else { fpr::FPR_INV_SIGMA_512 };
+    let sigma_min = if top == 10 { fpr::FPR_SIGMA_MIN_1024 } else { fpr::FPR_SIGMA_MIN_512 };
+    let mut ft0 = [0usize; 11];
+    let mut ft1 = [0usize; 11];
+    let mut fg00 = [0usize; 11];
+    let mut fg01 = [0usize; 11];
+    let mut fg11 = [0usize; 11];
+    let mut ftmp = [0usize; 11];
+    let mut phase = [0u32; 11];
+    ft0[0] = t0;
+    ft1[0] = t1;
+    fg00[0] = g00;
+    fg01[0] = g01;
+    fg11[0] = g11;
+    ftmp[0] = tmp;
+    let mut d = 0usize;
+    let mut active = true;
+    for _ in 0..(4 * MAX_N) {
+        if active {
+            let k = d % 11;
+            let lg = top.wrapping_sub((d % 11) as u32) % 11;
+            let (t0, t1, g00, g01, g11, tmp) = (ft0[k], ft1[k], fg00[k], fg01[k], fg11[k], ftmp[k]);
+            let n = 1usize << lg;
+            let hn = n >> 1;
+            let mut down = false;
+            if lg == 0 {
+                let leaf = fpr::mul(fpr::sqrt(at(w, g00)), inv_sigma);
+                let v = sample_fpr(p, sigma_min, at(w, t0), leaf);
+                put(w, t0, v);
+                let v = sample_fpr(p, sigma_min, at(w, t1), leaf);
+                put(w, t1, v);
+                down = true;
+            } else if phase[k] == 0 {
+                poly_ldl_fft(w, g00, g01, g11, lg);
+                poly_split_fft(w, tmp, tmp.wrapping_add(hn), g00, lg);
+                copy(w, g00, tmp, n);
+                poly_split_fft(w, tmp, tmp.wrapping_add(hn), g11, lg);
+                copy(w, g11, tmp, n);
+                copy(w, tmp, g01, n);
+                copy(w, g01, g00, hn);
+                copy(w, g01.wrapping_add(hn), g11, hn);
+                let z1 = tmp.wrapping_add(n);
+                poly_split_fft(w, z1, z1.wrapping_add(hn), t1, lg);
+                phase[k] = 1;
+                let c = d.wrapping_add(1) % 11;
+                ft0[c] = z1;
+                ft1[c] = z1.wrapping_add(hn);
+                fg00[c] = g11;
+                fg01[c] = g11.wrapping_add(hn);
+                fg11[c] = g01.wrapping_add(hn);
+                ftmp[c] = z1.wrapping_add(n);
+                phase[c] = 0;
+                d = d.wrapping_add(1);
+            } else if phase[k] == 1 {
+                let z1 = tmp.wrapping_add(n);
+                let merged = tmp.wrapping_add(n << 1);
+                poly_merge_fft(w, merged, z1, z1.wrapping_add(hn), lg);
+                copy(w, z1, t1, n);
+                poly_sub(w, z1, merged, lg);
+                copy(w, t1, merged, n);
+                poly_mul_fft(w, tmp, z1, lg);
+                poly_add(w, t0, tmp, lg);
+                let z0 = tmp;
+                poly_split_fft(w, z0, z0.wrapping_add(hn), t0, lg);
+                phase[k] = 2;
+                let c = d.wrapping_add(1) % 11;
+                ft0[c] = z0;
+                ft1[c] = z0.wrapping_add(hn);
+                fg00[c] = g00;
+                fg01[c] = g00.wrapping_add(hn);
+                fg11[c] = g01;
+                ftmp[c] = z0.wrapping_add(n);
+                phase[c] = 0;
+                d = d.wrapping_add(1);
+            } else {
+                poly_merge_fft(w, t0, tmp, tmp.wrapping_add(hn), lg);
+                down = true;
+            }
+            if down {
+                if d == 0 {
+                    active = false;
+                } else {
+                    d = d - 1;
+                }
+            }
+        }
+    }
+}
+
+/// The signed 8-bit value held in a u8, as an fpr.
+fn small_fpr(x: u8) -> u64 {
+    fpr::of((x as u64 ^ 0x80).wrapping_sub(0x80))
+}
+
+/// b00 = FFT(g), b01 = -FFT(f), b10 = FFT(G), b11 = -FFT(F) at w[0..4n].
+fn basis(w: &mut Work, f: &[u8; MAX_N], g: &[u8; MAX_N], cf: &[u8; MAX_N], cg: &[u8; MAX_N], logn: u32) {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    for u in 0..n {
+        put(w, n + u, small_fpr(f[u % MAX_N]));
+        put(w, u, small_fpr(g[u % MAX_N]));
+        put(w, 3 * n + u, small_fpr(cf[u % MAX_N]));
+        put(w, 2 * n + u, small_fpr(cg[u % MAX_N]));
+    }
+    fft(w, n, logn);
+    fft(w, 0, logn);
+    fft(w, 3 * n, logn);
+    fft(w, 2 * n, logn);
+    poly_neg(w, n, logn);
+    poly_neg(w, 3 * n, logn);
+}
+
+/// One signing attempt (do_sign_dyn): s2 into `s2` as signed 16-bit values, and whether (s1, s2) is short
+/// enough. f, g, F, G are signed 8-bit values in u8s; hm is the hashed message.
+pub(crate) fn do_sign(
+    p: &mut Prng, f: &[u8; MAX_N], g: &[u8; MAX_N], cf: &[u8; MAX_N], cg: &[u8; MAX_N], hm: &[u32; MAX_N],
+    logn: u32, s2: &mut [u16; MAX_N],
+) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut w = [0u64; WLEN];
+    let b00 = 0usize;
+    let mut b01 = n;
+    let b10 = 2 * n;
+    let b11 = 3 * n;
+    basis(&mut w, f, g, cf, cg, logn);
+    // The Gram matrix [[g00, g01], [adj(g01), g11]] of the basis.
+    let mut t0 = b11 + n;
+    let mut t1 = t0 + n;
+    copy(&mut w, t0, b01, n);
+    poly_mulselfadj_fft(&mut w, t0, logn);
+    copy(&mut w, t1, b00, n);
+    poly_muladj_fft(&mut w, t1, b10, logn);
+    poly_mulselfadj_fft(&mut w, b00, logn);
+    poly_add(&mut w, b00, t0, logn);
+    copy(&mut w, t0, b01, n);
+    poly_muladj_fft(&mut w, b01, b11, logn);
+    poly_add(&mut w, b01, t1, logn);
+    poly_mulselfadj_fft(&mut w, b10, logn);
+    copy(&mut w, t1, b11, n);
+    poly_mulselfadj_fft(&mut w, t1, logn);
+    poly_add(&mut w, b10, t1, logn);
+    let g00 = b00;
+    let g01 = b01;
+    let g11 = b10;
+    b01 = t0;
+    t0 = b01 + n;
+    t1 = t0 + n;
+    // The target (hm, 0)·B^-1 in FFT form: t0 = hm·b11/q, t1 = -hm·b01/q.
+    for u in 0..n {
+        put(&mut w, t0 + u, fpr::of(hm[u % MAX_N] as u64));
+        put(&mut w, t1 + u, fpr::FPR_ZERO);
+    }
+    fft(&mut w, t0, logn);
+    copy(&mut w, t1, t0, n);
+    poly_mul_fft(&mut w, t1, b01, logn);
+    poly_mulconst(&mut w, t1, fpr::neg(fpr::FPR_INVERSE_OF_Q), logn);
+    poly_mul_fft(&mut w, t0, b11, logn);
+    poly_mulconst(&mut w, t0, fpr::FPR_INVERSE_OF_Q, logn);
+    copy(&mut w, b11, t0, 2 * n);
+    t0 = g11 + n;
+    t1 = t0 + n;
+    ff_sampling(&mut w, p, logn, t0, t1, g00, g01, g11, t1 + n);
+    // The sampled point times the basis, back from FFT form: (s1, s2) = (hm, 0) - z·B.
+    copy_up(&mut w, b11 + n, t0, 2 * n);
+    t0 = b11 + n;
+    t1 = t0 + n;
+    basis(&mut w, f, g, cf, cg, logn);
+    let tx = t1 + n;
+    let ty = tx + n;
+    copy(&mut w, tx, t0, n);
+    copy(&mut w, ty, t1, n);
+    poly_mul_fft(&mut w, tx, 0, logn);
+    poly_mul_fft(&mut w, ty, 2 * n, logn);
+    poly_add(&mut w, tx, ty, logn);
+    copy(&mut w, ty, t0, n);
+    poly_mul_fft(&mut w, ty, n, logn);
+    copy(&mut w, t0, tx, n);
+    poly_mul_fft(&mut w, t1, 3 * n, logn);
+    poly_add(&mut w, t1, ty, logn);
+    ifft(&mut w, t0, logn);
+    ifft(&mut w, t1, logn);
+    let mut sqn = 0u32;
+    let mut ng = 0u32;
+    for u in 0..n {
+        let z = (hm[u % MAX_N]).wrapping_sub((fpr::rint(at(&w, t0 + u)) % 4294967296) as u32);
+        sqn = sqn.wrapping_add(z.wrapping_mul(z));
+        ng = ng | sqn;
+    }
+    sqn = sqn | (ng >> 31).wrapping_neg();
+    for u in 0..n {
+        s2[u % MAX_N] = ((fpr::rint(at(&w, t1 + u)).wrapping_neg()) % 65536) as u16;
+    }
+    crate::is_short_half(sqn, s2, logn)
+}

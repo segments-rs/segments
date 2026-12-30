@@ -1,0 +1,749 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// It follows Falcon's reference code, Copyright (c) 2017-2019 Falcon Project, under the MIT License: see LICENSES.txt.
+
+//! FN-DSA / Falcon: Falcon-512 and Falcon-1024, each with compressed signatures (variable length, at most 752 or
+//! 1462 bytes) or padded ones (always 666 or 1280 bytes). Key generation from a 48-byte seed, signing from 88
+//! random bytes (a 40-byte nonce and a 48-byte seed), and verification, all with the keys and signatures of liboqs.
+//!
+//! FIPS 206, which is to standardize FN-DSA, has not been published, not even as a draft. This is Falcon as
+//! submitted to round 3 of NIST's competition, exactly as liboqs implements it with PQClean's portable "clean"
+//! code: the same encodings (header bytes 0x00 + logn, 0x50 + logn and 0x30 + logn), the same SHAKE256 streams
+//! for the hash to the point, the sampler's PRNG and key generation, and every computation carried out the same
+//! way, so that from the same random bytes the keys and signatures are liboqs's, byte for byte
+//! (tools/vectors/fndsa_tests.py checks a Python copy of this structure, and the crate, against liboqs). Both
+//! variants verify both forms of a signature, as liboqs does.
+//!
+//! As in the reference, floating point is emulated with integers (fpr.rt), so results don't depend on the
+//! hardware; the reference's recursive fast Fourier sampling is an explicit stack (sign.rt), and its NTRU solver
+//! works over big integers in a workspace at the reference's offsets (keygen.rt). The reference's unbounded
+//! loops are bounded here, with the bound's chance of mattering below 2^-128 each: the sampler's rejection loop
+//! (128 rounds), signing attempts (32), key generation's candidates (2048) and its redraws of the last
+//! coefficient for parity (128). Past a bound, signing and key generation report failure, the sampler keeps its
+//! last candidate, and a polynomial still of the wrong parity goes on to be rejected by the NTRU solver.
+//!
+//! Constant time holds where the reference's does. Arithmetic on secrets (the emulated floating point, the FFT,
+//! fast Fourier sampling, the mod-q and mod-p NTTs, the big-integer GCD and the Babai reduction, decoding the
+//! private key and completing it with G, the hash to the point) has no branch or index that depends on them;
+//! range and invertibility checks on secrets are masks, tested once. What the reference leaves variable is left
+//! variable: the number of signing attempts and of the sampler's rejection rounds, BerExp's byte-by-byte
+//! comparison (it stops at the first byte that differs), and key generation's rejection of candidates (f, g),
+//! including the redraws of a coefficient for parity; each reveals only that a discarded value was discarded.
+//! Encoding the signature and verification work on public values and branch on them.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+mod fpr;
+mod keygen;
+mod sign;
+mod tables;
+
+use keccak::Shake256;
+use sign::Prng;
+use tables::{GMB, IGMB};
+
+/// The modulus.
+const Q: u32 = 12289;
+/// The largest degree.
+const MAX_N: usize = 1024;
+/// The nonce's length.
+const NONCE: usize = 40;
+/// hash_to_point's candidates beyond n (common.c's overtab), enough with probability 1 - 2^-256: 205 for n = 512,
+/// 287 for n = 1024.
+const MAX_OVER: usize = 287;
+/// The candidates for n = 1024.
+const MAX_M: usize = MAX_N + MAX_OVER;
+
+/// A parameter set: log2 of the degree (9 or 10) and whether signatures are padded to a fixed length.
+#[derive(Clone, Copy, Drop)]
+pub struct Params {
+    logn: u32,
+    padded: bool,
+}
+
+pub const FALCON512: Params = Params { logn: 9, padded: false };
+pub const FALCON1024: Params = Params { logn: 10, padded: false };
+pub const FALCON_PADDED512: Params = Params { logn: 9, padded: true };
+pub const FALCON_PADDED1024: Params = Params { logn: 10, padded: true };
+
+/// The public key: a header byte and h, 14 bits a coefficient.
+pub fn public_len(p: Params) -> usize {
+    1 + 14 * ((1usize << (p.logn % 11)) % (MAX_N + 1)) / 8
+}
+
+/// The bits per coefficient of f and g in the private key: 6 for n = 512, 5 for n = 1024. F takes 8.
+fn fg_bits(p: Params) -> usize {
+    if p.logn == 10 { 5 } else { 6 }
+}
+
+/// The private key: a header byte, f, g and F.
+pub fn secret_len(p: Params) -> usize {
+    let n = (1usize << (p.logn % 11)) % (MAX_N + 1);
+    1 + 2 * ((fg_bits(p) % 9) * n / 8) + n
+}
+
+/// The padded signature length (both variants verify a signature of this length, zero-padded).
+fn padded_len(p: Params) -> usize {
+    if p.logn == 10 { 1280 } else { 666 }
+}
+
+/// The longest signature: the padded length, or the compressed format's most (752 or 1462 bytes).
+pub fn signature_len(p: Params) -> usize {
+    if p.padded {
+        padded_len(p)
+    } else if p.logn == 10 {
+        1462
+    } else {
+        752
+    }
+}
+
+/// The randomness key generation takes: the 48-byte seed of its SHAKE256.
+pub const KEYGEN_RANDOM_LEN: usize = 48;
+
+/// The randomness signing takes: the 40-byte nonce, then the 48-byte seed of the sampler's SHAKE256 (liboqs draws
+/// them in this order).
+pub const SIGN_RANDOM_LEN: usize = 88;
+
+fn byte_at(src: &[u8], at: usize) -> u8 {
+    match src.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+// ---- Arithmetic mod q (vrfy.c): residues in [0, q) held in u32, Montgomery multiplication with R = 2^16. ----
+
+fn mq_add(x: u32, y: u32) -> u32 {
+    let d = x.wrapping_add(y).wrapping_sub(Q);
+    d.wrapping_add(Q & (d >> 31).wrapping_neg())
+}
+
+fn mq_sub(x: u32, y: u32) -> u32 {
+    let d = x.wrapping_sub(y);
+    d.wrapping_add(Q & (d >> 31).wrapping_neg())
+}
+
+fn mq_montymul(x: u32, y: u32) -> u32 {
+    let z = x.wrapping_mul(y);
+    let w = (z.wrapping_mul(12287) & 0xFFFF).wrapping_mul(Q);
+    let z = (z.wrapping_add(w) >> 16).wrapping_sub(Q);
+    z.wrapping_add(Q & (z >> 31).wrapping_neg())
+}
+
+/// The residue of a signed 16-bit value held in a u16.
+fn mq_of16(x: u16) -> u32 {
+    let w = ((x as u32) ^ 0x8000).wrapping_sub(0x8000);
+    w.wrapping_add(Q & (w >> 31).wrapping_neg())
+}
+
+/// The NTT (mq_NTT): level l pairs j and j + n/2^(l+1) within blocks of n/2^l, with root GMb[2^l + block].
+fn mq_ntt(a: &mut [u32; MAX_N], logn: u32) {
+    let lg = logn % 11;
+    let hn = (1usize << lg) >> 1;
+    for l in 0..lg {
+        let sh = lg.wrapping_sub(1).wrapping_sub(l) % 64;
+        let ht = 1usize << sh;
+        for k in 0..hn {
+            let i = k >> sh;
+            let j = ((i << ((sh + 1) % 64)) | (k & ht.wrapping_sub(1))) % MAX_N;
+            let s = GMB[((1usize << (l % 64)).wrapping_add(i)) % MAX_N] as u32;
+            let u = a[j];
+            let v = mq_montymul(a[j.wrapping_add(ht) % MAX_N], s);
+            a[j] = mq_add(u, v);
+            a[j.wrapping_add(ht) % MAX_N] = mq_sub(u, v);
+        }
+    }
+}
+
+/// The inverse NTT (mq_iNTT), with the division by n folded into a final Montgomery multiplication.
+fn mq_intt(a: &mut [u32; MAX_N], logn: u32) {
+    let lg = logn % 11;
+    let n = 1usize << lg;
+    let hn = n >> 1;
+    for step in 0..lg {
+        // t = 2^step, blocks of 2t, root iGMb[n/2^(step+1) + block].
+        let t = 1usize << (step % 64);
+        for k in 0..hn {
+            let i = k >> (step % 64);
+            let j = ((i << ((step + 1) % 64)) | (k & t.wrapping_sub(1))) % MAX_N;
+            let s = IGMB[((hn >> (step % 64)).wrapping_add(i)) % MAX_N] as u32;
+            let u = a[j];
+            let v = a[j.wrapping_add(t) % MAX_N];
+            a[j] = mq_add(u, v);
+            a[j.wrapping_add(t) % MAX_N] = mq_montymul(mq_sub(u, v), s);
+        }
+    }
+    let mut ni = 4091u32;
+    for _ in 0..lg {
+        ni = ni.wrapping_add(Q & (ni & 1).wrapping_neg()) >> 1;
+    }
+    for u in 0..n {
+        a[u % MAX_N] = mq_montymul(a[u % MAX_N], ni);
+    }
+}
+
+// ---- Encodings (codec.c) ----
+
+/// h from the public key's 14-bit coefficients at `at`; false if one is q or more.
+fn modq_decode(src: &[u8], at: usize, logn: u32, out: &mut [u32; MAX_N]) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut acc = 0u32;
+    let mut acc_len = 0u32;
+    let mut u = 0usize;
+    let mut ok = true;
+    for i in 0..(14 * n / 8) {
+        acc = (acc << 8) | byte_at(src, at.wrapping_add(i)) as u32;
+        acc_len = acc_len.wrapping_add(8);
+        if acc_len >= 14 {
+            acc_len = acc_len - 14;
+            let w = (acc >> (acc_len % 32)) & 0x3FFF;
+            if w >= Q {
+                ok = false;
+            }
+            out[u % MAX_N] = w;
+            u = u.wrapping_add(1);
+        }
+    }
+    ok
+}
+
+/// The compressed signature value s2 from `src[at..at + len]`, as codec.c reads it: per coefficient a sign bit,
+/// seven low bits, and the high bits in unary. The number of bytes used, or 0 if the encoding is invalid (-0, a
+/// coefficient above 2047, too few bytes, or unused bits not zero).
+fn comp_decode(src: &[u8], at: usize, len: usize, logn: u32, out: &mut [u16; MAX_N]) -> usize {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut acc = 0u32;
+    let mut acc_len = 0u32;
+    let mut v = 0usize;
+    let mut ok = true;
+    for u in 0..n {
+        if ok {
+            if v >= len {
+                ok = false;
+            }
+            acc = (acc << 8) | byte_at(src, at.wrapping_add(v)) as u32;
+            v = v.wrapping_add(1);
+            let b = acc >> (acc_len % 32);
+            let s = b & 128;
+            let mut m = b & 127;
+            // At most 16 zero bits before the one: each adds 128, and above 2047 is refused.
+            let mut done = false;
+            for _ in 0..17 {
+                if ok && !done {
+                    if acc_len == 0 {
+                        if v >= len {
+                            ok = false;
+                        }
+                        acc = (acc << 8) | byte_at(src, at.wrapping_add(v)) as u32;
+                        v = v.wrapping_add(1);
+                        acc_len = 8;
+                    }
+                    acc_len = acc_len.wrapping_sub(1);
+                    if (acc >> (acc_len % 32)) & 1 != 0 {
+                        done = true;
+                    } else {
+                        m = m.wrapping_add(128);
+                        if m > 2047 {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if s != 0 && m == 0 {
+                ok = false;
+            }
+            let val = if s != 0 { 0u32.wrapping_sub(m) } else { m };
+            out[u % MAX_N] = (val % 65536) as u16;
+        }
+    }
+    if ok && (acc & (1u32 << (acc_len % 32)).wrapping_sub(1)) != 0 {
+        ok = false;
+    }
+    if ok { v } else { 0 }
+}
+
+// ---- Hash to point and the norm (common.c) ----
+
+/// c0 from SHAKE256(nonce ‖ message), as hash_to_point_ct computes it: n + over 16-bit candidates, each reduced
+/// mod q or marked invalid (0xFFFF) if 61445 or more, then the valid ones moved down in place by a logarithmic
+/// sequence of masked swaps, so that nothing branches on which were kept.
+fn hash_to_point(nonce: &[u8], msg: &[u8], logn: u32, x: &mut [u32; MAX_N]) {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let over = if logn == 10 { 287usize } else { 205 };
+    let m = n + over;
+    let mut h = Shake256::new();
+    h.update(nonce);
+    h.update(msg);
+    let mut r = h.finish();
+    let mut bytes = [0u8; 2 * MAX_M];
+    r.read(&mut bytes[..(2 * m) % (2 * MAX_M + 1)]);
+    let mut t = [0u32; MAX_M];
+    for u in 0..MAX_M {
+        let w = ((bytes[2 * u] as u32) << 8) | bytes[2 * u + 1] as u32;
+        let mut wr = w.wrapping_sub(24578 & ((w.wrapping_sub(24578) >> 31).wrapping_sub(1)));
+        wr = wr.wrapping_sub(24578 & ((wr.wrapping_sub(24578) >> 31).wrapping_sub(1)));
+        wr = wr.wrapping_sub(12289 & ((wr.wrapping_sub(12289) >> 31).wrapping_sub(1)));
+        wr = wr | (w.wrapping_sub(61445) >> 31).wrapping_sub(1);
+        t[u] = wr & 0xFFFF;
+    }
+    // Passes with p = 1, 2, 4, ..., 256 (p <= over).
+    for e in 0..9usize {
+        let p = 1usize << e;
+        if p <= over {
+            let mut v = 0usize;
+            for u in 0..MAX_M {
+                if u < m {
+                    let sv = t[u];
+                    let j = u.wrapping_sub(v);
+                    let mut mk = (sv >> 15).wrapping_sub(1);
+                    v = v.wrapping_add((mk & 1) as usize);
+                    if u >= p {
+                        let d = (u - p) % MAX_M;
+                        let dv = t[d];
+                        mk = mk & ((((j & p) as u32).wrapping_add(0x1FF)) >> 9).wrapping_neg();
+                        t[u] = sv ^ (mk & (sv ^ dv));
+                        t[d] = dv ^ (mk & (sv ^ dv));
+                    }
+                }
+            }
+        }
+    }
+    for u in 0..MAX_N {
+        x[u] = t[u];
+    }
+}
+
+/// The residue of a signed 8-bit value held in a u8.
+fn mq_of8(x: u8) -> u32 {
+    let w = ((x as u32) ^ 0x80).wrapping_sub(0x80);
+    w.wrapping_add(Q & (w >> 31).wrapping_neg())
+}
+
+/// x / y mod q, by Montgomery multiplications: y^(q-2) with the reference's addition chain, then x (mq_div_12289).
+/// 0 if y is 0.
+fn mq_div(x: u32, y: u32) -> u32 {
+    let y0 = mq_montymul(y, 10952);
+    let y1 = mq_montymul(y0, y0);
+    let y2 = mq_montymul(y1, y0);
+    let y3 = mq_montymul(y2, y1);
+    let y4 = mq_montymul(y3, y3);
+    let y5 = mq_montymul(y4, y4);
+    let y6 = mq_montymul(y5, y5);
+    let y7 = mq_montymul(y6, y6);
+    let y8 = mq_montymul(y7, y7);
+    let y9 = mq_montymul(y8, y2);
+    let y10 = mq_montymul(y9, y8);
+    let y11 = mq_montymul(y10, y10);
+    let y12 = mq_montymul(y11, y11);
+    let y13 = mq_montymul(y12, y9);
+    let y14 = mq_montymul(y13, y13);
+    let y15 = mq_montymul(y14, y14);
+    let y16 = mq_montymul(y15, y10);
+    let y17 = mq_montymul(y16, y16);
+    let y18 = mq_montymul(y17, y0);
+    mq_montymul(y18, x)
+}
+
+/// f, g or F from the private key at `at`: n signed `bits`-bit values (trim_i8_decode), into u8s. False if one
+/// is -2^(bits-1), which the encoding forbids. The flag is a mask: nothing branches on the values.
+fn trim_decode(src: &[u8], at: usize, logn: u32, bits: u32, out: &mut [u8; MAX_N]) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let b = bits % 9;
+    let mut acc = 0u32;
+    let mut acc_len = 0u32;
+    let mut u = 0usize;
+    let mask1 = (1u32 << b).wrapping_sub(1);
+    let mask2 = 1u32 << (b.wrapping_sub(1) % 32);
+    let mut bad = 0u32;
+    for i in 0..(n * (b as usize) / 8) {
+        acc = (acc << 8) | byte_at(src, at.wrapping_add(i)) as u32;
+        acc_len = acc_len.wrapping_add(8);
+        for _ in 0..2 {
+            if acc_len >= b && u < n {
+                acc_len = acc_len.wrapping_sub(b);
+                let mut w = (acc >> (acc_len % 32)) & mask1;
+                w = w | (w & mask2).wrapping_neg();
+                // w == -2^(bits-1), by a mask.
+                let d = w ^ mask2.wrapping_neg();
+                bad = bad | (((d | d.wrapping_neg()) >> 31) ^ 1);
+                out[u % MAX_N] = (w % 256) as u8;
+                u = u.wrapping_add(1);
+            }
+        }
+    }
+    bad == 0
+}
+
+/// h = g/f mod q (compute_public); false if f isn't invertible mod q, checked by a mask at the end.
+pub(crate) fn compute_public(f: &[u8; MAX_N], g: &[u8; MAX_N], logn: u32, h: &mut [u32; MAX_N]) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut tt = [0u32; MAX_N];
+    for u in 0..MAX_N {
+        h[u] = 0;
+    }
+    for u in 0..n {
+        tt[u] = mq_of8(f[u]);
+        h[u] = mq_of8(g[u]);
+    }
+    mq_ntt(h, logn);
+    mq_ntt(&mut tt, logn);
+    let mut bad = 0u32;
+    for u in 0..n {
+        bad = bad | (tt[u].wrapping_sub(1) >> 31);
+        h[u] = mq_div(h[u], tt[u]);
+    }
+    mq_intt(h, logn);
+    bad == 0
+}
+
+/// n signed values of `bits` bits, most significant bit first, into `out` from `at` (trim_i8_encode; the
+/// values are known to be in range).
+fn trim_encode(x: &[u8; MAX_N], logn: u32, bits: u32, out: &mut [u8], at: usize) {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let b = bits % 9;
+    let mask = (1u32 << b).wrapping_sub(1);
+    let mut acc = 0u32;
+    let mut acc_len = 0u32;
+    let mut o = at;
+    for u in 0..n {
+        acc = (acc << b) | (x[u] as u32 & mask);
+        acc_len = acc_len.wrapping_add(b);
+        if acc_len >= 8 {
+            acc_len = acc_len - 8;
+            if o < out.len() {
+                out[o] = ((acc >> (acc_len % 32)) % 256) as u8;
+            }
+            o = o.wrapping_add(1);
+        }
+    }
+}
+
+/// h's 14-bit coefficients into `out` from `at` (modq_encode).
+fn modq_encode(h: &[u32; MAX_N], logn: u32, out: &mut [u8], at: usize) {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut acc = 0u32;
+    let mut acc_len = 0u32;
+    let mut o = at;
+    for u in 0..n {
+        acc = (acc << 14) | (h[u] & 0x3FFF);
+        acc_len = acc_len.wrapping_add(14);
+        for _ in 0..2 {
+            if acc_len >= 8 {
+                acc_len = acc_len - 8;
+                if o < out.len() {
+                    out[o] = ((acc >> (acc_len % 32)) % 256) as u8;
+                }
+                o = o.wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// G from f, g and F, with fG - gF = q: G = gF/f mod q, centered (complete_private). False if f isn't invertible
+/// mod q or a coefficient of G is outside [-127, 127]; both are masks, checked at the end.
+fn complete_private(f: &[u8; MAX_N], g: &[u8; MAX_N], cf: &[u8; MAX_N], logn: u32, cg: &mut [u8; MAX_N]) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut t1 = [0u32; MAX_N];
+    let mut t2 = [0u32; MAX_N];
+    for u in 0..n {
+        t1[u] = mq_of8(g[u]);
+        t2[u] = mq_of8(cf[u]);
+    }
+    mq_ntt(&mut t1, logn);
+    mq_ntt(&mut t2, logn);
+    for u in 0..MAX_N {
+        t1[u] = mq_montymul(mq_montymul(t1[u], 10952), t2[u]);
+    }
+    for u in 0..MAX_N {
+        t2[u] = 0;
+    }
+    for u in 0..n {
+        t2[u] = mq_of8(f[u]);
+    }
+    mq_ntt(&mut t2, logn);
+    let mut bad = 0u32;
+    for u in 0..n {
+        // t2[u] == 0, by a mask.
+        bad = bad | (t2[u].wrapping_sub(1) >> 31);
+        t1[u] = mq_div(t1[u], t2[u]);
+    }
+    mq_intt(&mut t1, logn);
+    for u in 0..n {
+        let w = t1[u];
+        let gi = w.wrapping_sub(Q & !((w.wrapping_sub(Q >> 1) >> 31).wrapping_neg()));
+        // gi + 127 above 254, unsigned, means outside [-127, 127].
+        bad = bad | ((254u64.wrapping_sub(gi.wrapping_add(127) as u64) >> 63) % 2) as u32;
+        cg[u] = (gi % 256) as u8;
+    }
+    bad == 0
+}
+
+/// s2 in the compressed format into `out` from `at`, at most `max` bytes (comp_encode): the number of bytes, or
+/// 0 if a value is outside [-2047, 2047] or the encoding doesn't fit. s2 is the signature, so the loop may
+/// branch on it.
+fn comp_encode(s2: &[u16; MAX_N], logn: u32, out: &mut [u8], at: usize, max: usize) -> usize {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut ok = true;
+    for u in 0..n {
+        let t = ((s2[u] as u32) ^ 0x8000).wrapping_sub(0x8000);
+        if t.wrapping_add(2047) > 4094 {
+            ok = false;
+        }
+    }
+    let mut acc = 0u32;
+    let mut acc_len = 0u32;
+    let mut v = 0usize;
+    for u in 0..n {
+        if ok {
+            let t = ((s2[u] as u32) ^ 0x8000).wrapping_sub(0x8000);
+            let neg = t >> 31;
+            let w = (t ^ neg.wrapping_neg()).wrapping_add(neg) % 2048;
+            acc = (acc << 1) | neg;
+            acc = (acc << 7) | (w & 127);
+            acc_len = acc_len.wrapping_add(8);
+            let hi = w >> 7;
+            acc = (acc << ((hi + 1) % 32)) | 1;
+            acc_len = acc_len.wrapping_add(hi + 1);
+            for _ in 0..3 {
+                if acc_len >= 8 {
+                    acc_len = acc_len - 8;
+                    if v >= max {
+                        ok = false;
+                    } else {
+                        let idx = at.wrapping_add(v);
+                        if idx < out.len() {
+                            out[idx] = ((acc >> (acc_len % 32)) % 256) as u8;
+                        }
+                    }
+                    v = v.wrapping_add(1);
+                }
+            }
+        }
+    }
+    if ok && acc_len > 0 {
+        if v >= max {
+            ok = false;
+        } else {
+            let idx = at.wrapping_add(v);
+            if idx < out.len() {
+                out[idx] = ((acc << ((8u32.wrapping_sub(acc_len)) % 32)) % 256) as u8;
+            }
+        }
+        v = v.wrapping_add(1);
+    }
+    if ok { v } else { 0 }
+}
+
+/// floor(β²) for n = 512 and 1024 (common.c's l2bound), inclusive.
+fn l2bound(logn: u32) -> u32 {
+    if logn == 10 { 70265242 } else { 34034726 }
+}
+
+/// Whether ‖(s1, s2)‖² is within the bound, with s1's squared norm already summed in `sqn` (saturated: its top
+/// bit set if the sum overflowed 2^31). Values are signed 16-bit ones in u16s; the sum saturates as is_short_half
+/// does.
+pub(crate) fn is_short_half(sqn: u32, s2: &[u16; MAX_N], logn: u32) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut sum = sqn;
+    let mut ng = (sqn >> 31).wrapping_neg();
+    for u in 0..n {
+        let z = ((s2[u % MAX_N] as u32) ^ 0x8000).wrapping_sub(0x8000);
+        sum = sum.wrapping_add(z.wrapping_mul(z));
+        ng = ng | sum;
+    }
+    sum = sum | (ng >> 31).wrapping_neg();
+    sum <= l2bound(logn)
+}
+
+// ---- Verification (vrfy.c, pqclean.c) ----
+
+/// Whether s2 is a valid signature value for c0 under h, h given in NTT form times R (to_ntt_monty): s1 = c0 -
+/// s2·h mod q, centered, and (s1, s2) short.
+fn verify_raw(c0: &[u32; MAX_N], s2: &[u16; MAX_N], h: &[u32; MAX_N], logn: u32) -> bool {
+    let n = (1usize << (logn % 11)) % (MAX_N + 1);
+    let mut tt = [0u32; MAX_N];
+    for u in 0..n {
+        tt[u % MAX_N] = mq_of16(s2[u % MAX_N]);
+    }
+    mq_ntt(&mut tt, logn);
+    for u in 0..MAX_N {
+        tt[u] = mq_montymul(tt[u], h[u]);
+    }
+    mq_intt(&mut tt, logn);
+    let mut sqn = 0u32;
+    let mut ng = 0u32;
+    for u in 0..n {
+        let i = u % MAX_N;
+        let w = mq_sub(tt[i], c0[i]);
+        // Into [-q/2, q/2].
+        let z = w.wrapping_sub(Q & ((Q >> 1).wrapping_sub(w) >> 31).wrapping_neg());
+        sqn = sqn.wrapping_add(z.wrapping_mul(z));
+        ng = ng | sqn;
+    }
+    sqn = sqn | (ng >> 31).wrapping_neg();
+    is_short_half(sqn, s2, logn)
+}
+
+/// Falcon verification of `sig` (header byte 0x30 + logn, the 40-byte nonce, the compressed s2) on `msg` under
+/// `pk`, as liboqs's crypto_sign_verify: s2 must use the whole value, or the value must have the padded length
+/// with zeros after s2. Both variants accept both forms.
+pub fn verify(p: Params, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let logn = p.logn % 11;
+    if pk.len() != public_len(p) || byte_at(pk, 0) as u32 != logn {
+        return false;
+    }
+    let mut h = [0u32; MAX_N];
+    if !modq_decode(pk, 1, logn, &mut h) {
+        return false;
+    }
+    mq_ntt(&mut h, logn);
+    for u in 0..MAX_N {
+        h[u] = mq_montymul(h[u], 10952);
+    }
+    if sig.len() < 1 + NONCE || byte_at(sig, 0) as u32 != 0x30 + logn {
+        return false;
+    }
+    let len = sig.len() - 1 - NONCE;
+    if len == 0 {
+        return false;
+    }
+    let mut s2 = [0u16; MAX_N];
+    let used = comp_decode(sig, 1 + NONCE, len, logn, &mut s2);
+    if used == 0 {
+        return false;
+    }
+    if used != len {
+        if len != padded_len(p).wrapping_sub(1 + NONCE) {
+            return false;
+        }
+        for i in 0..len {
+            if i >= used && byte_at(sig, 1 + NONCE + i) != 0 {
+                return false;
+            }
+        }
+    }
+    let mut c0 = [0u32; MAX_N];
+    hash_to_point(&sig[1..(1 + NONCE)], msg, logn, &mut c0);
+    verify_raw(&c0, &s2, &h, logn)
+}
+
+/// Falcon key generation (crypto_sign_keypair) from `seed` (KEYGEN_RANDOM_LEN bytes, from `getrandom`), the
+/// seed of the SHAKE256 that every random choice is read from. Writes the public key (header byte, h) and the
+/// private key (header byte, f, g, F). False if a length is wrong, or (with probability below 2^-170) every
+/// candidate was rejected.
+pub fn keygen(p: Params, seed: &[u8], pk: &mut [u8], sk: &mut [u8]) -> bool {
+    let logn = p.logn % 11;
+    let n = (1usize << logn) % (MAX_N + 1);
+    if seed.len() != KEYGEN_RANDOM_LEN || pk.len() != public_len(p) || sk.len() != secret_len(p) {
+        return false;
+    }
+    let mut h = Shake256::new();
+    h.update(seed);
+    let mut rng = h.finish();
+    let mut f = [0u8; MAX_N];
+    let mut g = [0u8; MAX_N];
+    let mut cf = [0u8; MAX_N];
+    let mut hp = [0u32; MAX_N];
+    if !keygen::keygen(&mut rng, logn, &mut f, &mut g, &mut cf, &mut hp) {
+        return false;
+    }
+    let fb = (fg_bits(p) % 9) as u32;
+    let fl = (fg_bits(p) % 9) * n / 8;
+    for i in 0..sk.len() {
+        sk[i] = 0;
+    }
+    if sk.len() == 0 || pk.len() == 0 {
+        return false;
+    }
+    sk[0] = (0x50 + logn % 16) as u8;
+    trim_encode(&f, logn, fb, sk, 1);
+    trim_encode(&g, logn, fb, sk, 1 + fl);
+    trim_encode(&cf, logn, 8, sk, 1 + 2 * fl);
+    for i in 0..pk.len() {
+        pk[i] = 0;
+    }
+    pk[0] = (logn % 16) as u8;
+    modq_encode(&hp, logn, pk, 1);
+    true
+}
+
+/// The most signing attempts. The reference retries until (s1, s2) is short enough (and, padded, until the
+/// encoding fits). About one attempt in a thousand fails for Falcon-padded-1024, and fewer for the others (counted
+/// on the reference), so 32 all fail with probability far below 2^-128.
+const SIGN_ATTEMPTS: usize = 32;
+
+/// Falcon signing (crypto_sign_signature) of `msg` with the private key `sk`, from `rnd`: the nonce and the
+/// sampler's seed (SIGN_RANDOM_LEN bytes, from `getrandom`). Writes the signature (header byte, nonce, s2
+/// compressed, and zeros to the padded length for the padded variants) to the front of `sig`, which takes
+/// signature_len bytes, and returns its length; 0 if a length or the private key is wrong, or every attempt
+/// failed.
+pub fn sign(p: Params, sk: &[u8], msg: &[u8], rnd: &[u8], sig: &mut [u8]) -> usize {
+    let logn = p.logn % 11;
+    let n = (1usize << logn) % (MAX_N + 1);
+    if sk.len() != secret_len(p) || rnd.len() != SIGN_RANDOM_LEN || sig.len() < signature_len(p) {
+        return 0;
+    }
+    if byte_at(sk, 0) as u32 != 0x50 + logn {
+        return 0;
+    }
+    let fb = (fg_bits(p) % 9) as u32;
+    let fl = (fg_bits(p) % 9) * n / 8;
+    let mut f = [0u8; MAX_N];
+    let mut g = [0u8; MAX_N];
+    let mut cf = [0u8; MAX_N];
+    let mut cg = [0u8; MAX_N];
+    let ok_f = trim_decode(sk, 1, logn, fb, &mut f);
+    let ok_g = trim_decode(sk, 1 + fl, logn, fb, &mut g);
+    let ok_cf = trim_decode(sk, 1 + 2 * fl, logn, 8, &mut cf);
+    let ok_cg = complete_private(&f, &g, &cf, logn, &mut cg);
+    if !(ok_f && ok_g && ok_cf && ok_cg) {
+        return 0;
+    }
+    let mut hm = [0u32; MAX_N];
+    hash_to_point(&rnd[..NONCE], msg, logn, &mut hm);
+    let mut h = Shake256::new();
+    h.update(&rnd[NONCE..]);
+    let mut rng = h.finish();
+    let max = signature_len(p).wrapping_sub(1 + NONCE);
+    let mut len = 0usize;
+    let mut done = false;
+    for _ in 0..SIGN_ATTEMPTS {
+        if !done {
+            let mut prng = Prng::new(&mut rng);
+            let mut s2 = [0u16; MAX_N];
+            if sign::do_sign(&mut prng, &f, &g, &cf, &cg, &hm, logn, &mut s2) {
+                let v = comp_encode(&s2, logn, sig, 1 + NONCE, max);
+                if v != 0 {
+                    len = v.wrapping_add(1 + NONCE);
+                    done = true;
+                } else if !p.padded {
+                    // The reference fails rather than re-signing.
+                    done = true;
+                }
+            }
+        }
+    }
+    if len == 0 {
+        return 0;
+    }
+    if sig.len() < 1 + NONCE {
+        return 0;
+    }
+    sig[0] = (0x30 + logn % 16) as u8;
+    for i in 0..NONCE {
+        sig[1 + i] = byte_at(rnd, i);
+    }
+    if p.padded {
+        for i in 0..sig.len() {
+            if i >= len && i < signature_len(p) {
+                sig[i] = 0;
+            }
+        }
+        len = signature_len(p);
+    }
+    len
+}
