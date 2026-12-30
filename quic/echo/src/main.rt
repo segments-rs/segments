@@ -1,0 +1,736 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A QUIC echo server: one long-running process on one UDP socket, with QUIC versions 1 and 2 and TLS 1.3
+//! (`//quic/server`) written in Rattle and no foreign code. It echoes every bidirectional stream a client opens and every DATAGRAM frame,
+//! under ALPN `rattle-echo`.
+//!
+//! systemd binds the socket (`ListenDatagram=`, `Accept=no`) and passes it as fd 0 (`StandardInput=socket`), and
+//! the private key and certificate chain as open files from fd 3 on (`OpenFile=`). A datagram that names no
+//! connection goes to `quic_server::screen`, which keeps nothing: Version Negotiation for another version, a Retry
+//! when more than half the table is in use, an admission, or nothing; a reply is never longer than the datagram it
+//! answers. Connections live in a table of 32 made once on the heap and are found by their connection ID (8 random
+//! bytes each), or, for a client's first Initials, by its address and the ID it chose. Each connection keeps the
+//! anti-amplification limit itself (proved in `quic_server`). Receives time out at the earliest connection's
+//! deadline (at least 1 ms, at most 100 ms), so acknowledgements, retransmissions and timeouts go on time.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): `recvfrom`, `sendto`, `write` to fd 2 only, the
+//! receive timeout, `pread64` and `fstat` for the credentials, `clock_gettime`, `getrandom`, and the heap's own
+//! work. It may not panic, spawn, or make any other call. And it receives, sends and sets the timeout only on fd 0,
+//! its socket (`specs.OnSocket`, after each of its calls).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use p256::public_key;
+use quic_server::screen::{admit, reply, reset_token, stateless_reset};
+use quic_server::tickets::Tickets;
+use quic_server::{Conn, Flights, Rings, CID_LEN, EVENT_MIGRATED, EVENT_REVERTED, PATH_OTHER, PATH_PORT, PATH_SAME};
+
+const SOCKET: u32 = 0;
+const LOG: u32 = 2;
+const SLOTS: usize = 32;
+const RECEIVE_MOST: usize = 2048;
+/// The longest socket address kept: sockaddr_in6.
+const PEER_MOST: usize = 28;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const CREDENTIAL_FIRST: u32 = 3;
+const CREDENTIAL_END: u32 = 9;
+const KEY_MOST: usize = 256;
+const CHAIN_MOST: usize = 8192;
+/// The longest wait for a datagram, in microseconds.
+const WAIT_MOST: u64 = 100_000;
+
+mod heap_slots {
+    /// A connection: the client's address, and its QUIC state.
+    #[derive(Drop)]
+    pub struct Slot {
+        pub live: bool,
+        pub peer: [u8; 28],
+        pub peer_len: usize,
+        /// The address before the client moved, to go back to if the new path fails validation.
+        pub before: [u8; 28],
+        pub before_len: usize,
+        pub conn: quic_server::Conn,
+        /// Its handshake state: a test program keeps one per slot (the HTTP/3 program lends them from a pool).
+        pub hs: quic_server::Handshake,
+        /// Its stream rings, and which are free: a test program keeps twelve per slot.
+        pub rr: [quic_server::Ring; 12],
+        pub rf: [u32; 12],
+        pub rf_n: usize,
+        /// Its flight, for Application Data's packets in flight: a test program keeps one per slot.
+        pub ff: [quic_server::Flight; 1],
+        pub fz: [u32; 1],
+        pub fz_n: usize,
+        /// Its records: 256 packets in flight are in seventeen chunks of 16 at most, and it has no wide directory: sixteen.
+        pub cc: [quic_recovery::Records; 16],
+        pub cz: [u32; 16],
+        pub cz_n: usize,
+    }
+}
+
+use heap_slots::Slot;
+
+fn word(bytes: &[u8], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Microseconds on the monotonic clock, or zero if Linux refuses.
+fn monotonic_us() -> u64
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = word(&time, 0, 8);
+    let nanos = word(&time, 8, 8);
+    if seconds > (1 << 40) || nanos >= 1_000_000_000 {
+        return 0;
+    }
+    seconds * 1_000_000 + nanos / 1000
+}
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// Reads a whole regular file of at most `buf.len()` bytes by `pread64`.
+fn slurp(fd: u32, buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return None;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > buf.len() as u64 {
+        return None;
+    }
+    let size = size as usize;
+    let mut got = 0;
+    while got < size {
+        let n = sys::pread64(fd, &mut buf[got..size], got);
+        if n <= 0 || n as usize > size - got {
+            return None;
+        }
+        got += n as usize;
+    }
+    Some(size)
+}
+
+/// Where `needle` first occurs in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i + length needle.now ≤ length hay.now | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let mut same = true;
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false;
+            }
+        }
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1.
+fn private_key(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    find(der, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])?;
+    let at = find(der, &[0x02, 0x01, 0x01, 0x04, 0x20])?;
+    if at + 5 + 32 > der.len() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = der[at + 5 + i];
+    }
+    Some(key)
+}
+
+#[derive(Drop)]
+struct Credentials {
+    key: [u8; 32],
+    chain: [u8; CHAIN_MOST],
+    chain_len: usize,
+}
+
+/// Finds the key and the chain among the open files; refuses unless the key's public key is in the chain.
+fn credentials(c: &mut Credentials) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut have_key = false;
+    let mut have_chain = false;
+    let mut file = [0u8; CHAIN_MOST];
+    for fd in CREDENTIAL_FIRST..CREDENTIAL_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n <= CHAIN_MOST && n > 0 {
+                match private_key(&file[..n]) {
+                    Some(k) => {
+                        c.key = k;
+                        have_key = true;
+                    }
+                    None => {
+                        if file[0] == 0x30 {
+                            for i in 0..n {
+                                c.chain[i] = file[i];
+                            }
+                            c.chain_len = n;
+                            have_chain = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !have_key || !have_chain || c.chain_len > CHAIN_MOST {
+        return false;
+    }
+    match public_key(&c.key) {
+        Some(public) => find(&c.chain[..c.chain_len], &public).is_some(),
+        None => false,
+    }
+}
+
+/// Sends one datagram to `peer`; a failure (the socket's buffer full, say) is a datagram lost, which QUIC mends.
+fn send_to(bytes: &[u8], peer: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.is_empty() || peer.len() > PEER_MOST {
+        return;
+    }
+    sys::sendto(SOCKET, bytes, 0, Some(peer), peer.len() as u32);
+}
+
+/// Sends what the connection has to send, to its client.
+fn flush(slot: &mut Slot, now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; 1500];
+    let len = if slot.peer_len > PEER_MOST { PEER_MOST } else { slot.peer_len };
+    let mut rings = Rings { ring: &mut slot.rr, free: &mut slot.rf, free_n: slot.rf_n, body: &mut [], body_free: &mut [], body_free_n: 0 };
+    let mut fl = Flights { flight: &mut slot.ff, free: &mut slot.fz, free_n: slot.fz_n, wide: &mut [], wide_free: &mut [], wide_free_n: 0, chunk: &mut slot.cc, chunk_free: &mut slot.cz, chunk_free_n: slot.cz_n };
+    for _ in 0..64 {
+        match slot.conn.datagram(&mut out, now, &mut slot.hs, &mut rings, &mut fl) {
+            Some(n) => {
+                if n <= out.len() {
+                    send_to(&out[..n], &slot.peer[..len]);
+                }
+            }
+            None => {
+                slot.rf_n = rings.free_n;
+                slot.fz_n = fl.free_n;
+                slot.cz_n = fl.chunk_free_n;
+                return;
+            }
+        }
+    }
+    slot.conn.turn_over(now);
+    slot.rf_n = rings.free_n;
+    slot.fz_n = fl.free_n;
+    slot.cz_n = fl.chunk_free_n;
+}
+
+/// Echoes what the client sent on its bidirectional streams, and ends each stream the client ended.
+fn echo(slot: &mut Slot)
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut buf = [0u8; 2048];
+    let mut rings = Rings { ring: &mut slot.rr, free: &mut slot.rf, free_n: slot.rf_n, body: &mut [], body_free: &mut [], body_free_n: 0 };
+    for _ in 0..64 {
+        match slot.conn.readable() {
+            Some(id) => {
+                let (n, fin) = slot.conn.read(id, &mut buf, &mut rings);
+                if id & 2 == 0 && n <= buf.len() {
+                    slot.conn.write(id, &buf[..n], &mut rings);
+                    if fin {
+                        slot.conn.finish(id);
+                    }
+                }
+            }
+            None => {
+                slot.rf_n = rings.free_n;
+                return;
+            }
+        }
+    }
+    slot.rf_n = rings.free_n;
+}
+
+/// Echoes the DATAGRAM frames (RFC 9221) that came in `dg`, each in a datagram of its own; those that can't go now are
+/// dropped, as a sender of such frames may.
+fn echo_datagrams(slot: &mut Slot, dg: &[u8], now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; 1500];
+    let len = if slot.peer_len > PEER_MOST { PEER_MOST } else { slot.peer_len };
+    for i in 0..quic_server::DATAGRAMS_IN {
+        if let Some((from, to, _)) = slot.conn.datagram_in(i) {
+            if from <= to && to <= dg.len() {
+                let mut fl = Flights { flight: &mut slot.ff, free: &mut slot.fz, free_n: slot.fz_n, wide: &mut [], wide_free: &mut [], wide_free_n: 0, chunk: &mut slot.cc, chunk_free: &mut slot.cz, chunk_free_n: slot.cz_n };
+                let sent = slot.conn.send_datagram(&mut out, &dg[from..to], now, &mut fl);
+                slot.fz_n = fl.free_n;
+                slot.cz_n = fl.chunk_free_n;
+                if let Some(n) = sent {
+                    if n <= out.len() {
+                        send_to(&out[..n], &slot.peer[..len]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The connection a datagram names: by one of its connection IDs (a short header's first 8 bytes after the first
+/// byte; a long header's Destination Connection ID), wherever it came from, or, for a client's first Initials, by
+/// its address and the ID it chose.
+fn find_slot(slots: &[Slot], dg: &[u8], peer: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if dg.is_empty() {
+        return None;
+    }
+    let (at, len) = if dg[0] & 0x80 == 0 {
+        (1, CID_LEN)
+    } else {
+        if dg.len() < 6 {
+            return None;
+        }
+        (6, dg[5] as usize)
+    };
+    if at + len > dg.len() || len > 20 {
+        return None;
+    }
+    let dcid = &dg[at..at + len];
+    for i in 0..slots.len() {
+        let s = &slots[i];
+        if s.live && s.peer_len <= PEER_MOST {
+            if s.conn.owns(dcid) {
+                return Some(i);
+            }
+            if dg[0] & 0x80 != 0 && same(dcid, s.conn.admission.dcid()) && same(peer, &s.peer[..s.peer_len]) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Which path a datagram from `from` came on, against the connection's address: the same, the same host on
+/// another port (a NAT rebinding, most likely), or another address. sockaddr_in and sockaddr_in6 both have the
+/// family in bytes 0 and 1 and the port in 2 and 3.
+fn path_of(slot: &Slot, from: &[u8]) -> u8
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if slot.peer_len > PEER_MOST || from.len() != slot.peer_len || from.len() < 4 {
+        return if slot.peer_len <= PEER_MOST && same(from, &slot.peer[..slot.peer_len]) { PATH_SAME } else { PATH_OTHER };
+    }
+    if same(from, &slot.peer[..slot.peer_len]) {
+        return PATH_SAME;
+    }
+    if from[0] == slot.peer[0] && from[1] == slot.peer[1] && same(&from[4..], &slot.peer[4..slot.peer_len]) {
+        PATH_PORT
+    } else {
+        PATH_OTHER
+    }
+}
+
+/// Sends a PATH_RESPONSE owed on another path, to `to`: within three times what came from there (proved in
+/// `quic_server`).
+fn answer_probe(slot: &mut Slot, to: &[u8], now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; 1500];
+    let mut fl = Flights { flight: &mut slot.ff, free: &mut slot.fz, free_n: slot.fz_n, wide: &mut [], wide_free: &mut [], wide_free_n: 0, chunk: &mut slot.cc, chunk_free: &mut slot.cz, chunk_free_n: slot.cz_n };
+    let got = slot.conn.probe_datagram(&mut out, now, &mut fl);
+    slot.fz_n = fl.free_n;
+    slot.cz_n = fl.chunk_free_n;
+    if let Some(n) = got {
+        if n <= out.len() {
+            send_to(&out[..n], to);
+        }
+    }
+}
+
+/// After a datagram: follow the client to the address it came from if it moved, or answer its probe there.
+fn moved(slot: &mut Slot, events: u8, from: &[u8], path: u8, now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if from.len() > PEER_MOST || slot.peer_len > PEER_MOST {
+        return;
+    }
+    if events & EVENT_MIGRATED != 0 {
+        for i in 0..PEER_MOST {
+            slot.before[i] = slot.peer[i];
+            slot.peer[i] = if i < from.len() { from[i] } else { 0 };
+        }
+        slot.before_len = slot.peer_len;
+        slot.peer_len = from.len();
+        log(b"quic: moved\n");
+    } else if path != PATH_SAME {
+        answer_probe(slot, from, now);
+    }
+}
+
+/// Connection IDs the connection wants, each with the reset token this server derives for it.
+fn fresh_cids(slot: &mut Slot, secret: &[u8; 32])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..4 {
+        if slot.conn.wants_cid() {
+            let mut cid = [0u8; CID_LEN];
+            if sys::getrandom(&mut cid, 0) != CID_LEN as isize {
+                return;
+            }
+            let token = reset_token(secret, &cid);
+            slot.conn.add_cid(&cid, &token);
+        }
+    }
+}
+
+fn live_count(slots: &[Slot]) -> usize
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut n: usize = 0;
+    for i in 0..slots.len() {
+        if slots[i].live && n < slots.len() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// A datagram from `peer`.
+fn arrived(slots: &mut [Slot], dg: &mut [u8], peer: &[u8], now: u64, secret: &[u8; 32], c: &Credentials, tickets: &mut Tickets)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.is_empty() || peer.len() > PEER_MOST || c.chain_len > CHAIN_MOST {
+        return;
+    }
+    if let Some(i) = find_slot(slots, dg, peer) {
+        if i < slots.len() {
+            let slot = &mut slots[i];
+            let path = path_of(slot, peer);
+            let mut rings = Rings { ring: &mut slot.rr, free: &mut slot.rf, free_n: slot.rf_n, body: &mut [], body_free: &mut [], body_free_n: 0 };
+            let mut fl = Flights { flight: &mut slot.ff, free: &mut slot.fz, free_n: slot.fz_n, wide: &mut [], wide_free: &mut [], wide_free_n: 0, chunk: &mut slot.cc, chunk_free: &mut slot.cz, chunk_free_n: slot.cz_n };
+            let events = slot.conn.receive(dg, now, &c.chain[..c.chain_len], &c.key, path, tickets, &mut slot.hs, &mut rings, &mut fl);
+            slot.rf_n = rings.free_n;
+            slot.fz_n = fl.free_n;
+            slot.cz_n = fl.chunk_free_n;
+            moved(slot, events, peer, path, now);
+            echo(slot);
+            echo_datagrams(slot, dg, now);
+            fresh_cids(slot, secret);
+            flush(slot, now);
+        }
+        return;
+    }
+    let mut noise = [0u8; 64];
+    if sys::getrandom(&mut noise, 0) != 64 {
+        return;
+    }
+    let mut out = [0u8; 1500];
+    // A short header to a connection ID no connection has: a Stateless Reset, shorter than what came.
+    if let Some(n) = stateless_reset(dg, CID_LEN, secret, &noise, &mut out) {
+        if n <= out.len() && n < dg.len() {
+            send_to(&out[..n], peer);
+        }
+        return;
+    }
+    // A Retry when more than half the table is in use: those clients prove their address first.
+    let demand = live_count(slots) > slots.len() / 2;
+    let mut fresh = [0u8; 8];
+    for i in 0..8 {
+        fresh[i] = noise[i];
+    }
+    if let Some(n) = reply(dg, peer, secret, now / 1_000_000, demand, &fresh, &mut out) {
+        // Never longer than what came (proved in `screen::reply`).
+        if n <= out.len() && n <= dg.len() {
+            send_to(&out[..n], peer);
+        }
+        return;
+    }
+    if let Some(a) = admit(dg, peer, secret, now / 1_000_000, demand) {
+        open(slots, dg, peer, now, &a, c, secret, tickets);
+    }
+}
+
+/// A new connection, in a free slot.
+fn open(slots: &mut [Slot], dg: &mut [u8], peer: &[u8], now: u64, a: &quic_server::screen::Admission, c: &Credentials, secret: &[u8; 32], tickets: &mut Tickets)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.len() > PEER_MOST || c.chain_len > CHAIN_MOST {
+        return;
+    }
+    let mut chosen = slots.len();
+    for i in 0..slots.len() {
+        if !slots[i].live && chosen == slots.len() {
+            chosen = i;
+        }
+    }
+    if chosen >= slots.len() {
+        log(b"quic: table full\n");
+        return;
+    }
+    let mut random = [0u8; quic_server::RANDOM_LEN + CID_LEN];
+    if sys::getrandom(&mut random, 0) != (quic_server::RANDOM_LEN + CID_LEN) as isize {
+        return;
+    }
+    let mut keys = [0u8; quic_server::RANDOM_LEN];
+    let mut cid = [0u8; CID_LEN];
+    for i in 0..quic_server::RANDOM_LEN {
+        keys[i] = random[i];
+    }
+    for i in 0..CID_LEN {
+        cid[i] = random[quic_server::RANDOM_LEN + i];
+    }
+    let token = reset_token(secret, &cid);
+    let slot = &mut slots[chosen];
+    slot.conn = Conn::new(&keys, &cid, &token, a, b"rattle-echo", now);
+    slot.conn.take_handshake(&mut slot.hs);
+    slot.conn.take_datagrams();
+    // The slot's rings are its own: all free again for the new connection.
+    for k in 0..12 {
+        slot.rr[k].owner = 0;
+        slot.rf[k] = (11 - k) as u32;
+    }
+    slot.rf_n = 12;
+    slot.ff[0] = quic_server::Flight::new();
+    slot.fz = [0];
+    slot.fz_n = 1;
+    for k in 0..16 {
+        slot.cc[k].owner = 0;
+        slot.cz[k] = (15 - k) as u32;
+    }
+    slot.cz_n = 16;
+    slot.live = true;
+    for i in 0..PEER_MOST {
+        slot.peer[i] = if i < peer.len() { peer[i] } else { 0 };
+    }
+    slot.peer_len = peer.len();
+    slot.before_len = 0;
+    log(b"quic: open\n");
+    let mut rings = Rings { ring: &mut slot.rr, free: &mut slot.rf, free_n: slot.rf_n, body: &mut [], body_free: &mut [], body_free_n: 0 };
+    let mut fl = Flights { flight: &mut slot.ff, free: &mut slot.fz, free_n: slot.fz_n, wide: &mut [], wide_free: &mut [], wide_free_n: 0, chunk: &mut slot.cc, chunk_free: &mut slot.cz, chunk_free_n: slot.cz_n };
+    slot.conn.receive(dg, now, &c.chain[..c.chain_len], &c.key, PATH_SAME, tickets, &mut slot.hs, &mut rings, &mut fl);
+    slot.rf_n = rings.free_n;
+    slot.fz_n = fl.free_n;
+    slot.cz_n = fl.chunk_free_n;
+    echo(slot);
+    flush(slot, now);
+}
+
+/// Timers that are due, and connections that are over.
+fn tick(slots: &mut [Slot], now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for i in 0..slots.len() {
+        if slots[i].live {
+            let due = match slots[i].conn.deadline() {
+                Some(t) => t <= now,
+                None => false,
+            };
+            if due {
+                let s = &mut slots[i];
+                let mut rings = Rings { ring: &mut s.rr, free: &mut s.rf, free_n: s.rf_n, body: &mut [], body_free: &mut [], body_free_n: 0 };
+                let mut fl = Flights { flight: &mut s.ff, free: &mut s.fz, free_n: s.fz_n, wide: &mut [], wide_free: &mut [], wide_free_n: 0, chunk: &mut s.cc, chunk_free: &mut s.cz, chunk_free_n: s.cz_n };
+                s.conn.poll(now, &mut s.hs, &mut rings, &mut fl);
+                s.rf_n = rings.free_n;
+                s.fz_n = fl.free_n;
+                s.cz_n = fl.chunk_free_n;
+            }
+            // A new path that failed validation: back to the address before.
+            if slots[i].conn.events() & EVENT_REVERTED != 0 && slots[i].before_len > 0 && slots[i].before_len <= PEER_MOST {
+                let s = &mut slots[i];
+                for k in 0..PEER_MOST {
+                    s.peer[k] = s.before[k];
+                }
+                s.peer_len = s.before_len;
+                log(b"quic: back\n");
+            }
+            if slots[i].conn.is_closed() {
+                slots[i].live = false;
+                log(b"quic: closed\n");
+            } else {
+                flush(&mut slots[i], now);
+            }
+        }
+    }
+}
+
+/// How long to wait for the next datagram: until the earliest deadline, at least 1 ms and at most 100 ms.
+fn wait_us(slots: &[Slot], now: u64) -> u64
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let mut wait = WAIT_MOST;
+    for i in 0..slots.len() {
+        if slots[i].live {
+            if let Some(t) = slots[i].conn.deadline() {
+                let w = if t > now { t - now } else { 0 };
+                if w < wait {
+                    wait = w;
+                }
+            }
+        }
+    }
+    if wait < 1000 { 1000 } else { wait }
+}
+
+/// The table of connections, made once.
+fn table() -> Option<Vec<Slot>>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    if v.try_reserve(SLOTS).is_err() {
+        return None;
+    }
+    let none = quic_server::screen::Admission {
+        version: 1,
+        odcid: [0u8; 20],
+        odcid_len: 0,
+        dcid: [0u8; 20],
+        dcid_len: 0,
+        scid: [0u8; 20],
+        scid_len: 0,
+        retried: false,
+    };
+    for _ in 0..SLOTS {
+        let slot = Slot {
+            live: false,
+            peer: [0u8; PEER_MOST],
+            peer_len: 0,
+            before: [0u8; PEER_MOST],
+            before_len: 0,
+            conn: Conn::new(&[0u8; quic_server::RANDOM_LEN], &[0u8; CID_LEN], &[0u8; 16], &none, b"rattle-echo", 0),
+            hs: quic_server::Handshake::new(),
+            rr: [quic_server::Ring::new(); 12],
+            rf: [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+            rf_n: 12,
+            ff: [quic_server::Flight::new(); 1],
+            fz: [0],
+            fz_n: 1,
+            cc: [quic_recovery::Records::new(); 16],
+            cz: [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+            cz_n: 16,
+        };
+        if v.push_within_capacity(slot).is_err() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+fn serve(slots: &mut [Slot], secret: &[u8; 32], c: &Credentials, tickets: &mut Tickets)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut dg = [0u8; RECEIVE_MOST];
+    loop {
+        // The receive timeout: until the next deadline.
+        let wait = wait_us(slots, monotonic_us());
+        let mut timeout = [0u8; 16];
+        let usec = wait.to_le_bytes();
+        for i in 0..8 {
+            timeout[8 + i] = usec[i];
+        }
+        sys::setsockopt_rcvtimeo(SOCKET, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+        let mut address = [0u8; 128];
+        let mut address_len = [128u8, 0, 0, 0];
+        let n = sys::recvfrom(SOCKET, &mut dg, 0, &mut address, &mut address_len);
+        let now = monotonic_us();
+        if n > 0 && n as usize <= RECEIVE_MOST {
+            let len = address_len[0] as usize;
+            if len > 0 && len <= PEER_MOST {
+                arrived(slots, &mut dg[..n as usize], &address[..len], now, secret, c, tickets);
+            }
+        }
+        tick(slots, now);
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own specs.OnSocket io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let mut c = Credentials { key: [0u8; 32], chain: [0u8; CHAIN_MOST], chain_len: 0 };
+    if !credentials(&mut c) {
+        log(b"quic: no credentials\n");
+        return 1;
+    }
+    let mut secret = [0u8; 32];
+    if sys::getrandom(&mut secret, 0) != 32 {
+        log(b"quic: getrandom\n");
+        return 1;
+    }
+    // 100 ms, and a check that fd 0 is a socket.
+    let timeout = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x86, 0x01, 0, 0, 0, 0, 0];
+    if sys::setsockopt_rcvtimeo(SOCKET, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16) != 0 {
+        log(b"quic: not a socket on fd 0\n");
+        return 1;
+    }
+    let Some(mut slots) = table() else {
+        log(b"quic: no memory\n");
+        return 1;
+    };
+    log(b"quic: ready\n");
+    let mut tickets = Tickets::from_secret(&secret);
+    serve(slots.as_mut_slice(), &secret, &c, &mut tickets);
+    0
+}
