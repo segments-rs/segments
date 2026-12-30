@@ -1,0 +1,694 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reads and makes signatures in JSON: JWS (RFC 7515) with the headers of JAdES (ETSI TS 119 182-1).
+//!
+//! ```
+//! let signed = Signed::read(text)?;               // compact, or JSON with one signature or several
+//! for n in 0..signed.signatures().len() {
+//!     signed.verify(n, &key, &files)?;            // the key made this signature, over the payload or over these files
+//!     signed.payload(n)?;                         // which are these bytes, if they are in it
+//! }
+//! ```
+//!
+//! **The payload is what was signed, and nothing else in the file is.** So whoever reads another member of the JSON around it reads
+//! something that anybody can have put there.
+//!
+//! - A header that has a member twice is refused, since two programs could read two different ones.
+//! - A header can name members that a reader has to understand (`crit`). One that isn't known here makes the signature `Unsupported`.
+//! - The algorithm has to fit the key, and `none` isn't one.
+//! - What is collected later, such as time stamps, has to be in base64, as it is in nearly all files. Of what is in plain JSON only
+//!   certificates, lists, answers and time stamps on the signature are read, since those over more need rules for how JSON is written.
+//! - Files beside the signature are found by name, and nothing is fetched. Signatures over the headers of HTTP aren't supported.
+//! - The standard has a way to sign several files one after another without a hash for each (`ObjectIdByURI`). Then somebody could
+//!   move bytes from the end of one file to the start of the next and the signature would stay good, so that is only read for one file.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod evidence;
+mod text;
+mod write;
+#[cfg(test)]
+mod tests;
+
+pub use evidence::{Kind, Mark, Piece, Token};
+pub use text::{decode, encode};
+pub use write::{add_archive, add_evidence, add_stamp, digest, Draft, Payload};
+
+use cades::Level;
+use certificate::Certificate;
+use ecdsa::Curve;
+use gost28147::Sbox;
+use refusals::Refusal;
+use rsa::Pss;
+use signature::{AnyHash, Hash, PublicKey, Scheme};
+use text::{is_object, list, string, value, whole};
+use xades::unknown;
+
+/// How many signatures a file may have, and how many files a signature may be over.
+const SIGNATURES_MOST: usize = 256;
+const FILES_MOST: usize = 4096;
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Refusal> {
+    if der::append(out, bytes) { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// How a signature is made.
+#[derive(Clone, Copy, Drop)]
+pub enum Way {
+    Known(Scheme),
+    /// `EdDSA`, which leaves it to the key which of the two curves it is.
+    Edwards,
+}
+
+impl Way {
+    pub fn with(self, key: &PublicKey) -> Scheme {
+        match (self, key) {
+            (Way::Known(scheme), _) => scheme,
+            (Way::Edwards, PublicKey::Ed448(_)) => Scheme::Ed448,
+            (Way::Edwards, _) => Scheme::Ed25519,
+        }
+    }
+}
+
+/// What the names in `alg` mean (RFC 7518, RFC 8037 and RFC 9864).
+fn way(name: &[u8]) -> Result<Way, Refusal> {
+    Ok(Way::Known(match name {
+        b"RS256" => Scheme::RsaPkcs1(Hash::Sha256),
+        b"RS384" => Scheme::RsaPkcs1(Hash::Sha384),
+        b"RS512" => Scheme::RsaPkcs1(Hash::Sha512),
+        b"PS256" => Scheme::RsaPss(Pss::new(Hash::Sha256)),
+        b"PS384" => Scheme::RsaPss(Pss::new(Hash::Sha384)),
+        b"PS512" => Scheme::RsaPss(Pss::new(Hash::Sha512)),
+        b"ES256" => Scheme::Ecdsa(Hash::Sha256),
+        b"ES384" => Scheme::Ecdsa(Hash::Sha384),
+        b"ES512" => Scheme::Ecdsa(Hash::Sha512),
+        b"Ed25519" => Scheme::Ed25519,
+        b"Ed448" => Scheme::Ed448,
+        b"ML-DSA-44" => Scheme::MlDsa44,
+        b"ML-DSA-65" => Scheme::MlDsa65,
+        b"ML-DSA-87" => Scheme::MlDsa87,
+        b"EdDSA" => return Ok(Way::Edwards),
+        _ => return Err(unknown()),
+    }))
+}
+
+/// A hash by the name that JAdES has for it, or by its address in XML, as some programs write it.
+fn hash(name: &[u8]) -> Result<Hash, Refusal> {
+    match name {
+        b"S256" => Ok(Hash::Sha256),
+        b"S384" => Ok(Hash::Sha384),
+        b"S512" => Ok(Hash::Sha512),
+        b"S3-256" => Ok(Hash::Sha3_256),
+        b"S3-384" => Ok(Hash::Sha3_384),
+        b"S3-512" => Ok(Hash::Sha3_512),
+        _ => match xades::hash(name)?.with(&Sbox::ukraine()) {
+            AnyHash::Common(hash) => Ok(hash),
+            _ => Err(unknown()),
+        },
+    }
+}
+
+/// A file that is signed beside the signature.
+#[derive(Drop)]
+pub struct Listed {
+    pub name: Vec<u8>,
+    /// Its hash, if the signature has that.
+    pub digest: Option<Vec<u8>>,
+}
+
+/// What a signature is over.
+#[derive(Drop)]
+pub enum Over {
+    /// What stands in the file with it.
+    Payload,
+    /// Something that isn't there, and has no name.
+    Elsewhere,
+    /// These files, one after another, or by their hashes.
+    Files(Vec<Listed>),
+    /// Something that isn't supported.
+    Unknown,
+}
+
+/// The hash of the signer's certificate, as a signature names it.
+#[derive(Drop)]
+struct Bound {
+    hash: Result<Hash, Refusal>,
+    digest: Vec<u8>,
+}
+
+/// A signature.
+#[derive(Drop)]
+pub struct Signature {
+    /// The signed header and the signature's value, both in base64 as they stand in the file.
+    pub(crate) protected: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    /// The signed header as JSON.
+    header: Vec<u8>,
+    pub way: Result<Way, Refusal>,
+    /// Whether the payload is signed in base64, and not as it is.
+    pub(crate) is_encoded: bool,
+    /// Whether something in the header has to be understood that isn't known here.
+    has_unknown: bool,
+    pub over: Over,
+    hash: Option<Result<Hash, Refusal>>,
+    bound: Vec<Bound>,
+    /// The time that the signer claims.
+    pub time: Option<u64>,
+    /// Whether there are unsigned members in the header that aren't kept when something is added.
+    pub(crate) has_more: bool,
+    /// Whether something stands with it that nobody signed, and that no signature needs. RFC 7515 lets programs pass over that in silence.
+    pub has_loose: bool,
+    pub(crate) parts: Vec<evidence::Part>,
+    pub(crate) pieces: Vec<Piece>,
+    pub(crate) tokens: Vec<Token>,
+}
+
+/// A file with signatures.
+#[derive(Drop)]
+pub struct Signed {
+    /// What the signatures are over, as it stands in the file. Without the JSON around it, but still in base64, if it is.
+    pub(crate) payload: Option<Vec<u8>>,
+    signatures: Vec<Signature>,
+}
+
+/// The names in `crit` that are known here. Those of RFC 7515 itself may not be there.
+const CRITICAL: [&[u8]; 11] = [b"b64", b"sigD", b"sigT", b"iat", b"x5t#o", b"sigX5ts", b"srCms", b"sigPl", b"srAts", b"adoTst", b"sigPId"];
+
+/// The members of a file with several signatures, those of each of them, and those of a file with one.
+const SEVERAL: [&[u8]; 2] = [b"payload", b"signatures"];
+const LISTED: [&[u8]; 3] = [b"protected", b"header", b"signature"];
+const ALONE: [&[u8]; 4] = [b"payload", b"protected", b"header", b"signature"];
+
+/// Whether an object has a member that isn't one of these.
+fn has_others(own: &[u8], object: (usize, usize), known: &[&[u8]]) -> Result<bool, Refusal> {
+    for (key, _) in &text::members(own, object)? {
+        let mut is_known = false;
+        for name in known {
+            is_known |= *name == key.as_slice();
+        }
+        if !is_known {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl Signed {
+    /// Reads a file: three texts with dots between them, or JSON with one signature or several.
+    pub fn read(file: &[u8]) -> Result<Signed, Refusal> {
+        let own = file.trim_ascii();
+        if let [b'{', ..] = own { Signed::from_json(own) } else { Signed::from_compact(own) }
+    }
+
+    fn from_compact(own: &[u8]) -> Result<Signed, Refusal> {
+        let Some((protected, rest)) = before_dot(own) else { return Err(Refusal::Malformed) };
+        let Some((payload, value)) = before_dot(rest) else { return Err(Refusal::Malformed) };
+        let mut out = Signed { payload: None, signatures: Vec::new() };
+        if !payload.is_empty() {
+            let mut text = Vec::new();
+            append(&mut text, payload)?;
+            out.payload = Some(text);
+        }
+        let one = signature(protected, value, None, out.payload.is_some())?;
+        push(&mut out.signatures, one)?;
+        Ok(out)
+    }
+
+    fn from_json(own: &[u8]) -> Result<Signed, Refusal> {
+        let all = whole(own)?;
+        let mut out = Signed { payload: None, signatures: Vec::new() };
+        if let Some(payload) = value(own, all, b"payload")? {
+            let text = string(own, payload)?;
+            if !text.is_empty() {
+                out.payload = Some(text);
+            }
+        }
+        let mut has_loose = false;
+        match value(own, all, b"signatures")? {
+            Some(several) => {
+                // RFC 7515 section 7.2.2: it is one or the other.
+                if value(own, all, b"signature")?.is_some() {
+                    return Err(Refusal::Malformed);
+                }
+                has_loose = has_others(own, all, &SEVERAL)?;
+                for one in &list(own, several, SIGNATURES_MOST)? {
+                    is_object(own, *one)?;
+                    out.add(own, *one, &LISTED)?;
+                }
+            }
+            None => out.add(own, all, &ALONE)?,
+        }
+        let is_encoded = match out.signatures.first() {
+            Some(first) => first.is_encoded,
+            None => return Err(Refusal::Malformed),
+        };
+        for n in 0..out.signatures.len() {
+            if let Some(s) = out.signatures.get_mut(n) {
+                // RFC 7797 section 3: the payload stands there once, and can only be written in one way.
+                if s.is_encoded != is_encoded {
+                    return Err(Refusal::Malformed);
+                }
+                s.has_loose |= has_loose;
+            }
+        }
+        Ok(out)
+    }
+
+    fn add(&mut self, own: &[u8], object: (usize, usize), known: &[&[u8]]) -> Result<(), Refusal> {
+        let (Some(protected), Some(made)) = (value(own, object, b"protected")?, value(own, object, b"signature")?) else { return Err(Refusal::Malformed) };
+        let protected = string(own, protected)?;
+        let made = string(own, made)?;
+        let header = match value(own, object, b"header")? {
+            Some(at) => {
+                is_object(own, at)?;
+                own.get(at.0..at.1)
+            }
+            None => None,
+        };
+        let mut one = signature(protected.as_slice(), made.as_slice(), header, self.payload.is_some())?;
+        one.has_loose |= has_others(own, object, known)?;
+        push(&mut self.signatures, one)
+    }
+
+    pub fn signatures(&self) -> &[Signature] {
+        self.signatures.as_slice()
+    }
+
+    /// The bytes that a signature is over, if they are in the file.
+    pub fn payload(&self, n: usize) -> Result<Option<Vec<u8>>, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        let (Over::Payload, Some(text)) = (&s.over, &self.payload) else { return Ok(None) };
+        if s.is_encoded {
+            return Ok(Some(decode(text.as_slice())?));
+        }
+        let mut out = Vec::new();
+        append(&mut out, text.as_slice())?;
+        Ok(Some(out))
+    }
+
+    /// Adds what stands for the payload in what is signed. `is_named` is for time stamps, which are over the files themselves also
+    /// where the signature is over their hashes.
+    pub(crate) fn content(&self, s: &Signature, files: &[(&[u8], &[u8])], is_stamp: bool, out: &mut Vec<u8>) -> Result<(), Refusal> {
+        match &s.over {
+            Over::Payload => match &self.payload {
+                Some(text) => append(out, text.as_slice()),
+                None => Err(Refusal::Malformed),
+            },
+            Over::Elsewhere => match files {
+                [(_, data)] => put(s.is_encoded, data, out),
+                _ => Err(Refusal::Unknown),
+            },
+            Over::Files(names) => {
+                if s.hash.is_some() && !is_stamp {
+                    return Ok(());
+                }
+                for own in names {
+                    put(s.is_encoded, named(own.name.as_slice(), files)?, out)?;
+                }
+                Ok(())
+            }
+            Over::Unknown => Err(unknown()),
+        }
+    }
+
+    /// Whether this key made a signature, and over what is in the file, or over these files with their names. `Unknown` if a file
+    /// isn't there or is there twice. `Mismatch` if the key made the signature, but one of the files isn't what was signed.
+    pub fn verify(&self, n: usize, key: &PublicKey, files: &[(&[u8], &[u8])]) -> Result<(), Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        let way = s.way?;
+        if s.has_unknown {
+            return Err(unknown());
+        }
+        let mut own = Vec::new();
+        append(&mut own, s.protected.as_slice())?;
+        push(&mut own, b'.')?;
+        self.content(s, files, false, &mut own)?;
+        let raw = decode(s.value.as_slice())?;
+        let scheme = way.with(key);
+        match &scheme {
+            Scheme::Ecdsa(hash) => {
+                let PublicKey::Ec(curve, _) = key else { return Err(Refusal::OtherKey) };
+                if !fits(hash, curve) {
+                    return Err(Refusal::OtherKey);
+                }
+                if raw.len() != curve.size().saturating_mul(2) {
+                    return Err(Refusal::WrongSignature);
+                }
+                signature::verify(&scheme, key, own.as_slice(), xades::halves(raw.as_slice())?.as_slice())?;
+            }
+            _ => signature::verify(&scheme, key, own.as_slice(), raw.as_slice())?,
+        }
+        s.are_right(files)
+    }
+
+    /// The signature's own bytes.
+    pub fn value(&self, n: usize) -> Result<Vec<u8>, Refusal> {
+        match self.signatures.get(n) {
+            Some(s) => decode(s.value.as_slice()),
+            None => Err(Refusal::Malformed),
+        }
+    }
+
+    /// Whether a certificate can be the signer's, by what the signature says. `None` if it says nothing that is signed.
+    pub fn is_bound_to(&self, n: usize, c: &Certificate) -> Result<Option<bool>, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        if s.bound.is_empty() {
+            return Ok(None);
+        }
+        for own in &s.bound {
+            // An old hash is enough here. Whoever can make two certificates with one hash still needs an authority to sign both.
+            if AnyHash::Common(own.hash?).digest(c.der).bytes() == own.digest.as_slice() {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// The rules that the signer names, by an address or a number as it is written there, and what the signature is said to mean.
+    pub fn policy(&self, n: usize) -> Result<Option<Vec<u8>>, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        let own = s.header.as_slice();
+        match value(own, whole(own)?, b"sigPId")? {
+            Some(at) => identifier(own, at),
+            None => Ok(None),
+        }
+    }
+
+    pub fn commitment(&self, n: usize) -> Result<Option<Vec<u8>>, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        let own = s.header.as_slice();
+        let Some(at) = value(own, whole(own)?, b"srCms")? else { return Ok(None) };
+        let all = list(own, at, 256)?;
+        let Some(first) = all.first() else { return Ok(None) };
+        is_object(own, *first)?;
+        match value(own, *first, b"commId")? {
+            Some(at) => identifier(own, at),
+            None => Err(Refusal::Malformed),
+        }
+    }
+
+    /// Whether others signed this signature (`cSig`), which isn't checked here.
+    pub fn is_countersigned(&self, n: usize) -> bool {
+        match self.signatures.get(n) {
+            Some(s) => s.has(b"cSig"),
+            None => false,
+        }
+    }
+
+    /// Which parts a signature has, by their names in the standard. That they are any good is another question.
+    pub fn level(&self, n: usize) -> Result<Level, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        if s.bound.is_empty() {
+            return Ok(Level::Plain);
+        }
+        let mut out = if s.time.is_some() { Level::Basic } else { Level::Old };
+        let is_stamped = s.has(b"sigTst");
+        if is_stamped {
+            out = Level::Stamped;
+        }
+        if s.has(b"xRefs") {
+            out = if s.has(b"sigRTst") || s.has(b"rfsTst") { Level::NamedStamped } else { Level::Named };
+        }
+        if is_stamped && s.has_evidence() {
+            out = Level::Long;
+        }
+        if s.has(b"arcTst") {
+            out = Level::Archive;
+        }
+        Ok(out)
+    }
+}
+
+/// Whether the name for ECDSA with this hash also stands for this curve (RFC 7518 section 3.4), as `ES256` does for P-256.
+pub(crate) fn fits(hash: &Hash, curve: &Curve) -> bool {
+    match (hash, curve) {
+        (Hash::Sha256, Curve::P256) | (Hash::Sha384, Curve::P384) | (Hash::Sha512, Curve::P521) => true,
+        _ => false,
+    }
+}
+
+/// The file with this name.
+fn named<'f>(name: &[u8], files: &[(&[u8], &'f [u8])]) -> Result<&'f [u8], Refusal> {
+    let mut found = None;
+    for (own, data) in files {
+        if *own == name {
+            if found.is_some() {
+                return Err(Refusal::Unknown);
+            }
+            found = Some(*data);
+        }
+    }
+    match found {
+        Some(data) => Ok(data),
+        None => Err(Refusal::Unknown),
+    }
+}
+
+/// The `id` of an object, which has another object with an `id` around it in some versions of the standard.
+fn identifier(own: &[u8], at: (usize, usize)) -> Result<Option<Vec<u8>>, Refusal> {
+    let mut at = at;
+    for _ in 0..3u8 {
+        if json::kind(own, at.0) == Some(json::Kind::String) {
+            return Ok(Some(string(own, at)?));
+        }
+        is_object(own, at)?;
+        at = match value(own, at, b"id")? {
+            Some(at) => at,
+            None => return Err(Refusal::Malformed),
+        };
+    }
+    Err(Refusal::Malformed)
+}
+
+fn put(is_encoded: bool, data: &[u8], out: &mut Vec<u8>) -> Result<(), Refusal> {
+    if is_encoded { encode(data, out) } else { append(out, data) }
+}
+
+fn before_dot(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    for n in 0..text.len() {
+        if text.get(n) == Some(&b'.') {
+            return Some((text.get(..n)?, text.get(n.saturating_add(1)..)?));
+        }
+    }
+    None
+}
+
+impl Signature {
+    /// Whether the files have the hashes that were signed, if that is how they are signed.
+    fn are_right(&self, files: &[(&[u8], &[u8])]) -> Result<(), Refusal> {
+        let (Over::Files(names), Some(hash)) = (&self.over, self.hash) else { return Ok(()) };
+        let hash = AnyHash::Common(hash?);
+        if hash.is_broken() {
+            return Err(Refusal::WeakHash);
+        }
+        for own in names {
+            let mut text = Vec::new();
+            put(self.is_encoded, named(own.name.as_slice(), files)?, &mut text)?;
+            match &own.digest {
+                Some(digest) if hash.digest(text.as_slice()).bytes() == digest.as_slice() => {}
+                _ => return Err(Refusal::Mismatch),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether certificates or news of them were added, in one of the parts for those.
+    pub(crate) fn has_evidence(&self) -> bool {
+        self.has(b"xVals") || self.has(b"rVals") || self.has(b"tstVD") || self.has(b"anyValData")
+    }
+
+    /// Whether something with this name was added after signing.
+    pub(crate) fn has(&self, name: &[u8]) -> bool {
+        for part in &self.parts {
+            if part.name.as_slice() == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The signed header as it was written, in JSON.
+    pub fn header(&self) -> &[u8] {
+        self.header.as_slice()
+    }
+}
+
+/// Reads one signature. `unsigned` is the header that isn't signed.
+fn signature(protected: &[u8], made: &[u8], unsigned: Option<&[u8]>, has_payload: bool) -> Result<Signature, Refusal> {
+    let header = decode(protected)?;
+    let own = header.as_slice();
+    let all = whole(own)?;
+    let way = match value(own, all, b"alg")? {
+        Some(at) => way(string(own, at)?.as_slice()),
+        None => return Err(Refusal::Malformed),
+    };
+    let mut out = Signature {
+        protected: Vec::new(), value: Vec::new(), header: Vec::new(), way, is_encoded: true, has_unknown: false, over: Over::Payload, hash: None,
+        bound: Vec::new(), time: None, has_more: false, has_loose: false, parts: Vec::new(), pieces: Vec::new(), tokens: Vec::new(),
+    };
+    append(&mut out.protected, protected)?;
+    append(&mut out.value, made)?;
+    if let Some(at) = value(own, all, b"b64")? {
+        out.is_encoded = match own.get(at.0..at.1) {
+            Some(b"true") => true,
+            Some(b"false") => false,
+            _ => return Err(Refusal::Malformed),
+        };
+    }
+    critical(own, all, &mut out)?;
+    out.time = match (value(own, all, b"sigT")?, value(own, all, b"iat")?) {
+        (Some(at), _) => match xades::time(string(own, at)?.as_slice()) {
+            Some(time) => Some(time),
+            None => return Err(Refusal::Malformed),
+        },
+        (None, Some(at)) => json::unsigned(own, at),
+        (None, None) => None,
+    };
+    bound(own, all, &mut out)?;
+    match value(own, all, b"sigD")? {
+        Some(at) => beside(own, at, &mut out)?,
+        None => if !has_payload {
+            out.over = Over::Elsewhere;
+        },
+    }
+    if has_payload {
+        if let Over::Files(_) = &out.over {
+            // Then nobody could say which of the two was signed.
+            return Err(Refusal::Malformed);
+        }
+    }
+    evidence::own(own, all, &mut out)?;
+    if let Some(unsigned) = unsigned {
+        let around = whole(unsigned)?;
+        // RFC 7515 section 7.2.1: no name may be in both headers.
+        for (key, _) in &text::members(unsigned, around)? {
+            if value(own, all, key.as_slice())?.is_some() {
+                return Err(Refusal::Malformed);
+            }
+            if key.as_slice() != b"etsiU" {
+                out.has_more = true;
+                // These are about the key. Of what is signed only the signed header can say what it is.
+                out.has_loose |= match key.as_slice() {
+                    b"jku" | b"jwk" | b"kid" | b"x5u" | b"x5c" | b"x5t" | b"x5t#S256" => false,
+                    _ => true,
+                };
+            }
+        }
+        if let Some(at) = value(unsigned, around, b"etsiU")? {
+            evidence::added(unsigned, at, &mut out)?;
+        }
+    }
+    out.header = header;
+    Ok(out)
+}
+
+/// Looks at the names of what has to be understood (RFC 7515 section 4.1.11).
+fn critical(own: &[u8], all: (usize, usize), out: &mut Signature) -> Result<(), Refusal> {
+    let mut has_encoding = false;
+    let mut has_files = false;
+    if let Some(at) = value(own, all, b"crit")? {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for one in &list(own, at, 64)? {
+            let name = string(own, *one)?;
+            for other in &names {
+                if other.as_slice() == name.as_slice() {
+                    return Err(Refusal::Malformed);
+                }
+            }
+            if value(own, all, name.as_slice())?.is_none() {
+                return Err(Refusal::Malformed);
+            }
+            has_encoding |= name.as_slice() == b"b64";
+            has_files |= name.as_slice() == b"sigD";
+            let mut is_known = false;
+            for known in &CRITICAL {
+                is_known |= *known == name.as_slice();
+            }
+            out.has_unknown |= !is_known;
+            push(&mut names, name)?;
+        }
+        if names.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+    }
+    // A program that doesn't know these two would take something else for what was signed, so they have to be there.
+    if (!has_encoding && value(own, all, b"b64")?.is_some()) || (!has_files && value(own, all, b"sigD")?.is_some()) {
+        return Err(Refusal::Malformed);
+    }
+    Ok(())
+}
+
+/// The hashes of the signer's certificate.
+fn bound(own: &[u8], all: (usize, usize), out: &mut Signature) -> Result<(), Refusal> {
+    if let Some(at) = value(own, all, b"x5t#S256")? {
+        push(&mut out.bound, Bound { hash: Ok(Hash::Sha256), digest: decode(string(own, at)?.as_slice())? })?;
+    }
+    if let Some(at) = value(own, all, b"x5t#o")? {
+        push(&mut out.bound, one_bound(own, at)?)?;
+    }
+    if let Some(at) = value(own, all, b"sigX5ts")? {
+        for one in &list(own, at, 256)? {
+            push(&mut out.bound, one_bound(own, *one)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn one_bound(own: &[u8], at: (usize, usize)) -> Result<Bound, Refusal> {
+    is_object(own, at)?;
+    let (Some(name), Some(digest)) = (value(own, at, b"digAlg")?, value(own, at, b"digVal")?) else { return Err(Refusal::Malformed) };
+    Ok(Bound { hash: hash(string(own, name)?.as_slice()), digest: decode(string(own, digest)?.as_slice())? })
+}
+
+/// `sigD`: the files beside the signature that it is over.
+fn beside(own: &[u8], at: (usize, usize), out: &mut Signature) -> Result<(), Refusal> {
+    is_object(own, at)?;
+    let Some(way) = value(own, at, b"mId")? else { return Err(Refusal::Malformed) };
+    let way = string(own, way)?;
+    let is_hashed = match way.as_slice() {
+        b"http://uri.etsi.org/19182/ObjectIdByURI" => false,
+        b"http://uri.etsi.org/19182/ObjectIdByURIHash" => true,
+        _ => {
+            out.over = Over::Unknown;
+            return Ok(());
+        }
+    };
+    let Some(names) = value(own, at, b"pars")? else { return Err(Refusal::Malformed) };
+    let names = list(own, names, FILES_MOST)?;
+    let mut digests = Vec::new();
+    if is_hashed {
+        let (Some(name), Some(values)) = (value(own, at, b"hashM")?, value(own, at, b"hashV")?) else { return Err(Refusal::Malformed) };
+        out.hash = Some(hash(string(own, name)?.as_slice()));
+        digests = list(own, values, FILES_MOST)?;
+        if digests.len() != names.len() {
+            return Err(Refusal::Malformed);
+        }
+    }
+    if names.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    if !is_hashed && names.len() > 1 {
+        // Nothing that is signed says where one file ends.
+        out.over = Over::Unknown;
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for n in 0..names.len() {
+        let Some(name) = names.get(n) else { break };
+        let digest = match digests.get(n) {
+            Some(at) => Some(decode(string(own, *at)?.as_slice())?),
+            None => None,
+        };
+        push(&mut files, Listed { name: string(own, *name)?, digest })?;
+    }
+    out.over = Over::Files(files);
+    Ok(())
+}
