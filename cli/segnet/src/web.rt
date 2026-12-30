@@ -1,0 +1,441 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The checks of the web servers over TCP: one request over HTTP/1.1, plain or inside TLS 1.3, and what the answer has to be; and
+//! one gRPC call over HTTP/2. The TLS is `//tls/client`'s, which trusts the roots that it is given and no others, and checks the
+//! server's name. The call is `//grpc/client`'s. The mail checks take their TLS from here too, and read it line by line.
+
+use dnsclient::{connected, hang_up, Address};
+use grpc_client::{Progress, Unary, ACK_MOST, START_MOST};
+use http_reader::{Reader, Step as Found};
+use std::os::linux as sys;
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+use crate::out::{put, same, say};
+
+/// Linux's answer "Interrupted system call".
+const EINTR: isize = -4;
+/// How long a server has for each step, in seconds.
+const SECONDS: u64 = 5;
+/// The longest request that is sent, and the longest body that is kept to compare.
+const REQUEST_MOST: usize = 1024;
+const BODY_MOST: usize = 4096;
+/// The longest message of a gRPC call's answer that is kept.
+pub const REPLY_MOST: usize = 4096;
+/// The longest line that is read from a mail server, without its end.
+pub const LINE_MOST: usize = 2048;
+
+/// What a client names to the server in TLS's handshake: HTTP/1.1, HTTP/2 alone, or nothing, for a port that has one protocol.
+pub const HTTP1: u8 = 0;
+pub const HTTP2: u8 = 1;
+pub const ANY: u8 = 2;
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent: usize = 0;
+    // Each call takes at least a byte.
+    for _ in 0..bytes.len() {
+        let Some(rest) = bytes.get(sent..) else { return false };
+        if rest.is_empty() {
+            return true;
+        }
+        let n = sys::write(fd, rest);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        sent = sent.saturating_add(n as usize);
+    }
+    sent >= bytes.len()
+}
+
+/// Fills `buf` from the connection. False if it ends or breaks before.
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got: usize = 0;
+    for _ in 0..1 << 20 {
+        if got >= buf.len() {
+            return true;
+        }
+        let most = buf.len() - got;
+        let n = sys::read(fd, &mut buf[got..]);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > most {
+            return false;
+        }
+        got = got.saturating_add(n as usize);
+    }
+    false
+}
+
+/// One TLS record from the server, header included: how long it is.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, &mut record[..5]) {
+        return None;
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 {
+        return None;
+    }
+    if !read_exact(fd, &mut record[5..5 + len]) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// `GET target`, for `host`, on a connection that the server may close afterwards: how long the request is in `out`.
+fn request(host: &[u8], target: &[u8], out: &mut [u8; REQUEST_MOST]) -> Option<usize> {
+    let n = put(out, 0, b"GET ")?;
+    let n = put(out, n, target)?;
+    let n = put(out, n, b" HTTP/1.1\r\nHost: ")?;
+    let n = put(out, n, host)?;
+    put(out, n, b"\r\nUser-Agent: segnet\r\nConnection: close\r\n\r\n")
+}
+
+/// Whether the server at `port` answers a request for `target` at `host`, over plain HTTP, by sending the client on to `to`.
+pub fn redirects(server: &Address, port: u16, host: &[u8], target: &[u8], to: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut asked = [0u8; REQUEST_MOST];
+    let Some(n) = request(host, target, &mut asked) else { return false };
+    let Some(asked) = asked.get(..n) else { return false };
+    let Ok(fd) = connected(true, server, port, SECONDS) else { return false };
+    let good = write_all(fd, asked) && moved(fd, to);
+    hang_up(fd);
+    good
+}
+
+/// Reads a response's head from a connection, and says whether it is a redirect to `to`.
+fn moved(fd: u32, to: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut reader = Reader::new(false);
+    let mut part = [0u8; 2048];
+    for _ in 0..64 {
+        let n = sys::read(fd, &mut part);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > part.len() {
+            return false;
+        }
+        let Some(input) = part.get(..n as usize) else { return false };
+        match reader.read(input, 0) {
+            Found::More => {}
+            Found::Head(_) => {
+                let status = reader.status();
+                return match reader.header(b"location") {
+                    Some(place) => (status == 301 || status == 308) && same(place, to),
+                    None => false,
+                };
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Seals bytes into records, and sends them.
+pub fn send_all(fd: u32, tls: &mut Client, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; OUT_MOST];
+    let mut sent: usize = 0;
+    // A record holds PLAIN bytes at most.
+    for _ in 0..bytes.len() / PLAIN + 1 {
+        let Some(rest) = bytes.get(sent..) else { return false };
+        if rest.is_empty() {
+            return true;
+        }
+        let now = if rest.len() < PLAIN { rest.len() } else { PLAIN };
+        let Some(piece) = rest.get(..now) else { return false };
+        let Some(w) = tls.send(piece, &mut out) else { return false };
+        let Some(sealed) = out.get(..w) else { return false };
+        if !write_all(fd, sealed) {
+            return false;
+        }
+        sent = sent.saturating_add(now);
+    }
+    sent >= bytes.len()
+}
+
+/// Opens TLS 1.3 to `host` over the connection, trusting `roots`: certificates in DER, one after another. `speaks` is HTTP1, or
+/// HTTP2, which gRPC needs, and then a server that doesn't choose it is refused, or ANY.
+pub fn handshake(fd: u32, host: &[u8], roots: &[u8], speaks: u8) -> Option<Client>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 128 {
+        return None;
+    }
+    let at = dnsclient::now_seconds();
+    let mut tls = if speaks == ANY { Client::raw(&random, at) } else { Client::web(&random, at) };
+    if speaks == HTTP2 && !tls.offer_h2() {
+        return None;
+    }
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let n = tls.start(host, &mut out)?;
+    if !write_all(fd, out.get(..n)?) {
+        return None;
+    }
+    for _ in 0..64 {
+        if tls.is_open() {
+            return Some(tls);
+        }
+        let r = read_record(fd, &mut record)?;
+        match tls.receive_with(record.get(..r)?, roots, &mut out, &mut data) {
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w)?) {
+                    return None;
+                }
+            }
+            Step::Nothing => {}
+            Step::Fatal(w) => {
+                if let Some(alert) = out.get(..w) {
+                    write_all(fd, alert);
+                }
+                let code = tls.alert;
+                say(b"segnet: the server's TLS was refused, alert ");
+                say(&[b'0' + code / 100, b'0' + code / 10 % 10, b'0' + code % 10, b'\n']);
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the server at `port` shows a certificate for `host` that leads to one of `roots`, and answers a request for `target`
+/// with exactly `body`.
+pub fn serves(server: &Address, port: u16, host: &[u8], target: &[u8], roots: &[u8], body: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut asked = [0u8; REQUEST_MOST];
+    let Some(n) = request(host, target, &mut asked) else { return false };
+    let Some(asked) = asked.get(..n) else { return false };
+    let Ok(fd) = connected(true, server, port, SECONDS) else { return false };
+    let good = match handshake(fd, host, roots, HTTP1) {
+        Some(mut tls) => send_all(fd, &mut tls, asked) && answered(fd, &mut tls, body),
+        None => false,
+    };
+    hang_up(fd);
+    good
+}
+
+/// Reads a response through TLS, and says whether it is a 200 with exactly `body`.
+fn answered(fd: u32, tls: &mut Client, body: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut reader = Reader::new(false);
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let mut kept = [0u8; BODY_MOST];
+    let mut held: usize = 0;
+    for _ in 0..4096 {
+        let Some(r) = read_record(fd, &mut record) else { return false };
+        let Some(sealed) = record.get(..r) else { return false };
+        let n = match tls.receive(sealed, &mut out, &mut data) {
+            Step::Data(n) => n,
+            Step::Write(w) => {
+                let Some(reply) = out.get(..w) else { return false };
+                if !write_all(fd, reply) {
+                    return false;
+                }
+                continue;
+            }
+            Step::Nothing => continue,
+            Step::Closed => return reader.closed(true) && reader.status() == 200 && whole(&kept, held, body),
+            Step::Fatal(_) => return false,
+        };
+        let Some(input) = data.get(..n) else { return false };
+        let mut at: usize = 0;
+        for _ in 0..PLAIN + 2 {
+            match reader.read(input, at) {
+                Found::More => break,
+                Found::Head(next) => at = next,
+                Found::Body(from, to) => {
+                    let Some(piece) = input.get(from..to) else { return false };
+                    let Some(next) = put(&mut kept, held, piece) else { return false };
+                    held = next;
+                    at = to;
+                }
+                Found::Done(_) => return reader.status() == 200 && whole(&kept, held, body),
+                Found::Bad(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Whether the first `held` bytes of `kept` are `body`.
+fn whole(kept: &[u8; BODY_MOST], held: usize, body: &[u8]) -> bool {
+    match kept.get(..held) {
+        Some(got) => same(got, body),
+        None => false,
+    }
+}
+
+/// One gRPC call that sends a message and gets one, to the method `path` of the server at `port`, over TLS for `host`. If the call
+/// ends with status 0, the answer's message is in `reply`, and this is its length.
+pub fn called(server: &Address, port: u16, host: &[u8], authority: &[u8], roots: &[u8], path: &[u8], message: &[u8], reply: &mut [u8; REPLY_MOST]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Ok(fd) = connected(true, server, port, SECONDS) else { return None };
+    let got = match handshake(fd, host, roots, HTTP2) {
+        Some(mut tls) => exchanged(fd, &mut tls, authority, path, message, reply),
+        None => None,
+    };
+    hang_up(fd);
+    got
+}
+
+/// Sends the call, and reads until it is over.
+fn exchanged(fd: u32, tls: &mut Client, authority: &[u8], path: &[u8], message: &[u8], reply: &mut [u8; REPLY_MOST]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut call = Unary::new();
+    let mut first = [0u8; START_MOST];
+    let n = call.start(authority, path, message, &mut first)?;
+    if !send_all(fd, tls, first.get(..n)?) {
+        return None;
+    }
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let mut back = [0u8; ACK_MOST];
+    for _ in 0..4096 {
+        let r = read_record(fd, &mut record)?;
+        let n = match tls.receive(record.get(..r)?, &mut out, &mut data) {
+            Step::Data(n) => n,
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w)?) {
+                    return None;
+                }
+                continue;
+            }
+            Step::Nothing => continue,
+            _ => return None,
+        };
+        match call.receive(data.get(..n)?, &mut back) {
+            Progress::More(k) => {
+                if k > 0 && !send_all(fd, tls, back.get(..k)?) {
+                    return None;
+                }
+            }
+            Progress::Done(k) => {
+                if let Some(last) = back.get(..k) {
+                    send_all(fd, tls, last);
+                }
+                return match call.status() {
+                    Some(0) => put(reply, 0, call.message()?),
+                    _ => None,
+                };
+            }
+            Progress::Failed(_) => return None,
+        }
+    }
+    None
+}
+
+/// What came over TLS and isn't read yet.
+#[derive(Drop)]
+pub struct Pending {
+    data: [u8; PLAIN],
+    held: usize,
+    at: usize,
+}
+
+impl Pending {
+    pub fn new() -> Pending {
+        Pending { data: [0; PLAIN], held: 0, at: 0 }
+    }
+}
+
+/// Reads records until one brings data. False if the connection ends or breaks before.
+fn fill(fd: u32, tls: &mut Client, pending: &mut Pending) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; OUT_MOST];
+    let mut record = [0u8; RECORD_MOST];
+    for _ in 0..64 {
+        let Some(r) = read_record(fd, &mut record) else { return false };
+        let Some(sealed) = record.get(..r) else { return false };
+        match tls.receive(sealed, &mut out, &mut pending.data) {
+            Step::Data(n) => {
+                if n > 0 {
+                    pending.held = n;
+                    pending.at = 0;
+                    return true;
+                }
+            }
+            Step::Write(w) => {
+                let Some(reply) = out.get(..w) else { return false };
+                if !write_all(fd, reply) {
+                    return false;
+                }
+            }
+            Step::Nothing => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The next line that the server sent, without its end, into `out`: how long it is. Nothing if the connection ends before the
+/// line does, or if the line is longer than `out`.
+pub fn line(fd: u32, tls: &mut Client, pending: &mut Pending, out: &mut [u8; LINE_MOST]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut n: usize = 0;
+    for _ in 0..1 << 20 {
+        if pending.at >= pending.held {
+            if !fill(fd, tls, pending) {
+                return None;
+            }
+            continue;
+        }
+        let b = *pending.data.get(pending.at)?;
+        pending.at += 1;
+        if b == b'\n' {
+            // Without the CR before it.
+            if n > 0 {
+                if let Some(last) = out.get(n - 1) {
+                    if *last == b'\r' {
+                        n -= 1;
+                    }
+                }
+            }
+            return Some(n);
+        }
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    None
+}

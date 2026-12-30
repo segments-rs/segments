@@ -1,0 +1,501 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `segnet check FOLDER`: asks the services of the tour in FOLDER as a client would, and writes a line for each answer: DNS, the web
+//! servers over HTTP/1.1, over HTTP/3 and with two gRPC calls, and mail over SMTP, POP3 and IMAP. What it trusts is in the folder:
+//! the zone's DS record, and the root of the certificate. The mail users' passwords are read from there too.
+
+use dnschain::{Chain, End, Need, Verdict};
+use dnsclient::{ask_tcp, connected, failure_of, hang_up, now_seconds, read_message, Address, Ask, Failure, MESSAGE_MOST};
+use dnssec::{Name, Part, Work, TYPE_DNSKEY, TYPE_DS};
+use dnswire::{Edns, Query, NAME_MOST};
+use protobuf::{Next, Reader};
+use std::os::linux as sys;
+
+use crate::example;
+use crate::h3;
+use crate::mail;
+use crate::out::{joined, line, put, same, say, PATH_MOST};
+use crate::web;
+
+/// The tour's zone, and the name of its site: docs/examples/net has them, and tools/net/embed.py sees that it still does.
+const ZONE: &[u8] = b"example.test";
+const SITE: &[u8] = b"www.example.test";
+/// The site as a request names it, with the port.
+const AUTHORITY: &[u8] = b"www.example.test:8443";
+/// The tour's ports: DNS, HTTP, and HTTPS, which is HTTP/3's too.
+const DNS: u16 = 5300;
+const HTTP: u16 = 8080;
+const HTTPS: u16 = 8443;
+/// The tour's mail server, as its certificate names it, and its ports that speak TLS from the first byte: SMTP, POP3 and IMAP.
+const MAIL: &[u8] = b"mail.example.test";
+const SMTPS: u16 = 4465;
+const POP3S: u16 = 9995;
+const IMAPS: u16 = 9993;
+/// Who sends the mail of the check, and who gets it.
+const SENDER: &[u8] = b"alice";
+const READER: &[u8] = b"bob";
+
+const HEX: &[u8] = b"0123456789abcdef";
+
+const TYPE_A: u16 = 1;
+const TYPE_SOA: u16 = 6;
+/// The size of answer over UDP that is asked for, which passes unfragmented (DNS flag day 2020).
+const UDP_SIZE: u16 = 1232;
+
+/// An answer of a DNS server.
+#[derive(Clone, Copy, Drop)]
+struct Answer {
+    bytes: [u8; MESSAGE_MOST],
+    len: usize,
+}
+
+impl Answer {
+    fn new() -> Answer {
+        Answer { bytes: [0; MESSAGE_MOST], len: 0 }
+    }
+
+    /// An answer that holds this message.
+    fn of(msg: &[u8]) -> Option<Answer> {
+        if msg.len() > MESSAGE_MOST {
+            return None;
+        }
+        let mut out = Answer::new();
+        for k in 0..msg.len() {
+            out.bytes[k] = msg[k];
+        }
+        out.len = msg.len();
+        Some(out)
+    }
+
+    fn view(&self) -> &[u8] {
+        match self.bytes.get(..self.len) {
+            Some(b) => b,
+            None => &[],
+        }
+    }
+
+    /// The server's code for how it went: 0 is an answer, 3 that the name isn't there.
+    fn rcode(&self) -> u8 {
+        match dnswire::header(self.view()) {
+            Some(h) => (h.flags & 15) as u8,
+            None => 255,
+        }
+    }
+
+    fn truncated(&self) -> bool {
+        match dnswire::header(self.view()) {
+            Some(h) => h.flags & 0x0200 != 0,
+            None => false,
+        }
+    }
+}
+
+/// The query over UDP: the length of the answer that matches it.
+fn over_udp(address: &Address, how: &Ask, q: &[u8], out: &mut Answer) -> Result<usize, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = connected(false, address, how.port, how.seconds)?;
+    let mut result = Err(Failure::TimedOut);
+    'tries: for _ in 0..how.tries {
+        let sent = sys::write(fd, q);
+        if sent < 0 || sent as usize != q.len() {
+            result = Err(failure_of(sent));
+            continue 'tries;
+        }
+        for _ in 0..16 {
+            let n = sys::read(fd, &mut out.bytes);
+            if n <= 0 || n as usize > MESSAGE_MOST {
+                result = Err(failure_of(n));
+                continue 'tries;
+            }
+            let got = n as usize;
+            if let Some(a) = out.bytes.get(..got) {
+                if dnswire::answers_query(q, a) {
+                    result = Ok(got);
+                    break 'tries;
+                }
+            }
+        }
+    }
+    hang_up(fd);
+    result
+}
+
+/// The query over TCP.
+fn over_tcp(address: &Address, how: &Ask, q: &[u8], out: &mut Answer) -> Result<usize, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut last = Failure::TimedOut;
+    for _ in 0..how.tries {
+        let fd = match ask_tcp(address, how, q) {
+            Ok(fd) => fd,
+            Err(trouble) => {
+                last = trouble.failure;
+                continue;
+            }
+        };
+        let result = read_message(fd, &mut out.bytes);
+        hang_up(fd);
+        match result {
+            Ok(got) => {
+                let Some(a) = out.bytes.get(..got) else { return Err(Failure::OutOfRange) };
+                return if dnswire::answers_query(q, a) { Ok(got) } else { Err(Failure::Unfit) };
+            }
+            Err(failure) => last = failure,
+        }
+    }
+    Err(last)
+}
+
+/// Asks the server for the records of a name and a type, with their signatures: over TCP, or over UDP, and then over TCP if the
+/// answer was cut short.
+fn ask(address: &Address, tcp: bool, how: &Ask, name: &Name, kind: u16, out: &mut Answer) -> Result<(), Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    out.len = 0;
+    let mut text = [0u8; 4 * NAME_MOST + 4];
+    let n = name.text(&mut text);
+    let Some(name) = text.get(..n) else { return Err(Failure::OutOfRange) };
+    let mut id = [0u8; 2];
+    if sys::getrandom(&mut id, 0) != 2 {
+        return Err(Failure::OutOfRange);
+    }
+    let q = Query {
+        id: u16::from_be_bytes(id),
+        name,
+        kind,
+        class: dnswire::CLASS_IN,
+        recurse: false,
+        authentic: false,
+        checking_disabled: true,
+        edns: Some(Edns { udp_size: UDP_SIZE, dnssec_ok: true }),
+        have: None,
+    };
+    let mut wire = [0u8; 512];
+    let Some(len) = dnswire::query(&mut wire, &q) else { return Err(Failure::OutOfRange) };
+    let Some(asked) = wire.get(..len) else { return Err(Failure::OutOfRange) };
+    if !tcp {
+        out.len = over_udp(address, how, asked, out)?;
+        if !out.truncated() {
+            return Ok(());
+        }
+    }
+    out.len = 0;
+    out.len = over_tcp(address, how, asked, out)?;
+    Ok(())
+}
+
+/// `text` without the line's end and the spaces after it.
+fn trimmed(text: &[u8]) -> &[u8] {
+    let mut n = text.len();
+    for _ in 0..text.len() {
+        if n == 0 {
+            break;
+        }
+        match text.get(n - 1) {
+            Some(b) => {
+                if *b == b'\n' || *b == b'\r' || *b == b' ' {
+                    n -= 1;
+                } else {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    match text.get(..n) {
+        Some(kept) => kept,
+        None => text,
+    }
+}
+
+/// The zone's DS record from its text, such as `49886 13 2 C3AD..`, as the answer of a parent zone would have it: what
+/// `Chain::heard_keys` takes for the anchor.
+fn anchor(zone: &Name, text: &[u8]) -> Option<Answer> {
+    let mut data = [0u8; 64];
+    let Ok(len) = dnswire::rdata_from_text(TYPE_DS, text, &[0], &mut data) else { return None };
+    let data = data.get(..len)?;
+    let mut msg = [0u8; 512];
+    // An answer with authority, and one record in it.
+    let n = put(&mut msg, 2, &[0x84, 0, 0, 0, 0, 1])?;
+    let n = put(&mut msg, n.checked_add(4)?, zone.wire())?;
+    // DS, IN, a TTL of 0, and the length.
+    let n = put(&mut msg, n, &[0, 43, 0, 1, 0, 0, 0, 0, 0, (len % 256) as u8])?;
+    let n = put(&mut msg, n, data)?;
+    Answer::of(msg.get(..n)?)
+}
+
+/// What a file of the tour holds, or nothing, with a word of why.
+fn file(folder: &[u8], name: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut path = [0u8; PATH_MOST];
+    let n = joined(folder, name, &mut path)?;
+    let path = path.get(..n)?;
+    match files::read_input(path) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            say(b"segnet: can't read ");
+            say(path);
+            say(b". Is this the folder of a tour?\n");
+            None
+        }
+    }
+}
+
+/// Whether the zone's keys are the ones that the DS record names, and the answer for the site's address is signed by them, at
+/// this time: the way down from the zone to the name, as a validating resolver goes it.
+fn proved(server: &Address, how: &Ask, anchor: &Answer, zone: &Name, site: &Name, answer: &Answer) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = (now_seconds() % 4294967296) as u32;
+    let mut work = Work::new();
+    let mut chain = Chain::start(zone, site);
+    let mut keys = Answer::new();
+    let mut ds = *anchor;
+    let mut reply = Answer::new();
+    for _ in 0..8 {
+        match chain.need {
+            Need::Keys => {
+                let child = chain.child;
+                if ask(server, false, how, &child, TYPE_DNSKEY, &mut keys).is_err() {
+                    return false;
+                }
+                chain.heard_keys(ds.view(), keys.view(), now, &mut work);
+            }
+            Need::Ds => {
+                let child = chain.child;
+                if ask(server, false, how, &child, TYPE_DS, &mut reply).is_err() {
+                    return false;
+                }
+                chain.heard_ds(keys.view(), reply.view(), now, &mut work);
+                ds = reply;
+            }
+            Need::Done(End::Secure) => {
+                return matches!(dnschain::answer(answer.view(), Part::Answer, site, TYPE_A, &chain.zone, keys.view(), now, &mut work), Verdict::Secure);
+            }
+            Need::Done(_) => return false,
+        }
+    }
+    false
+}
+
+/// The checks of the DNS server. Whether all went well.
+fn dns(folder: &[u8], server: &Address) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let how = Ask { port: DNS, seconds: 3, tries: 2 };
+    let (Some(zone), Some(site)) = (Name::from_text(ZONE), Name::from_text(SITE)) else { return false };
+    let mut answer = Answer::new();
+    let mut soa = Answer::new();
+    let asked = ask(server, false, &how, &site, TYPE_A, &mut answer).is_ok() && answer.rcode() == 0;
+    let here = match dnsclient::first_address(answer.view(), false) {
+        Some(found) => asked && same(&found.bytes, &server.bytes),
+        None => false,
+    };
+    line(b"dns", b"www.example.test is 127.0.0.1, over UDP", here);
+    let stream = ask(server, true, &how, &zone, TYPE_SOA, &mut soa).is_ok() && soa.rcode() == 0 && dnssec::count(soa.view(), Part::Answer, &zone, TYPE_SOA) == 1;
+    line(b"dns", b"the zone's SOA record, over TCP", stream);
+    let signed = match file(folder, b"zones/ds") {
+        Some(text) => match anchor(&zone, trimmed(text.as_slice())) {
+            Some(ds) => here && proved(server, &how, &ds, &zone, &site, &answer),
+            None => {
+                say(b"segnet: zones/ds isn't a DS record: a key tag, an algorithm, a digest type and the digest\n");
+                false
+            }
+        },
+        None => false,
+    };
+    line(b"dns", b"example.test is signed, and the answer validates from its DS record", signed);
+    here && stream && signed
+}
+
+/// Whether the bytes from `start` to `end` are a ServiceResponse with this name: its field 1.
+fn is_named(bytes: &[u8], start: usize, end: usize, name: &[u8]) -> bool {
+    let Some(mut service) = Reader::new(bytes, start, end) else { return false };
+    for _ in 0..bytes.len() + 1 {
+        match service.next(bytes) {
+            Next::Field(field) => {
+                if field.number == 1 && field.wire == protobuf::LENGTH {
+                    return match bytes.get(field.start..field.end) {
+                        Some(found) => same(found, name),
+                        None => false,
+                    };
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether the bytes from `start` to `end` are a ListServiceResponse that has a service of this name: its field 1, many times.
+fn has_service(bytes: &[u8], start: usize, end: usize, name: &[u8]) -> bool {
+    let Some(mut list) = Reader::new(bytes, start, end) else { return false };
+    for _ in 0..bytes.len() + 1 {
+        match list.next(bytes) {
+            Next::Field(field) => {
+                if field.number == 1 && field.wire == protobuf::LENGTH && is_named(bytes, field.start, field.end, name) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a ServerReflectionResponse lists the service `name`: in its field 6, list_services_response.
+fn lists(response: &[u8], name: &[u8]) -> bool {
+    let Some(mut reader) = Reader::new(response, 0, response.len()) else { return false };
+    for _ in 0..response.len() + 1 {
+        match reader.next(response) {
+            Next::Field(field) => {
+                if field.number == 6 && field.wire == protobuf::LENGTH {
+                    return has_service(response, field.start, field.end, name);
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The two gRPC calls: the health service, and the list of services. Whether both went well.
+fn grpc(server: &Address, roots: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut reply = [0u8; web::REPLY_MOST];
+    // A HealthCheckRequest for the server as a whole is empty. In the answer, field 1 is the status, and 1 is SERVING.
+    let healthy = match web::called(server, HTTPS, SITE, AUTHORITY, roots, b"/grpc.health.v1.Health/Check", b"", &mut reply) {
+        Some(n) => match reply.get(..n) {
+            Some(status) => same(status, &[8, 1]),
+            None => false,
+        },
+        None => false,
+    };
+    line(b"grpc", b"grpc.health.v1.Health/Check says SERVING", healthy);
+    // A ServerReflectionRequest whose field 7, list_services, is set.
+    let listed = match web::called(server, HTTPS, SITE, AUTHORITY, roots, b"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", &[0x3a, 0], &mut reply) {
+        Some(n) => match reply.get(..n) {
+            Some(answer) => lists(answer, b"grpc.health.v1.Health"),
+            None => false,
+        },
+        None => false,
+    };
+    line(b"grpc", b"reflection lists the services, the health service among them", listed);
+    healthy && listed
+}
+
+/// The password of a user of the tour in the text of its users file, or nothing if the file doesn't have the user.
+fn password<'a>(users: &'a [u8], name: &[u8]) -> &'a [u8] {
+    match store::find_user(users, name) {
+        Some((start, end)) => match users.get(start..end) {
+            Some(secret) => secret,
+            None => &[],
+        },
+        None => &[],
+    }
+}
+
+/// A subject that no other mail has: 16 digits from 8 random bytes after a few words. How long it is in `out`.
+fn fresh_subject(out: &mut [u8; 64]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; 8];
+    if sys::getrandom(&mut random, 0) != 8 {
+        return None;
+    }
+    let mut n = put(out, 0, b"segnet check ")?;
+    for k in 0..8 {
+        let b = random[k];
+        n = put(out, n, &[*HEX.get((b / 16) as usize)?, *HEX.get((b % 16) as usize)?])?;
+    }
+    Some(n)
+}
+
+/// The checks of the mail servers: a mail from one user to the other, found again over POP3 and over IMAP, and removed; and a
+/// mail that has to be refused. Whether all went well.
+fn post(folder: &[u8], server: &Address, roots: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let listed = match file(folder, b"mail/users") {
+        Some(listed) => listed,
+        None => Vec::new(),
+    };
+    let users = listed.as_slice();
+    let mut subject = [0u8; 64];
+    let subject = match fresh_subject(&mut subject) {
+        Some(n) => match subject.get(..n) {
+            Some(subject) => subject,
+            None => &[],
+        },
+        None => &[],
+    };
+    // The line of the mail's head that POP3 is asked for.
+    let mut head = [0u8; 80];
+    let head = match put(&mut head, 0, b"Subject: ") {
+        Some(n) => match put(&mut head, n, subject) {
+            Some(n) => match head.get(..n) {
+                Some(head) => head,
+                None => &[],
+            },
+            None => &[],
+        },
+        None => &[],
+    };
+    let took = !subject.is_empty() && mail::takes(server, SMTPS, MAIL, roots, SENDER, password(users, SENDER), b"alice@example.test", b"bob@example.test", subject);
+    line(b"smtp", b"alice logs in and sends bob a mail, over TLS", took);
+    let closed = mail::refuses(server, SMTPS, MAIL, roots, b"stranger@elsewhere.test", b"carol@other.test");
+    line(b"smtp", b"a stranger can't send through it to another domain", closed);
+    let shown = took && mail::shows(server, POP3S, MAIL, roots, READER, password(users, READER), head);
+    line(b"pop3", b"bob finds that mail over POP3", shown);
+    let removed = took && mail::finds(server, IMAPS, MAIL, roots, READER, password(users, READER), subject);
+    line(b"imap", b"bob finds it over IMAP too, and removes it again", removed);
+    took && closed && shown && removed
+}
+
+/// Asks every service of the tour in `folder`. The exit code: 0 if every answer is right, 1 if not.
+pub fn run(folder: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let server = Address { bytes: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false };
+    let names = dns(folder, &server);
+    let redirects = web::redirects(&server, HTTP, SITE, b"/hello.txt", b"https://www.example.test/hello.txt");
+    line(b"http", b"port 8080 sends browsers to https", redirects);
+    // Without the root, nothing is trusted, and nothing over TLS or QUIC is asked.
+    let root = match file(folder, b"tls/root.der") {
+        Some(root) => root,
+        None => Vec::new(),
+    };
+    let roots = root.as_slice();
+    let serves = !roots.is_empty() && web::serves(&server, HTTPS, SITE, b"/hello.txt", roots, example::HELLO);
+    line(b"https", b"HTTP/1.1 with the tour's certificate, checked by name", serves);
+    let quick = !roots.is_empty() && h3::serves(&server, HTTPS, SITE, AUTHORITY, b"/hello.txt", roots, example::HELLO);
+    line(b"h3", b"HTTP/3: the same file over QUIC, with the same certificate", quick);
+    let calls = if roots.is_empty() {
+        line(b"grpc", b"grpc.health.v1.Health/Check says SERVING", false);
+        line(b"grpc", b"reflection lists the services, the health service among them", false);
+        false
+    } else {
+        grpc(&server, roots)
+    };
+    let letters = post(folder, &server, roots);
+    if names && redirects && serves && quick && calls && letters {
+        0
+    } else {
+        say(b"segnet: not all of it works. Is the tour running? Its log is in the folder, if it was started as the tour says\n");
+        1
+    }
+}
