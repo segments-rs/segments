@@ -1,0 +1,828 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! HTTP/2 (RFC 9113) for a client, sans IO: one connection, and one stream after another on it.
+//!
+//! `start` writes what a connection begins with, `open` a request's headers, and `send` as much of its body as the server
+//! takes now. The caller hands `receive` the bytes that it has read. It handles one frame at a time and says how many
+//! bytes that used, what to write back, and what happened: the response's headers, body data, trailers, a reset, or a
+//! window that opened. Body data can go both ways at once, as gRPC's streams need.
+//!
+//! ```rattle
+//! let mut http = Connection::new();
+//! let n = http.start(&mut out)?;
+//! let m = http.open(&block, false, &mut out[n..])?;
+//! ```
+//!
+//! A header block that is longer than a frame goes out in CONTINUATION frames, and comes in from at most 64 of them.
+//! Server push is refused. A second stream can be opened once the first has ended both ways, or was given up with
+//! `reset`; what the server still sends on the first is passed over then. It is proved that a body never exceeds the
+//! windows that the server gave for the stream and for the connection.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use hpack::{Decoder, Fields, LIST_BYTES, LIST_FIELDS};
+
+pub const PREFACE: [u8; 24] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// The largest frame payload that either side sends: HTTP/2's default SETTINGS_MAX_FRAME_SIZE.
+pub const FRAME_MOST: usize = 16384;
+/// What `out` must hold for `start` and for one `receive`.
+pub const OUT_MOST: usize = 256;
+/// What `out` must hold for one `send`.
+pub const SEND_MOST: usize = 9 + FRAME_MOST;
+/// The longest header block that `open` sends, and what its `out` must hold.
+pub const REQUEST_MOST: usize = 65536;
+pub const OPEN_MOST: usize = REQUEST_MOST + 9 * REQUEST_FRAMES;
+const REQUEST_FRAMES: usize = 5;
+/// How much the server may send before it is told that there is room again, on the stream and on the connection.
+pub const WINDOW: u32 = 1 << 20;
+/// The server is told so once this much of it is used.
+const OWED_MOST: u32 = 1 << 18;
+const BLOCK_MOST: usize = 32768;
+const CONTINUATIONS_MOST: usize = 64;
+const WINDOW_MOST: i64 = 0x7fff_ffff;
+const WINDOW_START: i64 = 65535;
+
+// RFC 9113 section 7.
+pub const NO_ERROR: u32 = 0x0;
+pub const PROTOCOL_ERROR: u32 = 0x1;
+pub const INTERNAL_ERROR: u32 = 0x2;
+pub const FLOW_CONTROL_ERROR: u32 = 0x3;
+pub const SETTINGS_TIMEOUT: u32 = 0x4;
+pub const STREAM_CLOSED: u32 = 0x5;
+pub const FRAME_SIZE_ERROR: u32 = 0x6;
+pub const REFUSED_STREAM: u32 = 0x7;
+pub const CANCEL: u32 = 0x8;
+pub const COMPRESSION_ERROR: u32 = 0x9;
+pub const CONNECT_ERROR: u32 = 0xa;
+pub const ENHANCE_YOUR_CALM: u32 = 0xb;
+pub const INADEQUATE_SECURITY: u32 = 0xc;
+
+const DATA: usize = 0x0;
+const HEADERS: usize = 0x1;
+const PRIORITY: usize = 0x2;
+const RST_STREAM: usize = 0x3;
+const SETTINGS: usize = 0x4;
+const PUSH_PROMISE: usize = 0x5;
+const PING: usize = 0x6;
+const GOAWAY: usize = 0x7;
+const WINDOW_UPDATE: usize = 0x8;
+const CONTINUATION: usize = 0x9;
+
+const END_STREAM: usize = 0x1;
+const ACK: usize = 0x1;
+const END_HEADERS: usize = 0x4;
+const PADDED: usize = 0x8;
+const PRIORITY_FLAG: usize = 0x20;
+
+/// What a frame meant to the caller. All of it is about the latest stream.
+#[derive(Clone, Copy, Drop)]
+pub enum Event {
+    Nothing,
+    /// The response's headers are in `fields`, and its status in `status`. Whether there is nothing after them.
+    Headers(bool),
+    /// Body data: where it starts in the input, how long it is, and whether the response ends with it.
+    Data(usize, usize, bool),
+    /// Trailers are in `fields`, and the response has ended.
+    Trailers,
+    /// The server gave the stream up, with this error code.
+    Reset(u32),
+    /// The response broke RFC 9113's rules for messages, and the stream was given up for that.
+    Malformed,
+    /// More of a body may go out.
+    Window,
+    /// The server takes no more streams, and this is why. True if it didn't look at the latest one either.
+    Away(u32, bool),
+}
+
+/// What `receive` did.
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    /// There isn't a whole frame yet: read more.
+    More,
+    /// The frame took so many bytes. Write so many first bytes of `out`. And the event.
+    Frame(usize, usize, Event),
+    /// The server broke the protocol, or did so earlier: write so many first bytes of `out`, a GOAWAY with this code, and
+    /// close.
+    Fatal(usize, u32),
+}
+
+/// One HTTP/2 connection's state, as the client.
+#[derive(Drop)]
+pub struct Connection {
+    started: bool,
+    /// Whether the server's SETTINGS came.
+    settings: bool,
+    decoder: Decoder,
+    /// The last decoded header list.
+    pub fields: Fields,
+    /// The response's status, once `Event::Headers` came.
+    pub status: u16,
+    block: [u8; BLOCK_MOST],
+    block_len: usize,
+    block_stream: u32,
+    block_end_stream: bool,
+    continuations: usize,
+    in_block: bool,
+    /// The latest stream, or 0 before the first.
+    stream: u32,
+    /// Whether this side may still send on it, and whether the server may.
+    sending: bool,
+    receiving: bool,
+    /// Whether the response's headers came.
+    answered: bool,
+    /// The response's content-length, or -1 if it gave none, and the body bytes received.
+    length: i64,
+    got: u64,
+    /// How much may still be sent, on the connection and on the stream.
+    conn_send: i64,
+    stream_send: i64,
+    /// How much has come since the server was told that there is room.
+    conn_owed: u32,
+    stream_owed: u32,
+    peer_window: i64,
+    peer_frame: usize,
+    /// How many streams the server takes at once.
+    peer_streams: u32,
+    /// The server takes no more streams.
+    away: bool,
+    /// The code of the connection error that went out: nothing more.
+    dead: Option<u32>,
+}
+
+fn byte(b: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some v ↦ v < 2 ^ 8 | None ↦ ⊤ ] }
+{
+    match b.get(at) {
+        Some(v) => Some(*v as usize),
+        None => None,
+    }
+}
+
+fn word(b: &[u8], at: usize) -> Option<u32> {
+    let a = byte(b, at)? as u32;
+    let c = byte(b, at.checked_add(1)?)? as u32;
+    let d = byte(b, at.checked_add(2)?)? as u32;
+    let e = byte(b, at.checked_add(3)?)? as u32;
+    Some((a << 24) | (c << 16) | (d << 8) | e)
+}
+
+/// Writes a frame's header at `at`, then its payload.
+fn frame(out: &mut [u8], at: usize, kind: usize, flags: usize, stream: u32, payload: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let len = payload.len();
+    if len > FRAME_MOST {
+        return None;
+    }
+    let end = at.checked_add(9)?.checked_add(len)?;
+    if end > out.len() {
+        return None;
+    }
+    let s = stream.to_be_bytes();
+    let header = [(len >> 16) as u8, ((len >> 8) & 0xff) as u8, (len & 0xff) as u8, (kind & 0xff) as u8, (flags & 0xff) as u8,
+        s[0] & 0x7f, s[1], s[2], s[3]];
+    for i in 0..9 {
+        out[at + i] = header[i];
+    }
+    for i in 0..len {
+        out[at + 9 + i] = payload[i];
+    }
+    Some(end)
+}
+
+fn window_update(out: &mut [u8], at: usize, stream: u32, increment: u32) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let w = (increment & 0x7fff_ffff).to_be_bytes();
+    frame(out, at, WINDOW_UPDATE, 0, stream, &w)
+}
+
+/// A field's name as HTTP/2 has it: not empty, and without upper-case letters.
+fn is_name(name: &[u8]) -> bool {
+    for i in 0..name.len() {
+        let c = name[i];
+        if c <= b' ' || c >= 0x7f || (c >= b'A' && c <= b'Z') {
+            return false;
+        }
+    }
+    !name.is_empty()
+}
+
+fn is_value(value: &[u8]) -> bool {
+    for i in 0..value.len() {
+        let c = value[i];
+        if c == 0 || c == b'\r' || c == b'\n' {
+            return false;
+        }
+    }
+    true
+}
+
+/// A decimal number of 1 to 15 digits.
+fn number(text: &[u8]) -> Option<u64>
+    ensures { elim result [ Some n ↦ n ≤ 999999999999999 | None ↦ ⊤ ] }
+{
+    if text.is_empty() || text.len() > 15 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for i in 0..text.len() {
+        let c = text[i];
+        if c < b'0' || c > b'9' || n > 99_999_999_999_999 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u64;
+    }
+    if n > 999_999_999_999_999 { None } else { Some(n) }
+}
+
+/// Whether these are a response's fields as RFC 9113 section 8 wants them, or its trailers': the status, if it isn't for
+/// trailers, and the content-length, which is -1 if there is none.
+fn read_fields(f: &Fields, trailers: bool) -> Option<(u16, i64)> {
+    let mut regular = false;
+    let mut status: u16 = 0;
+    let mut length: i64 = -1;
+    for i in 0..LIST_FIELDS {
+        if i >= f.count {
+            break;
+        }
+        let (name, value) = f.field(i)?;
+        if !is_value(value) {
+            return None;
+        }
+        if name == b":status" {
+            if regular || trailers || status != 0 || value.len() != 3 {
+                return None;
+            }
+            let n = number(value)?;
+            if n < 100 || n > 599 {
+                return None;
+            }
+            status = n as u16;
+            continue;
+        }
+        // No other name may start with a colon.
+        if !is_name(name) || name.first() == Some(&b':') {
+            return None;
+        }
+        regular = true;
+        if name == b"connection" || name == b"keep-alive" || name == b"proxy-connection" || name == b"transfer-encoding"
+            || name == b"upgrade"
+        {
+            return None;
+        }
+        if name == b"content-length" && !trailers {
+            let n = number(value)? as i64;
+            if length >= 0 && length != n {
+                return None;
+            }
+            length = n;
+        }
+    }
+    if !trailers && status == 0 { None } else { Some((status, length)) }
+}
+
+impl Connection {
+    pub fn new() -> Connection {
+        Connection {
+            started: false,
+            settings: false,
+            decoder: Decoder::new(),
+            fields: Fields::new(),
+            status: 0,
+            block: [0u8; BLOCK_MOST],
+            block_len: 0,
+            block_stream: 0,
+            block_end_stream: false,
+            continuations: 0,
+            in_block: false,
+            stream: 0,
+            sending: false,
+            receiving: false,
+            answered: false,
+            length: -1,
+            got: 0,
+            conn_send: WINDOW_START,
+            stream_send: 0,
+            conn_owed: 0,
+            stream_owed: 0,
+            peer_window: WINDOW_START,
+            peer_frame: FRAME_MOST,
+            peer_streams: 0xffff_ffff,
+            away: false,
+            dead: None,
+        }
+    }
+
+    /// The client's connection preface: its magic bytes, its SETTINGS, and room for the connection. ENABLE_PUSH is 0,
+    /// INITIAL_WINDOW_SIZE is `WINDOW`, and MAX_HEADER_LIST_SIZE is what `fields` can hold. `None` if it went out before.
+    pub fn start(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if self.started || out.len() < OUT_MOST {
+            return None;
+        }
+        for i in 0..24 {
+            out[i] = PREFACE[i];
+        }
+        let w = WINDOW.to_be_bytes();
+        let l = (LIST_BYTES as u32).to_be_bytes();
+        let settings = [0u8, 2, 0, 0, 0, 0, 0, 4, w[0], w[1], w[2], w[3], 0, 6, l[0], l[1], l[2], l[3]];
+        let at = frame(out, 24, SETTINGS, 0, 0, &settings)?;
+        let at = window_update(out, at, 0, WINDOW - 65535)?;
+        self.started = true;
+        Some(at)
+    }
+
+    /// Whether another stream can be opened.
+    pub fn is_free(&self) -> bool {
+        self.started && !self.sending && !self.receiving && !self.away && self.dead.is_none() && self.peer_streams > 0
+            && self.stream < 0x7fff_fff0
+    }
+
+    /// Whether this side may still send a body on the latest stream.
+    pub fn can_send(&self) -> bool {
+        self.sending && self.dead.is_none()
+    }
+
+    /// Opens a stream with an encoded header block, as HEADERS and as many CONTINUATION frames as it needs. `ends` if the
+    /// request has no body. `None` if `is_free` is false, or the block is longer than `REQUEST_MOST`.
+    pub fn open(&mut self, block: &[u8], ends: bool, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.is_free() || block.len() > REQUEST_MOST || self.stream >= 0x7fff_fff0 {
+            return None;
+        }
+        let id = if self.stream == 0 { 1 } else { self.stream + 2 };
+        let mut at: usize = 0;
+        let mut written: usize = 0;
+        for k in 0..REQUEST_FRAMES {
+            if at > block.len() {
+                return None;
+            }
+            let left = block.len() - at;
+            let n = if left > FRAME_MOST { FRAME_MOST } else { left };
+            let last = n == left;
+            let mut flags = if last { END_HEADERS } else { 0 };
+            if k == 0 && ends {
+                flags |= END_STREAM;
+            }
+            written = frame(out, written, if k == 0 { HEADERS } else { CONTINUATION }, flags, id, &block[at..at + n])?;
+            at += n;
+            if last {
+                self.stream = id;
+                self.sending = !ends;
+                self.receiving = true;
+                self.answered = false;
+                self.length = -1;
+                self.got = 0;
+                self.stream_send = self.peer_window;
+                self.stream_owed = 0;
+                return Some(written);
+            }
+        }
+        None
+    }
+
+    /// Sends as much of `body` as the server's windows and one frame allow, and ends the request if that is all of it and
+    /// `ends`. Gives how much it took, and how many bytes to write. `None` if nothing can be sent on the stream any more.
+    pub fn send(&mut self, body: &[u8], ends: bool, out: &mut [u8]) -> Option<(usize, usize)>
+        ensures within { elim result [ Some r ↦ (r.0 ≤ length body.now) × (r.1 ≤ length out.new) | None ↦ ⊤ ] }
+        ensures windows {
+            elim result [
+              Some r ↦ 0 < r.0 → (pos r.0 ≤ℤ self.old.conn_send) × (pos r.0 ≤ℤ self.old.stream_send)
+            | None ↦ ⊤
+            ]
+        }
+    {
+        if !self.can_send() {
+            return None;
+        }
+        let mut n = if body.len() > FRAME_MOST { FRAME_MOST } else { body.len() };
+        if n as i64 > self.conn_send {
+            n = if self.conn_send > 0 { self.conn_send as usize } else { 0 };
+        }
+        if n as i64 > self.stream_send {
+            n = if self.stream_send > 0 { self.stream_send as usize } else { 0 };
+        }
+        if n > body.len() || n > FRAME_MOST {
+            return None;
+        }
+        let last = ends && n == body.len();
+        if n == 0 && !last {
+            return Some((0, 0));
+        }
+        let written = frame(out, 0, DATA, if last { END_STREAM } else { 0 }, self.stream, &body[..n])?;
+        self.conn_send = self.conn_send.saturating_sub(n as i64);
+        self.stream_send = self.stream_send.saturating_sub(n as i64);
+        if last {
+            self.sending = false;
+        }
+        Some((n, written))
+    }
+
+    /// Gives the stream up, with this error code: `CANCEL` if nobody wants the response any more. Nothing is written if it
+    /// has ended both ways already.
+    pub fn reset(&mut self, code: u32, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if self.dead.is_some() || (!self.sending && !self.receiving) {
+            return Some(0);
+        }
+        self.sending = false;
+        self.receiving = false;
+        frame(out, 0, RST_STREAM, 0, self.stream, &code.to_be_bytes())
+    }
+
+    /// Says goodbye: GOAWAY with NO_ERROR.
+    pub fn leave(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if self.dead.is_some() {
+            return Some(0);
+        }
+        self.away = true;
+        frame(out, 0, GOAWAY, 0, 0, &[0u8; 8])
+    }
+
+    /// A connection error: GOAWAY with the code. This client took no stream of the server's, so the last one is 0.
+    fn fatal(&mut self, out: &mut [u8], code: u32) -> Step {
+        let c = code.to_be_bytes();
+        self.dead = Some(code);
+        self.sending = false;
+        self.receiving = false;
+        match frame(out, 0, GOAWAY, 0, 0, &[0, 0, 0, 0, c[0], c[1], c[2], c[3]]) {
+            Some(n) => Step::Fatal(n, code),
+            None => Step::Fatal(0, code),
+        }
+    }
+
+    /// The response isn't well formed: a stream error (RFC 9113 section 8.1.1), written after `at` bytes in `out`.
+    fn malformed(&mut self, out: &mut [u8], at: usize, total: usize) -> Step {
+        self.sending = false;
+        self.receiving = false;
+        match frame(out, at, RST_STREAM, 0, self.stream, &PROTOCOL_ERROR.to_be_bytes()) {
+            Some(n) => Step::Frame(total, n, Event::Malformed),
+            None => self.fatal(out, INTERNAL_ERROR),
+        }
+    }
+
+    /// Whether a frame may be on this stream: one that this side opened.
+    fn is_ours(&self, id: u32) -> bool {
+        id & 1 == 1 && id <= self.stream
+    }
+
+    /// Handles the next frame in `input`, which starts where the last one ended.
+    pub fn receive(&mut self, input: &[u8], out: &mut [u8]) -> Step {
+        if let Some(code) = self.dead {
+            return Step::Fatal(0, code);
+        }
+        if input.len() < 9 {
+            return Step::More;
+        }
+        let len = ((input[0] as usize) << 16) | ((input[1] as usize) << 8) | (input[2] as usize);
+        let kind = input[3] as usize;
+        let flags = input[4] as usize;
+        let id = (((input[5] as u32) & 0x7f) << 24) | ((input[6] as u32) << 16) | ((input[7] as u32) << 8) | (input[8] as u32);
+        // Something else than HTTP/2 mostly shows here, before a whole frame came.
+        if !self.settings && (kind != SETTINGS || flags & ACK != 0 || id != 0) {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        if len > FRAME_MOST {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        let total = 9 + len;
+        if input.len() < total {
+            return Step::More;
+        }
+        let payload = &input[9..total];
+        if self.in_block && (kind != CONTINUATION || id != self.block_stream) {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        if kind == SETTINGS {
+            self.on_settings(payload, flags, id, out, total)
+        } else if kind == HEADERS {
+            self.on_headers(payload, flags, id, out, total)
+        } else if kind == CONTINUATION {
+            self.on_continuation(payload, flags, id, out, total)
+        } else if kind == DATA {
+            self.on_data(payload, flags, id, out, total)
+        } else if kind == WINDOW_UPDATE {
+            self.on_window(payload, id, out, total)
+        } else if kind == RST_STREAM {
+            self.on_reset(payload, id, out, total)
+        } else if kind == PING {
+            self.on_ping(payload, flags, id, out, total)
+        } else if kind == GOAWAY {
+            self.on_goaway(payload, id, out, total)
+        } else if kind == PUSH_PROMISE {
+            // ENABLE_PUSH was 0.
+            self.fatal(out, PROTOCOL_ERROR)
+        } else if kind == PRIORITY && id == 0 {
+            self.fatal(out, PROTOCOL_ERROR)
+        } else {
+            // A frame of a type that isn't known is ignored (RFC 9113 section 4.1), and so is a priority.
+            Step::Frame(total, 0, Event::Nothing)
+        }
+    }
+
+    fn on_settings(&mut self, payload: &[u8], flags: usize, id: u32, out: &mut [u8], total: usize) -> Step {
+        if id != 0 {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        if flags & ACK != 0 {
+            if !payload.is_empty() {
+                return self.fatal(out, FRAME_SIZE_ERROR);
+            }
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        if payload.len() % 6 != 0 {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        self.settings = true;
+        for k in 0..FRAME_MOST / 6 {
+            let at = 6 * k;
+            if at + 6 > payload.len() {
+                break;
+            }
+            let name = ((payload[at] as usize) << 8) | (payload[at + 1] as usize);
+            let Some(value) = word(payload, at + 2) else {
+                return self.fatal(out, FRAME_SIZE_ERROR);
+            };
+            // A server can't let itself be pushed to.
+            if name == 0x2 && value != 0 {
+                return self.fatal(out, PROTOCOL_ERROR);
+            }
+            if name == 0x3 {
+                self.peer_streams = value;
+            }
+            if name == 0x4 {
+                // The stream's window moves by the difference, and may fall below zero by that.
+                if value as i64 > WINDOW_MOST {
+                    return self.fatal(out, FLOW_CONTROL_ERROR);
+                }
+                let moved = self.stream_send.saturating_add((value as i64).saturating_sub(self.peer_window));
+                if moved > WINDOW_MOST {
+                    return self.fatal(out, FLOW_CONTROL_ERROR);
+                }
+                self.stream_send = moved;
+                self.peer_window = value as i64;
+            }
+            if name == 0x5 && (value < 16384 || value > 16777215) {
+                return self.fatal(out, PROTOCOL_ERROR);
+            }
+        }
+        match frame(out, 0, SETTINGS, ACK, 0, &[]) {
+            Some(n) => Step::Frame(total, n, Event::Window),
+            None => self.fatal(out, INTERNAL_ERROR),
+        }
+    }
+
+    fn on_headers(&mut self, payload: &[u8], flags: usize, id: u32, out: &mut [u8], total: usize) -> Step {
+        if !self.is_ours(id) {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        let mut start: usize = 0;
+        let mut end = payload.len();
+        if flags & PADDED != 0 {
+            let Some(pad) = byte(payload, 0) else {
+                return self.fatal(out, FRAME_SIZE_ERROR);
+            };
+            start = 1;
+            if pad >= end {
+                return self.fatal(out, PROTOCOL_ERROR);
+            }
+            end -= pad;
+        }
+        if flags & PRIORITY_FLAG != 0 {
+            start += 5;
+        }
+        if start > end || end > payload.len() || end - start > BLOCK_MOST {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        for i in 0..end - start {
+            self.block[i] = payload[start + i];
+        }
+        self.block_len = end - start;
+        self.block_stream = id;
+        self.block_end_stream = flags & END_STREAM != 0;
+        self.continuations = 0;
+        if flags & END_HEADERS == 0 {
+            self.in_block = true;
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        self.header_block(out, total)
+    }
+
+    fn on_continuation(&mut self, payload: &[u8], flags: usize, id: u32, out: &mut [u8], total: usize) -> Step {
+        if !self.in_block || id != self.block_stream {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        if self.continuations >= CONTINUATIONS_MOST || self.block_len > BLOCK_MOST || payload.len() > BLOCK_MOST - self.block_len {
+            return self.fatal(out, ENHANCE_YOUR_CALM);
+        }
+        self.continuations += 1;
+        for i in 0..payload.len() {
+            self.block[self.block_len + i] = payload[i];
+        }
+        self.block_len += payload.len();
+        if flags & END_HEADERS == 0 {
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        self.header_block(out, total)
+    }
+
+    /// A whole header block: an interim response, the response's headers, or its trailers.
+    fn header_block(&mut self, out: &mut [u8], total: usize) -> Step {
+        self.in_block = false;
+        let n = if self.block_len > BLOCK_MOST { BLOCK_MOST } else { self.block_len };
+        self.fields = Fields::new();
+        // Also for a stream that has ended, since the next block may refer to what this one has.
+        if self.decoder.decode(&self.block[..n], &mut self.fields).is_none() {
+            return self.fatal(out, COMPRESSION_ERROR);
+        }
+        if self.block_stream != self.stream || !self.receiving {
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        let ends = self.block_end_stream;
+        let Some((status, length)) = read_fields(&self.fields, self.answered) else {
+            return self.malformed(out, 0, total);
+        };
+        if self.answered {
+            if !ends || (self.length >= 0 && self.got != self.length as u64) {
+                return self.malformed(out, 0, total);
+            }
+            self.receiving = false;
+            return Step::Frame(total, 0, Event::Trailers);
+        }
+        if status < 200 {
+            // The final response is still to come. A switch to another protocol isn't for HTTP/2.
+            if ends || status == 101 {
+                return self.malformed(out, 0, total);
+            }
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        self.answered = true;
+        self.status = status;
+        self.length = length;
+        if ends {
+            self.receiving = false;
+        }
+        Step::Frame(total, 0, Event::Headers(ends))
+    }
+
+    fn on_data(&mut self, payload: &[u8], flags: usize, id: u32, out: &mut [u8], total: usize) -> Step {
+        if !self.is_ours(id) {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        let len = payload.len();
+        if len > FRAME_MOST {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        // The windows count the whole payload, with its padding. What is owed is never more than has come, and the server
+        // may go on until all of a window is owed.
+        let owed = self.conn_owed.saturating_add(len as u32);
+        if owed > WINDOW {
+            return self.fatal(out, FLOW_CONTROL_ERROR);
+        }
+        let mut written = 0;
+        self.conn_owed = owed;
+        if owed >= OWED_MOST {
+            let Some(w) = window_update(out, 0, 0, owed) else {
+                return self.fatal(out, INTERNAL_ERROR);
+            };
+            written = w;
+            self.conn_owed = 0;
+        }
+        if id != self.stream || !self.receiving {
+            return Step::Frame(total, written, Event::Nothing);
+        }
+        let mut start: usize = 0;
+        let mut end = len;
+        if flags & PADDED != 0 {
+            let Some(pad) = byte(payload, 0) else {
+                return self.fatal(out, FRAME_SIZE_ERROR);
+            };
+            start = 1;
+            if pad >= end {
+                return self.fatal(out, PROTOCOL_ERROR);
+            }
+            end -= pad;
+        }
+        if start > end {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        let owed = self.stream_owed.saturating_add(len as u32);
+        if owed > WINDOW {
+            return self.fatal(out, FLOW_CONTROL_ERROR);
+        }
+        let ends = flags & END_STREAM != 0;
+        self.got = self.got.saturating_add((end - start) as u64);
+        let is_wrong = self.length >= 0 && (self.got > self.length as u64 || (ends && self.got != self.length as u64));
+        if !self.answered || is_wrong {
+            return self.malformed(out, written, total);
+        }
+        self.stream_owed = owed;
+        if ends {
+            self.receiving = false;
+        } else if owed >= OWED_MOST {
+            let Some(w) = window_update(out, written, id, owed) else {
+                return self.fatal(out, INTERNAL_ERROR);
+            };
+            written = w;
+            self.stream_owed = 0;
+        }
+        Step::Frame(total, written, Event::Data(9 + start, end - start, ends))
+    }
+
+    fn on_window(&mut self, payload: &[u8], id: u32, out: &mut [u8], total: usize) -> Step {
+        if payload.len() != 4 {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        let more = match word(payload, 0) {
+            Some(w) => (w & 0x7fff_ffff) as i64,
+            None => return self.fatal(out, FRAME_SIZE_ERROR),
+        };
+        if id == 0 {
+            let now = self.conn_send.saturating_add(more);
+            if more == 0 || now > WINDOW_MOST {
+                return self.fatal(out, if more == 0 { PROTOCOL_ERROR } else { FLOW_CONTROL_ERROR });
+            }
+            self.conn_send = now;
+            return Step::Frame(total, 0, Event::Window);
+        }
+        if !self.is_ours(id) {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        // The server may send one before it knows that the request has ended.
+        if id != self.stream || !self.sending {
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        let now = self.stream_send.saturating_add(more);
+        if more == 0 || now > WINDOW_MOST {
+            return self.malformed(out, 0, total);
+        }
+        self.stream_send = now;
+        Step::Frame(total, 0, Event::Window)
+    }
+
+    fn on_reset(&mut self, payload: &[u8], id: u32, out: &mut [u8], total: usize) -> Step {
+        if payload.len() != 4 {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        if !self.is_ours(id) {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        let Some(code) = word(payload, 0) else {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        };
+        if id != self.stream {
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        self.sending = false;
+        // After a whole response, this only says that the rest of the request isn't wanted (RFC 9113 section 8.1).
+        if !self.receiving {
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        self.receiving = false;
+        Step::Frame(total, 0, Event::Reset(code))
+    }
+
+    fn on_ping(&mut self, payload: &[u8], flags: usize, id: u32, out: &mut [u8], total: usize) -> Step {
+        if id != 0 {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        if payload.len() != 8 {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        }
+        if flags & ACK != 0 {
+            return Step::Frame(total, 0, Event::Nothing);
+        }
+        match frame(out, 0, PING, ACK, 0, payload) {
+            Some(n) => Step::Frame(total, n, Event::Nothing),
+            None => self.fatal(out, INTERNAL_ERROR),
+        }
+    }
+
+    fn on_goaway(&mut self, payload: &[u8], id: u32, out: &mut [u8], total: usize) -> Step {
+        if id != 0 {
+            return self.fatal(out, PROTOCOL_ERROR);
+        }
+        let (Some(last), Some(code)) = (word(payload, 0), word(payload, 4)) else {
+            return self.fatal(out, FRAME_SIZE_ERROR);
+        };
+        self.away = true;
+        // A stream after the last one that the server took goes nowhere (RFC 9113 section 6.8).
+        let is_lost = (self.sending || self.receiving) && self.stream > last & 0x7fff_ffff;
+        if is_lost {
+            self.sending = false;
+            self.receiving = false;
+        }
+        Step::Frame(total, 0, Event::Away(code, is_lost))
+    }
+}
