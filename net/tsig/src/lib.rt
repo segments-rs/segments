@@ -1,0 +1,337 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Signed DNS messages (TSIG, RFC 8945): `sign` adds a TSIG record to a query, and the `Checker` it returns judges the
+//! answers, one message or a transfer's many, as BIND 9.20's dig does. For a server, `judge` judges a query, and the
+//! `Signer` it returns signs the answers. HMAC with SHA-1, SHA-256, SHA-384 and SHA-512;
+//! not with MD5 or SHA-224, and no MACs cut short. No IO and no heap: the caller gives the time.
+//!
+//! A message counts as signed only if its whole MAC matches. In a transfer a server may leave some messages
+//! unsigned, which the next signature covers. BIND's dig says nothing if none follows; `Checker::open` tells.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod key;
+mod server;
+
+#[cfg(test)]
+mod server_tests;
+#[cfg(test)]
+mod tests;
+
+pub use key::{key_from_file, key_from_text, Algorithm, Key, KeyError};
+pub use server::{judge, Judged, Signer};
+
+use dnswire::{Signature, Tsig, HEADER_LEN, NAME_MOST};
+use hashes::Hmac;
+
+/// How far the clocks may be apart, in seconds (RFC 8945 section 10).
+const FUDGE: u16 = 300;
+/// The longest MAC, HMAC-SHA512's.
+const MAC_MOST: usize = 64;
+/// The most a signature adds to a message: the key's name, the record's fixed parts, the algorithm's name and the MAC.
+pub const SIGNATURE_MOST: usize = NAME_MOST + 10 + 13 + 16 + MAC_MOST;
+/// The errors that a server can't sign: it doesn't have the key, or our MAC was wrong (section 5.2).
+const BADSIG: u16 = 16;
+const BADKEY: u16 = 17;
+const BADTIME: u16 = 18;
+
+/// An HMAC under the key, of nothing yet.
+fn begin(key: &Key) -> Hmac
+    ensures { specs.Waits result key.now [] }
+{
+    Hmac::new(key.algorithm.hash(), key.secret())
+}
+
+/// The MAC of the message before, with its length (section 4.3.1).
+fn chain(h: &mut Hmac, mac: &[u8])
+    ensures { specs.Fed h.old h.new (specs.sized mac.now) }
+{
+    h.update(&((mac.len() % 65536) as u16).to_be_bytes());
+    h.update(mac);
+}
+
+/// A time as a record has it, in six bytes.
+fn six(time: u64) -> [u8; 6]
+    ensures { result ≡ specs.six time }
+{
+    let t = time.to_be_bytes();
+    [t[2], t[3], t[4], t[5], t[6], t[7]]
+}
+
+/// The time signed and the fudge, which are all that is signed besides the messages after a transfer's first.
+fn timers(h: &mut Hmac, time: u64, fudge: u16)
+    ensures { specs.Fed h.old h.new (specs.timers time fudge) }
+{
+    h.update(&six(time));
+    h.update(&fudge.to_be_bytes());
+}
+
+/// The TSIG variables (section 4.3.3), with names in lower case.
+fn variables(h: &mut Hmac, key: &Key, time: u64, fudge: u16, error: u16, other: &[u8])
+    ensures { specs.Fed h.old h.new (specs.variables_of key.now time fudge error other.now) }
+{
+    h.update(key.name());
+    // Class ANY, TTL 0.
+    h.update(&[0, 255, 0, 0, 0, 0]);
+    h.update(key.algorithm.wire());
+    timers(h, time, fudge);
+    h.update(&error.to_be_bytes());
+    h.update(&((other.len() % 65536) as u16).to_be_bytes());
+    h.update(other);
+}
+
+/// Whether two MACs are equal, in a time that doesn't depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Copies `bytes` to `at` in `out`: where they end.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ specs.Put out.old at bytes.now n out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(bytes.len())?;
+    if end > out.len() {
+        return None;
+    }
+    for k in 0..bytes.len() {
+        out[at + k] = bytes[k];
+    }
+    Some(end)
+}
+
+/// Appends a TSIG record to the message in the first `len` bytes of `msg` and counts it (section 5.1): the new length. `None` if `msg`
+/// has no room for it, or doesn't begin with a message.
+fn append(msg: &mut [u8], len: usize, name: &[u8], algorithm: &[u8], time: u64, fudge: u16, mac: &[u8], error: u16, other: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length msg.new) × (len ≤ length msg.old) × (length msg.new ≡ length msg.old)
+            × (take n msg.new ≡ specs.append (take len msg.old)
+                (specs.record_ name.now (specs.rdata algorithm.now time fudge mac.now (specs.id_of (take len msg.old)) error other.now)))
+        | None ↦ ⊤
+        ]
+    }
+{
+    let h = dnswire::header(msg.get(..len)?)?;
+    if len < HEADER_LEN || h.additional >= 65535 {
+        return None;
+    }
+    let size = algorithm.len().checked_add(mac.len())?.checked_add(other.len())?.checked_add(16)?;
+    let mut n = put(msg, len, name)?;
+    // TSIG, class ANY, TTL 0.
+    n = put(msg, n, &[0, 250, 0, 255, 0, 0, 0, 0])?;
+    n = put(msg, n, &((size % 65536) as u16).to_be_bytes())?;
+    n = put(msg, n, algorithm)?;
+    n = put(msg, n, &six(time))?;
+    n = put(msg, n, &fudge.to_be_bytes())?;
+    n = put(msg, n, &((mac.len() % 65536) as u16).to_be_bytes())?;
+    n = put(msg, n, mac)?;
+    n = put(msg, n, &h.id.to_be_bytes())?;
+    n = put(msg, n, &error.to_be_bytes())?;
+    n = put(msg, n, &((other.len() % 65536) as u16).to_be_bytes())?;
+    n = put(msg, n, other)?;
+    put(msg, 10, &((h.additional + 1) as u16).to_be_bytes())?;
+    Some(n)
+}
+
+/// A signed query: its new length, and what checks its answers.
+#[derive(Clone, Copy, Drop)]
+pub struct Signed {
+    pub len: usize,
+    pub checker: Checker,
+}
+
+/// Signs the query in the first `len` bytes of `msg` at the time `now`, in seconds since 1970. `None` if it isn't a
+/// message or `msg` has no room for `SIGNATURE_MOST` more bytes.
+pub fn sign(key: &Key, msg: &mut [u8], len: usize, now: u64) -> Option<Signed>
+    ensures {
+        elim result [
+          Some s ↦ (s.len ≤ length msg.new) × (len ≤ length msg.old)
+            × (take s.len msg.new ≡ specs.signed_request key.now (take len msg.old) now) × specs.Awaits s.checker key.now (take len msg.old) now
+        | None ↦ ⊤
+        ]
+    }
+{
+    let query = msg.get(..len)?;
+    let mut mac = begin(key);
+    mac.update(query);
+    variables(&mut mac, key, now, FUDGE, 0, b"");
+    let made = mac.finish();
+    let n = append(msg, len, key.name(), key.algorithm.wire(), now, FUDGE, made.bytes(), 0, b"")?;
+    let mut running = begin(key);
+    chain(&mut running, made.bytes());
+    Some(Signed { len: n, checker: Checker { key: *key, running, later: false, unsigned: 0 } })
+}
+
+/// What a message's signature is worth.
+#[derive(Clone, Copy, Drop)]
+pub enum Verdict {
+    /// Signed with our key, within the time allowed.
+    Good,
+    /// Not signed, where a transfer allows it: the next signature covers this message too.
+    Unsigned,
+    /// Not signed, or its TSIG record is broken.
+    Missing,
+    /// Another key or algorithm, or a wrong MAC, or none.
+    Wrong,
+    /// A MAC of a length that none may have.
+    Malformed,
+    /// Signed too long ago, or in the future.
+    Clock,
+    /// Signed, or not signed because the server couldn't, to tell of an error.
+    Error,
+}
+
+impl Verdict {
+    /// Why it couldn't be verified, in BIND's words; `None` if nothing is wrong.
+    pub fn complaint(self) -> Option<&'static [u8]> {
+        match self {
+            Verdict::Good | Verdict::Unsigned => None,
+            Verdict::Missing => Some(b"expected a TSIG or SIG(0)"),
+            Verdict::Wrong => Some(b"tsig verify failure"),
+            Verdict::Malformed => Some(b"FORMERR"),
+            Verdict::Clock => Some(b"clocks are unsynchronized"),
+            Verdict::Error => Some(b"tsig indicates error"),
+        }
+    }
+}
+
+/// How many messages may come without a signature between two that have one: "a client MUST accept up to 99" (section 5.3.1).
+const UNSIGNED_MOST: usize = 99;
+
+/// Checks the answers to a signed query, in the order they come.
+#[derive(Clone, Copy, Drop)]
+pub struct Checker {
+    key: Key,
+    /// Over the MAC before and the messages since.
+    running: Hmac,
+    /// A message has come.
+    later: bool,
+    /// How many messages have come since the last signature.
+    unsigned: usize,
+}
+
+impl Checker {
+    /// Whether the last message wasn't signed, so nothing vouches for it: a transfer may not end so (section 5.3.1).
+    pub fn open(&self) -> bool
+        ensures { result ≡ ltb 0 self.now.unsigned }
+    {
+        self.unsigned > 0
+    }
+
+    /// Judges the next message, which came at the time `now`, in seconds since 1970.
+    pub fn check(&mut self, msg: &[u8], now: u64) -> Verdict
+        ensures same { (self.new.key ≡ self.old.key) × (self.new.later ≡ true) }
+        ensures {
+            (before : List ℕ) → specs.Waits self.old.running self.old.key before →
+              elim result [
+                types.Good ↦ (t : _) × specs.Verified self.old.key before self.old.later msg.now now t
+                  × specs.Waits self.new.running self.old.key (specs.sized (specs.mac_in msg.now t)) × (self.new.unsigned ≡ 0) × (t.error ≡ 0)
+              | types.Unsigned ↦ (self.old.later ≡ true) × specs.Waits self.new.running self.old.key (before ++ msg.now)
+                  × (self.new.unsigned ≡ self.old.unsigned + 1) × (self.new.unsigned ≤ 99)
+              | types.Missing ↦ ⊤
+              | types.Wrong ↦ ⊤
+              | types.Malformed ↦ ⊤
+              | types.Clock ↦ ⊤
+              | types.Error ↦ ⊤
+              ]
+        }
+    {
+        let later = self.later;
+        self.later = true;
+        let t = match dnswire::signature(msg) {
+            Signature::Here(t) => t,
+            Signature::Absent => {
+                self.running.update(msg);
+                self.unsigned = self.unsigned.saturating_add(1);
+                return if later && self.unsigned <= UNSIGNED_MOST { Verdict::Unsigned } else { Verdict::Missing };
+            }
+            Signature::Broken => {
+                self.running.update(msg);
+                self.unsigned = self.unsigned.saturating_add(1);
+                return Verdict::Missing;
+            }
+        };
+        self.unsigned = 0;
+        let Some(mac) = msg.get(t.mac..t.mac_end) else { return Verdict::Missing };
+        let mut running = self.running;
+        self.running = begin(&self.key);
+        chain(&mut self.running, mac);
+
+        if t.ttl != 0 || !dnswire::is_name_at(msg, t.at, self.key.name()) || !dnswire::is_name_at(msg, t.algorithm, self.key.algorithm.wire()) {
+            return Verdict::Wrong;
+        }
+        if !mac.is_empty() && bad_size(self.key.algorithm, mac.len()) {
+            return Verdict::Malformed;
+        }
+        if mac.is_empty() {
+            return if t.error != BADSIG && t.error != BADKEY {
+                Verdict::Wrong
+            } else if !in_time(now, t.time, t.fudge) {
+                Verdict::Clock
+            } else {
+                Verdict::Error
+            };
+        }
+        if !covers(&self.key, &mut running, msg, &t, later) {
+            return Verdict::Missing;
+        }
+        let ours = running.finish();
+        if !same(mac, ours.bytes()) {
+            return Verdict::Wrong;
+        }
+        if !in_time(now, t.time, t.fudge) || t.error == BADTIME {
+            return Verdict::Clock;
+        }
+        if t.error != 0 {
+            return Verdict::Error;
+        }
+        Verdict::Good
+    }
+}
+
+/// Whether a MAC of `size` bytes is one that none may send (section 5.2.2.1).
+fn bad_size(algorithm: Algorithm, size: usize) -> bool
+    ensures { result ≡ specs.bad_size (specs.algorithm algorithm) size }
+{
+    let full = algorithm.size();
+    size > full || size < 10 || size < full / 2
+}
+
+/// Whether the clocks are close enough (section 5.2.3).
+fn in_time(now: u64, time: u64, fudge: u16) -> bool
+    ensures { result ≡ specs.in_time now time fudge }
+{
+    now <= time.saturating_add(fudge as u64) && time <= now.saturating_add(fudge as u64)
+}
+
+/// Adds what the signature covers: the message as it was before it was signed, and the variables, of which only the
+/// timers after a transfer's first message.
+fn covers(key: &Key, running: &mut Hmac, msg: &[u8], t: &Tsig, later: bool) -> bool
+    ensures { result ≡ true → specs.Fed running.old running.new (specs.covered key.now msg.now later t.now) }
+{
+    let Some(h) = dnswire::header(msg) else { return false };
+    let (Some(flags), Some(body), Some(other)) = (msg.get(2..10), msg.get(HEADER_LEN..t.at), msg.get(t.other..t.other_end)) else {
+        return false;
+    };
+    running.update(&t.original_id.to_be_bytes());
+    running.update(flags);
+    running.update(&((h.additional.saturating_sub(1) % 65536) as u16).to_be_bytes());
+    running.update(body);
+    if later {
+        timers(running, t.time, t.fudge);
+    } else {
+        variables(running, key, t.time, t.fudge, t.error, other);
+    }
+    true
+}
