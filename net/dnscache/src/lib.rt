@@ -1,0 +1,301 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What a resolver remembers: record sets, denials and failures, each until its end. The table is the caller's, so it never
+//! grows: a new entry takes the place of an old one.
+//!
+//! The contracts say it as a history. `specs.Known ps entries` means that each entry holds what one of the calls `ps` of
+//! `put` was given. `clear` begins with none, `put` adds its own, `touch` and `forget` add none, and `get` gives only what one of
+//! them was given for the same name, type and class, for no longer than was left of its time. That data is never kept too
+//! long, or under another name, follows from this whatever the hash is.
+//!
+//! - **Size:** an entry has room for `N` bytes. What is longer isn't kept. A resolver may have a table for small sets and one for
+//!   large ones: before a `put` in one it calls `forget` for the other.
+//! - **Which goes:** an entry can stand in `WAYS` places, by the hash of its key. One that has ended goes first, then the one
+//!   that nobody asked for the longest. Use a keyed hash, such as SipHash, or others can choose names that share places.
+//! - **Trust** (RFC 2181 section 5.4.1): what is trusted less never replaces what is trusted more, before that has ended.
+//! - **Times** are in seconds, of a clock that never goes back.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem?, length, take };
+
+#[cfg(test)]
+mod tests;
+
+use dnssec::Name;
+
+/// In how many places an entry can stand.
+pub const WAYS: usize = 8;
+/// The longest that anything is kept, whatever its TTL says: a day, as Unbound and Knot Resolver do.
+pub const LIFE_MOST: u32 = 86400;
+/// The longest that a failure is kept: five minutes (RFC 2308 section 7, RFC 9520 section 3.2).
+pub const FAILURE_MOST: u32 = 300;
+
+/// What an entry is about.
+#[derive(Clone, Copy, Drop)]
+pub struct Key {
+    pub name: Name,
+    /// 0 for what holds for all types: that there is no such name.
+    pub kind: u16,
+    pub class: u16,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum What {
+    /// The records of the name and type.
+    Records,
+    /// The name has none of this type.
+    Nothing,
+    /// There is no such name.
+    NoName,
+    /// It couldn't be found out, or was bogus (RFC 9520), with the reason for the client (RFC 8914).
+    Failure(u16),
+}
+
+/// How far something is trusted, from `UNCHECKED` up.
+pub type Trust = u8;
+/// Nobody checked it yet, or it was wrong.
+pub const UNCHECKED: Trust = 0;
+/// The zone isn't signed, which is proved.
+pub const INSECURE: Trust = 1;
+/// Signed, with a chain up to a trust anchor.
+pub const SECURE: Trust = 2;
+
+/// One thing remembered. The bytes are the caller's to lay out.
+#[derive(Clone, Copy, Drop)]
+pub struct Entry<const N: usize> {
+    key: Key,
+    what: What,
+    trust: Trust,
+    /// When it ends. 0 if the entry is empty.
+    ends: u64,
+    /// When it was last asked for.
+    used: u64,
+    len: usize,
+    bytes: [u8; N],
+}
+
+/// An entry with nothing in it.
+pub fn empty<const N: usize>() -> Entry<N>
+    ensures { result.ends ≡ 0 }
+{
+    let key = Key { name: Name::root(), kind: 0, class: 0 };
+    Entry { key, what: What::Nothing, trust: UNCHECKED, ends: 0, used: 0, len: 0, bytes: [0; N] }
+}
+
+/// Forgets everything.
+pub fn clear<const N: usize>(entries: &mut [Entry<N>])
+    ensures same_length { length entries.new ≡ length entries.old }
+    ensures nothing { specs.Known [] entries.new }
+{
+    for i in 0..entries.len() {
+        entries[i] = empty();
+    }
+}
+
+/// How long a record may be kept by its own TTL: one with the highest bit set counts as 0 (RFC 2181 section 8).
+pub fn life(ttl: u32) -> u32
+    ensures { result ≡ specs.life ttl }
+    ensures bounds { (result ≤ ttl) × (result ≤ 86400) }
+    ensures high { 2147483648 ≤ ttl → result ≡ 0 }
+{
+    if ttl >= 0x80000000 {
+        0
+    } else if ttl > LIFE_MOST {
+        LIFE_MOST
+    } else {
+        ttl
+    }
+}
+
+/// How long a signed record may be kept: no longer than its TTL, that of the RRSIG record, the one that was signed, and the signature
+/// itself (RFC 4035 section 5.3.3).
+/// `expires` and `now` are in seconds since 1970, and go round at 2^32 (RFC 4034 section 3.1.5).
+pub fn signed_life(ttl: u32, signature: u32, original: u32, expires: u32, now: u32) -> u32
+    ensures { (result ≤ specs.kept_for ttl signature original expires now) × (result ≤ 86400) }
+    ensures over { 2147483648 ≤ (expires + (4294967296 - now)) % 4294967296 → result ≡ 0 }
+{
+    let left = ((expires as u64 + (4294967296 - now as u64)) % 4294967296) as u32;
+    let (a, b, c, d) = (life(ttl), life(signature), life(original), life(left));
+    let sent = if a < b { a } else { b };
+    let signed = if c < d { c } else { d };
+    if sent < signed { sent } else { signed }
+}
+
+/// For how long a denial may be kept that came with a SOA record of this TTL and with this MINIMUM field (RFC 2308 section 5). Without a
+/// SOA record it isn't to be kept at all.
+pub fn denied_life(ttl: u32, minimum: u32) -> u32
+    ensures { result ≡ specs.denied_life ttl minimum }
+{
+    let (a, b) = (life(ttl), life(minimum));
+    if a < b { a } else { b }
+}
+
+/// For how long `what` may be kept at most.
+fn most(what: &What) -> u32
+    ensures { result ≡ specs.most what.now }
+{
+    match what {
+        What::Failure(_) => FAILURE_MOST,
+        _ => LIFE_MOST,
+    }
+}
+
+impl Key {
+    /// The key for what holds for every type of the name: that there is no such name. A denial of the name is kept under it, "for the same
+    /// QNAME and QCLASS", and one of a type under the type's own key (RFC 2308 section 5).
+    pub fn every_type(&self) -> Key
+        ensures { (result.name ≡ self.now.name) × (result.kind ≡ 0) × (result.class ≡ self.now.class) }
+    {
+        Key { name: self.name, kind: 0, class: self.class }
+    }
+}
+
+fn same(a: &Key, b: &Key) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    a.kind == b.kind && a.class == b.class && a.name.same(&b.name)
+}
+
+/// The first of the places for a hash.
+fn first(places: usize, hash: u64) -> usize {
+    let sets = places / WAYS;
+    if sets == 0 { 0 } else { (hash % sets as u64) as usize * WAYS }
+}
+
+/// What came of a `put`.
+#[derive(Clone, Copy, Drop)]
+pub enum Put {
+    Kept,
+    /// It has no time to live.
+    Over,
+    /// It is longer than an entry's room, or the table has none.
+    TooLong,
+    /// What is there is trusted more.
+    Better,
+}
+
+/// Remembers `data` under `key` for `ttl` seconds from `now` on, and never longer than `LIFE_MOST`, or `FAILURE_MOST` if it is a failure.
+pub fn put<const N: usize>(
+    entries: &mut [Entry<N>],
+    hash: u64,
+    key: &Key,
+    what: What,
+    trust: Trust,
+    data: &[u8],
+    now: u64,
+    ttl: u32,
+) -> Put
+    ensures same_length { length entries.new ≡ length entries.old }
+    ensures remembers {
+        (ps : List specs.Given) → specs.Known ps entries.old
+          → specs.Known (record { key = key.now; what = what; trust = trust; bytes = data.now; since = now; ttl = ttl } ∷ ps) entries.new
+    }
+{
+    let (asked, most) = (life(ttl), most(&what));
+    let given = if asked < most { asked } else { most };
+    let ends = now.saturating_add(given as u64);
+    if given == 0 || ends <= now {
+        return Put::Over;
+    }
+    if data.len() > N {
+        return Put::TooLong;
+    }
+    let from = first(entries.len(), hash);
+    // The best place so far, and when it was last of use: 0 if it has ended.
+    let mut best: usize = from;
+    let mut least: u64 = u64::MAX;
+    for i in 0..WAYS {
+        let at = from.saturating_add(i);
+        let Some(e) = entries.get(at) else { break };
+        if e.ends > now && same(&e.key, key) {
+            if e.trust > trust {
+                return Put::Better;
+            }
+            best = at;
+            break;
+        }
+        let value = if e.ends <= now { 0 } else { e.used.saturating_add(1) };
+        if value < least {
+            best = at;
+            least = value;
+        }
+    }
+    if best >= entries.len() {
+        return Put::TooLong;
+    }
+    let mut bytes = [0u8; N];
+    for k in 0..data.len() {
+        bytes[k] = data[k];
+    }
+    entries[best] = Entry { key: *key, what, trust, ends, used: now, len: data.len(), bytes };
+    Put::Kept
+}
+
+/// What was remembered.
+#[derive(Clone, Copy, Drop)]
+pub struct Found<'a> {
+    /// Its place, for `touch`.
+    pub at: usize,
+    pub what: What,
+    pub trust: Trust,
+    /// How many seconds are left of its time: the TTL to answer with.
+    pub left: u32,
+    pub data: &'a [u8],
+}
+
+/// What is remembered under `key`, if its time isn't over.
+pub fn get<'a, const N: usize>(entries: &'a [Entry<N>], hash: u64, key: &Key, now: u64) -> Option<Found<'a>>
+    ensures {
+        elim result [
+          Some f ↦ (ps : List specs.Given) → specs.Known ps entries.now → (p : specs.Given) × specs.In p ps × (p.key ≡ key.now)
+            × (f.what ≡ p.what) × (f.trust ≡ p.trust) × (f.data.now ≡ p.bytes) × (0 < f.left) × (now + f.left ≤ p.since + specs.allowed_for p)
+        | None ↦ ⊤
+        ]
+    }
+{
+    let from = first(entries.len(), hash);
+    for i in 0..WAYS {
+        let at = from.saturating_add(i);
+        let Some(e) = entries.get(at) else { return None };
+        if e.ends > now && same(&e.key, key) {
+            let left = e.ends - now;
+            let left = if left > LIFE_MOST as u64 { LIFE_MOST } else { left as u32 };
+            let Some(data) = e.bytes.get(..e.len) else { return None };
+            return Some(Found { at, what: e.what, trust: e.trust, left, data });
+        }
+    }
+    None
+}
+
+/// The entry at `at` was of use, so others go before it.
+pub fn touch<const N: usize>(entries: &mut [Entry<N>], at: usize, now: u64)
+    ensures same_length { length entries.new ≡ length entries.old }
+    ensures remembers { (ps : List specs.Given) → specs.Known ps entries.old → specs.Known ps entries.new }
+{
+    if at >= entries.len() {
+        return;
+    }
+    entries[at].used = now;
+}
+
+/// Forgets what is under `key`: whether there was something.
+pub fn forget<const N: usize>(entries: &mut [Entry<N>], hash: u64, key: &Key) -> bool
+    ensures same_length { length entries.new ≡ length entries.old }
+    ensures remembers { (ps : List specs.Given) → specs.Known ps entries.old → specs.Known ps entries.new }
+{
+    let from = first(entries.len(), hash);
+    for i in 0..WAYS {
+        let at = from.saturating_add(i);
+        if at >= entries.len() {
+            return false;
+        }
+        if entries[at].ends != 0 && same(&entries[at].key, key) {
+            entries[at] = empty();
+            return true;
+        }
+    }
+    false
+}
