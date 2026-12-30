@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! TCP connections (RFC 7766): a fixed table of them, each with room for one query and what follows it. Queries are answered in
+//! turn. No client can make the server wait or remember more than its place in the table: what a client is slow to take is made
+//! again from its query.
+
+use std::os::linux as sys;
+
+use crate::notify::News;
+use crate::server::{Peer, Server, Work, NOBODY};
+
+/// How many connections there may be. One more closes the one that has got on with nothing for longest.
+pub const CONNECTIONS: usize = 256;
+/// The longest query taken over TCP.
+const QUERY_MOST: usize = 4096;
+/// How many seconds a client may take to send a whole query, or to take some more of an answer.
+const PATIENCE: u64 = 10;
+/// How much one connection may do before others get their turn: so many steps, or one long message.
+const STEPS: usize = 16;
+const LONG: usize = 8192;
+
+const EAGAIN: isize = -11;
+const EINTR: isize = -4;
+/// MSG_DONTWAIT, and MSG_NOSIGNAL: no SIGPIPE if the client is gone.
+const SEND_FLAGS: u32 = 0x4040;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_MOD: u32 = 3;
+const EPOLLIN: u8 = 1;
+const EPOLLOUT: u8 = 4;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Connection {
+    open: bool,
+    fd: u32,
+    peer: Peer,
+    /// When it last got on, in seconds.
+    since: u64,
+    /// The table's count of turns, then: which of two got on later, also within a second.
+    turn: u64,
+    /// It waits to send, not to receive.
+    sends: bool,
+    /// What the first query in `buf` still gets, and how much of the next message is sent.
+    work: Option<Work>,
+    sent: usize,
+    /// What has come: queries, each after its length.
+    buf: [u8; QUERY_MOST + 2],
+    have: usize,
+}
+
+const CLOSED: Connection =
+    Connection { open: false, fd: 0, peer: NOBODY, since: 0, turn: 0, sends: false, work: None, sent: 0, buf: [0; QUERY_MOST + 2], have: 0 };
+
+#[derive(Drop)]
+pub struct Table {
+    all: Vec<Connection>,
+    turns: u64,
+}
+
+/// `None` if there is no memory for it.
+pub fn table() -> Option<Table> {
+    let mut all: Vec<Connection> = Vec::new();
+    for _ in 0..CONNECTIONS {
+        if all.try_reserve(1).is_err() || all.push_within_capacity(CLOSED).is_err() {
+            return None;
+        }
+    }
+    Some(Table { all, turns: 0 })
+}
+
+/// Watches a descriptor, or changes what it is watched for. `token` comes back with its events.
+pub fn watch(poll: u32, fd: u32, token: usize, sends: bool, new: bool) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let t = ((token % 65536) as u16).to_le_bytes();
+    let event = [if sends { EPOLLOUT } else { EPOLLIN }, 0, 0, 0, t[0], t[1], 0, 0, 0, 0, 0, 0];
+    if new { sys::epoll_ctl_add(poll, EPOLL_CTL_ADD, fd, Some(&event)) == 0 } else { sys::epoll_ctl_mod(poll, EPOLL_CTL_MOD, fd, Some(&event)) == 0 }
+}
+
+impl Connection {
+    /// Closing also ends the watch.
+    fn close(&mut self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        if self.open {
+            unsafe {
+                sys::close(self.fd);
+            }
+        }
+        self.open = false;
+        self.work = None;
+        self.have = 0;
+        self.sent = 0;
+    }
+
+    /// The length of the first query, once its two bytes are here.
+    fn first(&self) -> Option<usize> {
+        if self.have < 2 {
+            return None;
+        }
+        Some(dnswire::frame_length([self.buf[0], self.buf[1]]))
+    }
+
+    /// Drops the first query, which has had its answer.
+    fn shift(&mut self) {
+        let Some(len) = self.first() else { return };
+        let gone = len.saturating_add(2);
+        let left = self.have.saturating_sub(gone);
+        for k in 0..left {
+            let Some(b) = self.buf.get(k.saturating_add(gone)).copied() else { break };
+            if let Some(to) = self.buf.get_mut(k) {
+                *to = b;
+            }
+        }
+        self.have = left;
+    }
+
+    /// Goes on as far as it can without waiting. False if the connection is to be closed.
+    fn advance(&mut self, server: &Server, news: &mut News, now: u64, turn: u64, wall: u64, out: &mut [u8]) -> Option<bool>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        for _ in 0..STEPS {
+            if let Some(work) = self.work {
+                let query = self.buf.get(2..self.first()?.checked_add(2)?)?;
+                // Its zone may be another one now, and a part of the old message or transfer has gone out.
+                if (self.sent > 0 || work.is_transfer()) && work.is_stale(server, query) {
+                    return None;
+                }
+                if work.is_chosen() && work.is_stale(server, query) {
+                    // Nothing of it has gone out, so it is chosen again.
+                    self.work = None;
+                    continue;
+                }
+                let (n, rest) = server.message(query, &work, true, out.get_mut(2..)?)?;
+                *out.get_mut(0)? = ((n >> 8) & 0xff) as u8;
+                *out.get_mut(1)? = (n & 0xff) as u8;
+                let left = out.get(self.sent..n.checked_add(2)?)?;
+                let r = sys::sendto(self.fd, left, SEND_FLAGS, None, 0);
+                if r == EAGAIN {
+                    return Some(true);
+                }
+                if r == EINTR {
+                    continue;
+                }
+                if r <= 0 {
+                    return None;
+                }
+                self.since = now;
+                self.turn = turn;
+                if (r as usize) < left.len() {
+                    self.sent = self.sent.saturating_add(r as usize);
+                    continue;
+                }
+                self.sent = 0;
+                self.work = match rest {
+                    Some(mut w) => {
+                        w.time = wall;
+                        Some(w)
+                    }
+                    None => None,
+                };
+                if self.work.is_none() {
+                    self.shift();
+                }
+                if n > LONG {
+                    return Some(true);
+                }
+                continue;
+            }
+            if let Some(len) = self.first() {
+                if len > QUERY_MOST {
+                    return None;
+                }
+                if self.have >= len.saturating_add(2) {
+                    let query = self.buf.get(2..len.saturating_add(2))?;
+                    let work = server.begin(query, &self.peer, true, wall)?;
+                    if let Some(zone) = work.news {
+                        news.add(zone);
+                    }
+                    self.work = Some(work);
+                    self.sent = 0;
+                    continue;
+                }
+            }
+            let room = self.buf.get_mut(self.have..)?;
+            let most = room.len();
+            let n = sys::read(self.fd, room);
+            if n == EAGAIN {
+                return Some(false);
+            }
+            if n == EINTR {
+                continue;
+            }
+            if n <= 0 || n as usize > most {
+                return None;
+            }
+            self.have = self.have.saturating_add(n as usize);
+        }
+        // There may be more to do for what has come already, so it can't wait for more to come.
+        Some(true)
+    }
+}
+
+/// Goes on with the connection in this place.
+pub fn go_on(table: &mut Table, place: usize, server: &Server, news: &mut News, poll: u32, now: u64, wall: u64, out: &mut [u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    table.turns = table.turns.wrapping_add(1);
+    let turn = table.turns;
+    let Some(c) = table.all.get_mut(place) else { return };
+    if !c.open {
+        return;
+    }
+    let Some(sends) = c.advance(server, news, now, turn, wall, out) else {
+        c.close();
+        return;
+    };
+    if sends != c.sends {
+        c.sends = sends;
+        if !watch(poll, c.fd, place.saturating_add(crate::SOCKETS_MOST), sends, false) {
+            c.close();
+        }
+    }
+}
+
+/// Accepts what waits at a listening socket.
+pub fn accept(table: &mut Table, listener: u32, poll: u32, now: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..64 {
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        // SOCK_CLOEXEC and SOCK_NONBLOCK.
+        let fd = sys::accept4(listener, &mut address, &mut length, 0x80800);
+        if fd < 0 || fd > 0x7fff_ffff {
+            return;
+        }
+        let fd = fd as u32;
+        // A free place, or the one that has waited longest.
+        let mut place: usize = 0;
+        let mut oldest = u64::MAX;
+        table.turns = table.turns.wrapping_add(1);
+        let turn = table.turns;
+        for k in 0..table.all.len() {
+            let Some(c) = table.all.get(k) else { break };
+            if !c.open {
+                place = k;
+                break;
+            }
+            if c.turn < oldest {
+                place = k;
+                oldest = c.turn;
+            }
+        }
+        let Some(c) = table.all.get_mut(place) else {
+            unsafe {
+                sys::close(fd);
+            }
+            return;
+        };
+        c.close();
+        c.open = true;
+        c.fd = fd;
+        c.peer = Peer::read(&address);
+        c.since = now;
+        c.turn = turn;
+        c.sends = false;
+        // Answers to queries in one go would else wait for each other.
+        sys::setsockopt_nodelay(fd, 6, 1, Some(&[1, 0, 0, 0]), 4);
+        if !watch(poll, fd, place.saturating_add(crate::SOCKETS_MOST), false, true) {
+            c.close();
+        }
+    }
+}
+
+/// Closes the connections that have got on with nothing for too long: whether any is left.
+pub fn sweep(table: &mut Table, now: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut left = false;
+    for k in 0..table.all.len() {
+        let Some(c) = table.all.get_mut(k) else { break };
+        if !c.open {
+            continue;
+        }
+        if now > c.since.saturating_add(PATIENCE) {
+            c.close();
+        } else {
+            left = true;
+        }
+    }
+    left
+}

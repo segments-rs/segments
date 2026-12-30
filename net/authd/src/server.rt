@@ -1,0 +1,532 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What the server says to each query, apart from any socket. A `Work` is a query taken up; `message` makes its next message
+//! from it alone, the same each time, so nothing is kept of a message that a client is slow to take: it is made again.
+
+use answer::{Asked, Begun, Transfer};
+use dnssec::Name;
+use dnswire::HEADER_LEN;
+use edns::Reply;
+use tsig::{Judged, Key, Signer};
+use zone::Zone;
+
+use crate::near::Sites;
+use crate::options::{self, Secrets};
+
+pub const ADDRESSES_MOST: usize = 32;
+
+/// An address and a port. An IPv4 address is in the first four bytes, also if it came mapped into IPv6.
+#[derive(Clone, Copy, Drop)]
+pub struct Peer {
+    pub bytes: [u8; 16],
+    pub v6: bool,
+    pub port: u16,
+}
+
+pub const NOBODY: Peer = Peer { bytes: [0; 16], v6: false, port: 0 };
+
+impl Peer {
+    /// The address's 4 or 16 bytes.
+    pub fn address(&self) -> &[u8]
+        ensures { length result.now ≤ 16 }
+    {
+        if self.v6 { &self.bytes } else { self.bytes.split_at(4).0 }
+    }
+
+    pub fn is_at(&self, other: &Peer) -> bool {
+        if self.v6 != other.v6 {
+            return false;
+        }
+        for k in 0..16 {
+            if self.bytes[k] != other.bytes[k] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// From what `recvfrom` and `accept4` give.
+    pub fn read(address: &[u8; 128]) -> Peer {
+        let mut peer = Peer { bytes: [0; 16], v6: false, port: (address[2] as u16) << 8 | address[3] as u16 };
+        if address[0] != 10 {
+            for k in 0..4 {
+                peer.bytes[k] = address[k + 4];
+            }
+            return peer;
+        }
+        for k in 0..16 {
+            peer.bytes[k] = address[k + 8];
+        }
+        let mut mapped = peer.bytes[10] == 0xff && peer.bytes[11] == 0xff;
+        for k in 0..10 {
+            mapped = mapped && peer.bytes[k] == 0;
+        }
+        if mapped {
+            for k in 0..4 {
+                peer.bytes[k] = peer.bytes[k + 12];
+            }
+            for k in 4..16 {
+                peer.bytes[k] = 0;
+            }
+        }
+        peer.v6 = !mapped;
+        peer
+    }
+}
+
+impl Held {
+    /// The zone as the site in this place has it.
+    fn variant(&self, site: u8) -> Option<&Zone> {
+        if site == 0 {
+            return Some(&self.zone);
+        }
+        self.sites.as_ref()?.others.get((site - 1) as usize)
+    }
+
+    /// Why a zone that isn't live can't be served, as an extended error: no copy has come yet, or it has expired.
+    fn trouble(&self) -> u16 {
+        if self.zone.len() == 0 { edns::NOT_READY } else { edns::INVALID_DATA }
+    }
+}
+
+/// A zone, with its name.
+#[derive(Drop)]
+pub struct Held {
+    pub name: Name,
+    pub zone: Zone,
+    /// It may be served. If not, the answer is SERVFAIL.
+    pub live: bool,
+    /// It is a copy of another server's, whose NOTIFY is taken.
+    pub copy: bool,
+    /// It is answered differently from site to site. So it can't be transferred, as a transfer has one version of each set.
+    pub near: bool,
+    /// Its other variants and its rules, once there are any. `zone` is the variant of the first site.
+    pub sites: Option<Sites>,
+    /// `Server::turn` when it last changed.
+    pub changed: u64,
+}
+
+#[derive(Drop)]
+pub struct Server {
+    pub zones: Vec<Held>,
+    pub key: Option<Key>,
+    /// Who may transfer the zones. With a key, they need that too.
+    pub transfers: [Peer; ADDRESSES_MOST],
+    pub transfer_count: usize,
+    /// The primaries of the zones that are copies.
+    pub primaries: [Peer; ADDRESSES_MOST],
+    pub primary_count: usize,
+    /// What it calls itself, to a query that asks (NSID).
+    pub nsid: Option<edns::Name>,
+    /// What its cookies are made with.
+    pub secrets: Secrets,
+    /// Goes up when a zone changes. An answer from it that was begun before can't be gone on with, as each message is made anew.
+    pub turn: u64,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum What {
+    /// The response code, and why, as an extended error (RFC 8914).
+    Refuse(u16, Option<u16>),
+    /// No records, and the TC bit: ask again over TCP.
+    Short,
+    Answer,
+    Transfer(Transfer),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Work {
+    what: What,
+    signer: Option<Signer>,
+    /// The time to sign the next message with, in seconds since 1970.
+    pub time: u64,
+    /// `Server::turn` when it was taken up.
+    turn: u64,
+    /// It is a NOTIFY that counts, for the zone in this place.
+    pub news: Option<usize>,
+    /// The cookie option of the answer, if the query has one. It is made once, as the message has to come out the same each time.
+    cookie: Option<[u8; edns::COOKIE_LEN]>,
+    /// The site whose variant answers, and for how many bits of the client's address that is so, if the zone has several. It is chosen
+    /// once, as the message has to come out the same each time, also if a site goes down meanwhile.
+    site: u8,
+    scope: u8,
+    chosen: bool,
+}
+
+impl Work {
+    /// Whether it was chosen by the client's network, from the zone's rules as they were then.
+    pub fn is_chosen(&self) -> bool {
+        self.chosen
+    }
+
+    /// Whether the next message is the first, the only one that has an OPT record.
+    fn begins(&self) -> bool {
+        match &self.what {
+            What::Transfer(t) => t.is_first(),
+            _ => true,
+        }
+    }
+
+    pub fn is_transfer(&self) -> bool {
+        match self.what {
+            What::Transfer(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the zone that the answer comes from has changed since, so that its messages may no longer be the same.
+    pub fn is_stale(&self, server: &Server, query: &[u8]) -> bool {
+        if self.turn == server.turn {
+            return false;
+        }
+        let Some(asked) = answer::read(query) else { return true };
+        match server.zone_for(&asked.name, asked.kind) {
+            Some(held) => held.changed > self.turn,
+            None => false,
+        }
+    }
+
+    /// Makes the answer one without records that has the client ask again, in a way that shows whose address it is: with the
+    /// cookie that this answer gives it, or else over TCP. A refusal has no records, and stays.
+    pub fn shorten(&mut self) {
+        match self.what {
+            What::Refuse(_, _) => {}
+            _ => self.what = if self.cookie.is_some() { What::Refuse(edns::BADCOOKIE, None) } else { What::Short },
+        }
+    }
+}
+
+const TYPE_DS: u16 = 43;
+const TYPE_SOA: u16 = 6;
+const SERVFAIL: u16 = 2;
+/// NOTIFY's opcode.
+const OPCODE_NOTIFY: u16 = 4;
+
+/// Whether one of the first `count` addresses is this one, whatever its port.
+fn is_among(all: &[Peer; ADDRESSES_MOST], count: usize, peer: &Peer) -> bool {
+    for k in 0..ADDRESSES_MOST {
+        if k >= count {
+            break;
+        }
+        if all[k].is_at(peer) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_notify(query: &[u8]) -> bool {
+    match dnswire::header(query) {
+        Some(h) => h.opcode() == OPCODE_NOTIFY,
+        None => false,
+    }
+}
+
+/// Why a query gets the response code that `answer::read` gives it.
+fn reason(asked: &Asked) -> Option<u16> {
+    // Never asked for (RFC 9824 section 3.5): NXNAME.
+    if asked.rcode == answer::FORMERR && asked.kind == 128 {
+        return Some(edns::INVALID_QUERY_TYPE);
+    }
+    // Another class than IN.
+    if asked.rcode == answer::REFUSED { Some(edns::NOT_SUPPORTED) } else { None }
+}
+
+impl Server {
+    /// Whether the query has a cookie that this server gave to the client at this address, which has so shown that it is there.
+    pub fn knows(&self, query: &[u8], peer: &Peer, now: u64) -> bool {
+        let Some(asked) = answer::read(query) else { return false };
+        match options::read(query, &asked) {
+            Some(edns::Options { cookie: Some(cookie), .. }) => self.secrets.made(&cookie, peer, now),
+            _ => false,
+        }
+    }
+
+    /// The zone to answer from: the closest above the name. A DS record is in the zone above its name (RFC 4035 section 3.1.4.1).
+    fn zone_for(&self, name: &Name, kind: u16) -> Option<&Held> {
+        let mut best: Option<usize> = None;
+        let mut depth: usize = 0;
+        for k in 0..self.zones.len() {
+            let held = self.zones.get(k)?;
+            if !name.within(&held.name) {
+                continue;
+            }
+            // Below any other, if it is the DS record's own name.
+            let d = if kind == TYPE_DS && name.same(&held.name) { 0 } else { held.name.labels().saturating_add(1) };
+            if best.is_none() || d > depth {
+                best = Some(k);
+                depth = d;
+            }
+        }
+        self.zones.get(best?)
+    }
+
+    fn place_of(&self, name: &Name) -> Option<usize> {
+        for k in 0..self.zones.len() {
+            if self.zones.get(k)?.name.same(name) {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    fn zone_named(&self, name: &Name) -> Option<&Held> {
+        self.zones.get(self.place_of(name)?)
+    }
+
+    /// Puts another zone in this place.
+    pub fn replace(&mut self, place: usize, held: Held) {
+        self.turn = self.turn.saturating_add(1);
+        if let Some(to) = self.zones.get_mut(place) {
+            *to = held;
+            to.changed = self.turn;
+        }
+    }
+
+    /// Says whether the zone in this place may be served: true if that is a change.
+    pub fn serves(&mut self, place: usize, live: bool) -> bool {
+        let Some(held) = self.zones.get_mut(place) else { return false };
+        if held.live == live {
+            return false;
+        }
+        self.turn = self.turn.saturating_add(1);
+        held.live = live;
+        held.changed = self.turn;
+        true
+    }
+
+    /// Takes a NOTIFY (RFC 1996): what to answer with, and the zone's place if it counts. It does if it comes from a primary and,
+    /// with a key, is signed. All that it brings about is that the primary is asked, so what else it says doesn't matter.
+    fn notified(&self, query: &[u8], peer: &Peer, signed: bool, asked: &mut Asked) -> (u16, Option<usize>) {
+        let Some(h) = dnswire::header(query) else { return (answer::FORMERR, None) };
+        if h.questions != 1 {
+            return (answer::FORMERR, None);
+        }
+        let Some((name, end)) = Name::read(query, HEADER_LEN) else { return (answer::FORMERR, None) };
+        let Some(q) = dnswire::question(query, HEADER_LEN) else { return (answer::FORMERR, None) };
+        // A pointer could only go into the header.
+        if end != HEADER_LEN.saturating_add(name.wire().len()) {
+            return (answer::FORMERR, None);
+        }
+        asked.name = name;
+        asked.question_end = q.end;
+        if q.kind != TYPE_SOA || q.class != dnswire::CLASS_IN {
+            return (answer::FORMERR, None);
+        }
+        let Some(place) = self.place_of(&name) else { return (answer::NOTAUTH, None) };
+        let is_copy = match self.zones.get(place) {
+            Some(held) => held.copy,
+            None => false,
+        };
+        if !is_copy {
+            return (answer::NOTAUTH, None);
+        }
+        if (self.key.is_some() && !signed) || !is_among(&self.primaries, self.primary_count, peer) {
+            return (answer::REFUSED, None);
+        }
+        (answer::NOERROR, Some(place))
+    }
+
+    fn may_transfer(&self, peer: &Peer, signed: bool) -> bool {
+        if self.key.is_some() && !signed {
+            return false;
+        }
+        is_among(&self.transfers, self.transfer_count, peer)
+    }
+
+    /// Takes up a message that came from `peer` at the time `now`. `None` if it gets no answer.
+    pub fn begin(&self, query: &[u8], peer: &Peer, stream: bool, now: u64) -> Option<Work> {
+        let asked = answer::read(query)?;
+        let mut work = Work { what: What::Answer, signer: None, time: now, turn: self.turn, news: None, cookie: None, site: 0, scope: 0, chosen: false };
+        let options = options::read(query, &asked);
+        if let Some(edns::Options { cookie: Some(cookie), .. }) = options {
+            work.cookie = Some(self.secrets.make(&cookie, peer, now));
+            // A query with no question asks for this alone, or whether the one that it has is good (RFC 7873 section 5.4).
+            if asked.question_end == HEADER_LEN {
+                let good = cookie.bare || self.secrets.made(&cookie, peer, now);
+                work.what = What::Refuse(if good { answer::NOERROR } else { edns::BADCOOKIE }, None);
+                return Some(work);
+            }
+        }
+        match tsig::judge(self.key.as_ref(), query, now) {
+            Judged::Plain => {}
+            Judged::Broken => {
+                // If `asked` has a reason of its own, that one is given.
+                if asked.rcode == answer::NOERROR || asked.is_transfer() {
+                    work.what = What::Refuse(answer::FORMERR, None);
+                }
+                return Some(work);
+            }
+            Judged::Signed(signer) => {
+                work.signer = Some(signer);
+                if signer.error() != 0 {
+                    work.what = What::Refuse(answer::NOTAUTH, None);
+                    return Some(work);
+                }
+            }
+        }
+        if options.is_none() {
+            work.what = What::Refuse(answer::FORMERR, None);
+            return Some(work);
+        }
+        if is_notify(query) {
+            let mut asked = asked;
+            let (rcode, news) = self.notified(query, peer, work.signer.is_some(), &mut asked);
+            // Its answer has no options, as no OPT record is looked for in it.
+            work.what = What::Refuse(rcode, None);
+            work.news = news;
+            return Some(work);
+        }
+        if asked.is_transfer() {
+            work.what = if !self.may_transfer(peer, work.signer.is_some()) {
+                What::Refuse(answer::REFUSED, Some(edns::PROHIBITED))
+            } else {
+                match self.zone_named(&asked.name) {
+                    Some(held) if held.near => What::Refuse(answer::REFUSED, Some(edns::NOT_SUPPORTED)),
+                    Some(held) if !held.live => What::Refuse(SERVFAIL, Some(held.trouble())),
+                    held => {
+                        let zone = match held {
+                            Some(held) => Some(&held.zone),
+                            None => None,
+                        };
+                        match answer::transfer(zone, &asked, query, stream) {
+                            Begun::Sends(t) => What::Transfer(t),
+                            Begun::Refused(rcode) => What::Refuse(rcode, match rcode {
+                                answer::NOTAUTH => Some(edns::NOT_AUTHORITATIVE),
+                                // AXFR over UDP
+                                answer::REFUSED => Some(edns::NOT_SUPPORTED),
+                                _ => None,
+                            }),
+                        }
+                    }
+                }
+            };
+            return Some(work);
+        }
+        if let (Some(options), Some(Held { sites: Some(sites), .. })) = (options, self.zone_for(&asked.name, asked.kind)) {
+            if let Some(choice) = sites.choose(&options.subnet, peer) {
+                work.site = choice.site;
+                work.scope = (choice.scope % 256) as u8;
+                work.chosen = true;
+            }
+        }
+        Some(work)
+    }
+
+    /// Whether another site's variant has another answer than the one that was made. If all have the same, it is good for everybody.
+    fn varies(&self, query: &[u8], asked: &Asked, work: &Work, room: usize, made: &[u8]) -> bool {
+        let Some(held) = self.zone_for(&asked.name, asked.kind) else { return false };
+        let Some(sites) = &held.sites else { return false };
+        let mut other = [0u8; 65535];
+        for k in 0..sites.others.len().saturating_add(1) {
+            let site = (k % 256) as u8;
+            if site == work.site {
+                continue;
+            }
+            let Some(zone) = held.variant(site) else { return true };
+            let n = answer::within(Some(zone), asked, query, room, &mut other);
+            if other.get(..n) != Some(made) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The response code of an answer without records, and why, if there is to be no other.
+    fn refusal(&self, asked: &Asked, work: &Work) -> Option<(u16, Option<u16>)> {
+        match work.what {
+            What::Refuse(rcode, why) => Some((rcode, why)),
+            What::Short => Some((answer::NOERROR, None)),
+            What::Transfer(_) => None,
+            // A question that is wrong in itself is refused for that.
+            What::Answer if asked.rcode != answer::NOERROR => Some((asked.rcode, reason(asked))),
+            What::Answer => match self.zone_for(&asked.name, asked.kind) {
+                None => Some((answer::REFUSED, Some(edns::NOT_AUTHORITATIVE))),
+                Some(held) if !held.live => Some((SERVFAIL, Some(held.trouble()))),
+                Some(_) => None,
+            },
+        }
+    }
+
+    /// The next message without options or a signature, in at most `room` bytes: its length, and what is left of a transfer.
+    fn body(&self, query: &[u8], asked: &Asked, work: &Work, refusal: Option<(u16, Option<u16>)>, room: usize, out: &mut [u8]) -> Option<(usize, Option<Transfer>)> {
+        if let What::Transfer(t) = work.what {
+            return t.message(&self.zone_named(&asked.name)?.zone, asked, query, room, out);
+        }
+        let n = match refusal {
+            Some((rcode, _)) => answer::refuse(asked, query, rcode, room, out),
+            None => answer::within(Some(self.zone_for(&asked.name, asked.kind)?.variant(work.site)?), asked, query, room, out),
+        };
+        if n == 0 {
+            return None;
+        }
+        if let What::Short = work.what {
+            if let Some(flags) = out.get_mut(2) {
+                *flags |= 2;
+            }
+        }
+        Some((n, None))
+    }
+
+    /// The next message in answer to `query`: its length in `out`, and the work that is left after it.
+    pub fn message(&self, query: &[u8], work: &Work, stream: bool, out: &mut [u8]) -> Option<(usize, Option<Work>)>
+        ensures { elim result [ Some r ↦ r.0 ≤ length out.new | None ↦ ⊤ ] }
+    {
+        let mut asked = answer::read(query)?;
+        if is_notify(query) {
+            // Its question goes back with the answer.
+            self.notified(query, &NOBODY, false, &mut asked);
+        }
+        let whole = answer::room(&asked, stream);
+        let room = match work.signer {
+            Some(s) => whole.checked_sub(s.size(self.key.as_ref(), query))?,
+            None => whole,
+        };
+        let refusal = self.refusal(&asked, work);
+        let mut reply = options::NOTHING;
+        if asked.edns.is_some() && work.begins() {
+            reply.cookie = work.cookie;
+            if let Some(options) = options::read(query, &asked) {
+                reply.nsid = if options.nsid { self.nsid } else { None };
+                reply.subnet = options.subnet;
+            }
+            if let Some((_, why)) = refusal {
+                reply.error = why;
+            }
+        }
+        let mut rest_room = room.saturating_sub(reply.size());
+        let mut made = self.body(query, &asked, work, refusal, rest_room, out);
+        if made.is_none() && reply.size() > 0 {
+            // Not even the question fits beside them.
+            reply = options::NOTHING;
+            rest_room = room;
+            made = self.body(query, &asked, work, refusal, rest_room, out);
+        }
+        let (mut n, more) = made?;
+        if let Some(subnet) = reply.subnet {
+            // For whom the answer is good. An option without bits always goes back as it came (RFC 7871 section 7.2.1).
+            if subnet.bits() > 0 && work.chosen && work.scope > 0 && refusal.is_none() && self.varies(query, &asked, work, rest_room, out.get(..n)?) {
+                reply.subnet = Some(subnet.good_for(work.scope));
+            }
+        }
+        let mut rest = None;
+        if let Some(t) = more {
+            rest = Some(Work { what: What::Transfer(t), signer: work.signer, time: work.time, turn: work.turn, news: None, cookie: None, site: 0, scope: 0, chosen: false });
+        }
+        if reply.size() > 0 {
+            n = edns::add(out, n, &reply)?;
+        }
+        if let Some(s) = work.signer {
+            let (len, next) = s.sign(self.key.as_ref(), query, out, n, work.time)?;
+            n = len;
+            if let Some(w) = rest {
+                rest = Some(Work { what: w.what, signer: Some(next), time: w.time, turn: w.turn, news: None, cookie: None, site: 0, scope: 0, chosen: false });
+            }
+        }
+        if n > out.len() {
+            return None;
+        }
+        Some((n, rest))
+    }
+}

@@ -1,0 +1,674 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `authd`, an authoritative DNS server: `authd example.org=/srv/zones/example.org ...`. It answers from zone files, over UDP and
+//! TCP, sends zones to the secondaries that may have them (AXFR), and tells them when it starts (NOTIFY). `//net/answer` decides
+//! what is answered. With `--secondary` it serves copies of another server's zones, which `//net/zonefetch` keeps.
+//!
+//! - **Sockets** come from systemd (`deploy/authd.socket`), as descriptors 3 and up, each for UDP or TCP. An answer over UDP leaves
+//!   from the address its socket has, so a host with several addresses needs a socket for each.
+//! - **One thread** waits for all of them, and nothing that a client does makes it wait: see `stream`.
+//! - **`--rate`** limits the answers over UDP to each network, as they can be sent to an address that didn't ask: see `limit`.
+//! - **Options** of queries: cookies, the server's name (NSID) and why it refuses (extended errors). Which answer a
+//!   client gets depends on its subnet only in the zones of `--near`: see `options`.
+//! - **Zones** are read once. To load them again, restart it: the sockets stay, and queries wait in them.
+//! - **Under rexecd** it takes its settings from a file after the sockets, instead of arguments: see `settled`.
+//! - **By network:** a zone can have a variant for each of several sites, and a client gets the answers of the first site that its network
+//!   prefers and that is up. The answer says for which addresses it is good: see `near`.
+//! - **Copies** are read again whenever there is a new one, without a restart, and served until they expire: see `copies`. While
+//!   one is read, queries wait.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it can't open a socket or connect to anything. It never panics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod copies;
+mod limit;
+mod near;
+mod notify;
+mod options;
+mod server;
+mod settled;
+mod stream;
+
+use args::{Check, Command, Opt, Positional, Problem, Reason, Takes, Validate};
+use dnssec::Name;
+use copies::Copied;
+use near::Near;
+use server::{Held, Peer, Server, ADDRESSES_MOST, NOBODY};
+use std::os::linux as sys;
+use zone::Zone;
+
+/// How many sockets systemd may pass.
+pub const SOCKETS_MOST: usize = 16;
+const FIRST_SOCKET: u32 = 3;
+/// The longest query taken over UDP.
+const DATAGRAM_MOST: usize = 4096;
+/// How many events are taken at once.
+const EVENTS: usize = 64;
+
+const TAG_ZONE: u16 = 0;
+const TAG_TARGET: u16 = 1;
+const TAG_RATE: u16 = 2;
+const TAG_LOOPBACK: u16 = 3;
+const TAG_NAME: u16 = 4;
+
+const HELP: usize = 0;
+const KEY: usize = 1;
+const TRANSFER: usize = 2;
+const NOTIFY: usize = 3;
+const RATE: usize = 4;
+const SECONDARY: usize = 5;
+const PRIMARY: usize = 6;
+const FETCHER: usize = 7;
+const NSID: usize = 8;
+const COOKIES: usize = 9;
+const NEAR: usize = 10;
+const SITE: usize = 11;
+const HEALTH: usize = 12;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-k", b"--key"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"a TSIG key, as tsig-keygen writes it. Transfers then need it, and NOTIFY is signed with it" },
+    Opt { names: &[b"-t", b"--transfer"], takes: Takes::Value(b"ADDRESS"), check: Check::Address, required: false, repeats: true, stops: false, help: b"a secondary that may transfer the zones" },
+    Opt { names: &[b"-n", b"--notify"], takes: Takes::Value(b"ADDRESS[@PORT]"), check: Check::Custom(TAG_TARGET), required: false, repeats: true, stops: false, help: b"a secondary to tell of the zones when the server starts, and of each new copy" },
+    Opt { names: &[b"-r", b"--rate"], takes: Takes::Value(b"N"), check: Check::Custom(TAG_RATE), required: false, repeats: false, stops: false, help: b"the answers a second over UDP to a network, an IPv4 /24 or an IPv6 /56, and the most at once. Past it they are told to use TCP, or get none. Without it there is no limit" },
+    Opt { names: &[b"-s", b"--secondary"], takes: Takes::Value(b"ZONE=FILE"), check: Check::Custom(TAG_ZONE), required: false, repeats: true, stops: false, help: b"a zone of another server's, and its copy, which zonefetch keeps up to date" },
+    Opt { names: &[b"-p", b"--primary"], takes: Takes::Value(b"ADDRESS"), check: Check::Address, required: false, repeats: true, stops: false, help: b"a server whose NOTIFY for the copies is taken. With --key it must be signed" },
+    Opt { names: &[b"-f", b"--fetcher"], takes: Takes::Value(b"ADDRESS[@PORT]"), check: Check::Custom(TAG_LOOPBACK), required: false, repeats: false, stops: false, help: b"where zonefetch listens for that news, on loopback: 127.0.0.1@5301" },
+    Opt { names: &[b"-i", b"--nsid"], takes: Takes::Value(b"TEXT"), check: Check::Custom(TAG_NAME), required: false, repeats: false, stops: false, help: b"what this server calls itself, to a query that asks (NSID)" },
+    Opt { names: &[b"-c", b"--cookies"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the secret for DNS cookies, 32 hex digits, for several servers behind one address. A second line has the one before, whose cookies still count. Without it the secret is random, and a new one each day" },
+    Opt { names: &[b"--near"], takes: Takes::Value(b"ZONE=FILE"), check: Check::Custom(TAG_ZONE), required: false, repeats: true, stops: false, help: b"a zone that each network gets a site's answers from: FILE.rules says which, and FILE.SITE is the zone as that site has it. zonevary puts them there. FILE.out may have the names of sites that are out of use" },
+    Opt { names: &[b"--site"], takes: Takes::Value(b"SITE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the site that this server is at, which is 'here' in the rules" },
+    Opt { names: &[b"--health"], takes: Takes::Value(b"ZONE=FILE"), check: Check::Custom(TAG_ZONE), required: false, repeats: true, stops: false, help: b"the note that sitewatch keeps on which sites of such a zone are up. Without it all are" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"ZONE=FILE", check: Check::Custom(TAG_ZONE), required: false, repeats: true, help: b"a zone's name, and its zone file" },
+];
+
+const COMMAND: Command = Command {
+    program: b"authd",
+    summary: b"An authoritative DNS server, on the UDP and TCP sockets that systemd passes to it.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"authd --help",
+};
+
+#[derive(Clone, Copy, Drop)]
+struct Checks;
+
+impl Validate for Checks {
+    fn check(&self, tag: u16, value: &[u8]) -> Result<(), Reason> {
+        if tag == TAG_ZONE {
+            let Some((name, file)) = split(value, b'=') else { return Err(Reason::Says(b"it must be a zone's name, =, and its file")) };
+            if !args::host_name(name) {
+                return Err(Reason::NotHostName);
+            }
+            if file.is_empty() {
+                return Err(Reason::Says(b"the file is missing"));
+            }
+            return Ok(());
+        }
+        if tag == TAG_RATE {
+            return match rate(value) {
+                Some(_) => Ok(()),
+                None => Err(Reason::Says(b"it must be a number from 1 to 1000000")),
+            };
+        }
+        if tag == TAG_NAME {
+            return match edns::Name::new(value) {
+                Some(_) => Ok(()),
+                None => Err(Reason::Says(b"it must have 1 to 128 bytes")),
+            };
+        }
+        match target(value) {
+            Some(p) if tag == TAG_LOOPBACK && !is_loopback(&p) => Err(Reason::Says(b"it must be a loopback address, such as 127.0.0.1@5301")),
+            Some(_) => Ok(()),
+            None => Err(Reason::Says(b"it must be an IPv4 or IPv6 address, and @ and a port if that isn't 53")),
+        }
+    }
+}
+
+/// What is before and after the first `at`.
+fn split(text: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    for k in 0..text.len() {
+        if text[k] == at {
+            return Some((text.get(..k)?, text.get(k.checked_add(1)?..)?));
+        }
+    }
+    None
+}
+
+fn address(text: &[u8], port: u16) -> Option<Peer> {
+    if let Some(a) = args::ipv4(text) {
+        return Some(Peer { bytes: [a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false, port });
+    }
+    Some(Peer { bytes: args::ipv6(text)?, v6: true, port })
+}
+
+/// `ADDRESS` or `ADDRESS@PORT`.
+fn target(text: &[u8]) -> Option<Peer> {
+    match split(text, b'@') {
+        None => address(text, 53),
+        Some((a, port)) => {
+            let port = args::number(port)?;
+            if port == 0 || port > 65535 {
+                return None;
+            }
+            address(a, port as u16)
+        }
+    }
+}
+
+/// 127.0.0.0/8 or ::1.
+fn is_loopback(p: &Peer) -> bool {
+    if !p.v6 {
+        return p.bytes[0] == 127;
+    }
+    for k in 0..15 {
+        if p.bytes[k] != 0 {
+            return false;
+        }
+    }
+    p.bytes[15] == 1
+}
+
+/// The answers a second in a text.
+fn rate(text: &[u8]) -> Option<u32>
+    ensures { elim result [ Some n ↦ 0 < n | None ↦ ⊤ ] }
+{
+    let n = args::number(text)?;
+    if n == 0 || n > 1_000_000 { None } else { Some(n as u32) }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Socket {
+    pub fd: u32,
+    pub stream: bool,
+    pub v6: bool,
+}
+
+fn say(bytes: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = sys::write(2, bytes);
+}
+
+/// `authd: `, a few words, and an address, on a line.
+pub fn say_of(words: &[u8], peer: &Peer)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; 64];
+    let kind = if peer.v6 { dnswire::TYPE_AAAA } else { dnswire::TYPE_A };
+    let size: usize = if peer.v6 { 16 } else { 4 };
+    let n = dnswire::rdata_to_text(kind, peer.bytes.get(..size).unwrap_or(b""), &mut text);
+    say(b"authd: ");
+    say(words);
+    say(text.get(..n).unwrap_or(b""));
+    say(b"\n");
+}
+
+/// `authd: ` and these parts, on a line. The exit code, if it is why the server can't start.
+pub fn complain(parts: &[&[u8]]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    say(b"authd: ");
+    for k in 0..parts.len() {
+        say(parts[k]);
+    }
+    say(b"\n");
+    1
+}
+
+/// A file's bytes. By `openat`, as systemd refuses `openat2` to a service with `DynamicUser=`.
+pub fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; 4096];
+    if path.len() >= name.len() {
+        return None;
+    }
+    for k in 0..path.len() {
+        name[k] = path[k];
+    }
+    let path = name.get(..path.len() + 1)?;
+    if !zonetool::ends_at_first_zero(path) || path.len() > 4096 {
+        return None;
+    }
+    // AT_FDCWD; O_RDONLY, O_NOCTTY and O_CLOEXEC.
+    let fd = sys::openat(0xffff_ff9c, path, 0x80100, 0);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let mut whole = false;
+    for _ in 0..1 << 16 {
+        let n = sys::pread64(fd, &mut chunk, bytes.len());
+        if n == 0 {
+            whole = true;
+            break;
+        }
+        if n < 0 {
+            break;
+        }
+        let Some(got) = chunk.get(..n as usize) else { break };
+        if zonetool::append(&mut bytes, got).is_none() {
+            break;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    if whole { Some(bytes) } else { None }
+}
+
+/// Seconds on a clock: 0 is the time since 1970, 1 only goes forward.
+fn seconds(clock: u32) -> u64
+    requires { clock ≤ 1 }
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(clock, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+/// The sockets that were passed: from the first descriptor up to one that is no socket. None waits.
+fn sockets(all: &mut [Socket; SOCKETS_MOST]) -> usize
+    ensures { result ≤ 16 }
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    for k in 0..SOCKETS_MOST {
+        let fd = FIRST_SOCKET + k as u32;
+        let mut kind = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        // SOL_SOCKET, SO_TYPE: SOCK_STREAM is 1, SOCK_DGRAM 2.
+        if sys::getsockopt_type(fd, 1, 3, &mut kind, &mut length) != 0 || kind[0] == 0 || kind[0] > 2 {
+            return k;
+        }
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        sys::getsockname(fd, &mut address, &mut length);
+        // FIONBIO.
+        sys::ioctl_fionbio(fd, 21537, Some(&[1, 0, 0, 0]));
+        all[k] = Socket { fd, stream: kind[0] == 1, v6: address[0] == 10 };
+    }
+    SOCKETS_MOST
+}
+
+/// Answers the datagrams that wait at a UDP socket, up to a number of them.
+fn datagrams(fd: u32, server: &Server, notices: &mut Vec<notify::Notice>, news: &mut notify::News, limit: &mut Option<limit::Limit>, wall: u64, out: &mut [u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = if limit.is_some() { limit::clock() } else { 0 };
+    let mut query = [0u8; DATAGRAM_MOST + 1];
+    for _ in 0..64 {
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        // MSG_DONTWAIT
+        let n = sys::recvfrom(fd, &mut query, 0x40, &mut address, &mut length);
+        if n < 0 {
+            return;
+        }
+        if n as usize > DATAGRAM_MOST {
+            continue;
+        }
+        let Some(query) = query.get(..n as usize) else { continue };
+        let peer = Peer::read(&address);
+        // Nothing can be sent to port 0.
+        if peer.port == 0 {
+            continue;
+        }
+        let mut share = match limit.as_mut() {
+            Some(l) => l.share(&peer, now),
+            None => limit::Share::Whole,
+        };
+        if share != limit::Share::Whole && server.knows(query, &peer, wall) {
+            share = limit::Share::Whole;
+        }
+        if share == limit::Share::Nothing {
+            continue;
+        }
+        let Some(mut work) = server.begin(query, &peer, false, wall) else {
+            notify::heard(notices, query, &peer);
+            continue;
+        };
+        if let Some(zone) = work.news {
+            news.add(zone);
+        }
+        if share == limit::Share::Short {
+            work.shorten();
+        }
+        let Some((n, _)) = server.message(query, &work, false, out) else { continue };
+        let (Some(msg), Some(to)) = (out.get(..n), address.get(..length[0] as usize)) else { continue };
+        if !to.is_empty() {
+            sys::sendto(fd, msg, 0x40, Some(to), to.len() as u32);
+        }
+    }
+}
+
+/// Loads the zone `name` from `file`, or says why it can't.
+pub fn load_zone(name: &[u8], file: &[u8]) -> Result<Held, u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(text) = read_file(file) else { return Err(complain(&[b"can't read ", file])) };
+    let Some(mut zone) = zonetool::load_text(name, text.as_slice(), file, 1 << 30) else {
+        return Err(complain(&[b"can't load the zone ", name, b" from ", file, b": checkzone says why"]));
+    };
+    if zone.index().is_err() {
+        return Err(complain(&[b"no memory for ", name]));
+    }
+    let Some((origin, _)) = Name::read(zone.origin(), 0) else { return Err(1) };
+    Ok(Held { name: origin, zone, live: true, copy: false, near: false, sites: None, changed: 0 })
+}
+
+/// The place of a copy of the zone `name`, with nothing in it yet.
+fn no_copy(name: &[u8]) -> Option<Held> {
+    let origin = Name::from_text(name)?;
+    let zone = Zone::new(origin.wire(), 0)?;
+    Some(Held { name: origin, zone, live: false, copy: true, near: false, sites: None, changed: 0 })
+}
+
+/// Adds a zone: its place.
+fn add(server: &mut Server, held: Held, name: &[u8]) -> Result<usize, u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let place = server.zones.len();
+    for z in 0..place {
+        let Some(other) = server.zones.get(z) else { break };
+        if other.name.same(&held.name) {
+            return Err(complain(&[b"given twice: ", name]));
+        }
+    }
+    if server.zones.try_reserve(1).is_err() || server.zones.push_within_capacity(held).is_err() {
+        return Err(complain(&[b"no memory for ", name]));
+    }
+    Ok(place)
+}
+
+/// Adds an address to a list.
+fn enlist(list: &mut [Peer; ADDRESSES_MOST], count: &mut usize, peer: Peer, option: &[u8]) -> Result<(), u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if *count >= ADDRESSES_MOST {
+        return Err(complain(&[b"too many addresses for ", option]));
+    }
+    list[*count] = peer;
+    *count += 1;
+    Ok(())
+}
+
+/// Reads the zones, the key, the cookies' secret and the addresses. The exit code if something is wrong with them.
+fn load<'a>(m: &args::Matches<'a>, targets: &mut [Peer; ADDRESSES_MOST], target_count: &mut usize, copies: &mut Vec<Copied<'a>>, nears: &mut Vec<Near<'a>>) -> Result<Server, u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let secrets = match m.value(COOKIES) {
+        Some(file) => {
+            let Some(text) = read_file(file) else { return Err(complain(&[b"can't read ", file])) };
+            match options::from_file(text.as_slice()) {
+                Some(secrets) => secrets,
+                None => return Err(complain(&[file, b": it must have one or two lines of 32 hex digits"])),
+            }
+        }
+        None => match options::draw(seconds(1)) {
+            Some(secrets) => secrets,
+            None => return Err(complain(&[b"no random bytes"])),
+        },
+    };
+    let mut server = Server {
+        nsid: match m.value(NSID) {
+            Some(text) => edns::Name::new(text),
+            None => None,
+        },
+        secrets,
+        zones: Vec::new(),
+        key: None,
+        transfers: [NOBODY; ADDRESSES_MOST],
+        transfer_count: 0,
+        primaries: [NOBODY; ADDRESSES_MOST],
+        primary_count: 0,
+        turn: 0,
+    };
+    if let Some(file) = m.value(KEY) {
+        let Some(text) = read_file(file) else { return Err(complain(&[b"can't read ", file])) };
+        match tsig::key_from_file(text.as_slice()) {
+            Ok(key) => server.key = Some(key),
+            Err(why) => return Err(complain(&[file, b": ", why.says()])),
+        }
+    }
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        match found.slot {
+            args::Slot::Option(o) => {
+                if o == TRANSFER {
+                    let Some(a) = address(found.value, 0) else { return Err(1) };
+                    enlist(&mut server.transfers, &mut server.transfer_count, a, b"--transfer")?;
+                }
+                if o == PRIMARY {
+                    let Some(a) = address(found.value, 0) else { return Err(1) };
+                    enlist(&mut server.primaries, &mut server.primary_count, a, b"--primary")?;
+                }
+                if o == NOTIFY {
+                    let Some(a) = target(found.value) else { return Err(1) };
+                    enlist(targets, target_count, a, b"--notify")?;
+                }
+                if o == SECONDARY {
+                    let Some((name, file)) = split(found.value, b'=') else { return Err(1) };
+                    let Some(held) = no_copy(name) else { return Err(complain(&[b"not a zone's name: ", name])) };
+                    let place = add(&mut server, held, name)?;
+                    let copied = Copied { place, name, file, tried: None, loaded: None };
+                    if copies.try_reserve(1).is_err() || copies.push_within_capacity(copied).is_err() {
+                        return Err(complain(&[b"no memory for ", name]));
+                    }
+                }
+                if o == NEAR {
+                    let Some((name, file)) = split(found.value, b'=') else { return Err(1) };
+                    let Some(held) = near::no_set(name) else { return Err(complain(&[b"not a zone's name: ", name])) };
+                    let place = add(&mut server, held, name)?;
+                    if nears.try_reserve(1).is_err() || nears.push_within_capacity(Near::new(place, name, file)).is_err() {
+                        return Err(complain(&[b"no memory for ", name]));
+                    }
+                }
+            }
+            args::Slot::Positional(_) => {
+                let Some((name, file)) = split(found.value, b'=') else { return Err(1) };
+                let held = load_zone(name, file)?;
+                add(&mut server, held, name)?;
+            }
+        }
+    }
+    if server.zones.len() == 0 {
+        return Err(complain(&[b"no zone was given: neither ZONE=FILE, nor --secondary ZONE=FILE, nor --near ZONE=FILE"]));
+    }
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        let args::Slot::Option(HEALTH) = found.slot else { continue };
+        let Some((name, file)) = split(found.value, b'=') else { return Err(1) };
+        let mut known = false;
+        for j in 0..nears.len() {
+            let Some(n) = nears.get_mut(j) else { break };
+            let (Some(a), Some(b)) = (Name::from_text(n.name), Name::from_text(name)) else { break };
+            if a.same(&b) {
+                n.health = Some(file);
+                known = true;
+            }
+        }
+        if !known {
+            return Err(complain(&[b"--health is for a zone of --near, and there is no such one: ", name]));
+        }
+    }
+    if server.key.is_some() && server.transfer_count == 0 && copies.len() == 0 {
+        say(b"authd: there is a key but no --transfer, so no one may transfer the zones\n");
+    }
+    Ok(server)
+}
+
+fn serve(server: &mut Server, targets: &[Peer], copies: &mut Vec<Copied>, nears: &mut Vec<Near>, here: &[u8], fetcher: Option<Peer>, rate: Option<u32>) -> u8
+    requires { elim rate [ Some n ↦ 0 < n | None ↦ ⊤ ] }
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut all = [Socket { fd: 0, stream: false, v6: false }; SOCKETS_MOST];
+    let count = sockets(&mut all);
+    if count == 0 {
+        return complain(&[b"no sockets were passed: systemd opens them, or systemd-socket-activate"]);
+    }
+    // EPOLL_CLOEXEC
+    let poll = sys::epoll_create1(0x80000);
+    if poll < 0 || poll > 0x7fff_ffff {
+        return complain(&[b"can't watch the sockets"]);
+    }
+    let poll = poll as u32;
+    for k in 0..SOCKETS_MOST {
+        if k < count && !stream::watch(poll, all[k].fd, k, false, true) {
+            return complain(&[b"can't watch the sockets"]);
+        }
+    }
+    let (Some(mut table), Some(mut notices)) = (stream::table(), notify::notices(server, targets)) else {
+        return complain(&[b"not enough memory"]);
+    };
+    let mut limit = None;
+    if let Some(rate) = rate {
+        limit = limit::limit(rate);
+        if limit.is_none() {
+            return complain(&[b"not enough memory"]);
+        }
+    }
+    let mut looked = seconds(1);
+    copies::refresh(copies, server, &mut notices, seconds(0));
+    near::refresh(nears, server, here, seconds(0));
+    say(b"authd: serving\n");
+    let mut out = [0u8; 65537];
+    let mut busy = notify::tell(&mut notices, server, &all, count, seconds(1), seconds(0));
+    loop {
+        let mut events = [0u8; EVENTS * 12];
+        let timeout: u32 = if busy || copies.len() > 0 || nears.len() > 0 { 1000 } else { 0xffff_ffff };
+        let n = sys::epoll_wait(poll, &mut events, EVENTS as u32, timeout);
+        if n < 0 && n != -4 {
+            return complain(&[b"can't wait for the sockets"]);
+        }
+        let (now, wall) = (seconds(1), seconds(0));
+        let mut news = notify::news();
+        for k in 0..EVENTS {
+            if n < 0 || k >= n as usize {
+                break;
+            }
+            let token = events[k * 12 + 4] as usize | (events[k * 12 + 5] as usize) << 8;
+            if token >= SOCKETS_MOST {
+                stream::go_on(&mut table, token - SOCKETS_MOST, server, &mut news, poll, now, wall, &mut out);
+            } else if all[token].stream {
+                stream::accept(&mut table, all[token].fd, poll, now);
+            } else {
+                datagrams(all[token].fd, server, &mut notices, &mut news, &mut limit, wall, &mut out);
+            }
+        }
+        if let Some(to) = &fetcher {
+            notify::pass_on(&news, server, &all, count, to);
+        }
+        if now != looked {
+            looked = now;
+            server.secrets.refresh(now);
+            copies::refresh(copies, server, &mut notices, wall);
+            near::refresh(nears, server, here, wall);
+        }
+        let open = stream::sweep(&mut table, now);
+        busy = notify::tell(&mut notices, server, &all, count, now, wall) || open;
+    }
+}
+
+/// Reads the settings from the file after the sockets, if there is one: the arguments that they stand for. None if they are wrong.
+fn settings() -> Option<settled::Words>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut words = settled::Words::new();
+    let mut all = [Socket { fd: 0, stream: false, v6: false }; SOCKETS_MOST];
+    let fd = FIRST_SOCKET + sockets(&mut all) as u32;
+    let mut text = [0u8; settled::SETTINGS_MOST];
+    let n = sys::pread64(fd, &mut text, 0);
+    if n > 0 {
+        let text = text.get(..n as usize)?;
+        if settled::is_settings(text) {
+            settled::read(text, &mut words)?;
+        }
+    }
+    Some(words)
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&[u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let words = if count == 0 { settings() } else { Some(settled::Words::new()) };
+    let Some(words) = words else { return complain(&[b"the settings aren't good, or there are too many"]) };
+    for k in 0..words.len() {
+        if let Some(word) = words.get(k) {
+            if k < args::ARGS_MOST {
+                list[k] = word;
+                count = k + 1;
+            }
+        }
+    }
+    let Some(given) = list.get(..count) else { return 1 };
+    let m = match args::parse(&COMMAND, given, &Checks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = sys::write(1, &text[..n]);
+        return 0;
+    }
+    let mut targets = [NOBODY; ADDRESSES_MOST];
+    let mut target_count: usize = 0;
+    let mut copies: Vec<Copied> = Vec::new();
+    let mut nears: Vec<Near> = Vec::new();
+    let mut server = match load(&m, &mut targets, &mut target_count, &mut copies, &mut nears) {
+        Ok(server) => server,
+        Err(code) => return code,
+    };
+    let rate = match m.value(RATE) {
+        Some(text) => rate(text),
+        None => None,
+    };
+    let fetcher = match m.value(FETCHER) {
+        Some(text) => target(text),
+        None => None,
+    };
+    serve(&mut server, targets.get(..target_count).unwrap_or(&[]), &mut copies, &mut nears, m.value(SITE).unwrap_or(b""), fetcher, rate)
+}
