@@ -1,0 +1,886 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The judgement of one signature, in the order of EN 319 102-1: the signature itself, its time stamps from the newest to the
+//! oldest, and then the signer's certificate at the time that those prove.
+
+use crate::form::{Content, Seal};
+use crate::{push, Authority, Check, Chosen, Covers, Files, Integrity, Item, Over, Own, Report, SignedAt, StampReport, Trust, Validity, Way, Why};
+use bundle::{Later, Purpose, Refused};
+use certificate::qualified::Summary;
+use certificate::{Certificate, ANY_PURPOSE, DIGITAL_SIGNATURE, DOCUMENTS, EMAIL, NON_REPUDIATION, OCSP, SERVER, TIME_STAMPS};
+use certpath::{Anchor, Path, Reason, Rules};
+use cms::Signer;
+use refusals::Refusal;
+use crl::List;
+use revocation::{Doubt, Evidence, Status, When, SKEW};
+use signature::{AnyHash, PublicKey};
+use ocsp::Answer;
+use tsp::{Fault, Stamp};
+
+/// For how many seconds evidence is good that doesn't say it.
+const FRESH: u64 = 86400;
+
+/// How many certificates may be tried for one signature, and how many ways up for one certificate.
+const TRIES: usize = 8;
+
+/// Signing code (RFC 5280 section 4.2.1.12), and what Adobe and Microsoft call signing documents.
+const CODE: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x03\x03";
+const ADOBE: &[u8] = b"\x2a\x86\x48\x86\xf7\x2f\x01\x01\x05";
+const MICROSOFT: &[u8] = b"\x2b\x06\x01\x04\x01\x82\x37\x0a\x03\x0c";
+
+/// What a certificate says about signing documents with it.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Use {
+    /// It names no purposes, or one that takes in documents.
+    Fine,
+    /// It names only others, but isn't strict about it. Many cards are for signing in to something, and sign documents too.
+    Other,
+    /// It is strict about it, or is for a server, for code, for time stamps or for answers.
+    Refused,
+}
+
+fn use_of(c: &Certificate) -> Use {
+    let Some(purposes) = c.extensions.purposes else { return Use::Fine };
+    let mut rest = purposes;
+    let mut only_known = true;
+    for _ in 0..certificate::MOST {
+        let Some((id, after)) = der::expect(rest, der::OBJECT_IDENTIFIER) else { break };
+        rest = after;
+        if id == ANY_PURPOSE || id == DOCUMENTS || id == EMAIL || id == ADOBE || id == MICROSOFT {
+            return Use::Fine;
+        }
+        if id != SERVER && id != CODE && id != TIME_STAMPS && id != OCSP {
+            only_known = false;
+        }
+    }
+    if only_known || c.extensions.purposes_critical { Use::Refused } else { Use::Other }
+}
+
+/// The certificate that the signature names, and by whose key its attributes are signed. If none is, the first that can be
+/// meant, so that a report can say whose signature it claims to be.
+pub(crate) fn choose<'a>(own: &Own<'a>, candidates: &[Certificate<'a>], files: Files<'a>) -> Chosen<'a> {
+    let mut why = Why::NoCertificate;
+    let mut first = None;
+    for c in candidates {
+        if !own.may_be(c) {
+            continue;
+        }
+        let bound = match own.is_bound_to(c) {
+            Ok(Some(true)) => true,
+            Ok(None) => false,
+            Ok(Some(false)) => {
+                if why == Why::NoCertificate {
+                    why = Why::OtherCertificate;
+                }
+                continue;
+            }
+            Err(r) => {
+                why = Why::Refused(r);
+                continue;
+            }
+        };
+        let key = match PublicKey::read(c.key) {
+            Ok(key) => key,
+            Err(r) => {
+                why = Why::Refused(r);
+                continue;
+            }
+        };
+        if own.is_by(&key, files).is_ok() {
+            return Chosen::Found(*c, key, bound);
+        }
+        if first.is_none() {
+            first = Some(Chosen::Found(*c, key, bound));
+        }
+    }
+    match first {
+        Some(found) => found,
+        None => Chosen::Not(why),
+    }
+}
+
+/// What a wrong signature means, or one that can't be checked.
+fn refused(r: Refusal) -> (Integrity, Validity) {
+    match r {
+        Refusal::WrongSignature => (Integrity::Changed, Validity::Failed(Why::Signature)),
+        Refusal::Malformed => (Integrity::CannotTell, Validity::Failed(Why::Refused(r))),
+        _ => (Integrity::CannotTell, Validity::Indeterminate(Why::Refused(r))),
+    }
+}
+
+fn refused_by<'a>(r: Refusal, chosen: Chosen<'a>) -> (Integrity, Validity, Chosen<'a>) {
+    let (integrity, validity) = refused(r);
+    (integrity, validity, chosen)
+}
+
+/// Everything about a certificate at one time.
+#[derive(Drop)]
+struct Found<'a> {
+    way: Option<Way<'a>>,
+    /// `None` if it is good.
+    fault: Option<Why>,
+    /// The number of an authority's certificate that was taken back, for a reason that says nothing against its key.
+    replaced: Option<usize>,
+}
+
+/// A certificate's way up, and what it ends at.
+#[derive(Drop)]
+struct Up<'a> {
+    path: Path<'a>,
+    anchor: Anchor<'a>,
+    authority: Authority,
+    /// What the bundle blocks since.
+    later: Option<Later>,
+    /// Whether the authority may say which certificates were taken back.
+    has_say: bool,
+}
+
+/// What an authority has to be trusted for, to vouch for this certificate in a check by these rules.
+fn purpose(c: &Certificate, rules: &Rules) -> Purpose {
+    if rules.purpose == Some(TIME_STAMPS) {
+        return Purpose::TimeStamp;
+    }
+    match Summary::of(c.extensions.statements) {
+        Ok(s) => if s.seals && !s.signatures { Purpose::Seal } else { Purpose::Signature },
+        Err(_) => Purpose::Signature,
+    }
+}
+
+impl<'a> Check<'a> {
+    /// Finds an authority that is trusted for this: one that the caller gave, or one in the bundle.
+    fn up(&self, c: &Certificate<'a>, others: &[Certificate<'a>], rules: &Rules, now: u64) -> Result<Up<'a>, Why> {
+        let purpose = purpose(c, rules);
+        let (bundle, rows, found) = match &self.trust {
+            Trust::Anchors(anchors) => {
+                let path = match certpath::find(c, others, anchors.as_slice(), rules) {
+                    Ok(path) => path,
+                    Err(fault) => return Err(Why::Path(fault)),
+                };
+                let n = path.anchor();
+                return match anchors.get(n) {
+                    Some(anchor) => Ok(Up { path, anchor: *anchor, authority: Authority::Given(n), later: None, has_say: true }),
+                    None => Err(Why::Refused(Refusal::Malformed)),
+                };
+            }
+            Trust::Bundle(bundle) => (*bundle, bundle.documents().rows(), bundle.documents().find(c, others, purpose, None, now, rules)),
+            Trust::Listed(bundle, regime, rows) => {
+                let own = if purpose == Purpose::TimeStamp { None } else { Some(*regime) };
+                (*bundle, rows.as_slice(), bundle.listed(rows.as_slice()).find(c, others, purpose, own, now, rules))
+            }
+        };
+        match found {
+            Ok(vouched) => {
+                let anchor = *vouched.anchor();
+                let authority = Authority::Bundle(vouched.row(), vouched.regime());
+                let later = vouched.later(bundle, now);
+                let has_say = match rows.get(vouched.row()) {
+                    Some(row) => row.grant.purposes & bundle::STATUS != 0,
+                    None => false,
+                };
+                Ok(Up { path: vouched.into_path(), anchor, authority, later, has_say })
+            }
+            Err(Refused::NoPath(fault)) => Err(Why::Path(fault)),
+            Err(Refused::NoMemory) => Err(Why::Refused(Refusal::NoMemory)),
+            Err(why) => Err(Why::Bundle(why)),
+        }
+    }
+
+    /// The certificate's way to an anchor at a time, and whether it was taken back by then. `made` is for time stamps: when the
+    /// stamp says that it was made. Its authority may have stopped since for a reason that spares what is older. `item` is the
+    /// signature that it is about, and `stamps` are those of its time stamps that were judged.
+    fn way(&self, c: &Certificate<'a>, rules: &Rules, now: u64, made: Option<u64>, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<Found<'a>, Refusal> {
+        let first = self.one_way(c, self.held.certificates.as_slice(), rules, now, made, item, stamps)?;
+        if first.replaced.is_none() {
+            return Ok(first);
+        }
+        // An authority may have several certificates for one key. If one was replaced, another may still do.
+        let mut others = Vec::new();
+        for other in &self.held.certificates {
+            push(&mut others, *other)?;
+        }
+        let mut replaced = first.replaced;
+        for _ in 0..TRIES {
+            let Some(n) = replaced else { break };
+            // The numbers have to stay as they are.
+            if let Some(place) = others.get_mut(n) {
+                *place = *c;
+            }
+            let next = self.one_way(c, others.as_slice(), rules, now, made, item, stamps)?;
+            if next.fault.is_none() {
+                return Ok(next);
+            }
+            replaced = next.replaced;
+        }
+        Ok(first)
+    }
+
+    fn one_way(&self, c: &Certificate<'a>, others: &[Certificate<'a>], rules: &Rules, now: u64, made: Option<u64>, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<Found<'a>, Refusal> {
+        let up = match self.up(c, others, rules, now) {
+            Ok(up) => up,
+            Err(why) => {
+                if let Why::Path(fault) = why {
+                    if fault.reason == Reason::NoMemory {
+                        return Err(Refusal::NoMemory);
+                    }
+                }
+                if why == Why::Refused(Refusal::NoMemory) {
+                    return Err(Refusal::NoMemory);
+                }
+                return Ok(Found { way: None, fault: Some(why), replaced: None });
+            }
+        };
+        let path = &up.path;
+        let when = When { time: rules.time, now, fresh: FRESH };
+        let statuses = self.statuses(c, others, &up, &when, item, stamps)?;
+        let mut certificates = Vec::new();
+        push(&mut certificates, *c)?;
+        for n in path.others() {
+            if let Some(other) = others.get(*n) {
+                push(&mut certificates, *other)?;
+            }
+        }
+        // What is known to be bad comes before what isn't known.
+        let mut fault = None;
+        let mut replaced = None;
+        for i in 0..statuses.len() {
+            match statuses[i] {
+                Status::Revoked(_, taken) => {
+                    let spared = match made {
+                        Some(made) => taken.spares_older() && made < taken.since(),
+                        None => false,
+                    };
+                    if !spared {
+                        fault = Some(if i == 0 { Why::Revoked(taken) } else { Why::AuthorityRevoked(taken) });
+                        if i > 0 && taken.spares_older() {
+                            replaced = match path.others().get(i - 1) {
+                                Some(n) => Some(*n),
+                                None => None,
+                            };
+                        }
+                        break;
+                    }
+                }
+                // Whoever stole an authority's key since can write certificates, lists and answers of any date. But the signature
+                // names the first certificate by its hash, so that one is as old as the signature. What says that it wasn't taken
+                // back has to be shown by a time stamp to be older than the theft.
+                Status::Good(_, Some(taken)) => if i > 0 && !taken.spares_older() {
+                    if i > 1 || !self.was_good(c, others, &up, &when, taken.since(), item, stamps)? {
+                        fault = Some(Why::AuthorityRevoked(taken));
+                        break;
+                    }
+                },
+                Status::Unknown(doubt) => if fault.is_none() { fault = Some(Why::NoNews(doubt)) },
+                Status::Good(_, None) | Status::Exempt => {}
+            }
+        }
+        // The same for a key that the bundle blocks since. That is worse than not knowing whether something was taken back.
+        let is_open = match fault {
+            None | Some(Why::NoNews(_)) => true,
+            _ => false,
+        };
+        if let (true, Some(later)) = (is_open, up.later) {
+            if later.level > 1 || !self.was_good(c, others, &up, &when, later.since, item, stamps)? {
+                fault = Some(Why::Bundle(Refused::Blocked(later.event)));
+            }
+        }
+        Ok(Found { way: Some(Way { certificates, statuses, authority: up.authority }), fault, replaced })
+    }
+
+    /// What is known about each certificate of a way. Someone whose key is blocked by now doesn't get to say whether a certificate
+    /// was taken back, but for what a time stamp shows to be older than the block.
+    fn statuses(&self, c: &Certificate<'a>, others: &[Certificate<'a>], up: &Up<'a>, when: &When, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<Vec<Status>, Refusal> {
+        let held = &self.held;
+        let all = Evidence { lists: held.lists.as_slice(), answers: held.answers.as_slice(), others: held.certificates.as_slice() };
+        // The earliest block of anybody who might have signed some of it.
+        let mut blocked = None;
+        let mut sayers = Vec::new();
+        for own in &held.certificates {
+            match self.blocked_since(own, when.now) {
+                Some(since) => blocked = Some(least(blocked, since)),
+                None => push(&mut sayers, *own)?,
+            }
+        }
+        let mut answers = Vec::new();
+        for answer in &held.answers {
+            match self.silent_since(answer, when.now) {
+                Some(since) => blocked = Some(least(blocked, since)),
+                None => push(&mut answers, *answer)?,
+            }
+        }
+        let mut out = match blocked {
+            None => revocation::of_path_to(c, others, &up.anchor, &up.path, &all, when)?,
+            Some(since) => {
+                let evidence = Evidence { lists: held.lists.as_slice(), answers: answers.as_slice(), others: sayers.as_slice() };
+                let mut out = revocation::of_path_to(c, others, &up.anchor, &up.path, &evidence, when)?;
+                let (lists, answers) = self.shown(since, item, stamps)?;
+                let evidence = Evidence { lists: lists.as_slice(), answers: answers.as_slice(), others: held.certificates.as_slice() };
+                let older = revocation::of_path_to(c, others, &up.anchor, &up.path, &evidence, when)?;
+                let any = revocation::of_path_to(c, others, &up.anchor, &up.path, &all, when)?;
+                for i in 0..out.len() {
+                    let (Some(own), Some(old), Some(one)) = (out.get(i).copied(), older.get(i).copied(), any.get(i).copied()) else { break };
+                    let better = match (own, old, one) {
+                        (Status::Unknown(_), Status::Unknown(_), Status::Unknown(_)) => own,
+                        // Something would settle it, if its signer weren't blocked.
+                        (Status::Unknown(_), Status::Unknown(_), _) => Status::Unknown(Doubt::SignerBlocked),
+                        (Status::Unknown(_), _, _) => old,
+                        _ => own,
+                    };
+                    if let Some(place) = out.get_mut(i) {
+                        *place = better;
+                    }
+                }
+                out
+            }
+        };
+        // Only the authority itself, or someone whom it appointed, can have said something about the last one.
+        if !up.has_say {
+            if let Some(last) = out.last_mut() {
+                if let Status::Good(_, _) = *last {
+                    *last = Status::Unknown(Doubt::SignerBlocked);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Since when the bundle blocks a certificate for saying whether others were taken back, if it does at that time.
+    fn blocked_since(&self, c: &Certificate, time: u64) -> Option<u64> {
+        match self.bundle() {
+            Some(b) => match b.blocked(c, bundle::STATUS, time) {
+                Some((since, _)) => Some(since),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The same for the certificates that an answer brings. The earliest counts.
+    fn silent_since(&self, answer: &Answer, time: u64) -> Option<u64> {
+        let mut found = None;
+        if self.bundle().is_some() {
+            // An answer that can't be read is for `revocation` to judge.
+            if let Ok(own) = certificate::read_all(answer.certificates) {
+                for c in &own {
+                    if let Some(since) = self.blocked_since(c, time) {
+                        found = Some(least(found, since));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The lists and answers that a time stamp shows to be older than `than`.
+    fn shown(&self, than: u64, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<(Vec<List<'a>>, Vec<Answer<'a>>), Refusal> {
+        let mut lists = Vec::new();
+        for list in &self.held.lists {
+            if self.is_shown(list.der, than, item, stamps)? {
+                push(&mut lists, *list)?;
+            }
+        }
+        let mut answers = Vec::new();
+        for answer in &self.held.answers {
+            if self.is_shown(answer.der, than, item, stamps)? {
+                push(&mut answers, *answer)?;
+            }
+        }
+        Ok((lists, answers))
+    }
+
+    /// Whether lists and answers that are known to be older than `than` are enough to say that a certificate wasn't taken back.
+    fn was_good(&self, c: &Certificate<'a>, others: &[Certificate<'a>], up: &Up<'a>, when: &When, than: u64, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<bool, Refusal> {
+        let (lists, shown) = self.shown(than, item, stamps)?;
+        let mut answers = Vec::new();
+        for answer in &shown {
+            if self.silent_since(answer, than).is_none() {
+                push(&mut answers, *answer)?;
+            }
+        }
+        // Who else may sign those is only taken from the answers themselves, which are as old.
+        let evidence = Evidence { lists: lists.as_slice(), answers: answers.as_slice(), others: &[] };
+        let statuses = revocation::of_path_to(c, others, &up.anchor, &up.path, &evidence, when)?;
+        Ok(match statuses.first() {
+            // The certificate is the authority's own, and nobody else's word counts for it.
+            None => true,
+            Some(Status::Good(_, _)) | Some(Status::Exempt) => true,
+            _ => false,
+        })
+    }
+
+    /// Whether one of a signature's good time stamps from before then covers this.
+    fn is_shown(&self, der: &[u8], before: u64, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<bool, Refusal> {
+        for k in 0..item.marks.len() {
+            let (Some(mark), Some(s)) = (item.marks.get(k), stamps.get(k)) else { break };
+            if let (Validity::Passed, Some(time)) = (s.validity, s.time) {
+                if time < before && item.own.shows(&self.message, mark, der)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a stamp is good. `until` is when it is known to have existed: now, or the time of a later stamp that covers it.
+    /// `others` are the reports of the signature's time stamps as far as there are any.
+    fn stamp(&self, n: usize, k: usize, item: &Item<'a>, mark: &Seal<'a>, until: u64, now: u64, others: &[StampReport<'a>]) -> Result<StampReport<'a>, Refusal> {
+        let mut out = StampReport { covers: mark.covers(), time: None, validity: Validity::Indeterminate(Why::Unchecked), by: None, trust: None };
+        let stamp = match mark.stamp() {
+            Ok(stamp) => stamp,
+            Err(r) => {
+                // A kind that isn't supported may still be good.
+                out.validity = refused(r).1;
+                return Ok(out);
+            }
+        };
+        if mark.covers() == Covers::Unchecked {
+            out.time = Some(stamp.time);
+            return Ok(out);
+        }
+        self.stamped(mark.covers(), &stamp, self.over(n, k, item, mark), until, now, item, others)
+    }
+
+    /// Judges a time stamp over a file that isn't in this message, which is the time stamp itself: PDF's document time stamps are
+    /// like that. `is_over` says whether its hash is that of the file. `known_since` counts here too, for the time stamp's own age.
+    pub fn stamp_alone(&self, stamp: &Stamp<'a>, is_over: Result<bool, Refusal>, now: u64) -> Result<StampReport<'a>, Refusal> {
+        let Some(item) = self.items.first() else { return Err(Refusal::Malformed) };
+        let over = match is_over {
+            Ok(right) => Ok(right),
+            Err(r) => Err(Why::Refused(r)),
+        };
+        self.stamped(Covers::Content, stamp, over, least(self.known, now), now, item, &[])
+    }
+
+    /// The same for one whose hash was compared already, with what came of that.
+    fn stamped(&self, covers: Covers, stamp: &Stamp<'a>, over: Result<bool, Why>, until: u64, now: u64, item: &Item<'a>, others: &[StampReport<'a>]) -> Result<StampReport<'a>, Refusal> {
+        let mut out = StampReport { covers, time: Some(stamp.time), validity: Validity::Indeterminate(Why::Unchecked), by: None, trust: None };
+        out.validity = match over {
+            Ok(true) => Validity::Passed,
+            Ok(false) => Validity::Failed(Why::NotOver),
+            Err(why) => Validity::Indeterminate(why),
+        };
+        let by = match stamp.signer(self.held.certificates.as_slice()) {
+            Ok(by) => by,
+            Err(fault) => {
+                if out.validity == Validity::Passed {
+                    out.validity = match fault {
+                        Fault::NoCertificate => Validity::Indeterminate(Why::NoCertificate),
+                        Fault::Purpose => Validity::Failed(Why::Purpose),
+                        Fault::Refused(r) => refused(r).1,
+                    };
+                }
+                return Ok(out);
+            }
+        };
+        out.by = Some(by);
+        if out.validity != Validity::Passed {
+            return Ok(out);
+        }
+        let (validity, trust) = self.authority(stamp, &by, until, now, item, others)?;
+        out.validity = validity;
+        out.trust = trust;
+        Ok(out)
+    }
+
+    /// Whether the stamp's hash is that of what it is over.
+    fn over(&self, n: usize, k: usize, item: &Item<'a>, mark: &Seal<'a>) -> Result<bool, Why> {
+        let content = self.hasher(n, Some(k));
+        if content.is_some() && self.needs_content() {
+            return Err(Why::NoContent);
+        }
+        item.own.is_right(&self.message, mark, content.as_ref(), self.files)
+    }
+
+    /// Whether a stamp's authority is good, and the stamp's time can be.
+    fn authority(&self, stamp: &Stamp<'a>, by: &Certificate<'a>, until: u64, now: u64, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<(Validity, Option<Way<'a>>), Refusal> {
+        if let Some(id) = stamp.unknown {
+            return Ok((Validity::Indeterminate(Why::Refused(Refusal::Unsupported(id))), None));
+        }
+        if stamp.time > now.saturating_add(SKEW) {
+            return Ok((Validity::Indeterminate(Why::Future), None));
+        }
+        if stamp.time > until.saturating_add(SKEW) {
+            return Ok((Validity::Indeterminate(Why::Order), None));
+        }
+        if stamp.time.saturating_add(SKEW) < by.from {
+            return Ok((Validity::Failed(Why::NotYet), None));
+        }
+        let mut rules = Rules::at(begun(until, by));
+        rules.purpose = Some(TIME_STAMPS);
+        let found = self.way(by, &rules, now, Some(stamp.time), item, stamps)?;
+        Ok((verdict(&found.fault, None, None), found.way))
+    }
+
+    /// Judges all stamps of a signature, from the newest to the oldest, so that a newer one can vouch for those that it covers.
+    fn stamps(&self, n: usize, item: &Item<'a>, now: u64) -> Result<Vec<StampReport<'a>>, Refusal> {
+        let mut out = Vec::new();
+        for mark in &item.marks {
+            push(&mut out, StampReport { covers: mark.covers(), time: None, validity: Validity::Indeterminate(Why::Unchecked), by: None, trust: None })?;
+        }
+        let mut done = Vec::new();
+        for _ in 0..item.marks.len() {
+            // The newest that is left, but those over the content last: the signature, whose time the others show, covers them.
+            let mut next = None;
+            let mut best = (false, 0u64);
+            for k in 0..item.marks.len() {
+                let mark = &item.marks[k];
+                if done.as_slice().contains(&k) {
+                    continue;
+                }
+                let time = match &mark.stamp() {
+                    Ok(stamp) => stamp.time,
+                    Err(_) => 0,
+                };
+                let rank = (mark.covers() != Covers::Content, time);
+                if next.is_none() || (rank.0 && !best.0) || (rank.0 == best.0 && rank.1 > best.1) {
+                    next = Some(k);
+                    best = rank;
+                }
+            }
+            let Some(k) = next else { break };
+            push(&mut done, k)?;
+            let Some(mark) = item.marks.get(k) else { break };
+            let mut until = now;
+            for i in 0..item.marks.len() {
+                let (Some(other), Some(report)) = (item.marks.get(i), out.get(i)) else { break };
+                let (Validity::Passed, Some(time)) = (report.validity, report.time) else { continue };
+                let covered = i != k && if mark.covers() == Covers::Content {
+                    other.covers().signature()
+                } else {
+                    other.covers().stamps() && item.own.keeps(other, mark)
+                };
+                if covered && time < until {
+                    until = time;
+                }
+            }
+            let report = self.stamp(n, k, item, mark, until, now, out.as_slice())?;
+            if let Some(place) = out.get_mut(k) {
+                *place = report;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the content is what was signed, and by the key of which certificate.
+    fn integrity(&self, n: usize, item: &Item<'a>) -> (Integrity, Validity, Chosen<'a>) {
+        let (Own::Message(signer), Some(message)) = (&item.own, &self.message) else { return self.of_files(item) };
+        let over = match item.over {
+            Some((m, _)) => match self.items.get(m) {
+                Some(Item { own: Own::Message(other), .. }) => Some(other.signature),
+                _ => None,
+            },
+            None => None,
+        };
+        if item.over.is_none() && self.needs_content() {
+            // The signature itself can still be wrong.
+            if let (Chosen::Found(_, key, _), true) = (&item.chosen, signer.attributes.is_some()) {
+                if let Err(r) = signer.verify_attributes(key) {
+                    return (Integrity::CannotTell, refused(r).1, item.chosen);
+                }
+            }
+            return (Integrity::CannotTell, Validity::Indeterminate(Why::NoContent), item.chosen);
+        }
+        let kind = if over.is_some() { None } else { Some(message.kind) };
+        if signer.attributes.is_none() {
+            let content = match (over, &self.plain) {
+                (Some(own), _) => own,
+                (None, Some(plain)) => plain.as_slice(),
+                (None, None) => return refused_by(Refusal::Malformed, item.chosen),
+            };
+            return self.plain(item, signer, kind, content);
+        }
+        let hash = match &item.hash {
+            Ok(hash) => hash,
+            Err(r) => return refused_by(*r, item.chosen),
+        };
+        let digest = match over {
+            Some(own) => hash.digest(own),
+            None => match self.hasher(n, None) {
+                Some(h) => h.finish(),
+                None => return refused_by(Refusal::Malformed, item.chosen),
+            },
+        };
+        let same = match signer.is_over(kind, digest.bytes()) {
+            Ok(same) => same,
+            Err(r) => return refused_by(r, item.chosen),
+        };
+        let (right, is_bound) = match &item.chosen {
+            Chosen::Found(_, key, bound) => (match signer.verify_attributes(key) {
+                Ok(()) => Validity::Passed,
+                Err(r) => refused(r).1,
+            }, *bound),
+            Chosen::Not(why) => (Validity::Indeterminate(*why), false),
+        };
+        if same {
+            return (if right == Validity::Passed { Integrity::Intact } else { Integrity::CannotTell }, right, item.chosen);
+        }
+        // Whoever's signature this is, the content has another hash than it says. But without the signer's key nothing says which
+        // substitution GOST 34.311 had.
+        let is_sure = match hash {
+            AnyHash::National(signature::National::Gost34311, _) => is_bound || right == Validity::Passed,
+            _ => true,
+        };
+        if is_sure { (Integrity::Changed, Validity::Failed(Why::Content), item.chosen) } else { (Integrity::CannotTell, right, item.chosen) }
+    }
+
+    /// The same for a signature in XML or JSON.
+    fn of_files(&self, item: &Item<'a>) -> (Integrity, Validity, Chosen<'a>) {
+        let (made, right, is_bound) = match &item.chosen {
+            Chosen::Found(_, key, bound) => match item.own.is_by(key, self.files) {
+                Ok(()) => (Integrity::Intact, Validity::Passed, *bound),
+                Err(Refusal::Unknown) => (Integrity::CannotTell, Validity::Indeterminate(Why::NoContent), *bound),
+                Err(r) => {
+                    let (integrity, validity) = refused(r);
+                    (integrity, validity, *bound)
+                }
+            },
+            Chosen::Not(why) => (Integrity::CannotTell, Validity::Indeterminate(*why), false),
+        };
+        if right == Validity::Passed && item.own.over(self.files) == Over::Nothing {
+            return (Integrity::CannotTell, Validity::Indeterminate(Why::Nothing), item.chosen);
+        }
+        match item.own.content(item.chosen.key(), self.files) {
+            // In XML the hashes fit, but they aren't by this key. In JSON nobody can say which of the two it is.
+            Content::Same => match (&item.own, made) {
+                (Own::Xml(_, _) | Own::Ofd(_), Integrity::Changed) => (Integrity::CannotTell, right, item.chosen),
+                _ => (made, right, item.chosen),
+            },
+            Content::Changed => {
+                // As for messages: without the signer's key nothing says which substitution GOST 34.311 had.
+                let is_sure = match &item.hash {
+                    Ok(AnyHash::National(signature::National::Gost34311, _)) => is_bound || right == Validity::Passed,
+                    _ => true,
+                };
+                if is_sure { (Integrity::Changed, Validity::Failed(Why::Content), item.chosen) } else { (Integrity::CannotTell, right, item.chosen) }
+            }
+            Content::Not(why) => match right {
+                Validity::Passed => (Integrity::CannotTell, Validity::Indeterminate(why), item.chosen),
+                _ => (Integrity::CannotTell, right, item.chosen),
+            },
+        }
+    }
+
+    /// The same for a signature without attributes. Only the content shows by whose key it is.
+    fn plain(&self, item: &Item<'a>, signer: &Signer<'a>, kind: Option<&[u8]>, content: &[u8]) -> (Integrity, Validity, Chosen<'a>) {
+        let (first, why) = match &item.chosen {
+            Chosen::Found(c, key, _) => match signer.verify_plain(kind, content, key) {
+                Ok(()) => return (Integrity::Intact, Validity::Passed, item.chosen),
+                Err(r) => (c.der, r),
+            },
+            Chosen::Not(why) => return (Integrity::CannotTell, Validity::Indeterminate(*why), item.chosen),
+        };
+        let mut tries = 0usize;
+        for c in &self.held.certificates {
+            if tries >= TRIES {
+                break;
+            }
+            if !signer.may_be(c) || c.der == first {
+                continue;
+            }
+            tries = tries.saturating_add(1);
+            if let Ok(key) = PublicKey::read(c.key) {
+                if signer.verify_plain(kind, content, &key).is_ok() {
+                    return (Integrity::Intact, Validity::Passed, Chosen::Found(*c, key, false));
+                }
+            }
+        }
+        refused_by(why, item.chosen)
+    }
+
+    /// Whether an authority that is trusted says that this certificate has its name and number, so that another one can't. Whoever
+    /// has got hold of an authority's key can say anything.
+    fn is_vouched_for(&self, c: &Certificate<'a>, now: u64) -> bool {
+        let time = if now > c.until { c.until } else { begun(now, c) };
+        match self.up(c, self.held.certificates.as_slice(), &Rules::at(time), now) {
+            Ok(up) => up.later.is_none(),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether the electronic seal of a signature is as its maker signed it, is the signer's, and its maker is known to somebody trusted.
+    fn sealed(&self, own: &ofd::Signature<'a>, now: u64) -> Validity {
+        match own.fault() {
+            Err(r) => return Validity::Indeterminate(Why::Refused(r)),
+            Ok(Some(fault)) => return Validity::Failed(Why::Seal(fault)),
+            Ok(None) => {}
+        }
+        let Some(seal) = &own.seal else { return Validity::Passed };
+        match certificate::read(seal.maker) {
+            Ok(maker) if self.is_vouched_for(&maker, now) => Validity::Passed,
+            _ => Validity::Indeterminate(Why::Seal(ofd::Fault::Maker)),
+        }
+    }
+
+    /// The verdict on the signer's certificate.
+    fn judged(&self, c: &Certificate<'a>, time: u64, now: u64, not_before: Option<u64>, item: &Item<'a>, stamps: &[StampReport<'a>]) -> Result<(Validity, Option<Way<'a>>, Option<usize>), Refusal> {
+        let mut rules = Rules::at(begun(time, c));
+        rules.usage = DIGITAL_SIGNATURE | NON_REPUDIATION;
+        let found = self.way(c, &rules, now, None, item, stamps)?;
+        let mut validity = verdict(&found.fault, not_before, Some(c));
+        let came_to = match (&found.way, &found.fault) { (None, Some(Why::Path(fault))) => fault.anchor, _ => None };
+        if validity == Validity::Passed && use_of(c) == Use::Refused {
+            validity = Validity::Indeterminate(Why::OtherUse);
+        }
+        Ok((validity, found.way, came_to))
+    }
+
+    /// The oldest time at which a signature is known to have existed. `earlier` are the reports of the signatures before it: the
+    /// archive time stamps of the one that it is over cover it too.
+    fn proven(&self, item: &Item<'a>, stamps: &[StampReport<'a>], earlier: &[Report<'a>]) -> Option<u64> {
+        let mut best = None;
+        for s in stamps {
+            if let (Validity::Passed, Some(time), true) = (s.validity, s.time, s.covers.signature()) {
+                best = Some(least(best, time));
+            }
+        }
+        if let Some((m, part)) = &item.over {
+            if let (Some(other), Some(report)) = (self.items.get(*m), earlier.get(*m)) {
+                for i in 0..other.marks.len() {
+                    let (Some(mark), Some(s)) = (other.marks.get(i), report.stamps.get(i)) else { break };
+                    if let (Validity::Passed, Some(time)) = (s.validity, s.time) {
+                        if mark.covers().stamps() && mark.keeps_part(part) {
+                            best = Some(least(best, time));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub(crate) fn report(&self, n: usize, item: &Item<'a>, now: u64, earlier: &[Report<'a>]) -> Result<Report<'a>, Refusal> {
+        let claimed = item.own.time();
+        let over = match (&item.over, &self.message) {
+            (Some((m, _)), _) => Over::Signature(*m),
+            (None, Some(message)) => if message.content.is_some() { Over::ContentInside } else { Over::ContentBeside },
+            (None, None) => item.own.over(self.files),
+        };
+        let (integrity, validity, chosen) = self.integrity(n, item);
+        let stamps = self.stamps(n, item, now)?;
+        let stamped = self.proven(item, stamps.as_slice(), earlier);
+        let proven = match self.known {
+            Some(time) => Some(least(stamped, time)),
+            None => stamped,
+        };
+        let mut not_before = None;
+        let mut in_order = true;
+        for s in &stamps {
+            if s.covers == Covers::Content && s.validity == Validity::Indeterminate(Why::Order) {
+                in_order = false;
+            }
+            if let (Validity::Passed, Some(time), Covers::Content) = (s.validity, s.time, s.covers) {
+                not_before = match not_before {
+                    Some(other) => if other > time { Some(other) } else { Some(time) },
+                    None => Some(time),
+                };
+            }
+        }
+        let mut out = Report {
+            over, integrity, validity, claimed, not_before, stamps,
+            signed_at: match (proven, claimed) {
+                (Some(time), _) => if stamped == proven { SignedAt::TimeStamped(time) } else { SignedAt::Known(time) },
+                (None, Some(time)) => SignedAt::Claimed(time),
+                (None, None) => SignedAt::Unknown,
+            },
+            level: item.own.level(&self.message)?,
+            hash: match &item.hash {
+                Ok(hash) => Some(*hash),
+                Err(_) => None,
+            },
+            signer: None, is_bound: false, other_use: false, trust: None, came_to: None, has_records: item.own.has_records()?, own: item.own,
+        };
+        let Chosen::Found(c, _, bound) = &chosen else { return Ok(out) };
+        out.signer = Some(*c);
+        out.is_bound = *bound;
+        // Nobody's certificate matters for a signature that it didn't make.
+        if validity != Validity::Passed {
+            // It is only named by its number or its key's, and anybody can make another one like that.
+            if validity == Validity::Failed(Why::Signature) && !*bound && !self.is_vouched_for(c, now) {
+                out.integrity = Integrity::CannotTell;
+                out.validity = Validity::Indeterminate(Why::Signature);
+            }
+            return Ok(out);
+        }
+        // Only a certificate that the signature names by its hash is known to be as old as the signature.
+        let time = match (proven, bound) {
+            (Some(time), true) => time,
+            _ => now,
+        };
+        let (validity, trust, came_to) = self.judged(c, time, now, not_before, item, out.stamps.as_slice())?;
+        out.validity = validity;
+        out.trust = trust;
+        out.came_to = came_to;
+        out.other_use = use_of(c) != Use::Fine;
+        // A certificate may have been renewed for the same key, and then the signature fits both.
+        if !*bound && validity != Validity::Passed {
+            let mut tries = 0usize;
+            for other in &self.held.certificates {
+                if tries >= TRIES {
+                    break;
+                }
+                if other.key != c.key || other.der == c.der || !item.own.may_be(other) {
+                    continue;
+                }
+                tries = tries.saturating_add(1);
+                let (validity, trust, _) = self.judged(other, time, now, not_before, item, out.stamps.as_slice())?;
+                if validity == Validity::Passed {
+                    out.signer = Some(*other);
+                    out.validity = validity;
+                    out.trust = trust;
+                    out.came_to = None;
+                    out.other_use = use_of(other) != Use::Fine;
+                    break;
+                }
+            }
+        }
+        if let (Own::Ofd(own), Validity::Passed) = (&item.own, out.validity) {
+            out.validity = self.sealed(own, now);
+        }
+        if let (Some(before), Some(after)) = (not_before, proven) {
+            in_order = in_order && before <= after.saturating_add(SKEW);
+        }
+        if out.validity == Validity::Passed && !in_order {
+            out.validity = Validity::Indeterminate(Why::Order);
+        }
+        Ok(out)
+    }
+}
+
+fn least(best: Option<u64>, time: u64) -> u64 {
+    match best {
+        Some(other) => if other < time { other } else { time },
+        None => time,
+    }
+}
+
+/// A time, or the certificate's beginning if that is only later by what clocks may differ.
+fn begun(time: u64, c: &Certificate) -> u64 {
+    if time < c.from && time.saturating_add(SKEW) >= c.from { c.from } else { time }
+}
+
+/// What a fault of a certificate means. `not_before` is a time after which the signature is known to have been made: with that,
+/// something that ended earlier can't be helped by more evidence.
+fn verdict(fault: &Option<Why>, not_before: Option<u64>, c: Option<&Certificate>) -> Validity {
+    let Some(why) = fault else { return Validity::Passed };
+    match why {
+        Why::Revoked(taken) => match not_before {
+            // Holds end, and then it is as if they had never been.
+            Some(t) => if t >= taken.at && taken.why != Some(revocation::Why::Hold) { Validity::Failed(Why::RevokedBefore(*taken)) } else { Validity::Indeterminate(*why) },
+            None => Validity::Indeterminate(*why),
+        },
+        Why::Path(f) => {
+            if f.place != certpath::Place::First {
+                return Validity::Indeterminate(*why);
+            }
+            match f.reason {
+                Reason::Expired => match (not_before, c) {
+                    (Some(t), Some(c)) => if t > c.until { Validity::Failed(Why::EndedBefore) } else { Validity::Indeterminate(Why::Ended) },
+                    _ => Validity::Indeterminate(Why::Ended),
+                },
+                Reason::NotYetValid => Validity::Failed(Why::NotYet),
+                _ => Validity::Indeterminate(*why),
+            }
+        }
+        _ => Validity::Indeterminate(*why),
+    }
+}
