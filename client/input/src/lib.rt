@@ -1,0 +1,643 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Where a command-line client's values come from: the command line itself, a file, standard input, an environment
+//! variable, or a descriptor that is open already. Also header fields, secrets, and a whole HTTP request in a file.
+//! It does no IO: it says what to read, and checks what was read.
+//!
+//! Each form has an option of its own, such as `--input`, `--input-file`, `--input-env` and `--input-fd`, so a value is
+//! never taken for a file's name because of how it starts. Two forms at once are refused.
+//!
+//! A secret can't come from the command line, which other users of the computer can read. It becomes a `Secret`, and no
+//! function gives its text back: it can only be written into a request, as a header field. Proved: it is written as one
+//! line, and once a redirect has left the first origin (`client_policy`), nothing at all is written.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use client_policy::Trail;
+use client_url::{parse, same, same_origin, Url};
+
+/// Why an input is refused. `words` says it to a person.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// More than one form of the same input is given.
+    Twice,
+    /// A file's name or a variable's name is empty, or a variable's name has a `=`.
+    Unnamed,
+    /// The descriptor is no number up to 2147483647.
+    NoDescriptor,
+    /// The secret is empty.
+    Empty,
+    /// There is a control character in it, such as a line ending that isn't the last thing in a file.
+    Control,
+    /// It isn't `Name: value`.
+    NotField,
+    /// The client writes this field itself, or can't do what it asks for.
+    Managed,
+    /// It isn't a request: `METHOD /path HTTP/1.1`, header fields, an empty line, and a body.
+    NotRequest,
+    /// The request asks for another path than the URL's.
+    OtherTarget,
+    /// The request's Host isn't the URL's, or there are two.
+    OtherHost,
+    /// The request's Content-Length isn't its body's length.
+    OtherLength,
+}
+
+/// Where a value is.
+#[derive(Clone, Copy, Drop)]
+pub enum Source<'a> {
+    /// This is it, byte for byte.
+    Value(&'a [u8]),
+    /// In the file with this name. `./-` is a file named `-`.
+    File(&'a [u8]),
+    /// Standard input: the file's name was `-`.
+    Stdin,
+    /// In the environment variable with this name.
+    Env(&'a [u8]),
+    /// In what this open descriptor reads.
+    Fd(u32),
+}
+
+/// A header field.
+#[derive(Clone, Copy, Drop)]
+pub struct Field<'a> {
+    pub name: &'a [u8],
+    /// Without the spaces and tabs around it.
+    pub value: &'a [u8],
+}
+
+/// Text that has to stay secret, on one line.
+#[derive(Clone, Copy, Drop)]
+pub struct Secret<'a> {
+    text: &'a [u8],
+}
+
+/// A whole request, as `message` reads it.
+#[derive(Clone, Copy, Drop)]
+pub struct Message<'a> {
+    pub method: &'a [u8],
+    /// The path and query, or `*`.
+    pub target: &'a [u8],
+    /// The lines of the header fields. `put_fields` writes those that are sent.
+    fields: &'a [u8],
+    pub body: &'a [u8],
+}
+
+fn is_token(c: u8) -> bool
+    ensures { result ≡ specs.is_token c }
+{
+    (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || c == b'!' || (c >= b'#' && c <= b'\'')
+        || c == b'*' || c == b'+' || c == b'-' || c == b'.' || (c >= b'^' && c <= b'`') || c == b'|' || c == b'~'
+}
+
+fn all_token(text: &[u8]) -> bool
+    ensures { result ≡ specs.token text.now }
+{
+    for &c in text {
+        if !is_token(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_text(c: u8) -> bool
+    ensures { result ≡ specs.is_text c }
+{
+    c == b'\t' || (c >= 32 && c != 127)
+}
+
+fn all_text(text: &[u8]) -> bool
+    ensures { result ≡ specs.clean text.now }
+{
+    for &c in text {
+        if !is_text(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where `b` first is, or the text's length.
+fn find(text: &[u8], b: u8) -> usize
+    ensures { result ≤ length text.now }
+{
+    for i in 0..text.len() {
+        if text[i] == b {
+            return i;
+        }
+    }
+    text.len()
+}
+
+/// Says which form of an input is given, if any: its value, a file, an environment variable, or a descriptor.
+pub fn source<'a>(value: Option<&'a [u8]>, file: Option<&'a [u8]>, env: Option<&'a [u8]>, fd: Option<&'a [u8]>) -> Result<Option<Source<'a>>, Fault>
+    ensures alone { elim result [ Ok _ ↦ specs.one value + specs.one file + specs.one env + specs.one fd ≤ 1 | Err _ ↦ ⊤ ] }
+    ensures none { result ≡ Ok None → specs.one value + specs.one file + specs.one env + specs.one fd ≡ 0 }
+    ensures given {
+        elim result [
+          Ok (Some (types.Value x)) ↦ value ≡ Some x
+        | Ok (Some (types.File x)) ↦ file ≡ Some x
+        | Ok (Some types.Stdin) ↦ specs.one file ≡ 1
+        | Ok (Some (types.Env x)) ↦ env ≡ Some x
+        | Ok (Some (types.Fd _)) ↦ specs.one fd ≡ 1
+        | _ ↦ ⊤
+        ]
+    }
+{
+    match (value, file, env, fd) {
+        (None, None, None, None) => Ok(None),
+        (Some(value), None, None, None) => Ok(Some(Source::Value(value))),
+        (None, Some(file), None, None) => {
+            if file.is_empty() {
+                Err(Fault::Unnamed)
+            } else if file.len() == 1 && file[0] == b'-' {
+                Ok(Some(Source::Stdin))
+            } else {
+                Ok(Some(Source::File(file)))
+            }
+        }
+        (None, None, Some(env), None) => {
+            if env.is_empty() || find(env, b'=') < env.len() { Err(Fault::Unnamed) } else { Ok(Some(Source::Env(env))) }
+        }
+        (None, None, None, Some(fd)) => match args::number(fd) {
+            Some(n) if n <= 0x7fff_ffff => Ok(Some(Source::Fd(n as u32))),
+            _ => Err(Fault::NoDescriptor),
+        },
+        _ => Err(Fault::Twice),
+    }
+}
+
+/// `source` for a secret, which has no form on the command line.
+pub fn secret_source<'a>(file: Option<&'a [u8]>, env: Option<&'a [u8]>, fd: Option<&'a [u8]>) -> Result<Option<Source<'a>>, Fault>
+    ensures never_literal { elim result [ Ok (Some (types.Value _)) ↦ ⊥ | _ ↦ ⊤ ] }
+    ensures alone { elim result [ Ok _ ↦ specs.one file + specs.one env + specs.one fd ≤ 1 | Err _ ↦ ⊤ ] }
+{
+    source(None, file, env, fd)
+}
+
+/// Writes bytes at `at`, and says where they end.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length out.new) × (at ≤ n) × (take n out.new ≡ take at out.old ++ bytes.now)
+        | None ↦ ⊤
+        ]
+    }
+{
+    if at > out.len() || bytes.len() > out.len() - at {
+        return None;
+    }
+    let mut to = at;
+    for &c in bytes {
+        out[to] = c;
+        to += 1;
+    }
+    Some(to)
+}
+
+/// Writes one field, whose value is `before` and then `value`.
+fn put_line(out: &mut [u8], at: usize, name: &[u8], before: &[u8], value: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length out.new) × (at ≤ n)
+              × (take n out.new ≡ take at out.old ++ specs.field_line name.now before.now value.now)
+              × (specs.token name.now ≡ true) × (specs.clean before.now ≡ true) × (specs.clean value.now ≡ true)
+        | None ↦ ⊤
+        ]
+    }
+{
+    if name.is_empty() || !all_token(name) || !all_text(before) || !all_text(value) {
+        return None;
+    }
+    let n = put(out, at, name)?;
+    let n = put(out, n, b": ")?;
+    let n = put(out, n, before)?;
+    let n = put(out, n, value)?;
+    put(out, n, b"\r\n")
+}
+
+impl<'a> Secret<'a> {
+    /// Takes what a file or a variable held: a line, whose ending is left out if it has one. A second line, or any other
+    /// control character but a tab, is refused.
+    pub fn new(text: &'a [u8]) -> Result<Secret<'a>, Fault>
+        ensures whole {
+            elim result [ Ok s ↦ (rest : List ℕ) × (text.now ≡ s.text.now ++ rest) × (specs.ending rest ≡ true) | Err _ ↦ ⊤ ]
+        }
+        ensures clean { elim result [ Ok s ↦ specs.clean s.text.now ≡ true | Err _ ↦ ⊤ ] }
+    {
+        let line = without_ending(text);
+        if line.is_empty() {
+            return Err(Fault::Empty);
+        }
+        if all_text(line) { Ok(Secret { text: line }) } else { Err(Fault::Control) }
+    }
+
+    /// Writes this secret at `at` in a request, as the field `name` with `before` (such as `Bearer `) ahead of it, and
+    /// says where it ends. If the trail has left its first origin, it writes nothing and says `at`. None if it doesn't
+    /// fit, or `name` or `before` can't be in a field.
+    pub fn put(&self, trail: &Trail, name: &[u8], before: &[u8], out: &mut [u8], at: usize) -> Option<usize>
+        ensures closed { trail.now.own ≡ false → (result ≡ Some at) × (out.new ≡ out.old) }
+        ensures line {
+            trail.now.own ≡ true → elim result [
+              Some n ↦ (n ≤ length out.new)
+                  × (take n out.new ≡ take at out.old ++ specs.field_line name.now before.now self.now.text.now)
+                  × (specs.token name.now ≡ true) × (specs.clean before.now ≡ true) × (specs.clean self.now.text.now ≡ true)
+            | None ↦ ⊤
+            ]
+        }
+    {
+        if !trail.own() {
+            return Some(at);
+        }
+        put_line(out, at, name, before, self.text)
+    }
+}
+
+/// A text without the one line ending that it may have.
+fn without_ending<'a>(text: &'a [u8]) -> &'a [u8]
+    ensures { (rest : List ℕ) × (text.now ≡ result.now ++ rest) × (specs.ending rest ≡ true) }
+{
+    let n = text.len();
+    if n == 0 || text[n - 1] != b'\n' {
+        return text;
+    }
+    if n >= 2 && text[n - 2] == b'\r' { &text[..n - 2] } else { &text[..n - 1] }
+}
+
+/// A text without the spaces and tabs around it.
+fn trim<'a>(text: &'a [u8]) -> &'a [u8] {
+    let mut from = 0;
+    while from < text.len() && (text[from] == b' ' || text[from] == b'\t') {
+        from += 1;
+    }
+    let mut to = text.len();
+    while to > from && (text[to - 1] == b' ' || text[to - 1] == b'\t') {
+        to -= 1;
+    }
+    match text.get(from..to) {
+        Some(inner) => inner,
+        None => &[],
+    }
+}
+
+/// Reads `Name: value`.
+pub fn field<'a>(text: &'a [u8]) -> Result<Field<'a>, Fault>
+    ensures { elim result [ Ok f ↦ (specs.token f.name.now ≡ true) × (specs.clean f.value.now ≡ true) | Err _ ↦ ⊤ ] }
+{
+    let colon = find(text, b':');
+    if colon == 0 || colon >= text.len() {
+        return Err(Fault::NotField);
+    }
+    let name = &text[..colon];
+    if !all_token(name) {
+        return Err(Fault::NotField);
+    }
+    let value = trim(&text[colon + 1..]);
+    if all_text(value) { Ok(Field { name, value }) } else { Err(Fault::Control) }
+}
+
+/// Whether a field is about the connection or the body's framing, and so the client's own to write.
+pub fn is_managed(name: &[u8]) -> bool {
+    same(name, b"host") || same(name, b"content-length") || is_hop(name) || asks_more(name)
+}
+
+/// A field about this connection alone, which says nothing on another one.
+fn is_hop(name: &[u8]) -> bool {
+    same(name, b"connection") || same(name, b"keep-alive") || same(name, b"proxy-connection")
+}
+
+/// A field that asks for a way of sending that the client doesn't have.
+fn asks_more(name: &[u8]) -> bool {
+    same(name, b"transfer-encoding") || same(name, b"te") || same(name, b"trailer") || same(name, b"upgrade") || same(name, b"expect")
+}
+
+/// Whether a field holds a secret, so that it shouldn't be on a command line.
+pub fn is_secret(name: &[u8]) -> bool {
+    same(name, b"authorization") || same(name, b"proxy-authorization") || same(name, b"cookie")
+}
+
+/// What a request says of its body.
+#[derive(Clone, Copy, Drop)]
+pub enum Body {
+    /// Nothing: there is none.
+    Missing,
+    /// So many bytes follow.
+    Length(usize),
+    /// It comes in chunks: any number of `chunk`, and then `last_chunk`. For a body whose length isn't known yet.
+    Chunks,
+}
+
+/// Writes a request's first lines: the method, the target and Host, and the body's length if it has a body. Fields come
+/// next, by `put_field` and `Secret::put`, and then `finish`.
+pub fn start(out: &mut [u8], method: &[u8], target: &[u8], host: &[u8], body: Body) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    ensures one_line {
+        elim result [ Some _ ↦ (specs.token method.now ≡ true) × (specs.visible target.now ≡ true) × (specs.clean host.now ≡ true) | None ↦ ⊤ ]
+    }
+{
+    if method.is_empty() || !all_token(method) || target.is_empty() || !all_visible(target) || host.is_empty() {
+        return None;
+    }
+    let n = put(out, 0, method)?;
+    let n = put(out, n, b" ")?;
+    let n = put(out, n, target)?;
+    let n = put(out, n, b" HTTP/1.1\r\n")?;
+    let n = put_line(out, n, b"Host", b"", host)?;
+    match body {
+        Body::Missing => Some(n),
+        Body::Length(length) => {
+            let mut digits = [0u8; 20];
+            put_line(out, n, b"Content-Length", b"", decimal(length, &mut digits))
+        }
+        Body::Chunks => put_line(out, n, b"Transfer-Encoding", b"", b"chunked"),
+    }
+}
+
+/// Writes a field at `at`, and says where it ends.
+pub fn put_field(out: &mut [u8], at: usize, field: Field) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length out.new) × (take n out.new ≡ take at out.old ++ specs.field_line field.name.now [] field.value.now)
+              × (specs.token field.name.now ≡ true) × (specs.clean field.value.now ≡ true)
+        | None ↦ ⊤
+        ]
+    }
+{
+    put_line(out, at, field.name, b"", field.value)
+}
+
+/// Writes the empty line after the last field. The body comes next.
+pub fn finish(out: &mut [u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n ≤ length out.new) × (take n out.new ≡ take at out.old ++ 13 ∷ 10 ∷ []) | None ↦ ⊤ ] }
+{
+    put(out, at, b"\r\n")
+}
+
+fn is_visible(c: u8) -> bool
+    ensures { result ≡ (leb 33 c && leb c 126) }
+{
+    c >= 33 && c <= 126
+}
+
+fn all_visible(text: &[u8]) -> bool
+    ensures { result ≡ specs.visible text.now }
+{
+    for &c in text {
+        if !is_visible(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The digit of `specs.hex_digit`.
+fn hex(digit: usize) -> u8
+    requires { digit < 16 }
+    ensures { result ≡ specs.hex_digit digit }
+{
+    if digit < 10 { b'0' + digit as u8 } else { b'a' + (digit - 10) as u8 }
+}
+
+/// Writes one chunk of a body that is sent in chunks (RFC 9112 section 7.1): 1 to 65535 bytes, since an empty one would
+/// end the body.
+pub fn chunk(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length out.new) × (take n out.new ≡ take at out.old ++ specs.chunk bytes.now) × (bytes.now ≢ [])
+        | None ↦ ⊤
+        ]
+    }
+{
+    let n = bytes.len();
+    if n == 0 || n > 65535 {
+        return None;
+    }
+    let size = [hex(n / 4096), hex(n / 256 % 16), hex(n / 16 % 16), hex(n % 16), b'\r', b'\n'];
+    let to = put(out, at, &size)?;
+    let to = put(out, to, bytes)?;
+    put(out, to, b"\r\n")
+}
+
+/// Writes the end of a body that is sent in chunks.
+pub fn last_chunk(out: &mut [u8], at: usize) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length out.new) × (take n out.new ≡ take at out.old ++ 48 ∷ 13 ∷ 10 ∷ 13 ∷ 10 ∷ []) | None ↦ ⊤
+        ]
+    }
+{
+    put(out, at, b"0\r\n\r\n")
+}
+
+/// A number's digits.
+fn decimal<'a>(n: usize, digits: &'a mut [u8; 20]) -> &'a [u8] {
+    let mut left = n;
+    let mut from = 20;
+    for _ in 0..20 {
+        if from == 0 || (left == 0 && from < 20) {
+            break;
+        }
+        from -= 1;
+        digits[from] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    match digits.get(from..) {
+        Some(digits) => digits,
+        None => &[],
+    }
+}
+
+/// The first line of a text, without its ending (LF or CR LF), and what comes after it. A last line needs no ending.
+fn next_line<'a>(text: &'a [u8]) -> (&'a [u8], &'a [u8])
+    ensures shorter { length text.now ≡ 0 ⊎ length result.1.now < length text.now }
+    ensures rest { result.1.now ≡ drop (length text.now - length result.1.now) text.now }
+{
+    let end = find(text, b'\n');
+    if end >= text.len() {
+        return (text, &text[text.len()..]);
+    }
+    let line = if end > 0 && text[end - 1] == b'\r' { &text[..end - 1] } else { &text[..end] };
+    (line, &text[end + 1..])
+}
+
+/// `METHOD target HTTP/1.1`, with one space between the parts. The version says nothing: the client uses its own.
+fn request_line<'a>(line: &'a [u8]) -> Option<(&'a [u8], &'a [u8])>
+    ensures { elim result [ Some r ↦ (specs.token r.0.now ≡ true) × (specs.visible r.1.now ≡ true) | None ↦ ⊤ ] }
+{
+    let first = find(line, b' ');
+    if first == 0 || first >= line.len() {
+        return None;
+    }
+    let (method, rest) = (&line[..first], &line[first + 1..]);
+    let second = find(rest, b' ');
+    if second == 0 || second >= rest.len() {
+        return None;
+    }
+    let (target, version) = (&rest[..second], &rest[second + 1..]);
+    if !all_token(method) || !all_visible(target) || !is_version(version) {
+        return None;
+    }
+    if target[0] != b'/' && !(target.len() == 1 && target[0] == b'*') {
+        return None;
+    }
+    if find(target, b'#') < target.len() { None } else { Some((method, target)) }
+}
+
+/// `HTTP/` and a digit, and perhaps a dot and another.
+fn is_version(text: &[u8]) -> bool {
+    if text.len() != 6 && text.len() != 8 {
+        return false;
+    }
+    let digit = text[5] >= b'0' && text[5] <= b'9';
+    let more = text.len() == 6 || (text[6] == b'.' && text[7] >= b'0' && text[7] <= b'9');
+    text[0] == b'H' && text[1] == b'T' && text[2] == b'T' && text[3] == b'P' && text[4] == b'/' && digit && more
+}
+
+/// Whether a Host field names the URL's host and port.
+fn is_host_of(value: &[u8], url: &Url) -> bool {
+    let mut text = [0u8; 512];
+    let Some(n) = joined_host(&mut text, url.scheme, value) else { return false };
+    let Some(whole) = text.get(..n) else { return false };
+    match parse(whole) {
+        Ok(other) => {
+            other.user.is_none() && other.path.is_empty() && other.query.is_none() && other.fragment.is_none() && same_origin(url, &other)
+        }
+        Err(_) => false,
+    }
+}
+
+/// `scheme://host`.
+fn joined_host(out: &mut [u8], scheme: &[u8], host: &[u8]) -> Option<usize> {
+    let n = put(out, 0, scheme)?;
+    let n = put(out, n, b"://")?;
+    put(out, n, host)
+}
+
+/// Whether a request's target is one that the URL leaves open, or its own.
+fn is_target_of(target: &[u8], url: &Url) -> bool {
+    if url.query.is_none() && (url.path.is_empty() || (url.path.len() == 1 && url.path[0] == b'/')) {
+        return true;
+    }
+    let mut own = [0u8; 8192];
+    let Some(n) = url.target(&mut own) else { return false };
+    let Some(own) = own.get(..n) else { return false };
+    if own.len() != target.len() {
+        return false;
+    }
+    for i in 0..own.len() {
+        if own[i] != target[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads a whole request to send to a URL's server: the request line, header fields, an empty line, and a body, which is
+/// everything after it. Lines end with LF or CR LF, as editors write them. What the URL or the client decides must
+/// agree: the Host if there is one, the path unless the URL has none, and Content-Length.
+pub fn message<'a>(text: &'a [u8], url: &Url) -> Result<Message<'a>, Fault>
+    ensures line { elim result [ Ok m ↦ (specs.token m.method.now ≡ true) × (specs.visible m.target.now ≡ true) | Err _ ↦ ⊤ ] }
+    ensures body { elim result [ Ok m ↦ m.body.now ≡ drop (length text.now - length m.body.now) text.now | Err _ ↦ ⊤ ] }
+{
+    let (first, start) = next_line(text);
+    let Some((method, target)) = request_line(first) else { return Err(Fault::NotRequest) };
+    if !is_target_of(target, url) {
+        return Err(Fault::OtherTarget);
+    }
+    let mut rest = start;
+    let mut hosts: u8 = 0;
+    let mut length: Option<u64> = None;
+    let mut ended = false;
+    while !ended && !rest.is_empty() {
+        let (line, after) = next_line(rest);
+        rest = after;
+        if line.is_empty() {
+            ended = true;
+        } else {
+            let field = field(line)?;
+            if same(field.name, b"host") {
+                if hosts > 0 || !is_host_of(field.value, url) {
+                    return Err(Fault::OtherHost);
+                }
+                hosts = 1;
+            } else if same(field.name, b"content-length") {
+                let Some(n) = args::number(field.value) else { return Err(Fault::OtherLength) };
+                if length.is_some() && length != Some(n) {
+                    return Err(Fault::OtherLength);
+                }
+                length = Some(n);
+            } else if asks_more(field.name) {
+                return Err(Fault::Managed);
+            }
+        }
+    }
+    if let Some(n) = length {
+        if n != rest.len() as u64 {
+            return Err(Fault::OtherLength);
+        }
+    }
+    let Some(fields) = start.get(..start.len().wrapping_sub(rest.len())) else { return Err(Fault::NotRequest) };
+    Ok(Message { method, target, fields, body: rest })
+}
+
+impl<'a> Message<'a> {
+    /// Whether it has a field with this name, in any case.
+    pub fn has(&self, name: &[u8]) -> bool {
+        let mut rest = self.fields;
+        while !rest.is_empty() {
+            let (line, after) = next_line(rest);
+            rest = after;
+            if let Ok(field) = field(line) {
+                if same(field.name, name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Writes the request's fields at `at`, in their order, and says where they end. Those that the client writes itself
+    /// are left out.
+    pub fn put_fields(&self, out: &mut [u8], at: usize) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if at > out.len() {
+            return None;
+        }
+        let mut to = at;
+        let mut rest = self.fields;
+        while !rest.is_empty() {
+            let (line, after) = next_line(rest);
+            rest = after;
+            if let Ok(field) = field(line) {
+                if !is_managed(field.name) {
+                    to = put_field(out, to, field)?;
+                }
+            }
+        }
+        Some(to)
+    }
+}
+
+/// What is wrong with an input, for a person to read.
+pub fn words(fault: Fault) -> &'static [u8] {
+    match fault {
+        Fault::Twice => b"is given in more than one way",
+        Fault::Unnamed => b"names no file or variable",
+        Fault::NoDescriptor => b"is no descriptor's number",
+        Fault::Empty => b"is empty",
+        Fault::Control => b"has a second line or a control character",
+        Fault::NotField => b"has a header field that isn't `Name: value`",
+        Fault::Managed => b"has a header field that this client writes itself or can't obey",
+        Fault::NotRequest => b"isn't an HTTP request such as `GET /path HTTP/1.1`; if it is a body, give a method",
+        Fault::OtherTarget => b"asks for another path than the URL",
+        Fault::OtherHost => b"has a Host that isn't the URL's",
+        Fault::OtherLength => b"has a Content-Length that isn't its body's length",
+    }
+}
