@@ -1,0 +1,1000 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A git repository on a disk: its files at any commit, and new commits, without the program git.
+//!
+//! ```
+//! let mut disk = Disk::open(b"/srv/site", 1 << 30)?;            // or its .git, or a bare one, or a linked worktree
+//! let Some(tip) = disk.resolve(b"main")? else { .. };
+//! let text = disk.file(&tip, b"docs/index.md")?;
+//!
+//! let top = disk.top(&tip)?;
+//! let blob = disk.add(Kind::Blob, new_text)?;
+//! let Some(new_top) = disk.change(Some(&top), b"docs/index.md", Some((Mode::File, blob)))? else { .. };
+//! let commit = disk.commit(&new_top, &[tip], &me, &me, b"Better words\n")?;
+//! disk.save()?;                                                 // the objects
+//! disk.set(b"refs/heads/main", Some(&tip), &commit)?;           // and then the branch
+//! ```
+//!
+//! It reads loose files, packs, `packed-refs` and alternates, with SHA-1 or SHA-256. Every object that it gives is proved to have the id
+//! that was asked for. New files get their names only once they are whole and on the disk, and a branch changes under git's own lock
+//! and only if it is still where you say, so it can work next to git.
+//!
+//! What it doesn't do: it never touches the files that are checked out, nor git's index of them. After a commit to the branch that is
+//! checked out, `git status` shows the difference. It runs no hooks and writes no reflog. A repository that keeps its refs in reftables
+//! is refused.
+//!
+//! Of a pack and its index, it reads only the bytes that an object takes, so a large repository takes little time and memory. Folders,
+//! commits and what other objects are differences to stay in a cache for the next question. Its limit, 16 MiB at first, is a number of
+//! bytes: see `Disk::remember`.
+//!
+//! `Disk::send` writes a file of any length to an open one, a pipe or a connection, and needs little memory for it: see there.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod long;
+mod system;
+
+use git_object::commit::Person;
+use git_object::tree::Mode;
+use git_object::{Hash, Id, Kind};
+use git_refs::{config, is_name, packed, Target};
+use git_repo::{Found, Objects, Stop};
+use git_store::index::Index;
+use git_store::cache::{Cache, Place};
+use git_store::part::{File, Next, Outline, Stretch, Walk};
+use git_store::{build, checked, loose, Object};
+use system::{close, joined, length, list, make_folder, open, read, read_part, remove, rename, write_new, write_out};
+
+/// The most bytes that a ref, or a file with a path in it, may have.
+const SMALL: usize = 8192;
+/// The most bytes that `config` and `packed-refs` may have.
+const LARGE: usize = 1 << 30;
+/// How many names may lead to each other.
+const NAMES: usize = 5;
+/// How many object folders may be used, and how deep refs may lie.
+const FOLDERS: usize = 32;
+/// How many bytes the cache may have at first.
+const REMEMBERED: usize = 16 << 20;
+/// Up to how many bytes `send` has an object whole in memory at first.
+const WHOLE: usize = 16 << 20;
+
+/// Why something can't be done.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Fault {
+    /// There is no repository here.
+    NoRepository,
+    /// There is one already.
+    IsThere,
+    /// The repository has a format that isn't known here, such as reftables.
+    Unknown,
+    /// This is no name of a branch, a tag or another ref, or a path is too long.
+    BadName,
+    /// The ref isn't where you said, so somebody changed it.
+    Moved,
+    /// Somebody else changes the ref now. If nobody does, a `.lock` file was left behind.
+    Locked,
+    /// Another ref is in the way: there can't be both `a` and `a/b`.
+    InTheWay,
+    /// The object with this id isn't in the repository.
+    Missing(Id),
+    /// There is nothing at this path of the commit.
+    NotThere,
+    /// The path leads through something that is no folder, or has a part that no folder may have.
+    BadPath,
+    /// Something isn't what it should be, or damaged.
+    Invalid,
+    TooLong,
+    NoMemory,
+    /// An object looks like part of a collision attack on SHA-1: it was made to have the id of another object.
+    Attacked,
+    /// Linux gave this error for a file, or 0 if it gave none.
+    File(isize),
+}
+
+/// A branch, a tag or another ref, and the object that it leads to.
+#[derive(Drop)]
+pub struct Ref {
+    pub name: Vec<u8>,
+    pub id: Id,
+}
+
+#[derive(Drop)]
+struct PackFile {
+    /// Its path, up to the dot of `.pack` or `.idx`.
+    path: Vec<u8>,
+    outline: Outline,
+    /// The cache knows it by this number, which no other one gets, not even the same one if it is looked for again.
+    number: usize,
+}
+
+/// An open repository.
+#[derive(Drop)]
+pub struct Disk {
+    /// The folder with `HEAD`, and the one with everything else. Only for a linked worktree are they two.
+    own: Vec<u8>,
+    common: Vec<u8>,
+    most: usize,
+    objects: Objects,
+    /// The folders with objects: its own, and then the alternates.
+    stores: Vec<Vec<u8>>,
+    /// The packs in those folders, once they were looked for.
+    packs: Vec<PackFile>,
+    is_listed: bool,
+    /// The number for the next pack.
+    next: usize,
+    cache: Cache,
+    /// Up to how many bytes `send` has an object whole in memory.
+    whole: usize,
+    /// The folder for its temporary files.
+    scratch: Vec<u8>,
+}
+
+fn fault(stop: Stop) -> Fault {
+    match stop {
+        Stop::Need(id) => Fault::Missing(id),
+        Stop::NotThere => Fault::NotThere,
+        Stop::BadPath => Fault::BadPath,
+        Stop::Invalid => Fault::Invalid,
+        Stop::TooLong => Fault::TooLong,
+        Stop::NoMemory => Fault::NoMemory,
+        Stop::Attacked => Fault::Attacked,
+    }
+}
+
+fn damaged(error: git_store::Error) -> Fault {
+    match error {
+        git_store::Error::TooLong => Fault::TooLong,
+        git_store::Error::NoMemory => Fault::NoMemory,
+        git_store::Error::Attacked => Fault::Attacked,
+        _ => Fault::Invalid,
+    }
+}
+
+fn push<T: Drop>(list: &mut Vec<T>, item: T) -> Result<(), Fault> {
+    if list.try_push(item).is_ok() { Ok(()) } else { Err(Fault::NoMemory) }
+}
+
+/// The text without line feeds at its end.
+fn line(text: &[u8]) -> &[u8] {
+    match text.split_last() {
+        Some((last, rest)) => if *last == b'\n' || *last == b'\r' { line(rest) } else { text },
+        None => text,
+    }
+}
+
+/// The text up to its first line feed, and what follows that.
+fn first_line(text: &[u8]) -> (&[u8], &[u8]) {
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            return (text.split_at(i).0, text.split_at(i + 1).1);
+        }
+    }
+    (text, b"")
+}
+
+/// `path`, as seen from `folder` if it isn't a whole one.
+fn seen_from(folder: &[u8], path: &[u8]) -> Result<Vec<u8>, Fault> {
+    if path.first() == Some(&b'/') { joined(&[path]) } else { joined(&[folder, b"/", path]) }
+}
+
+/// Where the folder with `HEAD` is.
+fn home(path: &[u8]) -> Result<Vec<u8>, Fault>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(text) = read(&[path, b"/.git"], SMALL)? {
+        // A linked worktree or a submodule.
+        let Some(there) = text.strip_prefix(b"gitdir: ") else { return Err(Fault::NoRepository) };
+        return seen_from(path, line(there));
+    }
+    if read(&[path, b"/.git/HEAD"], SMALL)?.is_some() {
+        return joined(&[path, b"/.git"]);
+    }
+    if read(&[path, b"/HEAD"], SMALL)?.is_some() { joined(&[path]) } else { Err(Fault::NoRepository) }
+}
+
+fn is_value(config: &[u8], section: &[u8], key: &[u8], known: &[&[u8]]) -> bool {
+    match config::value(config, section, None, key) {
+        Some(value) => {
+            for it in known {
+                if &value[..] == *it {
+                    return true;
+                }
+            }
+            false
+        }
+        None => true,
+    }
+}
+
+/// The outline of the pack whose files begin with this path. None if one of them isn't there.
+fn outline_of(path: &[u8], hash: Hash) -> Result<Option<Outline>, Fault>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(index) = open(&[path, b"idx"])? else { return Ok(None) };
+    let pack = match open(&[path, b"pack"]) {
+        Ok(Some(pack)) => pack,
+        other => {
+            close(index);
+            return match other {
+                Err(e) => Err(e),
+                _ => Ok(None),
+            };
+        }
+    };
+    let outline = outline_from(pack, index, hash);
+    close(index);
+    close(pack);
+    match outline {
+        Ok(outline) => Ok(Some(outline)),
+        Err(e) => Err(e),
+    }
+}
+
+fn outline_from(pack: u32, index: u32, hash: Hash) -> Result<Outline, Fault>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (pack_len, index_len) = (length(pack)?, length(index)?);
+    let Some([a, b, c, d]) = Outline::pieces(hash, pack_len, index_len) else { return Err(Fault::Invalid) };
+    let (a, b) = (read_part(index, a.at, a.len)?, read_part(index, b.at, b.len)?);
+    let (c, d) = (read_part(pack, c.at, c.len)?, read_part(pack, d.at, d.len)?);
+    match Outline::open(hash, pack_len, index_len, [&a, &b, &c, &d]) {
+        Ok(outline) => Ok(outline),
+        Err(e) => Err(damaged(e)),
+    }
+}
+
+/// The object from this pack, and where it is. None if it isn't in it, or if the pack is gone.
+fn from_pack(it: &PackFile, id: &Id, most: usize, cache: &mut Cache) -> Result<Option<(Object, Place)>, Fault>
+    ensures { (it : _) (place : _) → result ≡ Ok (Some (it, place)) → specs.has_id id.now it }
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(index) = open(&[&it.path, b"idx"])? else { return Ok(None) };
+    let pack = match open(&[&it.path, b"pack"]) {
+        Ok(Some(pack)) => pack,
+        other => {
+            close(index);
+            return match other {
+                Err(e) => Err(e),
+                _ => Ok(None),
+            };
+        }
+    };
+    let object = walk(it, pack, index, id, most, cache);
+    close(index);
+    close(pack);
+    object
+}
+
+fn walk(it: &PackFile, pack: u32, index: u32, id: &Id, most: usize, cache: &mut Cache) -> Result<Option<(Object, Place)>, Fault>
+    ensures { (it : _) (place : _) → result ≡ Ok (Some (it, place)) → specs.has_id id.now it }
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut walk = Walk::new(id, it.number, most);
+    let mut got = Vec::new();
+    loop {
+        match walk.next(&it.outline, &got, cache) {
+            Ok(Next::Read(piece)) => got = read_part(if piece.of == File::Pack { pack } else { index }, piece.at, piece.len)?,
+            Ok(Next::Found) => break,
+            Ok(Next::NotHere) => return Ok(None),
+            Err(e) => return Err(damaged(e)),
+        }
+    }
+    let place = walk.place();
+    match walk.object(id) {
+        Ok(object) => Ok(Some((object, place))),
+        Err(e) => Err(damaged(e)),
+    }
+}
+
+/// Where everything is in this pack that the object needs, and the open pack. None if it isn't in it, or if the pack is gone.
+fn way_in(it: &PackFile, id: &Id) -> Result<Option<(u32, Vec<Stretch>)>, Fault>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(index) = open(&[&it.path, b"idx"])? else { return Ok(None) };
+    let pack = match open(&[&it.path, b"pack"]) {
+        Ok(Some(pack)) => pack,
+        other => {
+            close(index);
+            return match other {
+                Err(e) => Err(e),
+                _ => Ok(None),
+            };
+        }
+    };
+    let way = way(it, pack, index, id);
+    close(index);
+    match way {
+        Ok(Some(way)) => Ok(Some((pack, way))),
+        other => {
+            close(pack);
+            match other {
+                Err(e) => Err(e),
+                _ => Ok(None),
+            }
+        }
+    }
+}
+
+fn way(it: &PackFile, pack: u32, index: u32, id: &Id) -> Result<Option<Vec<Stretch>>, Fault>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut walk = Walk::way(id, it.number);
+    let mut nothing = Cache::new(0);
+    let mut got = Vec::new();
+    loop {
+        match walk.next(&it.outline, &got, &mut nothing) {
+            Ok(Next::Read(piece)) => got = read_part(if piece.of == File::Pack { pack } else { index }, piece.at, piece.len)?,
+            Ok(Next::Found) => break,
+            Ok(Next::NotHere) => return Ok(None),
+            Err(e) => return Err(damaged(e)),
+        }
+    }
+    match walk.stretches() {
+        Ok(way) => Ok(Some(way)),
+        Err(e) => Err(damaged(e)),
+    }
+}
+
+impl Disk {
+    /// Opens the repository at this path: a folder with files checked out, a `.git`, or a bare repository. No object may have
+    /// more than `most` bytes.
+    pub fn open(path: &[u8], most: usize) -> Result<Disk, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let own = home(path)?;
+        let common = match read(&[&own, b"/commondir"], SMALL)? {
+            Some(there) => seen_from(&own, line(&there))?,
+            None => joined(&[&own])?,
+        };
+        let Some(config) = read(&[&common, b"/config"], LARGE)? else { return Err(Fault::NoRepository) };
+        if !is_value(&config, b"core", b"repositoryformatversion", &[b"0", b"1"]) || !is_value(&config, b"extensions", b"refstorage", &[b"files"])
+            || !is_value(&config, b"extensions", b"objectformat", &[b"sha1", b"sha256"])
+        {
+            return Err(Fault::Unknown);
+        }
+        let hash = match config::value(&config, b"extensions", None, b"objectformat") {
+            Some(value) => if &value[..] == b"sha256" { Hash::Sha256 } else { Hash::Sha1 },
+            None => Hash::Sha1,
+        };
+        let mut stores = Vec::new();
+        push(&mut stores, joined(&[&common, b"/objects"])?)?;
+        for k in 0..FOLDERS {
+            let Some(store) = stores.get(k) else { break };
+            let store = joined(&[store])?;
+            if let Some(others) = read(&[&store, b"/info/alternates"], LARGE)? {
+                let mut left = &others[..];
+                for _ in 0..others.len() {
+                    let (other, rest) = first_line(left);
+                    left = rest;
+                    if !other.is_empty() && other.first() != Some(&b'#') && stores.len() < FOLDERS {
+                        push(&mut stores, seen_from(&store, other)?)?;
+                    }
+                }
+            }
+        }
+        Ok(Disk {
+            own, common, most, objects: Objects::new(hash, most), stores, packs: Vec::new(), is_listed: false, next: 0, cache: Cache::new(REMEMBERED),
+            whole: WHOLE, scratch: joined(&[b"/var/tmp"])?,
+        })
+    }
+
+    /// Makes an empty repository, whose first branch will be `main`, and opens it. A bare one has no files checked out.
+    pub fn make(path: &[u8], hash: Hash, is_bare: bool, most: usize) -> Result<Disk, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        make_folder(&[path])?;
+        let own = if is_bare { joined(&[path])? } else { joined(&[path, b"/.git"])? };
+        make_folder(&[&own])?;
+        if read(&[&own, b"/HEAD"], SMALL)?.is_some() {
+            return Err(Fault::IsThere);
+        }
+        for folder in [&b"/objects"[..], &b"/objects/info"[..], &b"/objects/pack"[..], &b"/refs"[..], &b"/refs/heads"[..], &b"/refs/tags"[..]] {
+            make_folder(&[&own, folder])?;
+        }
+        let (format, kind): (&[u8], &[u8]) = match hash {
+            Hash::Sha1 => (b"0", b""),
+            Hash::Sha256 => (b"1", b"[extensions]\n\tobjectformat = sha256\n"),
+        };
+        let bare: &[u8] = if is_bare { b"true" } else { b"false" };
+        let config = joined(&[b"[core]\n\trepositoryformatversion = ", format, b"\n\tfilemode = true\n\tbare = ", bare, b"\n", kind])?;
+        // HEAD comes last: without it, this is no repository.
+        if !write_new(&[&own, b"/config"], &config, false)? || !write_new(&[&own, b"/HEAD"], b"ref: refs/heads/main\n", false)? {
+            return Err(Fault::IsThere);
+        }
+        Disk::open(path, most)
+    }
+
+    pub fn hash(&self) -> Hash {
+        self.objects.hash()
+    }
+
+    /// Finds an object in the files, and takes it in.
+    fn need(&mut self, id: &Id) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let object = self.look_for(id, self.most)?;
+        match self.objects.give(id, object) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(fault(e)),
+        }
+    }
+
+    /// Finds an object of at most `most` bytes in the cache or the files.
+    fn look_for(&mut self, id: &Id, most: usize) -> Result<Object, Fault>
+        ensures { (it : _) → result ≡ Ok it → specs.has_id id.now it }
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        if let Some(object) = self.cache.named(id) {
+            return match checked(object, id) {
+                Ok(object) => Ok(object),
+                Err(e) => Err(damaged(e)),
+            };
+        }
+        let Some(name) = loose::path(id) else { return Err(Fault::NoMemory) };
+        for _ in 0..2 {
+            for k in 0..self.stores.len() {
+                let Some(store) = self.stores.get(k) else { break };
+                if let Some(file) = read(&[store, b"/", &name], most)? {
+                    return match loose::read(&file, id, most) {
+                        Ok(object) => {
+                            self.keep_in_mind(id, None, &object);
+                            Ok(object)
+                        }
+                        Err(e) => Err(damaged(e)),
+                    };
+                }
+            }
+            let is_old = self.is_listed;
+            if !is_old {
+                self.look_for_packs()?;
+            }
+            for k in 0..self.packs.len() {
+                let Some(it) = self.packs.get(k) else { break };
+                match from_pack(it, id, most, &mut self.cache) {
+                    Ok(Some((object, place))) => {
+                        self.keep_in_mind(id, Some(place), &object);
+                        return Ok(object);
+                    }
+                    Ok(None) => {}
+                    // Perhaps another file has the name of the old one now.
+                    Err(Fault::Invalid) if is_old => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !is_old {
+                break;
+            }
+            // git may have put the objects into another pack since, and deleted this one.
+            self.packs = Vec::new();
+            self.is_listed = false;
+        }
+        Err(Fault::Missing(*id))
+    }
+
+    /// Puts a copy of a folder, a commit or a tag into the cache. Files are often long, and seldom needed twice.
+    fn keep_in_mind(&mut self, id: &Id, place: Option<Place>, object: &Object) {
+        if object.kind == Kind::Blob {
+            return;
+        }
+        if let Ok(data) = joined(&[&object.data]) {
+            self.cache.put(Some(*id), place, Object { kind: object.kind, data });
+        }
+    }
+
+    /// Lets the cache have so many bytes of objects, or none with 0. What one question needs comes on top of that, until the next one.
+    pub fn remember(&mut self, bytes: usize) {
+        self.cache.set_limit(bytes);
+    }
+
+    fn look_for_packs(&mut self) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        for k in 0..self.stores.len() {
+            let Some(store) = self.stores.get(k) else { break };
+            let folder = joined(&[store, b"/pack/"])?;
+            let Some(names) = list(&[&folder])? else { continue };
+            for name in &names {
+                let Some(stem) = name.strip_suffix(b"idx") else { continue };
+                if !stem.ends_with(b".") {
+                    continue;
+                }
+                let path = joined(&[&folder, stem])?;
+                if let Some(outline) = outline_of(&path, self.objects.hash())? {
+                    push(&mut self.packs, PackFile { path, outline, number: self.next })?;
+                    self.next = self.next.saturating_add(1);
+                }
+            }
+        }
+        self.is_listed = true;
+        Ok(())
+    }
+
+    /// The object with this id.
+    pub fn get(&mut self, id: &Id) -> Result<Object, Fault>
+        ensures { (it : _) → result ≡ Ok it → specs.has_id id.now it }
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.objects.forget();
+        match self.objects.get(id) {
+            Ok(it) => Ok(it),
+            Err(Stop::Need(_)) => self.look_for(id, self.most),
+            Err(e) => Err(fault(e)),
+        }
+    }
+
+    /// The commit that a commit or a tag stands for.
+    pub fn commit_of(&mut self, id: &Id) -> Result<Id, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.objects.forget();
+        loop {
+            match self.objects.commit_of(id) {
+                Ok(it) => return Ok(it),
+                Err(Stop::Need(id)) => self.need(&id)?,
+                Err(e) => return Err(fault(e)),
+            }
+        }
+    }
+
+    /// The folder at the top of a commit, or of the commit that a tag stands for.
+    pub fn top(&mut self, id: &Id) -> Result<Id, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.objects.forget();
+        loop {
+            match self.objects.top(id) {
+                Ok(it) => return Ok(it),
+                Err(Stop::Need(id)) => self.need(&id)?,
+                Err(e) => return Err(fault(e)),
+            }
+        }
+    }
+
+    /// What stands at this path below the folder `top`. See `git_repo::Objects::find`.
+    pub fn find(&mut self, top: &Id, path: &[u8]) -> Result<Found, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.objects.forget();
+        loop {
+            match self.objects.find(top, path) {
+                Ok(it) => return Ok(it),
+                Err(Stop::Need(id)) => self.need(&id)?,
+                Err(e) => return Err(fault(e)),
+            }
+        }
+    }
+
+    /// The bytes of the file at this path in a commit. Of a symbolic link, it is where the link leads.
+    pub fn file(&mut self, commit: &Id, path: &[u8]) -> Result<Vec<u8>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let top = self.top(commit)?;
+        let found = self.find(&top, path)?;
+        if found.mode == Mode::Folder || found.mode == Mode::Submodule {
+            return Err(Fault::BadPath);
+        }
+        let object = self.get(&found.id)?;
+        if object.kind == Kind::Blob { Ok(object.data) } else { Err(Fault::Invalid) }
+    }
+
+    /// Writes the data of an object to the open file `to`, however long it is, if it has at most `most` bytes and is of this kind. This is for files:
+    /// `find` says their ids.
+    ///
+    /// One of up to 16 MiB is whole in memory, and it is compared with its id before anything is written: see `keep_whole`. A longer one takes a few
+    /// megabytes of memory at most, and is written while it is read. **So if there is an error, what was written may be wrong or only a part.** Only
+    /// `Ok` says that it had the id.
+    ///
+    /// Many long ones are kept as differences to others. Then each of those is written to a temporary file without a name, of which two are open at a
+    /// time: see `use_folder`.
+    pub fn send(&mut self, id: &Id, kind: Kind, to: u32, most: usize) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.objects.forget();
+        let known = match self.objects.get(id) {
+            Ok(it) => Some(it),
+            Err(Stop::Need(_)) => None,
+            Err(e) => return Err(fault(e)),
+        };
+        if known.is_some() || !self.is_long(id)? {
+            let found = match known {
+                Some(it) => Ok(it),
+                None => self.look_for(id, if self.whole < most { self.whole } else { most }),
+            };
+            match found {
+                Ok(object) => return if object.kind == kind { write_out(to, &object.data) } else { Err(Fault::Invalid) },
+                Err(Fault::TooLong) | Err(Fault::NoMemory) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let wish = long::Wish { id: *id, kind, to, most, scratch: &self.scratch };
+        let Some(name) = loose::path(id) else { return Err(Fault::NoMemory) };
+        for store in &self.stores {
+            if let Some(file) = open(&[store, b"/", &name])? {
+                let sent = long::loose(&wish, file);
+                close(file);
+                return sent;
+            }
+        }
+        if !self.is_listed {
+            self.look_for_packs()?;
+        }
+        let wish = long::Wish { id: *id, kind, to, most, scratch: &self.scratch };
+        for it in &self.packs {
+            if let Some((file, way)) = way_in(it, id)? {
+                let sent = long::packed(&wish, file, it.outline.end(), way);
+                close(file);
+                return sent;
+            }
+        }
+        Err(Fault::Missing(*id))
+    }
+
+    /// Whether it is plain, without unpacking it, that this object needs more than `keep_whole` allows. An object that isn't found is not.
+    fn is_long(&mut self, id: &Id) -> Result<bool, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(name) = loose::path(id) else { return Err(Fault::NoMemory) };
+        for store in &self.stores {
+            if let Some(file) = open(&[store, b"/", &name])? {
+                let len = long::loose_len(file);
+                close(file);
+                // If it doesn't show, the file is read in pieces, and that says whether it is damaged.
+                return match len? {
+                    Some(len) => Ok(len > self.whole),
+                    None => Ok(true),
+                };
+            }
+        }
+        if !self.is_listed {
+            self.look_for_packs()?;
+        }
+        for it in &self.packs {
+            // What is wrong with it is said later.
+            if let Ok(Some((file, way))) = way_in(it, id) {
+                close(file);
+                for one in &way {
+                    if one.len > self.whole {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lets `send` have objects of up to so many bytes whole in memory. With 0, it reads all but the smallest in pieces.
+    pub fn keep_whole(&mut self, bytes: usize) {
+        self.whole = bytes;
+    }
+
+    /// Lets `send` make its temporary files in this folder instead of `/var/tmp`. Don't take one that is kept in memory, as `/tmp` often is.
+    pub fn use_folder(&mut self, folder: &[u8]) -> Result<(), Fault> {
+        self.scratch = joined(&[folder])?;
+        Ok(())
+    }
+
+    /// Makes an object. It is in the files once `save` has run.
+    pub fn add(&mut self, kind: Kind, data: Vec<u8>) -> Result<Id, Fault> {
+        match self.objects.add(kind, data) {
+            Ok(id) => Ok(id),
+            Err(e) => Err(fault(e)),
+        }
+    }
+
+    /// Puts something at this path below the folder `top`, or takes away what is there, and gives the new folder: None if nothing is
+    /// left in it. See `git_repo::Objects::change`.
+    pub fn change(&mut self, top: Option<&Id>, path: &[u8], new: Option<(Mode, Id)>) -> Result<Option<Id>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.objects.forget();
+        loop {
+            match self.objects.change(top, path, new) {
+                Ok(it) => return Ok(it),
+                Err(Stop::Need(id)) => self.need(&id)?,
+                Err(e) => return Err(fault(e)),
+            }
+        }
+    }
+
+    /// Makes a commit of this folder. No branch leads to it yet: see `set`.
+    pub fn commit(&mut self, top: &Id, parents: &[Id], author: &Person, committer: &Person, message: &[u8]) -> Result<Id, Fault> {
+        match self.objects.commit(top, parents, author, committer, message) {
+            Ok(id) => Ok(id),
+            Err(e) => Err(fault(e)),
+        }
+    }
+
+    /// The new objects as a pack, for a push. Ask before `save`.
+    pub fn pack(&self) -> Option<Vec<u8>> {
+        self.objects.pack()
+    }
+
+    /// Puts bytes in a file under another name, and gives it its own once it is whole. A file that is there already stays.
+    fn place(&self, folder: &[u8], name: &[u8], bytes: &[u8]) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        for k in b'a'..b'z' {
+            // git deletes files with such names if they are left behind.
+            let other = joined(&[folder, b"/tmp_obj_", &[k]])?;
+            if write_new(&[&other], bytes, true)? {
+                let named = rename(&[&other], &[folder, b"/", name]);
+                if named.is_err() {
+                    remove(&[&other]);
+                }
+                return named;
+            }
+        }
+        Err(Fault::Locked)
+    }
+
+    /// Writes the new objects into files. Do this before a branch leads to them.
+    pub fn save(&mut self) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let store = joined(&[&self.common, b"/objects"])?;
+        for i in 0..usize::MAX {
+            let Some((id, object)) = self.objects.new_one(i) else { break };
+            let Some(name) = loose::path(id) else { return Err(Fault::NoMemory) };
+            if read(&[&store, b"/", &name], self.most)?.is_some() {
+                continue;
+            }
+            let Some(file) = loose::write(object.kind, &object.data, 6) else { return Err(Fault::NoMemory) };
+            let (Some(first), Some(rest)) = (name.get(..2), name.get(3..)) else { return Err(Fault::Invalid) };
+            let folder = joined(&[&store, b"/", first])?;
+            make_folder(&[&folder])?;
+            self.place(&folder, rest, &file)?;
+        }
+        self.objects.settle();
+        Ok(())
+    }
+
+    /// Keeps a pack that a server sent, with an index, as git does. Every object in it is looked at first.
+    pub fn keep(&mut self, pack: Vec<u8>) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let index = match build::index(&pack, self.objects.hash(), self.most) {
+            Ok(index) => index,
+            Err(e) => return Err(damaged(e)),
+        };
+        let mut hex = Vec::new();
+        match Index::open(&index, self.objects.hash()) {
+            Ok(it) => match Id::from_bytes(self.objects.hash(), it.pack_hash()) {
+                Some(id) => if !id.write_hex(&mut hex) { return Err(Fault::NoMemory) },
+                None => return Err(Fault::Invalid),
+            },
+            Err(e) => return Err(damaged(e)),
+        }
+        let folder = joined(&[&self.common, b"/objects/pack"])?;
+        make_folder(&[&folder])?;
+        // The index comes last: git looks for a pack only if there is one.
+        self.place(&folder, &joined(&[b"pack-", &hex, b".pack"])?, &pack)?;
+        self.place(&folder, &joined(&[b"pack-", &hex, b".idx"])?, &index)?;
+        // From now on, it is one of the packs on the disk.
+        self.packs = Vec::new();
+        self.is_listed = false;
+        Ok(())
+    }
+
+    /// The folder that a ref's file is in.
+    fn place_of(&self, name: &[u8]) -> &[u8] {
+        if name == b"HEAD" || name.starts_with(b"refs/bisect/") || name.starts_with(b"refs/worktree/") { &self.own } else { &self.common }
+    }
+
+    /// Where a name leads, over other names. None if there is no such ref, or a branch without a commit.
+    fn follow(&self, name: &[u8]) -> Result<Option<Id>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut at = joined(&[name])?;
+        for _ in 0..NAMES {
+            if &at[..] != b"HEAD" && !is_name(&at) {
+                return Err(Fault::BadName);
+            }
+            let Some(file) = read(&[self.place_of(&at), b"/", &at], SMALL)? else { return self.packed(&at) };
+            let next = match git_refs::read(&file, self.objects.hash()) {
+                Some(Target::Id(id)) => return Ok(Some(id)),
+                Some(Target::Name(next)) => joined(&[next])?,
+                None => return Err(Fault::Invalid),
+            };
+            at = next;
+        }
+        Err(Fault::Invalid)
+    }
+
+    fn packed(&self, name: &[u8]) -> Result<Option<Id>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(file) = read(&[&self.common, b"/packed-refs"], LARGE)? else { return Ok(None) };
+        match packed(&file, self.objects.hash()).find(name) {
+            Ok(Some(it)) => Ok(Some(it.id)),
+            Ok(None) => Ok(None),
+            Err(()) => Err(Fault::Invalid),
+        }
+    }
+
+    /// The object that a name stands for: `HEAD`, a whole id, a whole name such as `refs/heads/main`, or a short one of a tag, a branch
+    /// or a remote branch, in this order. None if there is none. Of a tag with a note, it is the tag: see `commit_of`.
+    pub fn resolve(&self, name: &[u8]) -> Result<Option<Id>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        if let Some(id) = Id::from_hex(name) {
+            if id.hash() == self.objects.hash() {
+                return Ok(Some(id));
+            }
+        }
+        if name == b"HEAD" || is_name(name) {
+            return self.follow(name);
+        }
+        for before in [&b"refs/"[..], &b"refs/tags/"[..], &b"refs/heads/"[..], &b"refs/remotes/"[..]] {
+            let whole = joined(&[before, name])?;
+            if is_name(&whole) {
+                if let Some(id) = self.follow(&whole)? {
+                    return Ok(Some(id));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The whole name of the branch that is checked out, even if it has no commit yet. None if it is a commit without a branch.
+    pub fn head(&self) -> Result<Option<Vec<u8>>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(file) = read(&[&self.own, b"/HEAD"], SMALL)? else { return Err(Fault::NoRepository) };
+        match git_refs::read(&file, self.objects.hash()) {
+            Some(Target::Name(name)) => Ok(Some(joined(&[name])?)),
+            Some(Target::Id(_)) => Ok(None),
+            None => Err(Fault::Invalid),
+        }
+    }
+
+    /// Every ref below `refs/`, in no order.
+    pub fn refs(&self) -> Result<Vec<Ref>, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let mut out: Vec<Ref> = Vec::new();
+        let mut folders = Vec::new();
+        push(&mut folders, joined(&[b"refs"])?)?;
+        loop {
+            let Some(folder) = folders.pop() else { break };
+            let Some(names) = list(&[&self.common, b"/", &folder])? else { continue };
+            for name in &names {
+                let whole = joined(&[&folder, b"/", name])?;
+                if let Some(file) = read(&[&self.common, b"/", &whole], SMALL)? {
+                    // A lock and other files aren't refs.
+                    if is_name(&whole) && git_refs::read(&file, self.objects.hash()).is_some() {
+                        if let Some(id) = self.follow(&whole)? {
+                            push(&mut out, Ref { name: whole, id })?;
+                        }
+                    }
+                } else if whole.len() < git_refs::NAME_MOST {
+                    push(&mut folders, whole)?;
+                }
+            }
+        }
+        // What has a file of its own counts, and not its line here.
+        let files = out.len();
+        if let Some(file) = read(&[&self.common, b"/packed-refs"], LARGE)? {
+            let mut rows = packed(&file, self.objects.hash());
+            loop {
+                let it = match rows.next() {
+                    Ok(Some(it)) => it,
+                    Ok(None) => break,
+                    Err(()) => return Err(Fault::Invalid),
+                };
+                let mut is_there = false;
+                for k in 0..files {
+                    if let Some(own) = out.get(k) {
+                        is_there = is_there || &own.name[..] == it.name;
+                    }
+                }
+                if !is_there {
+                    push(&mut out, Ref { name: joined(&[it.name])?, id: it.id })?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lets a ref, by its whole name, lead to this object, if it still leads to `old`: None if there must be no such ref yet. A branch
+    /// can only lead to a commit. Save the objects first.
+    pub fn set(&mut self, name: &[u8], old: Option<&Id>, new: &Id) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        if !is_name(name) {
+            return Err(Fault::BadName);
+        }
+        let object = self.get(new)?;
+        if name.starts_with(b"refs/heads/") && object.kind != Kind::Commit {
+            return Err(Fault::Invalid);
+        }
+        let Some(text) = git_refs::write(&Target::Id(*new)) else { return Err(Fault::NoMemory) };
+        let folder = joined(&[self.place_of(name)])?;
+        for i in 0..name.len() {
+            if name[i] == b'/' {
+                make_folder(&[&folder, b"/", name.split_at(i).0])?;
+            }
+        }
+        if !write_new(&[&folder, b"/", name, b".lock"], &text, false)? {
+            return Err(Fault::Locked);
+        }
+        let changed = self.set_locked(&folder, name, old);
+        if changed.is_err() {
+            remove(&[&folder, b"/", name, b".lock"]);
+        }
+        changed
+    }
+
+    /// With the lock's file written: gives it the ref's name if all is as it should be.
+    fn set_locked(&self, folder: &[u8], name: &[u8], old: Option<&Id>) -> Result<(), Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        if self.follow(name)?.as_ref() != old {
+            return Err(Fault::Moved);
+        }
+        if old.is_none() && self.is_in_the_way(name)? {
+            return Err(Fault::InTheWay);
+        }
+        rename(&[folder, b"/", name, b".lock"], &[folder, b"/", name])
+    }
+
+    /// Whether a line of `packed-refs` keeps this name from being used. Files of refs are in the way by themselves.
+    fn is_in_the_way(&self, name: &[u8]) -> Result<bool, Fault>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(file) = read(&[&self.common, b"/packed-refs"], LARGE)? else { return Ok(false) };
+        let mut rows = packed(&file, self.objects.hash());
+        loop {
+            match rows.next() {
+                Ok(Some(it)) => {
+                    if is_below(it.name, name) || is_below(name, it.name) {
+                        return Ok(true);
+                    }
+                }
+                Ok(None) => return Ok(false),
+                Err(()) => return Err(Fault::Invalid),
+            }
+        }
+    }
+}
+
+/// Whether `name` lies in the folder `folder`.
+fn is_below(name: &[u8], folder: &[u8]) -> bool {
+    match name.strip_prefix(folder) {
+        Some(rest) => rest.first() == Some(&b'/'),
+        None => false,
+    }
+}
