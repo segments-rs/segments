@@ -1,0 +1,750 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A ZIP file that comes only once, as from a pipe or a connection, read from front to back.
+
+use crate::kept::{Held, Kept, Piece, SUMS, sums_len};
+use crate::open::{ALL_ONES, CENTRAL, DESCRIPTOR, END, LOCAL, Listed, WIDE_END, eight, extra_good, four, part, same, two, wide_in};
+use crate::source::{END_MOST, Item, Place, bytes_at, open_encrypted_from, unread};
+use crate::{Error, Exact, Method, Moment, Unpacker, is_unpacked};
+use byte_source::Source;
+use core::mem;
+use crc32::crc32_more;
+
+ghost { from native.List use drop, length, take };
+
+/// Where a reader is.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Way {
+    /// Between two entries, or in front of the first.
+    Between,
+    /// In data whose size stood in front of it. The `Unpacker` has it.
+    Sized,
+    /// In DEFLATE's data, which says itself where it ends.
+    Deflated,
+    /// In data as it is, which ends where the sums stand that it has.
+    Stored,
+    /// Behind an entry's data. All of it was given, and it is what the file says.
+    Over,
+    /// At the start of the directory.
+    End,
+}
+
+/// What stands in front of an entry's data. The mode isn't there: only the directory at the end of the file has it.
+#[derive(Drop)]
+pub struct Head {
+    /// Where it is, with a `/` between folders, and none at the end. It only goes down, as in `Entry`.
+    pub path: Vec<u8>,
+    pub is_folder: bool,
+    /// Whether the file says that the path is UTF-8, as in `Entry`.
+    pub is_utf8: bool,
+    /// When it was last changed.
+    pub modified: Moment,
+    /// The same exactly, if the header has it. Some programs write it here and not in the directory, or the other way round, so
+    /// it may differ from what `finish` gives.
+    pub exact: Option<Exact>,
+    /// How many bytes of data it has, or None if that comes behind the data.
+    pub size: Option<usize>,
+    pub method: Method,
+    /// The number that the file has for the method, as in `Entry`.
+    pub compression_method: u16,
+    /// Whether a password encrypts it.
+    pub is_encrypted: bool,
+    /// Whether `Incoming::read` can give its data.
+    pub is_readable: bool,
+}
+
+/// All that a reader has besides its source and the pieces that it keeps.
+#[derive(Drop)]
+struct Flow {
+    unpacker: Unpacker,
+    way: Way,
+    /// The entries that are behind.
+    seen: Vec<Item>,
+    /// The entry that comes now. If its size comes later, its place is only whole at the end.
+    now: Item,
+    /// Whether sums stand behind the data, which weren't read yet.
+    is_summed: bool,
+    /// Where the next header is, or the end of the data that comes now, or its start if nobody knows the end.
+    at: usize,
+    /// The CRC-32 of the data that was given, and its length, if its size comes later.
+    sum: u32,
+    given: usize,
+}
+
+/// Reads a ZIP file that comes only once, from front to back: from a pipe, a connection or a program that is still writing it.
+///
+/// ```
+/// let mut zip = Incoming::new(Recent::new(Pipe::open(b"/dev/stdin")?)).ok_or(Error::NoMemory)?;
+/// while let Some(head) = zip.next()? {
+///     loop {
+///         let n = zip.read(&mut out)?;
+///         if n == 0 {
+///             break;
+///         }
+///         ..
+///     }
+/// }
+/// let items = zip.finish()?;
+/// ```
+///
+/// `byte_source::Recent` is what keeps the last bytes of the pipe, since a reader looks ahead and then goes back a little. It
+/// has to be that one and not `Forward`. Any source that can read at any place does too.
+///
+/// **Trust nothing before `finish`.** What a ZIP file holds is said by its directory, which stands at the end. `finish` reads it
+/// and compares it with all that came before, by the same rules as `open_encrypted_from`. It gives the same entries as that
+/// does, and `Invalid` if any of them isn't the one that `next` gave. So unpack into a new folder, and throw it away if
+/// `finish` fails. Only `finish` knows the modes, and whether the paths go together. `next` sees to it that each one by itself is
+/// safe.
+///
+/// **An entry's data may come before its size**, as a program writes it that can't go back in the file. Such data in DEFLATE's
+/// format says itself where it ends. Data as it is doesn't: it ends in front of sums that have its CRC-32 and its length. That
+/// is usual too, for Python's zipfile and others, but data can be made that has such sums in its midst. Then the entry ends too
+/// early here, and `finish` is `Invalid`, or `next` is. It's the same if only the CRC-32 comes later, as `zip -0` writes it to a
+/// pipe. Data of any other method, or that is encrypted, has to have all of this in front, or else `next` gives `Unsupported`. A
+/// `Writer`'s own file can be read here if `Features::zstd` was off and none of its long entries is encrypted.
+///
+/// If the source fails, nothing is lost: ask again when it has more.
+///
+/// It takes about 600 KB with the `Recent`, what an entry's method needs, and what it keeps for `finish`: all headers and the
+/// directory, about 400 bytes for an entry. `new` allows 64 MiB for that, and `with` another number.
+#[derive(Drop)]
+pub struct Incoming<S> {
+    kept: Kept<S>,
+    flow: Flow,
+}
+
+/// How much it keeps at most, if nobody says another number.
+const ROOM: usize = 64 << 20;
+/// How many bytes `open_encrypted_from` reads of a header behind its name at once, at least.
+const EXTRA: usize = 64;
+/// How many bytes of a folder's data it reads.
+const FEW: usize = 3;
+
+/// The header at `at`, with what `open_encrypted_from` reads behind it, and the lengths of its name and of its extra field. None
+/// if the directory starts here.
+fn front_at<S: Source>(s: &mut S, at: usize) -> Result<Option<(Vec<u8>, usize, usize)>, Error>
+    requires { S-Source.ready s.old }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures reads {
+        (it : _) → result ≡ Ok (Some it) → (all : List ℕ) → S-Source.agrees s.new all → it.0 ≡ specs.part at (length it.0) all
+    }
+    ensures sized { (it : _) → result ≡ Ok (Some it) → (30 + it.1 + it.2 ≤ length it.0) × (it.1 < 65536) × (it.2 < 65536) }
+    ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+{
+    let first = bytes_at(s, at, 30)?;
+    if first.len() < 4 {
+        return Err(Error::Invalid);
+    }
+    let sign = part(0, 4, &first);
+    if !same(sign, LOCAL) {
+        // A file with no entries has no directory, only the record at the end.
+        let is_end = same(sign, CENTRAL) || same(sign, WIDE_END) || same(sign, END);
+        return if is_end { Ok(None) } else { Err(Error::Invalid) };
+    }
+    if first.len() < 30 {
+        return Err(Error::Invalid);
+    }
+    let name_len = two(26, &first);
+    let extra_len = two(28, &first);
+    let more = if extra_len + FEW < EXTRA { EXTRA } else { extra_len + FEW };
+    let bytes = bytes_at(s, at, 30 + name_len + more)?;
+    if bytes.len() < 30 + name_len + extra_len {
+        return Err(Error::Invalid);
+    }
+    Ok(Some((bytes, name_len, extra_len)))
+}
+
+/// What a header says.
+#[derive(Drop)]
+struct Front {
+    item: Item,
+    way: Way,
+    is_summed: bool,
+}
+
+/// What the header at `at` says, which `bytes` has. The mode isn't there, and `place` is right only if the size is there.
+fn front_of(bytes: &[u8], at: usize, name_len: usize, extra_len: usize) -> Result<Front, Error>
+    requires { (30 + name_len + extra_len ≤ length bytes.now) × (name_len < 65536) × (extra_len < 65536) }
+    ensures safe { (it : _) → result ≡ Ok it → specs.is_safe it.item.path ≡ true }
+    ensures way { (it : _) → result ≡ Ok it → specs.IsFront at it.way it.item.place }
+    ensures never { (fault : _) → result ≢ Err (types.Error.Unread fault) }
+{
+    // The same fields stand in the directory, but for two bytes in front of them and 14 behind.
+    let mut block = [0u8; 46];
+    block.as_mut_slice().split_at_mut(6).1.split_at_mut(26).0.copy_from_slice(part(4, 26, bytes));
+    let name = part(30, name_len, bytes);
+    let extra = part(30 + name_len, extra_len, bytes);
+    let Some(wide) = wide_in(extra) else {
+        return Err(Error::Invalid);
+    };
+    let (short_packed, short) = (four(18, bytes), four(22, bytes));
+    if (short == ALL_ONES || short_packed == ALL_ONES) && wide.len() != 16 {
+        return Err(Error::Invalid);
+    }
+    let size = if short == ALL_ONES { eight(0, wide) } else { short };
+    let packed_size = if short_packed == ALL_ONES { eight(8, wide) } else { short_packed };
+    let c = Listed { block: &block, name, extra, size, packed_size, place: at };
+    if !c.is_known() {
+        return Err(Error::Unsupported);
+    }
+    if !extra_good(name, extra) {
+        return Err(Error::Invalid);
+    }
+    let said = c.entry(&[]);
+    if !archive_names::is_safe(said.path) {
+        return Err(Error::Unsafe);
+    }
+    let is_summed = c.has_descriptor();
+    // The sizes may be there without the CRC-32, as in what `zip -0` writes to a pipe. Then only the sums can say where the data
+    // ends, and whether it is right.
+    let is_told = packed_size > 0 && (!said.packed.has_crc || said.packed.crc != 0 || size == 0);
+    let way = if !is_summed || is_told {
+        Way::Sized
+    } else if said.packed.lock.is_some() {
+        return Err(Error::Unsupported);
+    } else {
+        match said.packed.method {
+            Method::Deflated => Way::Deflated,
+            Method::Stored => Way::Stored,
+            _ => return Err(Error::Unsupported),
+        }
+    };
+    let Some(start) = at.checked_add(30 + name_len + extra_len) else {
+        return Err(Error::Invalid);
+    };
+    let Some(end) = start.checked_add(packed_size) else {
+        return Err(Error::Invalid);
+    };
+    let mut path = Vec::new();
+    if path.try_extend_from_copies(said.path).is_err() {
+        return Err(Error::NoMemory);
+    }
+    let item = Item {
+        path,
+        is_folder: said.is_folder,
+        is_utf8: said.is_utf8,
+        mode: None,
+        modified: said.modified,
+        exact: said.exact,
+        place: Place {
+            method: said.packed.method,
+            method_id: said.packed.method_id,
+            crc: said.packed.crc,
+            size,
+            start,
+            end,
+            lock: said.packed.lock,
+            has_crc: said.packed.has_crc,
+        },
+    };
+    Ok(Front { item, way, is_summed })
+}
+
+/// The part of a header that its reader gets. None if there is no memory for it.
+fn head_of(item: &Item, way: Way) -> Option<Head>
+    ensures { (head : _) → result ≡ Some head → (head.path ≡ item.now.path) × (head.is_folder ≡ item.now.is_folder) }
+{
+    let mut path = Vec::new();
+    path.try_extend_from_copies(&item.path).ok()?;
+    let is_encrypted = item.is_encrypted();
+    Some(Head {
+        path,
+        is_folder: item.is_folder,
+        is_utf8: item.is_utf8,
+        modified: item.modified,
+        exact: item.exact,
+        size: if way == Way::Sized { Some(item.place.size) } else { None },
+        method: item.place.method,
+        compression_method: item.place.method_id,
+        is_encrypted,
+        is_readable: !is_encrypted && is_unpacked(item.place.method),
+    })
+}
+
+/// How many of these bytes are data as it is, but at most `most`. The data so far has the CRC-32 `crc` and the length `given`,
+/// and it ends in front of sums that have these. It is 0 only there. None if the file ends before.
+fn data_len(bytes: &[u8], most: usize, crc: u32, given: usize) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → n ≤ length bytes.now }
+{
+    let mut crc = crc;
+    // The data in front of this has the CRC-32 `crc`.
+    let mut counted = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if i == most {
+            return Some(i);
+        }
+        if bytes[i] == b'P' {
+            let rest = bytes.split_at(i).1;
+            if rest.len() >= 4 && same(part(0, 4, rest), DESCRIPTOR) {
+                crc = crc32_more(crc, bytes.split_at(i).0.split_at(counted).1);
+                counted = i;
+                let len = given.saturating_add(i);
+                if sums_len(crc, len, len, rest).is_some() {
+                    return Some(i);
+                }
+            }
+        }
+        if bytes.len() - i < SUMS && i > 0 {
+            // What follows may be sums of which the rest isn't here yet.
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// An entry that isn't there.
+fn no_item() -> Item {
+    Item {
+        path: Vec::new(),
+        is_folder: false,
+        is_utf8: false,
+        mode: None,
+        modified: Moment { date: 0, time: 0 },
+        exact: None,
+        place: Place {
+            method: Method::Stored,
+            method_id: 0,
+            crc: 0,
+            size: 0,
+            start: 0,
+            end: 0,
+            lock: None,
+            has_crc: true,
+        },
+    }
+}
+
+impl Flow {
+    /// The data ended here, and its size didn't stand in front of it. Are these its sums?
+    fn close<S: Source>(&mut self, kept: &mut Kept<S>) -> Result<(), Error>
+        requires ready { S-Source.ready kept.old.s }
+        requires right { specs.Retains S-Source.agrees kept.old.s kept.old.held }
+        requires sound { specs.InStep self.old }
+        requires way { specs.IsOpen self.old.way }
+        ensures ready { S-Source.ready kept.new.s }
+        ensures right { specs.Retains S-Source.agrees kept.new.s kept.new.held }
+        ensures keeps { (all : List ℕ) → S-Source.agrees kept.new.s all → S-Source.agrees kept.old.s all }
+        ensures sound { specs.InStep self.new }
+        ensures gave {
+            result ≡ Ok tt → (all before : List ℕ) → specs.HasEnded self.old all → specs.Gave self.old all before
+              → specs.Gave self.new all before
+        }
+        ensures over { result ≡ Ok tt → self.new.way ≡ types.incoming-Way.Over }
+        ensures stays { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures same { specs.SameEntry self.old self.new }
+        ensures place { self.old.at ≤ self.new.at }
+        ensures left { specs.left_open self.new ≤ specs.left_open self.old }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        let start = self.now.place.start;
+        let Some(end) = self.unpacker.inflater.place() else {
+            return Err(Error::Invalid);
+        };
+        if end < start || (self.way == Way::Stored && self.given != end - start) {
+            return Err(Error::Invalid);
+        }
+        let next = kept.behind_sums(end, self.sum, end - start, self.given)?;
+        self.now.place.end = end;
+        self.now.place.size = self.given;
+        self.now.place.crc = self.sum;
+        self.is_summed = false;
+        self.at = next;
+        self.way = Way::Over;
+        Ok(())
+    }
+
+    /// Sees to it that some of an entry's data waits whose size didn't stand in front of it, and says how many bytes that is. It
+    /// is 0 only at the end of the data, if that is what the sums behind it say. It looks for no more than `most`.
+    fn fill_open<S: Source>(&mut self, kept: &mut Kept<S>, most: usize) -> Result<usize, Error>
+        requires ready { S-Source.ready kept.old.s }
+        requires right { specs.Retains S-Source.agrees kept.old.s kept.old.held }
+        requires sound { specs.InStep self.old }
+        requires way { specs.IsOpen self.old.way }
+        ensures ready { S-Source.ready kept.new.s }
+        ensures right { specs.Retains S-Source.agrees kept.new.s kept.new.held }
+        ensures keeps { (all : List ℕ) → S-Source.agrees kept.new.s all → S-Source.agrees kept.old.s all }
+        ensures sound { specs.InStep self.new }
+        ensures gave {
+            (n : ℕ) → result ≡ Ok n
+              → (all : List ℕ) → S-Source.agrees kept.new.s all
+              → (before : List ℕ) → specs.Gave self.old all before → specs.Gave self.new all before
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.OpenWaits n self.new }
+        ensures stays { (e : _) → result ≡ Err e → self.new.way ≡ self.old.way }
+        ensures same { specs.SameEntry self.old self.new }
+        ensures place { self.old.at ≤ self.new.at }
+        ensures left { specs.left_open self.new ≤ specs.left_open self.old }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        let n = if self.way == Way::Deflated {
+            match self.unpacker.inflater.fill(&mut kept.s) {
+                Ok(n) => n,
+                Err(inflater::Error::Invalid) => return Err(Error::Invalid),
+                Err(inflater::Error::Unread(fault)) => return Err(unread(fault)),
+            }
+        } else {
+            let found = match self.unpacker.inflater.front(&mut kept.s, SUMS) {
+                Ok(bytes) => data_len(bytes, most, self.sum, self.given),
+                Err(fault) => return Err(unread(fault)),
+            };
+            let Some(n) = found else {
+                return Err(Error::Invalid);
+            };
+            n
+        };
+        if n == 0 {
+            self.close(kept)?;
+            return Ok(0);
+        }
+        if self.given.checked_add(n).is_none() {
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// The data that waits after `fill_open`.
+    fn waiting(&self) -> &[u8]
+        requires { specs.InStep self.now }
+        ensures { result.now ≡ specs.open_waits self.now }
+    {
+        match self.way {
+            Way::Deflated => self.unpacker.inflater.waiting(),
+            Way::Stored => self.unpacker.inflater.peek(),
+            _ => &[],
+        }
+    }
+
+    /// Takes the first `n` bytes of the data that waits.
+    fn take_open(&mut self, n: usize)
+        requires sound { specs.InStep self.old }
+        requires there { n ≤ length (specs.open_waits self.old) }
+        requires room { self.old.given + n < 2 ^ 64 }
+        requires way { specs.IsOpen self.old.way }
+        ensures sound { specs.InStep self.new }
+        ensures gave {
+            (all before : List ℕ) → specs.Gave self.old all before
+              → specs.Gave self.new all (before ++ take n (specs.open_waits self.old))
+        }
+        ensures way { self.new.way ≡ self.old.way }
+        ensures same { specs.SameEntry self.old self.new }
+        ensures place { self.new.at ≡ self.old.at }
+        ensures left { specs.left_open self.new + n ≤ specs.left_open self.old }
+    {
+        self.given += n;
+        if self.way == Way::Deflated {
+            self.sum = crc32_more(self.sum, self.unpacker.inflater.waiting().split_at(n).0);
+            self.unpacker.inflater.consume(n);
+        } else {
+            self.sum = crc32_more(self.sum, self.unpacker.inflater.peek().split_at(n).0);
+            self.unpacker.inflater.skip(n);
+        }
+    }
+
+    /// Goes behind the entry that comes now, whatever is left of its data.
+    fn settle<S: Source>(&mut self, kept: &mut Kept<S>) -> Result<(), Error>
+        requires ready { S-Source.ready kept.old.s }
+        requires right { specs.Retains S-Source.agrees kept.old.s kept.old.held }
+        requires sound { specs.InStep self.old }
+        ensures ready { S-Source.ready kept.new.s }
+        ensures right { specs.Retains S-Source.agrees kept.new.s kept.new.held }
+        ensures keeps { (all : List ℕ) → S-Source.agrees kept.new.s all → S-Source.agrees kept.old.s all }
+        ensures sound { specs.InStep self.new }
+        ensures done { specs.StartWith (specs.done self.old) (specs.done self.new) }
+        ensures way {
+            result ≡ Ok tt → (self.new.way ≡ types.incoming-Way.Between) ⊎ (self.new.way ≡ types.incoming-Way.End)
+        }
+        ensures place { self.old.at ≤ self.new.at }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        'pieces: while self.way == Way::Deflated || self.way == Way::Stored {
+            let n = self.fill_open(kept, usize::MAX)?;
+            if n == 0 {
+                break;
+            }
+            self.take_open(n);
+        }
+        if self.way == Way::Between || self.way == Way::End {
+            return Ok(());
+        }
+        if self.is_summed {
+            let place = self.now.place;
+            self.at = kept.behind_sums(self.at, place.crc, place.end.saturating_sub(place.start), place.size)?;
+            self.is_summed = false;
+        }
+        if let Err(now) = self.seen.try_push(mem::replace(&mut self.now, no_item())) {
+            self.now = now;
+            return Err(Error::NoMemory);
+        }
+        self.way = Way::Between;
+        Ok(())
+    }
+
+    /// Reads the next header. None if the directory starts here.
+    fn open<S: Source>(&mut self, kept: &mut Kept<S>) -> Result<Option<Head>, Error>
+        requires ready { S-Source.ready kept.old.s }
+        requires right { specs.Retains S-Source.agrees kept.old.s kept.old.held }
+        requires sound { specs.InStep self.old }
+        requires way { self.old.way ≡ types.incoming-Way.Between }
+        ensures ready { S-Source.ready kept.new.s }
+        ensures right { specs.Retains S-Source.agrees kept.new.s kept.new.held }
+        ensures keeps { (all : List ℕ) → S-Source.agrees kept.new.s all → S-Source.agrees kept.old.s all }
+        ensures sound { specs.InStep self.new }
+        ensures gave {
+            (head : _) → result ≡ Ok (Some head)
+              → (all : List ℕ) → S-Source.agrees kept.new.s all → specs.Gave self.new all []
+        }
+        ensures head { (head : _) → result ≡ Ok (Some head) → specs.IsHead head.path head.is_folder self.new }
+        ensures done { specs.done self.new ≡ specs.done self.old }
+        ensures none { result ≡ Ok None → self.new.way ≡ types.incoming-Way.End }
+        ensures place { (head : _) → result ≡ Ok (Some head) → self.old.at < self.new.at }
+        ensures stays { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        let at = self.at;
+        let Some((bytes, name_len, extra_len)) = front_at(&mut kept.s, at)? else {
+            self.way = Way::End;
+            return Ok(None);
+        };
+        let front = front_of(&bytes, at, name_len, extra_len)?;
+        let Some(head) = head_of(&front.item, front.way) else {
+            return Err(Error::NoMemory);
+        };
+        kept.held.hold(Piece { at, bytes })?;
+        if front.way == Way::Sized {
+            self.unpacker.start(&front.item);
+            self.at = front.item.place.end;
+        } else {
+            let start = front.item.place.start;
+            self.unpacker.inflater.move_to(start, None);
+            if front.way == Way::Deflated {
+                self.unpacker.inflater.start();
+            }
+            self.at = start;
+        }
+        self.sum = 0;
+        self.given = 0;
+        self.is_summed = front.is_summed;
+        self.way = front.way;
+        self.now = front.item;
+        Ok(Some(head))
+    }
+}
+
+impl<S: Source> Kept<S> {
+    /// Reads all that is left of the file, from the directory on, which starts at `at`. Then this has all of the file that a
+    /// reader of its directory needs.
+    fn end_at(&mut self, at: usize) -> Result<(), Error>
+        requires ready { S-Source.ready self.old.s }
+        requires right { specs.Retains S-Source.agrees self.old.s self.old.held }
+        ensures ready { S-Source.ready self.new.s }
+        ensures right { specs.Retains S-Source.agrees self.new.s self.new.held }
+        ensures keeps { (all : List ℕ) → S-Source.agrees self.new.s all → S-Source.agrees self.old.s all }
+        ensures size { result ≡ Ok tt → (all : List ℕ) → S-Source.agrees self.new.s all → length all ≡ self.new.held.size }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        let most = self.held.room.saturating_add(1);
+        let rest = bytes_at(&mut self.s, at, most)?;
+        if rest.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if rest.len() >= most {
+            return Err(Error::TooLong);
+        }
+        let Some(size) = at.checked_add(rest.len()) else {
+            return Err(Error::Invalid);
+        };
+        let len = if size < END_MOST { size } else { END_MOST };
+        let tail = bytes_at(&mut self.s, size - len, len)?;
+        self.held.size = size;
+        self.held.tail = Piece { at: size - len, bytes: tail };
+        self.held.rest = Piece { at, bytes: rest };
+        Ok(())
+    }
+}
+
+/// Whether the directory says the same of an entry as what came before.
+fn is_same(one: &Item, other: &Item) -> bool
+    ensures { result ≡ true → specs.named one.now ≡ specs.named other.now }
+{
+    let (a, b) = (one.place, other.place);
+    one.path == other.path
+        && one.is_folder == other.is_folder
+        && a.method == b.method
+        && a.method_id == b.method_id
+        && a.crc == b.crc
+        && a.size == b.size
+        && a.start == b.start
+        && a.end == b.end
+        && a.lock == b.lock
+        && a.has_crc == b.has_crc
+}
+
+/// The same for all of them.
+fn are_same(seen: &[Item], items: &[Item]) -> bool
+    ensures { result ≡ true → specs.all_named seen.now ≡ specs.all_named items.now }
+{
+    if seen.len() != items.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < seen.len() {
+        if !is_same(&seen[i], &items[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl<S: Source + Drop> Incoming<S> {
+    /// A reader for a file whose first byte is the source's first. None if there is no memory for it.
+    pub fn new(source: S) -> Option<Incoming<S>>
+        ensures source { (it : _) → result ≡ Some it → it.kept.s ≡ source }
+        ensures sound { (it : _) → result ≡ Some it → specs.Going S-Source.agrees it.kept.s it.kept.held it.flow }
+    {
+        match Unpacker::new() {
+            Some(unpacker) => Some(Incoming::with(source, unpacker, ROOM)),
+            None => None,
+        }
+    }
+}
+
+impl<S: Source> Incoming<S> {
+    /// The same as `new` with this `Unpacker`, which may take larger windows, and with about `room` bytes at most for what it has
+    /// to keep: `next` and `finish` give `TooLong` if it needs more.
+    pub fn with(source: S, unpacker: Unpacker, room: usize) -> Incoming<S>
+        requires { specs.Sound unpacker }
+        ensures source { result.kept.s ≡ source }
+        ensures sound { specs.Going S-Source.agrees result.kept.s result.kept.held result.flow }
+    {
+        Incoming {
+            kept: Kept { s: source, held: Held::new(room) },
+            flow: Flow {
+                unpacker,
+                way: Way::Between,
+                seen: Vec::new(),
+                now: no_item(),
+                is_summed: false,
+                at: 0,
+                sum: 0,
+                given: 0,
+            },
+        }
+    }
+
+    /// Goes to the next entry, whatever is left of the one before. None if there are no more, and then comes `finish`.
+    pub fn next(&mut self) -> Result<Option<Head>, Error>
+        requires ready { S-Source.ready self.old.kept.s }
+        requires sound { specs.Going S-Source.agrees self.old.kept.s self.old.kept.held self.old.flow }
+        ensures ready { S-Source.ready self.new.kept.s }
+        ensures sound { specs.Going S-Source.agrees self.new.kept.s self.new.kept.held self.new.flow }
+        ensures keeps { (all : List ℕ) → S-Source.agrees self.new.kept.s all → S-Source.agrees self.old.kept.s all }
+        ensures gave {
+            (head : _) → result ≡ Ok (Some head)
+              → (all : List ℕ) → S-Source.agrees self.new.kept.s all → specs.Gave self.new.flow all []
+        }
+        ensures head { (head : _) → result ≡ Ok (Some head) → specs.IsHead head.path head.is_folder self.new.flow }
+        ensures done { specs.StartWith (specs.done self.old.flow) (specs.done self.new.flow) }
+        ensures to_come { specs.gives_entry result ≡ true → specs.to_come self.new.flow < specs.to_come self.old.flow }
+        ensures none { result ≡ Ok None → self.new.flow.way ≡ types.incoming-Way.End }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        self.flow.settle(&mut self.kept)?;
+        if self.flow.way == Way::End {
+            return Ok(None);
+        }
+        self.flow.open(&mut self.kept)
+    }
+
+    /// Fills the start of `out` with the entry's data that comes next, and says how many bytes that was. It is 0 only if `out` is
+    /// empty or there is no more, and then all of the data was right, by its CRC-32 and its length.
+    ///
+    /// It gives `Unsupported` for an entry that is encrypted, or whose method isn't unpacked here. `next` goes past it.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Error>
+        requires ready { S-Source.ready self.old.kept.s }
+        requires sound { specs.Going S-Source.agrees self.old.kept.s self.old.kept.held self.old.flow }
+        ensures ready { S-Source.ready self.new.kept.s }
+        ensures sound { specs.Going S-Source.agrees self.new.kept.s self.new.kept.held self.new.flow }
+        ensures keeps { (all : List ℕ) → S-Source.agrees self.new.kept.s all → S-Source.agrees self.old.kept.s all }
+        ensures gives {
+            (n : ℕ) → result ≡ Ok n
+              → (all : List ℕ) → S-Source.agrees self.new.kept.s all
+              → (before : List ℕ) → specs.Gave self.old.flow all before → specs.Gave self.new.flow all (before ++ take n out.new)
+        }
+        ensures ends {
+            result ≡ Ok 0 → 0 < length out.old
+              → (all : List ℕ) → S-Source.agrees self.new.kept.s all
+              → (before : List ℕ) → specs.Gave self.old.flow all before
+              → (specs.content_of (specs.packed_in all self.new.flow.now.place) ≡ Some before)
+                × (self.new.flow.way ≡ types.incoming-Way.Over)
+        }
+        ensures at_most { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+        ensures same_length { length out.new ≡ length out.old }
+        ensures done { specs.StartWith (specs.done self.old.flow) (specs.done self.new.flow) }
+        ensures same { specs.SameEntry self.old.flow self.new.flow }
+        ensures to_come { specs.to_come self.new.flow ≤ specs.to_come self.old.flow }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.flow.way == Way::Sized {
+            let n = self.flow.unpacker.next(&mut self.kept.s, out)?;
+            if n == 0 {
+                self.flow.way = Way::Over;
+            }
+            return Ok(n);
+        }
+        if self.flow.way != Way::Deflated && self.flow.way != Way::Stored {
+            return Ok(0);
+        }
+        let there = self.flow.fill_open(&mut self.kept, out.len())?;
+        if there == 0 {
+            return Ok(0);
+        }
+        let n = if there < out.len() { there } else { out.len() };
+        out.split_at_mut(n).0.copy_from_slice(self.flow.waiting().split_at(n).0);
+        self.flow.take_open(n);
+        Ok(n)
+    }
+
+    /// Reads the rest of the file up to its end, and gives all entries as its directory says them. They are the ones that `next`
+    /// gave, in the same order, and what `read` gave is their data. If the file isn't good as a whole, by the same rules as for
+    /// `open_encrypted_from`, this is an error, and nothing that came out of it can be trusted.
+    ///
+    /// It goes past the entries that weren't asked for. A connection has to end behind the file.
+    pub fn finish(&mut self) -> Result<Vec<Item>, Error>
+        requires ready { S-Source.ready self.old.kept.s }
+        requires sound { specs.Going S-Source.agrees self.old.kept.s self.old.kept.held self.old.flow }
+        ensures ready { S-Source.ready self.new.kept.s }
+        ensures sound { specs.Going S-Source.agrees self.new.kept.s self.new.kept.held self.new.flow }
+        ensures keeps { (all : List ℕ) → S-Source.agrees self.new.kept.s all → S-Source.agrees self.old.kept.s all }
+        ensures reads {
+            (items : _) → result ≡ Ok items
+              → (all : List ℕ) → S-Source.agrees self.new.kept.s all → specs.decode_any all ≡ Some (specs.all_placed all items)
+        }
+        ensures together {
+            (items : _) → result ≡ Ok items → (all : List ℕ) → specs.goes_together (specs.all_placed all items) ≡ true
+        }
+        ensures same { (items : _) → result ≡ Ok items → specs.StartWith (specs.done self.old.flow) (specs.all_named items) }
+        ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+    {
+        'entries: loop {
+            if self.next()?.is_none() {
+                break;
+            }
+        }
+        self.kept.end_at(self.flow.at)?;
+        let items = match open_encrypted_from(&mut self.kept) {
+            Ok(items) => items,
+            // It asked for bytes that aren't kept, so the directory says other places than those where the entries stood.
+            Err(Error::Unread(_)) => return Err(Error::Invalid),
+            Err(error) => return Err(error),
+        };
+        if are_same(&self.flow.seen, &items) { Ok(items) } else { Err(Error::Invalid) }
+    }
+}

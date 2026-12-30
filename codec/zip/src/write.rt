@@ -1,0 +1,604 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Writing a ZIP file.
+
+use crate::check::files_fit;
+use crate::open::{ALL_ONES, is_located};
+use crate::seal::{Seal, sealed, strength_of};
+use crate::{Error, Exact, Features, Method, Moment};
+use crc32::crc32;
+use zip_aes::Strength;
+
+ghost { from std.Option use some };
+
+/// What a file to be written is.
+#[derive(Clone, Copy, Drop)]
+pub enum Content<'a> {
+    Folder,
+    Data(&'a [u8]),
+}
+
+/// A file to be written.
+#[derive(Clone, Copy, Drop)]
+pub struct File<'a> {
+    /// Where it is, with a `/` between folders, and none at the end.
+    pub path: &'a str,
+    pub content: Content<'a>,
+    /// Who may read, write and execute it, and setuid, setgid and sticky: at most twelve bits.
+    pub mode: u32,
+    /// When it was last changed, to two seconds. `Writer::start_at` takes the exact time too.
+    pub modified: Moment,
+}
+
+impl<'a> File<'a> {
+    /// A file that all may read and its owner write, or a folder that all may enter too, last changed at `Moment::FIRST`.
+    pub fn new(path: &'a str, content: Content<'a>) -> File<'a>
+        ensures {
+            (result.path ≡ path) × (result.content ≡ content) × (result.mode ≡ specs.usual_mode content)
+              × (result.modified.date ≡ 33) × (result.modified.time ≡ 0)
+        }
+    {
+        let mode = match content {
+            Content::Folder => 0o755,
+            Content::Data(_) => 0o644,
+        };
+        File { path, content, mode, modified: Moment::FIRST }
+    }
+}
+
+pub(crate) fn is_folder(file: &File) -> bool
+    ensures { result ≡ specs.is_folder file.now.content }
+{
+    match file.content {
+        Content::Folder => true,
+        Content::Data(_) => false,
+    }
+}
+
+fn data_of<'a>(content: Content<'a>) -> &'a [u8]
+    ensures { result.now ≡ specs.data_of content }
+{
+    match content {
+        Content::Folder => &[],
+        Content::Data(data) => data,
+    }
+}
+
+/// Adds these bytes. For this function and those below, false means that memory ran out.
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ bytes.now }
+{
+    out.try_extend_from_copies(bytes).is_ok()
+}
+
+fn append_2(out: &mut Vec<u8>, n: usize) -> bool
+    requires { n < 65536 }
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.little_endian 2 n }
+{
+    append(out, &(n as u16).to_le_bytes())
+}
+
+fn append_4(out: &mut Vec<u8>, n: usize) -> bool
+    requires { n < 4294967296 }
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.little_endian 4 n }
+{
+    append(out, &(n as u32).to_le_bytes())
+}
+
+fn append_8(out: &mut Vec<u8>, n: usize) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.little_endian 8 n }
+{
+    append(out, &(n as u64).to_le_bytes())
+}
+
+/// What a field of four bytes says of this number.
+fn narrow(n: usize) -> usize
+    ensures { result ≡ specs.narrow n }
+    ensures small { result < 4294967296 }
+{
+    if n < ALL_ONES { n } else { ALL_ONES }
+}
+
+/// Adds the number if a field of four bytes hasn't room for it.
+fn append_if_wide(out: &mut Vec<u8>, n: usize) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.if_wide n }
+{
+    n < ALL_ONES || append_8(out, n)
+}
+
+/// What the headers say of a file or a folder.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Header<'a> {
+    pub(crate) path: &'a [u8],
+    pub(crate) is_folder: bool,
+    pub(crate) mode: u32,
+    pub(crate) modified: Moment,
+    pub(crate) exact: Option<Exact>,
+    /// How the data is encrypted, if it is.
+    pub(crate) lock: Option<Strength>,
+    pub(crate) method: Method,
+    /// The CRC-32 and the size of the data as it was, and the size that it takes in the file. The CRC-32 is 0 if the data is
+    /// encrypted, since it would tell something about that.
+    pub(crate) crc: u32,
+    pub(crate) size: usize,
+    pub(crate) packed_size: usize,
+}
+
+impl<'a> Header<'a> {
+    /// That of this file, for `append_entry`: without its sums.
+    pub(crate) fn of(file: &File<'a>) -> Header<'a>
+        ensures {
+            (result.path.now ≡ file.now.path.now) × (result.is_folder ≡ specs.is_folder file.now.content)
+              × (result.mode ≡ file.now.mode) × (result.modified ≡ file.now.modified)
+              × (result.exact ≡ None)
+        }
+    {
+        Header {
+            path: file.path.as_bytes(),
+            is_folder: is_folder(file),
+            mode: file.mode,
+            modified: file.modified,
+            exact: None,
+            lock: None,
+            method: Method::Stored,
+            crc: 0,
+            size: 0,
+            packed_size: 0,
+        }
+    }
+}
+
+/// How long the name in the headers is: a folder's has a `/` behind its path.
+pub(crate) fn name_len(header: &Header) -> usize
+    requires { length header.now.path.now < 65535 }
+    ensures is { (packed : List ℕ) → result ≡ length (specs.full_name (specs.headed header.now packed)) }
+    ensures small { result < 65536 }
+{
+    if header.is_folder { header.path.len() + 1 } else { header.path.len() }
+}
+
+/// Whether the sizes need eight bytes.
+pub(crate) fn is_wide(header: &Header) -> bool
+    ensures { result ≡ specs.are_wide header.now.packed_size header.now.size }
+{
+    header.packed_size >= ALL_ONES || header.size >= ALL_ONES
+}
+
+/// The version of ZIP that a program needs.
+fn version_of(lock: Option<Strength>, method: Method, is_zip64: bool) -> u8
+    ensures { result ≡ specs.version_for lock method is_zip64 }
+{
+    if method == Method::Zstd {
+        63
+    } else if lock.is_some() {
+        51
+    } else if method == Method::Bzip2 {
+        46
+    } else if method == Method::Deflate64 && !is_zip64 {
+        21
+    } else if is_zip64 {
+        45
+    } else {
+        20
+    }
+}
+
+/// The lower half of the flags.
+fn flags_of(is_late: bool, lock: Option<Strength>) -> u8
+    ensures { result ≡ specs.flags_for is_late lock }
+{
+    (if is_late { 8 } else { 0 }) + (if lock.is_some() { 1 } else { 0 })
+}
+
+/// How the data is packed, or that it is encrypted.
+fn method_of(lock: Option<Strength>, method: Method) -> usize
+    ensures { result ≡ specs.method_for lock method }
+    ensures small { result ≤ 255 }
+{
+    if lock.is_some() { 99 } else { number_of(method) as usize }
+}
+
+/// The number that the format has for it.
+fn number_of(method: Method) -> u8
+    ensures { result ≡ specs.number_of method }
+{
+    match method {
+        Method::Stored => 0,
+        Method::Deflated => 8,
+        Method::Bzip2 => 12,
+        Method::Deflate64 => 9,
+        Method::Lzma => 14,
+        Method::Zstd => 93,
+        Method::Ppmd => 98,
+        Method::Legacy(method) => method.number() as u8,
+        Method::Opaque => 255,
+    }
+}
+
+/// Adds the part of the extra field that says how the data is encrypted. It says how it is packed too, as the method doesn't.
+fn append_lock(out: &mut Vec<u8>, header: &Header) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.lock_text header.now.lock header.now.method }
+{
+    let Some(strength) = header.lock else {
+        return true;
+    };
+    let number = match strength {
+        Strength::Aes128 => 1,
+        Strength::Aes192 => 2,
+        Strength::Aes256 => 3,
+    };
+    append(out, &[1, 0x99, 7, 0, 2, 0, b'A', b'E', number, number_of(header.method), 0])
+}
+
+/// How long the parts of its extra field are that say an exact time.
+fn times_len(header: &Header) -> usize
+    ensures { result ≡ length (specs.times_text (specs.ticks_of header.now.exact)) }
+    ensures small { result ≤ 45 }
+{
+    match header.exact {
+        None => 0,
+        Some(exact) => if exact.has_unix() { 45 } else { 36 },
+    }
+}
+
+/// How long what both extra fields start with is: the encryption and the exact time.
+pub(crate) fn start_len(header: &Header) -> usize
+    ensures { result ≡ length (specs.start_text header.now.lock header.now.method (specs.ticks_of header.now.exact)) }
+    ensures small { result ≤ 56 }
+{
+    if header.lock.is_some() { 11 + times_len(header) } else { times_len(header) }
+}
+
+/// Adds the parts for an exact time.
+fn append_times(out: &mut Vec<u8>, header: &Header) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.times_text (specs.ticks_of header.now.exact) }
+{
+    let Some(exact) = header.exact else {
+        return true;
+    };
+    let ticks = exact.ticks as usize;
+    (!exact.has_unix() || (append(out, &[0x55, 0x54, 5, 0, 1]) && append_4(out, exact.unix_seconds())))
+        && append(out, &[10, 0, 32, 0, 0, 0, 0, 0, 1, 0, 24, 0])
+        && append_8(out, ticks)
+        && append_8(out, ticks)
+        && append_8(out, ticks)
+}
+
+/// Adds what both extra fields start with.
+fn append_start(out: &mut Vec<u8>, header: &Header) -> bool
+    ensures {
+        result ≡ true
+        → out.new
+          ≡ out.old ++ specs.start_text header.now.lock header.now.method (specs.ticks_of header.now.exact)
+    }
+{
+    append_lock(out, header) && append_times(out, header)
+}
+
+/// Adds the 26 bytes that both headers have: how the data is packed, a time, the sums and two lengths. If the sums are
+/// late, they stand behind the data. The sizes are what their fields say, and `extra` is the length of the extra field.
+fn append_common(
+    out: &mut Vec<u8>, is_late: bool, version: u8, packed_size: usize, size: usize, extra: usize, header: &Header,
+) -> bool
+    requires { specs.HasRoom header.now }
+    requires small { (packed_size < 4294967296) × (size < 4294967296) × (extra < 65536) }
+    ensures {
+        result ≡ true → (packed : List ℕ)
+        → out.new ≡ out.old ++ specs.common_of is_late version packed_size size extra (specs.headed header.now packed)
+    }
+{
+    append(out, &[version, 0, flags_of(is_late, header.lock), 8])
+        && append_2(out, method_of(header.lock, header.method))
+        && append_2(out, header.modified.time as usize)
+        && append_2(out, header.modified.date as usize)
+        && append_4(out, header.crc as usize)
+        && append_4(out, packed_size)
+        && append_4(out, size)
+        && append_2(out, name_len(header))
+        && append_2(out, extra)
+}
+
+/// Adds the name, which ends with a `/` if it is a folder's.
+fn append_name(out: &mut Vec<u8>, header: &Header) -> bool
+    ensures { result ≡ true → (packed : List ℕ) → out.new ≡ out.old ++ specs.full_name (specs.headed header.now packed) }
+{
+    append(out, header.path) && (!header.is_folder || append(out, b"/"))
+}
+
+/// Adds the extra field of a header in front of the data: how it is encrypted, an exact time, and both sizes if one needs eight
+/// bytes.
+fn append_local_extra(out: &mut Vec<u8>, header: &Header) -> bool
+    ensures {
+        result ≡ true → (packed : List ℕ) → header.now.packed_size ≡ length packed
+        → out.new ≡ out.old ++ specs.local_extra (specs.headed header.now packed)
+    }
+{
+    append_start(out, header)
+        && (!is_wide(header)
+            || (append(out, &[1, 0, 16, 0]) && append_8(out, header.size) && append_8(out, header.packed_size)))
+}
+
+/// Adds the header in front of the data, and the data.
+pub(crate) fn append_local(out: &mut Vec<u8>, header: &Header, packed: &[u8]) -> bool
+    requires { specs.HasRoom header.now }
+    requires packed { header.now.packed_size ≡ length packed.now }
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.local_text (specs.headed header.now packed.now) }
+{
+    append(out, b"PK\x03\x04")
+        && if is_wide(header) {
+            append_common(out, false, version_of(header.lock, header.method, true), ALL_ONES, ALL_ONES, start_len(header) + 20, header)
+        } else {
+            let version = version_of(header.lock, header.method, false);
+            append_common(out, false, version, header.packed_size, header.size, start_len(header), header)
+        }
+        && append_name(out, header)
+        && append_local_extra(out, header)
+        && append(out, packed)
+}
+
+/// Adds the header in front of data whose sums aren't known yet.
+pub(crate) fn append_open(out: &mut Vec<u8>, header: &Header) -> bool
+    requires { specs.HasRoom header.now }
+    ensures { result ≡ true → (packed : List ℕ) → out.new ≡ out.old ++ specs.open_text (specs.headed header.now packed) }
+{
+    append(out, b"PK\x03\x04")
+        && append(out, &[version_of(header.lock, header.method, false), 0, flags_of(true, header.lock), 8])
+        && append_2(out, method_of(header.lock, header.method))
+        && append_2(out, header.modified.time as usize)
+        && append_2(out, header.modified.date as usize)
+        && append(out, &[0; 12])
+        && append_2(out, name_len(header))
+        && append_2(out, start_len(header))
+        && append_name(out, header)
+        && append_start(out, header)
+}
+
+/// Adds the sums behind the data.
+pub(crate) fn append_descriptor(out: &mut Vec<u8>, header: &Header) -> bool
+    ensures {
+        result ≡ true → out.new ≡ out.old ++ specs.sums_text header.now.crc header.now.packed_size header.now.size
+    }
+{
+    append(out, b"PK\x07\x08")
+        && append_4(out, header.crc as usize)
+        && if is_wide(header) {
+            append_8(out, header.packed_size) && append_8(out, header.size)
+        } else {
+            append_4(out, header.packed_size) && append_4(out, header.size)
+        }
+}
+
+/// The extra field of a header in the directory, for an entry at `at`: how it is encrypted, an exact time, and the numbers whose
+/// fields haven't room for them. None if memory runs out.
+fn central_extra(at: usize, header: &Header) -> Option<Vec<u8>>
+    ensures {
+        (extra : List ℕ) → result ≡ Some extra → (packed : List ℕ) → header.now.packed_size ≡ length packed
+        → extra ≡ specs.central_extra at (specs.headed header.now packed)
+    }
+    ensures small { (extra : List ℕ) → result ≡ Some extra → length extra ≤ 84 }
+{
+    let mut numbers = Vec::new();
+    if !append_if_wide(&mut numbers, header.size)
+        || !append_if_wide(&mut numbers, header.packed_size)
+        || !append_if_wide(&mut numbers, at)
+    {
+        return None;
+    }
+    let mut extra = Vec::new();
+    if !append_start(&mut extra, header) {
+        return None;
+    }
+    if numbers.is_empty()
+        || (append(&mut extra, &[1, 0]) && append_2(&mut extra, numbers.len()) && append(&mut extra, &numbers))
+    {
+        Some(extra)
+    } else {
+        None
+    }
+}
+
+/// Adds the header in the directory, for an entry at `at`.
+pub(crate) fn append_central(out: &mut Vec<u8>, is_late: bool, at: usize, header: &Header) -> bool
+    requires { specs.HasRoom header.now }
+    ensures {
+        result ≡ true → (packed : List ℕ) → header.now.packed_size ≡ length packed
+        → out.new ≡ out.old ++ specs.central_of is_late at (specs.headed header.now packed)
+    }
+{
+    let Some(extra) = central_extra(at, header) else {
+        return false;
+    };
+    let mode = header.mode as usize;
+    let attributes = if header.is_folder { (16384 + mode) * 65536 + 16 } else { (32768 + mode) * 65536 };
+    let version = version_of(header.lock, header.method, is_wide(header) || at >= ALL_ONES);
+    append(out, b"PK\x01\x02")
+        && append(out, &[version, 3])
+        && append_common(out, is_late, version, narrow(header.packed_size), narrow(header.size), extra.len(), header)
+        && append(out, &[0, 0, 0, 0, 0, 0])
+        && append_4(out, attributes)
+        && append_4(out, narrow(at))
+        && append_name(out, header)
+        && append(out, &extra)
+}
+
+/// Adds Zip64's end record and its locator, for a directory of `len` bytes that starts at `at`.
+fn append_wide_end(out: &mut Vec<u8>, count: usize, len: usize, at: usize) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ specs.wide_end_text count len at }
+{
+    let Some(stop) = at.checked_add(len) else {
+        return false;
+    };
+    append(out, b"PK\x06\x06")
+        && append_8(out, 44)
+        && append(out, &[45, 3, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        && append_8(out, count)
+        && append_8(out, count)
+        && append_8(out, len)
+        && append_8(out, at)
+        && append(out, b"PK\x06\x07\0\0\0\0")
+        && append_8(out, stop)
+        && append(out, &[1, 0, 0, 0])
+}
+
+/// Whether the end needs Zip64: for a number, or because the directory ends with what looks like Zip64's locator.
+pub(crate) fn needs_zip64(directory: &[u8], count: usize, at: usize) -> bool
+    ensures { result ≡ specs.needs_wide count at directory.now }
+{
+    count >= 0xffff || directory.len() >= ALL_ONES || at >= ALL_ONES || is_located(directory)
+}
+
+/// Adds the directory and the end record, in a file whose entries take the first `at` bytes. Zip64's end record comes
+/// before that one if a number needs it, or if the directory ends with what looks like its locator.
+pub(crate) fn append_end(out: &mut Vec<u8>, directory: &[u8], count: usize, at: usize) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ (directory.now ++ specs.ending count at directory.now) }
+{
+    let len = directory.len();
+    let is_wide = needs_zip64(directory, count, at);
+    let count_here = if count < 0xffff { count } else { 0xffff };
+    append(out, directory)
+        && (!is_wide || append_wide_end(out, count, len, at))
+        && append(out, b"PK\x05\x06\0\0\0\0")
+        && append_2(out, count_here)
+        && append_2(out, count_here)
+        && append_4(out, narrow(len))
+        && append_4(out, narrow(at))
+        && append(out, &[0, 0])
+}
+
+/// The data packed by this, or nothing if it is to be as it is. None if memory runs out.
+fn packed(data: &[u8], by: Method, level: u8) -> Option<Vec<u8>>
+    ensures packs {
+        (stream : _) → result ≡ Some stream
+          → (by ≡ types.Method.Stored) ⊎ (specs.unpack_by by (length data.now) stream ≡ some data.now)
+    }
+    ensures written { (stream : _) → result ≡ Some stream → specs.is_read_only by ≡ false }
+{
+    match by {
+        Method::Stored => Some(Vec::new()),
+        Method::Deflated => deflated(data, level),
+        Method::Zstd => {
+            let mut out = Vec::new();
+            if zstd::write(data, level, &mut out).is_ok() { Some(out) } else { None }
+        }
+        // Nothing here writes these, and `Features` never asks for them.
+        Method::Bzip2 | Method::Deflate64 | Method::Lzma | Method::Ppmd | Method::Legacy(_) | Method::Opaque => None,
+    }
+}
+
+/// The data as a DEFLATE stream.
+fn deflated(data: &[u8], level: u8) -> Option<Vec<u8>>
+    ensures { (stream : _) → result ≡ Some stream → specs.Deflates data.now stream }
+{
+    let room = data.len().checked_add(5 * (data.len() / 65535 + 1))?;
+    let mut out = Vec::new();
+    if out.try_resize(room, 0u8).is_err() {
+        return None;
+    }
+    let len = deflater::deflate(data, level, &mut out);
+    out.truncate(len);
+    Some(out)
+}
+
+/// Adds a file or a folder: its header and data to `out`, and its other header to `directory`. `at` is where it stands. Of
+/// the header, the sums and the encryption are set here. The data is packed `by` this if that makes it smaller.
+pub(crate) fn append_entry(
+    out: &mut Vec<u8>, directory: &mut Vec<u8>, at: usize, header: &Header, seal: &Option<Seal>, data: &[u8], by: Method,
+    level: u8,
+) -> bool
+    requires { (length header.now.path.now < 65535) × (header.now.mode < 4096) }
+    requires folder { header.now.is_folder ≡ true → (data.now ≡ []) × (seal.now ≡ None) }
+    requires time { specs.can_say (specs.ticks_of header.now.exact) ≡ true }
+    ensures grows { result ≡ true → (more : List ℕ) × (out.new ≡ out.old ++ more) }
+    ensures adds {
+        result ≡ true → (secret : Option specs.Secret) → specs.Seals seal.now secret
+        → specs.AddsAt by at (specs.asked header.now secret data.now) out.old out.new directory.old directory.new
+    }
+{
+    let Some(stream) = packed(data, by, level) else {
+        return false;
+    };
+    let method = if stream.len() < data.len() { by } else { Method::Stored };
+    let plain = if method == Method::Stored { data } else { &stream };
+    let hidden = if seal.is_some() {
+        let Some(hidden) = sealed(seal, plain) else {
+            return false;
+        };
+        hidden
+    } else {
+        Vec::new()
+    };
+    let packed = if seal.is_some() { &hidden } else { plain };
+    let header = Header {
+        path: header.path,
+        is_folder: header.is_folder,
+        mode: header.mode,
+        modified: header.modified,
+        exact: header.exact,
+        lock: strength_of(seal),
+        method,
+        crc: if seal.is_some() { 0 } else { crc32(data) },
+        size: data.len(),
+        packed_size: packed.len(),
+    };
+    append_central(directory, false, at, &header) && append_local(out, &header, packed)
+}
+
+/// Adds a file, as `append_entry` does.
+fn append_file(out: &mut Vec<u8>, directory: &mut Vec<u8>, file: &File, by: Method, level: u8) -> bool
+    requires { specs.is_good file.now ≡ true }
+    ensures { result ≡ true → specs.Adds by file.now out.old out.new directory.old directory.new }
+{
+    let header = Header::of(file);
+    append_entry(out, directory, out.len(), &header, &None, data_of(file.content), by, level)
+}
+
+/// A ZIP file of these files, in this order. Each is stored as it is if DEFLATE wouldn't make it smaller. Names are in
+/// UTF-8, and the file says so.
+///
+/// Level 0 only stores the data. From 1 to 10, higher levels take longer and usually give fewer bytes: 6 is a good
+/// one, 1 is for speed, and those above 10 are the same as 10.
+///
+/// It is `Invalid` if a path isn't safe, if two paths don't go together, if a mode has more than twelve bits, or if a
+/// path has 64 KiB. There is no limit on how many files there are or how long they are: from 4 GiB or 65,535 files on, the
+/// file has the records of Zip64, and otherwise none. `write_with` can do without them.
+pub fn write(files: &[File], level: u8) -> Result<Vec<u8>, Error>
+    ensures { specs.Writes files.now result }
+{
+    write_with(files, level, Features::USUAL)
+}
+
+/// The same with nothing in the file that `features` rules out. It is `Unsupported` if the files need Zip64 and may not
+/// have it.
+pub fn write_with(files: &[File], level: u8, features: Features) -> Result<Vec<u8>, Error>
+    ensures { specs.WritesWithin features files.now result }
+{
+    if !features.zip64 && files.len() >= 0xffff {
+        return Err(Error::Unsupported);
+    }
+    for file in files {
+        if file.mode >= 4096 || file.path.len() >= 65535 {
+            return Err(Error::Invalid);
+        }
+        if !features.zip64 && data_of(file.content).len() >= ALL_ONES {
+            return Err(Error::Unsupported);
+        }
+    }
+    match files_fit(files) {
+        Some(true) => {}
+        Some(false) => return Err(Error::Invalid),
+        None => return Err(Error::NoMemory),
+    }
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for file in files {
+        if !append_file(&mut out, &mut directory, file, features.best(), level) {
+            return Err(Error::NoMemory);
+        }
+    }
+    let start = out.len();
+    if !features.zip64 && needs_zip64(&directory, files.len(), start) {
+        return Err(Error::Unsupported);
+    }
+    if append_end(&mut out, &directory, files.len(), start) { Ok(out) } else { Err(Error::NoMemory) }
+}

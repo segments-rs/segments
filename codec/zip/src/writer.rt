@@ -1,0 +1,611 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Writing a ZIP file whose data comes in pieces.
+
+use crate::check::names_fit;
+use crate::seal::{Password, Seal, append_code, append_front, around, cover, strength_of};
+use crate::write::{
+    Content, File, Header, append_central, append_descriptor, append_end, append_entry, append_open, is_folder, is_wide,
+    name_len, needs_zip64, start_len,
+};
+use crate::{Error, Exact, Features, Method, Moment};
+use core::mem::replace;
+use crc32::crc32_more;
+use zip_aes::Code;
+
+ghost { from std.List use map };
+
+/// The most data that one piece of a stream gets.
+const PIECE: usize = 1 << 20;
+
+/// 4 EiB. A file on Linux can't have much more, and numbers up to here can be added without a second thought.
+const LIMIT: usize = 1 << 62;
+
+/// The name of an entry that is whole.
+#[derive(Drop)]
+pub(crate) struct Name {
+    pub(crate) path: Vec<u8>,
+    pub(crate) is_folder: bool,
+}
+
+/// An entry that still gets data.
+#[derive(Drop)]
+pub(crate) struct Open {
+    path: Vec<u8>,
+    is_folder: bool,
+    mode: u32,
+    modified: Moment,
+    /// This is only there if `Features` has it.
+    exact: Option<Exact>,
+    /// What encrypts the data, if it is to be encrypted, and the code so far. This is only there if `Features` has it.
+    seal: Option<Seal>,
+    code: Option<Code>,
+    /// What its data is packed with if that makes it smaller, and what writes it if it is Zstandard, from its first piece to
+    /// its last one.
+    method: Method,
+    framer: Option<zstd::Writer>,
+    /// The CRC-32 and the size of the data that is in the file already, and the size that it has there, without what stands
+    /// around encrypted data. If it is encrypted, the CRC-32 stays 0.
+    crc: u32,
+    pub(crate) size: usize,
+    pub(crate) packed_size: usize,
+    /// Whether its header is in the file already. The sums stand behind the data then.
+    is_late: bool,
+}
+
+impl Open {
+    /// What the headers say of it, once its data is in the file.
+    fn header(&self) -> Header<'_>
+        requires { specs.IsFine self.now }
+        ensures is { (stream : List ℕ) → specs.headed result stream ≡ specs.late_entry self.now stream }
+        ensures room { specs.HasRoom result }
+        ensures time { specs.can_say (specs.ticks_of result.exact) ≡ true }
+        ensures len { result.packed_size ≡ self.now.packed_size + specs.around (specs.strength_in self.now.seal) }
+        ensures small {
+            (self.now.crc < 4294967296) × (self.now.modified.time < 65536) × (self.now.modified.date < 65536)
+        }
+    {
+        let lock = strength_of(&self.seal);
+        Header {
+            path: &self.path,
+            is_folder: self.is_folder,
+            mode: self.mode,
+            modified: self.modified,
+            exact: self.exact,
+            lock,
+            method: self.method,
+            crc: self.crc,
+            size: self.size,
+            packed_size: self.packed_size + around(lock),
+        }
+    }
+}
+
+/// Adds a piece of a DEFLATE stream. For this function and the two below, false means that memory ran out.
+fn append_piece(out: &mut Vec<u8>, data: &[u8], level: u8, is_last: bool) -> bool
+    requires { length data.now ≤ 1048576 }
+    ensures adds {
+        result ≡ true → (stream : List ℕ) × (out.new ≡ out.old ++ stream) × specs.IsPiece is_last data.now stream
+    }
+{
+    let start = out.len();
+    let Some(end) = start.checked_add(data.len() + 5 * (data.len() / 65535 + 1)) else {
+        return false;
+    };
+    if out.try_resize(end, 0u8).is_err() {
+        return false;
+    }
+    let len = deflater::piece(data, level, is_last, out.split_at_mut(start).1);
+    out.truncate(start + len);
+    true
+}
+
+/// Adds a piece of Zstandard's data, and makes a `framer` for the first one.
+fn append_frames(out: &mut Vec<u8>, framer: &mut Option<zstd::Writer>, data: &[u8], level: u8, is_last: bool) -> bool
+    ensures {
+        result ≡ true → (more : List ℕ) × (out.new ≡ out.old ++ more)
+          × ((content stream : List ℕ) → specs.IsFramed false framer.old content stream
+            → specs.IsFramed is_last framer.new (content ++ data.now) (stream ++ more))
+    }
+{
+    let mut it = match replace(framer, None) {
+        Some(it) => it,
+        None => {
+            let Ok(it) = zstd::Writer::new(level) else {
+                return false;
+            };
+            it
+        }
+    };
+    if it.add(data, out).is_err() {
+        return false;
+    }
+    if is_last {
+        return it.finish(out).is_ok();
+    }
+    *framer = Some(it);
+    true
+}
+
+/// Adds a piece of data packed like this.
+fn append_packed(
+    out: &mut Vec<u8>, method: Method, framer: &mut Option<zstd::Writer>, data: &[u8], level: u8, is_last: bool,
+) -> bool
+    requires { length data.now ≤ 1048576 }
+    requires packs { method ≢ types.Method.Stored }
+    ensures {
+        result ≡ true → (more : List ℕ) × (out.new ≡ out.old ++ more)
+          × ((content stream : List ℕ) → specs.IsStream false method framer.old content stream
+            → specs.IsStream is_last method framer.new (content ++ data.now) (stream ++ more))
+    }
+{
+    match method {
+        Method::Stored => false,
+        Method::Deflated => append_piece(out, data, level, is_last),
+        Method::Zstd => append_frames(out, framer, data, level, is_last),
+        Method::Bzip2 | Method::Deflate64 | Method::Lzma | Method::Ppmd | Method::Legacy(_) | Method::Opaque => false,
+    }
+}
+
+/// Puts data of an entry into the file, as one piece of its stream. The header goes in front of the first piece.
+fn emit(open: &mut Open, data: &[u8], level: u8, is_last: bool, out: &mut Vec<u8>) -> Result<(), Error>
+    requires { specs.IsFine open.old }
+    requires short { length data.now ≤ 1048576 }
+    requires file { open.old.is_folder ≡ false }
+    requires packs { open.old.method ≢ types.Method.Stored }
+    ensures keeps { specs.IsFine open.new }
+    ensures same { specs.IsSame open.old open.new }
+    ensures emits { result ≡ Ok tt → specs.Emits is_last data.now open.old open.new out.old out.new }
+    ensures late { result ≡ Ok tt → open.new.is_late ≡ true }
+    ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Error.NoMemory) ⊎ (e ≡ types.Error.TooLong) }
+{
+    if !open.is_late {
+        if !append_open(out, &open.header()) || !append_front(out, &open.seal) {
+            return Err(Error::NoMemory);
+        }
+        open.is_late = true;
+    }
+    let start = out.len();
+    if !append_packed(out, open.method, &mut open.framer, data, level, is_last) {
+        return Err(Error::NoMemory);
+    }
+    let len = out.len() - start;
+    let size = open.size + data.len();
+    let packed_size = open.packed_size + len;
+    if size >= LIMIT || packed_size >= LIMIT {
+        return Err(Error::TooLong);
+    }
+    cover(&open.seal, &mut open.code, open.packed_size, out.split_at_mut(start).1);
+    if open.seal.is_none() {
+        open.crc = crc32_more(open.crc, data);
+    }
+    open.size = size;
+    open.packed_size = packed_size;
+    Ok(())
+}
+
+/// Ends an entry whose header is in the file already, with this as its last data. It gives the length of the whole entry.
+fn end_late(
+    open: &mut Open, data: &[u8], level: u8, at: usize, out: &mut Vec<u8>, directory: &mut Vec<u8>,
+) -> Result<usize, Error>
+    requires { specs.IsFine open.old }
+    requires short { length data.now ≤ 1048576 }
+    requires file { open.old.is_folder ≡ false }
+    requires late { open.old.is_late ≡ true }
+    requires at { at < 4611686018427387904 }
+    ensures keeps { specs.IsFine open.new }
+    ensures same { specs.IsSame open.old open.new }
+    ensures ends {
+        (n : ℕ) → result ≡ Ok n → specs.Completes at data.now open.old out.old out.new directory.old directory.new n
+    }
+    ensures small { (n : ℕ) → result ≡ Ok n → n ≤ 9223372036854775807 }
+    ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Error.NoMemory) ⊎ (e ≡ types.Error.TooLong) }
+{
+    emit(open, data, level, true, out)?;
+    let header = open.header();
+    if append_code(out, &open.seal, &open.code)
+        && append_descriptor(out, &header)
+        && append_central(directory, true, at, &header)
+    {
+        Ok(if is_wide(&header) { 54 } else { 46 } + name_len(&header) + start_len(&header) + header.packed_size)
+    } else {
+        Err(Error::NoMemory)
+    }
+}
+
+/// The same for one of which nothing is in the file yet, so this is all of its data, however much.
+fn end_early(
+    open: &Open, data: &[u8], level: u8, at: usize, out: &mut Vec<u8>, directory: &mut Vec<u8>,
+) -> Result<usize, Error>
+    requires { specs.IsFine open.now }
+    requires folder { open.now.is_folder ≡ true → data.now ≡ [] }
+    requires early { open.now.is_late ≡ false }
+    requires at { at < 4611686018427387904 }
+    ensures ends {
+        (n : ℕ) → result ≡ Ok n → specs.Completes at data.now open.now out.old out.new directory.old directory.new n
+    }
+    ensures small { (n : ℕ) → result ≡ Ok n → n ≤ 9223372036854775807 }
+    ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Error.NoMemory) ⊎ (e ≡ types.Error.TooLong) }
+{
+    let start = out.len();
+    if append_entry(out, directory, at, &open.header(), &open.seal, data, open.method, level) {
+        Ok(out.len() - start)
+    } else {
+        Err(Error::NoMemory)
+    }
+}
+
+/// Writes a ZIP file whose data isn't in memory at once. It keeps up to 1 MiB of the data, and the directory, which has the
+/// names of all files. If `Features` rules out sums behind the data, it keeps all data of one file.
+///
+/// ```
+/// let mut writer = Writer::new(6);
+/// writer.start(&File::new("notes/today.txt", Content::Data(first)), &mut out)?;
+/// writer.add(second, &mut out)?;
+/// writer.start(&File::new("notes/old", Content::Folder), &mut out)?;
+/// writer.finish(&mut out)?;
+/// ```
+///
+/// What stands in `out` may be written away and cleared after each call.
+///
+/// A file of up to 1 MiB is written as `write` does it. A larger one becomes a single DEFLATE stream, whose pieces are
+/// compressed on their own: that takes 0.4 percent more or less for the texts and programs that were tried. With
+/// `Features::zstd` it is a single frame of Zstandard's, which loses nothing by the pieces. Its size and
+/// CRC-32 stand behind the data, since they aren't known in front of it. Nearly all programs read this, as it is how a ZIP
+/// file is written to a pipe, but not those that go by the first header alone.
+///
+/// Zip64 has room for more than 4 GiB or 65,534 files, and its records are only there when they are needed. Whether a large
+/// file needs them isn't known when its first header is written, so there only what comes behind the data says so, as with
+/// Go and Java. macOS's `ditto` can't read on behind such a file of more than 4 GiB, whichever program wrote it.
+///
+/// After any error but the `Invalid` of `add` and of what starts a file, the file can't go on, and `out` may have some more
+/// bytes.
+#[derive(Drop)]
+pub struct Writer {
+    level: u8,
+    features: Features,
+    /// Those of the entries that are whole, and their headers for the directory
+    names: Vec<Name>,
+    directory: Vec<u8>,
+    /// How many bytes these entries take.
+    pub(crate) at: usize,
+    /// Whether `last` gets data.
+    is_open: bool,
+    pub(crate) last: Open,
+    /// Data for it that isn't in the file yet
+    pending: Vec<u8>,
+}
+
+impl Writer {
+    /// A file with nothing in it. `level` is that of `write`.
+    pub fn new(level: u8) -> Writer
+        ensures good { specs.Keeps result }
+        ensures starts { specs.Wrote result [] [] }
+        ensures features {
+            (result.features.zip64 ≡ true) × (specs.streams result.features ≡ true) × (result.features.times ≡ false)
+              × (result.features.encryption ≡ false) × (result.features.zstd ≡ false)
+        }
+    {
+        Writer::with(level, Features::USUAL)
+    }
+
+    /// The same for a file with nothing in it that `features` rules out. If only Zip64 has room for what comes, and it is
+    /// ruled out, then `start`, `add` or `finish` is `Unsupported`, and the file can't go on.
+    pub fn with(level: u8, features: Features) -> Writer
+        ensures good { specs.Keeps result }
+        ensures starts { specs.Wrote result [] [] }
+        ensures features { result.features ≡ features }
+    {
+        Writer {
+            level,
+            features,
+            names: Vec::new(),
+            directory: Vec::new(),
+            at: 0,
+            is_open: false,
+            last: Open {
+                path: Vec::new(),
+                is_folder: false,
+                mode: 0,
+                modified: Moment::FIRST,
+                exact: None,
+                seal: None,
+                code: None,
+                method: features.best(),
+                framer: None,
+                crc: 0,
+                size: 0,
+                packed_size: 0,
+                is_late: false,
+            },
+            pending: Vec::new(),
+        }
+    }
+
+    /// Ends the entry that gets data, if there is one.
+    fn close(&mut self, out: &mut Vec<u8>) -> Result<(), Error>
+        requires { specs.Keeps self.old }
+        ensures keeps { specs.Keeps self.new }
+        ensures closed { result ≡ Ok tt → (self.new.is_open ≡ false) × (self.new.pending ≡ []) }
+        ensures goes { result ≡ Ok tt → specs.Goes (λ files. files) self.old self.new out.old out.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.CantGoOn self.old.features e }
+    {
+        if self.is_open {
+            let size = self.last.size + self.pending.len();
+            let len = if self.last.is_late {
+                end_late(&mut self.last, &self.pending, self.level, self.at, out, &mut self.directory)?
+            } else {
+                end_early(&self.last, &self.pending, self.level, self.at, out, &mut self.directory)?
+            };
+            let at = self.at + len;
+            if at >= LIMIT {
+                return Err(Error::TooLong);
+            }
+            if self.features.rule_out(self.names.len() + 1, at, size) {
+                return Err(Error::Unsupported);
+            }
+            let name = Name { path: replace(&mut self.last.path, Vec::new()), is_folder: self.last.is_folder };
+            if self.names.try_push(name).is_err() {
+                return Err(Error::NoMemory);
+            }
+            self.at = at;
+            self.is_open = false;
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// Begins with this file or folder, and ends the one before it. The file's data may go on with `add`.
+    ///
+    /// It is `Invalid` if the path isn't safe, if it has 64 KiB, or if the mode has more than twelve bits. Then the writer
+    /// is as it was. Whether two paths go together is only known at the end, so `finish` says that. It is `TooLong` if
+    /// the file would have 4 EiB, and `Unsupported` if it needs Zip64 and may not have it.
+    pub fn start(&mut self, file: &File, out: &mut Vec<u8>) -> Result<(), Error>
+        requires { specs.Keeps self.old }
+        ensures keeps { specs.Keeps self.new }
+        ensures starts {
+            result ≡ Ok tt → specs.Goes (λ files. files ++ [ specs.asked_of file.now ]) self.old self.new out.old out.new
+        }
+        ensures refuses {
+            result ≡ Err types.Error.Invalid
+            → (specs.is_good file.now && specs.is_safe file.now.path.now ≡ false) × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e → (e ≡ types.Error.Invalid) ⊎ specs.CantGoOn self.old.features e
+        }
+    {
+        self.begin(file, None, None, out)
+    }
+
+    /// The same for a file whose exact time is known. That only goes into the file if `Features::times` is on, which it isn't
+    /// in `USUAL`, and otherwise this does what `start` does. Programs that can't read it take the time in `file`, so
+    /// that should be the same one: `Exact::moment` gives it for UTC.
+    ///
+    /// ```
+    /// let mut writer = Writer::with(6, Features { times: true, ..Features::USUAL });
+    /// writer.start_at(&file, Exact::from_unix(seconds, nanos)?, &mut out)?;
+    /// ```
+    ///
+    /// It is `Invalid` too if `ticks` is a number that stands for no time.
+    pub fn start_at(&mut self, file: &File, exact: Exact, out: &mut Vec<u8>) -> Result<(), Error>
+        requires { specs.Keeps self.old }
+        ensures keeps { specs.Keeps self.new }
+        ensures starts {
+            result ≡ Ok tt
+            → specs.Goes (λ files. files ++ [ specs.asked_at (specs.if_times self.old.features exact.ticks) file.now ])
+                self.old self.new out.old out.new
+        }
+        ensures refuses {
+            result ≡ Err types.Error.Invalid
+            → (specs.is_good file.now && specs.is_safe file.now.path.now && specs.is_time exact.ticks ≡ false)
+              × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e → (e ≡ types.Error.Invalid) ⊎ specs.CantGoOn self.old.features e
+        }
+    {
+        if !exact.is_time() {
+            return Err(Error::Invalid);
+        }
+        self.begin(file, if self.features.times { Some(exact) } else { None }, None, out)
+    }
+
+    /// The same for a file whose data is encrypted with a password, here and with each `add`. That only works if
+    /// `Features::encryption` is on, which it isn't in `USUAL`. Otherwise it is `Unsupported`, and the writer is as it was.
+    /// `exact` may be None, and is for `start_at`'s purpose.
+    ///
+    /// ```
+    /// let mut writer = Writer::with(6, Features { encryption: true, ..Features::USUAL });
+    /// let mut password = Password::new(b"correct horse battery staple", random)?;
+    /// writer.start_encrypted(&file, None, &mut password, &mut out)?;
+    /// ```
+    ///
+    /// **Only the data is encrypted.** Everyone can read the file's name, its size and its times. Its CRC-32 isn't in the file,
+    /// since that would tell something about the data (this is AE-2). A folder has no data, so nothing of it is encrypted.
+    ///
+    /// Making the key takes some milliseconds for each file. The file may have other files with other passwords, or with
+    /// none.
+    pub fn start_encrypted(
+        &mut self, file: &File, exact: Option<Exact>, password: &mut Password<'_>, out: &mut Vec<u8>,
+    ) -> Result<(), Error>
+        requires { specs.Keeps self.old }
+        ensures keeps { specs.Keeps self.new }
+        ensures starts {
+            result ≡ Ok tt
+            → specs.Goes
+                (λ files. files
+                  ++ [ specs.asked_with (specs.secret_for file.now password.old) (specs.times_for self.old.features exact)
+                    file.now ])
+                self.old self.new out.old out.new
+        }
+        ensures salts {
+            (password.new ≡ specs.used password.old)
+            ⊎ ((password.new ≡ password.old) × ((specs.is_folder file.now.content ≡ true) ⊎ (out.new ≡ out.old)))
+        }
+        ensures refuses {
+            result ≡ Err types.Error.Invalid
+            → (specs.is_good file.now && specs.is_safe file.now.path.now && specs.can_say (specs.ticks_of exact) ≡ false)
+              × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+        ensures off {
+            self.old.features.encryption ≡ false
+            → (result ≡ Err types.Error.Unsupported) × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e
+            → (e ≡ types.Error.Invalid) ⊎ (self.old.features.encryption ≡ false) ⊎ specs.CantGoOn self.old.features e
+        }
+    {
+        if !self.features.encryption {
+            return Err(Error::Unsupported);
+        }
+        if let Some(exact) = exact {
+            if !exact.is_time() {
+                return Err(Error::Invalid);
+            }
+        }
+        let seal = if is_folder(file) { None } else { Some(password.next()) };
+        self.begin(file, if self.features.times { exact } else { None }, seal, out)
+    }
+
+    /// Begins with this file or folder, which has this exact time and is encrypted with this, if any.
+    fn begin(
+        &mut self, file: &File, exact: Option<Exact>, seal: Option<Seal>, out: &mut Vec<u8>,
+    ) -> Result<(), Error>
+        requires { specs.Keeps self.old }
+        requires time { specs.can_say (specs.ticks_of exact) ≡ true }
+        requires may { self.old.features.times ≡ false → exact ≡ None }
+        requires may_seal { self.old.features.encryption ≡ false → seal ≡ None }
+        requires folder { specs.is_folder file.now.content ≡ true → seal ≡ None }
+        ensures keeps { specs.Keeps self.new }
+        ensures starts {
+            result ≡ Ok tt → (secret : Option specs.Secret) → specs.Seals seal secret
+            → specs.Goes (λ files. files ++ [ specs.asked_with secret (specs.ticks_of exact) file.now ])
+                self.old self.new out.old out.new
+        }
+        ensures refuses {
+            result ≡ Err types.Error.Invalid
+            → (specs.is_good file.now && specs.is_safe file.now.path.now ≡ false) × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e → (e ≡ types.Error.Invalid) ⊎ specs.CantGoOn self.old.features e
+        }
+    {
+        let name = file.path.as_bytes();
+        if file.mode >= 4096 || name.len() >= 65535 || !archive_names::is_safe(name) {
+            return Err(Error::Invalid);
+        }
+        let mut path = Vec::new();
+        if path.try_extend_from_copies(name).is_err() {
+            return Err(Error::NoMemory);
+        }
+        self.close(out)?;
+        self.last = Open {
+            path,
+            is_folder: is_folder(file),
+            mode: file.mode,
+            modified: file.modified,
+            exact,
+            seal,
+            code: None,
+            method: self.features.best(),
+            framer: None,
+            crc: 0,
+            size: 0,
+            packed_size: 0,
+            is_late: false,
+        };
+        self.is_open = true;
+        match file.content {
+            Content::Folder => Ok(()),
+            Content::Data(data) => self.add(data, out),
+        }
+    }
+
+    /// Takes more data for the file that was started last. It is `Invalid` if there is none, or if that is a folder, and
+    /// then the writer is as it was. It is `TooLong` if the file would have 4 EiB, and `Unsupported` if it needs Zip64
+    /// and may not have it.
+    pub fn add(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
+        requires { specs.Keeps self.old }
+        ensures keeps { specs.Keeps self.new }
+        ensures adds {
+            result ≡ Ok tt → specs.Goes (λ files. specs.more_last files data.now) self.old self.new out.old out.new
+        }
+        ensures refuses {
+            result ≡ Err types.Error.Invalid
+            → ((self.old.is_open && not self.old.last.is_folder) ≡ false) × (self.new ≡ self.old) × (out.new ≡ out.old)
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e → (e ≡ types.Error.Invalid) ⊎ specs.CantGoOn self.old.features e
+        }
+    {
+        if !self.is_open || self.last.is_folder {
+            return Err(Error::Invalid);
+        }
+        if !self.features.streams() {
+            if self.pending.try_extend_from_copies(data).is_err() {
+                return Err(Error::NoMemory);
+            }
+            if self.features.rule_out(self.names.len() + 1, self.at, self.pending.len()) {
+                return Err(Error::Unsupported);
+            }
+            return Ok(());
+        }
+        let mut data = data;
+        'pieces: while data.len() > PIECE - self.pending.len() {
+            let (piece, rest) = data.split_at(PIECE - self.pending.len());
+            if self.pending.is_empty() {
+                // Nothing has to be copied.
+                emit(&mut self.last, piece, self.level, false, out)?;
+            } else {
+                if self.pending.try_extend_from_copies(piece).is_err() {
+                    return Err(Error::NoMemory);
+                }
+                let result = emit(&mut self.last, &self.pending, self.level, false, out);
+                self.pending.clear();
+                result?;
+            }
+            let at = self.at + self.last.packed_size;
+            if at >= LIMIT {
+                return Err(Error::TooLong);
+            }
+            if self.features.rule_out(self.names.len() + 1, at, self.last.size) {
+                return Err(Error::Unsupported);
+            }
+            data = rest;
+        }
+        if self.pending.try_extend_from_copies(data).is_err() {
+            return Err(Error::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// Ends the last file, and adds the directory. It is `Invalid` if two paths don't go together: one comes twice, or lies
+    /// beneath one that is no folder. It is `Unsupported` if the file needs Zip64 and may not have it.
+    pub fn finish(self, out: &mut Vec<u8>) -> Result<(), Error>
+        requires { specs.Keeps self }
+        ensures ends { result ≡ Ok tt → specs.Ends self out.old out.new }
+        ensures refuses {
+            result ≡ Err types.Error.Invalid
+            → (files : List specs.Asked) (file : List ℕ) → specs.Wrote self files file
+            → specs.names_together (map specs.asked_name files) ≡ false
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e → (e ≡ types.Error.Invalid) ⊎ specs.CantGoOn self.features e
+        }
+    {
+        let mut it = self;
+        it.close(out)?;
+        match names_fit(&it.names) {
+            Some(true) => {}
+            Some(false) => return Err(Error::Invalid),
+            None => return Err(Error::NoMemory),
+        }
+        let count = it.names.len();
+        if !it.features.zip64 && needs_zip64(&it.directory, count, it.at) {
+            return Err(Error::Unsupported);
+        }
+        if append_end(out, &it.directory, count, it.at) { Ok(()) } else { Err(Error::NoMemory) }
+    }
+}
