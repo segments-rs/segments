@@ -1,0 +1,658 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! XMSS and XMSS^MT (RFC 8391), with SP 800-208's 192-bit and SHAKE256 parameter sets: stateful hash-based
+//! signatures, w = 16. Every OID of the reference implementation: XMSS at heights 10, 16 and 20, XMSS^MT from
+//! 20/2 to 60/12, each with SHA-256, SHA-512, SHAKE128, SHAKE256 and their 192-bit forms.
+//!
+//! Keys are those of the reference implementation (and of liboqs): the public key is OID ‖ root ‖ PUB_SEED, the
+//! private key OID ‖ idx ‖ SK_SEED ‖ SK_PRF ‖ root ‖ PUB_SEED, and WOTS+ secrets are PRF_keygen of SK_SEED,
+//! PUB_SEED and the address (SP 800-208 section 7.2.1). `sign` advances idx in the private key before it signs,
+//! and refuses once every leaf has signed: the caller must persist the private key before the signature leaves
+//! it, or a leaf may sign twice.
+//!
+//! Each tree is computed once, left to right, keeping a stack of at most 21 nodes (treehash), which yields the
+//! root and catches one leaf's authentication path as its nodes appear. SK_SEED and SK_PRF only ever enter
+//! hashes; every branch and index depends on the parameter set, positions, and the message digest's digits,
+//! which the signature reveals.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use keccak::{Shake128, Shake256};
+use sha256::Sha256;
+use sha512::Sha512;
+
+const SHA256: u32 = 0;
+const SHA512: u32 = 1;
+const SHAKE128: u32 = 2;
+const SHAKE256: u32 = 3;
+
+/// A parameter set: the hash, n, the total height h, the layers d (1 for XMSS), and whether it is XMSS^MT.
+#[derive(Clone, Copy, Drop)]
+struct Params {
+    valid: bool,
+    mt: bool,
+    oid: u32,
+    kind: u32,
+    n: usize,
+    h: usize,
+    d: usize,
+}
+
+/// The parameters of an OID (the reference implementation's tables), `valid` false for an unknown one.
+fn params(mt: bool, oid: u32) -> Params {
+    let mut p = Params { valid: false, mt, oid, kind: 0, n: 32, h: 10, d: 1 };
+    let family = if mt { oid.wrapping_sub(1) / 8 } else { oid.wrapping_sub(1) / 3 };
+    let shape = if mt { oid.wrapping_sub(1) % 8 } else { oid.wrapping_sub(1) % 3 };
+    if oid == 0 || family > 6 {
+        return p;
+    }
+    p.valid = true;
+    if family == 0 {
+        p.kind = SHA256;
+        p.n = 32;
+    } else if family == 1 {
+        p.kind = SHA512;
+        p.n = 64;
+    } else if family == 2 {
+        p.kind = SHAKE128;
+        p.n = 32;
+    } else if family == 3 {
+        p.kind = SHAKE256;
+        p.n = 64;
+    } else if family == 4 {
+        p.kind = SHA256;
+        p.n = 24;
+    } else if family == 5 {
+        p.kind = SHAKE256;
+        p.n = 32;
+    } else {
+        p.kind = SHAKE256;
+        p.n = 24;
+    }
+    if mt {
+        let hs = [20usize, 20, 40, 40, 40, 60, 60, 60];
+        let ds = [2usize, 4, 2, 4, 8, 3, 6, 12];
+        p.h = hs[(shape % 8) as usize];
+        p.d = ds[(shape % 8) as usize];
+    } else {
+        let hs = [10usize, 16, 20];
+        p.h = hs[(shape % 3) as usize];
+        p.d = 1;
+    }
+    p
+}
+
+/// The height of each layer's tree.
+fn hp_of(p: Params) -> usize {
+    let d = p.d % 13;
+    if d == 0 { 0 } else { (p.h % 61) / d % 21 }
+}
+
+fn wots_len(p: Params) -> usize {
+    2 * (p.n % 65) + 3
+}
+
+/// The index's bytes in a signature and private key: 4 for XMSS, ⌈h/8⌉ for XMSS^MT.
+fn idx_bytes(p: Params) -> usize {
+    if p.mt { ((p.h % 61) + 7) / 8 } else { 4 }
+}
+
+/// The public key's length, 0 for an unknown OID.
+pub fn public_len(mt: bool, oid: u32) -> usize {
+    let p = params(mt, oid);
+    if !p.valid { 0 } else { 4 + 2 * (p.n % 65) }
+}
+
+/// The private key's length, 0 for an unknown OID.
+pub fn secret_len(mt: bool, oid: u32) -> usize {
+    let p = params(mt, oid);
+    if !p.valid { 0 } else { 4 + idx_bytes(p) % 9 + 4 * (p.n % 65) }
+}
+
+/// The signature's length, 0 for an unknown OID.
+pub fn signature_len(mt: bool, oid: u32) -> usize {
+    let p = params(mt, oid);
+    if !p.valid {
+        return 0;
+    }
+    let n = p.n % 65;
+    idx_bytes(p) % 9 + n + (p.d % 13) * (wots_len(p) % 132 + hp_of(p) % 21) * n
+}
+
+fn byte_at(src: &[u8], at: usize) -> u8 {
+    match src.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+fn copy_in(dst: &mut [u8], at: usize, src: &[u8]) {
+    for i in 0..src.len() {
+        let idx = at.wrapping_add(i);
+        if idx < dst.len() {
+            dst[idx] = src[i];
+        }
+    }
+}
+
+/// `len` (at most 64) bytes of `src` from `at`, zero beyond.
+fn take(src: &[u8], at: usize, len: usize) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for i in 0..64usize {
+        if i < len {
+            out[i] = byte_at(src, at.wrapping_add(i));
+        }
+    }
+    out
+}
+
+fn word(x: usize) -> u32 {
+    (x % 4294967296) as u32
+}
+
+// ADRS words: layer 0, tree 1-2, type 3, OTS or L-tree address 4, chain or tree height 5, hash or tree index 6,
+// key and mask 7.
+fn set_word(adrs: &mut [u8; 32], w: usize, v: u32) {
+    let b = v.to_be_bytes();
+    for i in 0..4usize {
+        adrs[(4 * (w % 8) + i) % 32] = b[i];
+    }
+}
+
+fn set_tree(adrs: &mut [u8; 32], tree: u64) {
+    let b = tree.to_be_bytes();
+    for i in 0..8usize {
+        adrs[4 + i] = b[i];
+    }
+}
+
+/// toByte(x, padding length): n bytes, or 4 for the 192-bit sets. Callers take the first
+/// `if n == 24 { 4 } else { n }` bytes.
+fn pad(p: Params, x: u8) -> [u8; 64] {
+    let len = if (p.n % 65) == 24 { 4 } else { p.n % 65 };
+    let mut b = [0u8; 64];
+    b[(len.wrapping_sub(1)) % 64] = x;
+    b
+}
+
+/// The hash states that PRF keyed by PUB_SEED starts from: toByte(3) ‖ PUB_SEED, in the set's hash.
+#[derive(Clone, Copy, Drop)]
+struct Hashes {
+    p: Params,
+    seed: [u8; 64],
+    s256: Sha256,
+    s512: Sha512,
+    k128: Shake128,
+    k256: Shake256,
+}
+
+fn hashes(p: Params, pub_seed: &[u8; 64]) -> Hashes {
+    let n = (p.n % 65);
+    let pb = pad(p, 3);
+    let len = if p.n % 65 == 24 { 4usize } else { p.n % 65 };
+    let mut s256 = Sha256::new();
+    let mut s512 = Sha512::new();
+    let mut k128 = Shake128::new();
+    let mut k256 = Shake256::new();
+    if p.kind == SHA256 {
+        s256.update(&pb[..len]);
+        s256.update(&pub_seed[..n]);
+    } else if p.kind == SHA512 {
+        s512.update(&pb[..len]);
+        s512.update(&pub_seed[..n]);
+    } else if p.kind == SHAKE128 {
+        k128.update(&pb[..len]);
+        k128.update(&pub_seed[..n]);
+    } else {
+        k256.update(&pb[..len]);
+        k256.update(&pub_seed[..n]);
+    }
+    Hashes { p, seed: *pub_seed, s256, s512, k128, k256 }
+}
+
+/// The set's hash of a ‖ b ‖ c ‖ d, n bytes and zero beyond; `seeded` starts from toByte(3) ‖ PUB_SEED.
+fn hash(hs: &Hashes, seeded: bool, a: &[u8], b: &[u8], c: &[u8], d: &[u8]) -> [u8; 64] {
+    let n = (hs.p.n % 65);
+    let mut out = [0u8; 64];
+    if hs.p.kind == SHA256 {
+        let mut h = if seeded { hs.s256 } else { Sha256::new() };
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        h.update(d);
+        let r = h.finish();
+        for i in 0..32usize {
+            if i < n {
+                out[i] = r[i];
+            }
+        }
+    } else if hs.p.kind == SHA512 {
+        let mut h = if seeded { hs.s512 } else { Sha512::new() };
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        h.update(d);
+        out = h.finish();
+    } else if hs.p.kind == SHAKE128 {
+        let mut h = if seeded { hs.k128 } else { Shake128::new() };
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        h.update(d);
+        let mut r = h.finish();
+        r.read(&mut out[..n]);
+    } else {
+        let mut h = if seeded { hs.k256 } else { Shake256::new() };
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        h.update(d);
+        let mut r = h.finish();
+        r.read(&mut out[..n]);
+    }
+    out
+}
+
+/// PRF(PUB_SEED, ADRS) with the key-and-mask word set to `km`.
+fn prf(hs: &Hashes, adrs: &mut [u8; 32], km: u32) -> [u8; 64] {
+    set_word(adrs, 7, km);
+    hash(hs, true, adrs, &[], &[], &[])
+}
+
+/// F (RFC 8391 section 5.1): the keyed, masked chain step.
+fn f(hs: &Hashes, adrs: &mut [u8; 32], m: &[u8; 64]) -> [u8; 64] {
+    let n = (hs.p.n % 65);
+    let key = prf(hs, adrs, 0);
+    let bm = prf(hs, adrs, 1);
+    let mut x = [0u8; 64];
+    for i in 0..64usize {
+        x[i] = m[i] ^ bm[i];
+    }
+    let pb = pad(hs.p, 0);
+    let len = if hs.p.n % 65 == 24 { 4usize } else { hs.p.n % 65 };
+    hash(hs, false, &pb[..len], &key[..n], &x[..n], &[])
+}
+
+/// RAND_HASH (RFC 8391 algorithm 7): H of two masked nodes.
+fn rand_hash(hs: &Hashes, adrs: &mut [u8; 32], left: &[u8; 64], right: &[u8; 64]) -> [u8; 64] {
+    let n = (hs.p.n % 65);
+    let key = prf(hs, adrs, 0);
+    let bm0 = prf(hs, adrs, 1);
+    let bm1 = prf(hs, adrs, 2);
+    let mut x = [0u8; 128];
+    for i in 0..64usize {
+        if i < n {
+            x[i] = left[i] ^ bm0[i];
+            x[n + i] = right[i] ^ bm1[i];
+        }
+    }
+    let pb = pad(hs.p, 1);
+    let len = if hs.p.n % 65 == 24 { 4usize } else { hs.p.n % 65 };
+    hash(hs, false, &pb[..len], &key[..n], &x[..(2 * n) % 129], &[])
+}
+
+/// `steps` applications of F from hash address `start` (RFC 8391 algorithm 2).
+fn chain(hs: &Hashes, x: &[u8; 64], start: u32, steps: u32, adrs: &mut [u8; 32]) -> [u8; 64] {
+    let mut v = *x;
+    for t in 0..15u32 {
+        if t < steps {
+            set_word(adrs, 6, start.wrapping_add(t));
+            v = f(hs, adrs, &v);
+        }
+    }
+    v
+}
+
+/// The WOTS+ secret of chain i at the OTS address `adrs` names: PRF_keygen(SK_SEED, PUB_SEED ‖ ADRS) with the
+/// hash and key-and-mask words zero.
+fn wots_sk(hs: &Hashes, sk_seed: &[u8; 64], adrs: &[u8; 32], i: usize) -> [u8; 64] {
+    let n = (hs.p.n % 65);
+    let mut a = *adrs;
+    set_word(&mut a, 5, word(i));
+    set_word(&mut a, 6, 0);
+    set_word(&mut a, 7, 0);
+    let pb = pad(hs.p, 4);
+    let len = if hs.p.n % 65 == 24 { 4usize } else { hs.p.n % 65 };
+    hash(hs, false, &pb[..len], &sk_seed[..n], &hs.seed[..n], &a)
+}
+
+/// The len base-16 digits of an n-byte message and its checksum.
+fn digits(p: Params, m: &[u8; 64]) -> [u32; 131] {
+    let len1 = (2 * (p.n % 65)) % 129;
+    let mut out = [0u32; 131];
+    let mut csum = 0u32;
+    for i in 0..128usize {
+        if i < len1 {
+            let byte = m[(i / 2) % 64] as u32;
+            let d = if i % 2 == 0 { byte >> 4 } else { byte & 15 };
+            out[i] = d;
+            csum = csum.wrapping_add(15u32.wrapping_sub(d));
+        }
+    }
+    csum = csum << 4;
+    out[len1 % 131] = (csum >> 12) & 15;
+    out[(len1 + 1) % 131] = (csum >> 8) & 15;
+    out[(len1 + 2) % 131] = (csum >> 4) & 15;
+    out
+}
+
+/// The L-tree (RFC 8391 algorithm 8): the len chain ends compressed pairwise to one node.
+fn ltree(hs: &Hashes, ends: &mut [[u8; 64]; 131], adrs: &mut [u8; 32]) -> [u8; 64] {
+    let mut l = wots_len(hs.p) % 132;
+    let mut height = 0u32;
+    set_word(adrs, 5, 0);
+    for _ in 0..8 {
+        if l > 1 {
+            for i in 0..65usize {
+                if i < l / 2 {
+                    set_word(adrs, 6, word(i));
+                    let left = ends[(2 * i) % 131];
+                    let right = ends[(2 * i + 1) % 131];
+                    ends[i % 131] = rand_hash(hs, adrs, &left, &right);
+                }
+            }
+            if l % 2 == 1 {
+                ends[(l / 2) % 131] = ends[(l - 1) % 131];
+                l = l / 2 + 1;
+            } else {
+                l = l / 2;
+            }
+            height = height.wrapping_add(1);
+            set_word(adrs, 5, height);
+        }
+    }
+    ends[0]
+}
+
+/// Leaf i of the tree at `base` (layer and tree set): the L-tree of its WOTS+ public key.
+fn leaf(hs: &Hashes, sk_seed: &[u8; 64], base: &[u8; 32], i: usize) -> [u8; 64] {
+    let len = wots_len(hs.p) % 132;
+    let mut ots = *base;
+    set_word(&mut ots, 3, 0);
+    set_word(&mut ots, 4, word(i));
+    let mut ends = [[0u8; 64]; 131];
+    for j in 0..131usize {
+        if j < len {
+            let s = wots_sk(hs, sk_seed, &ots, j);
+            set_word(&mut ots, 5, word(j));
+            ends[j] = chain(hs, &s, 0, 15, &mut ots);
+        }
+    }
+    let mut lt = *base;
+    set_word(&mut lt, 3, 1);
+    set_word(&mut lt, 4, word(i));
+    ltree(hs, &mut ends, &mut lt)
+}
+
+/// The root of the tree at `base` and the authentication path of leaf `target`, each node made once.
+fn treehash(hs: &Hashes, sk_seed: &[u8; 64], base: &[u8; 32], target: usize) -> ([u8; 64], [[u8; 64]; 20]) {
+    let hp = hp_of(hs.p) % 21;
+    let mut stack = [[0u8; 64]; 21];
+    let mut heights = [0usize; 21];
+    let mut sp = 0usize;
+    let mut auth = [[0u8; 64]; 20];
+    for i in 0..(1usize << hp) {
+        let mut node = leaf(hs, sk_seed, base, i);
+        let mut height = 0usize;
+        let mut index = i;
+        let mut done = false;
+        for _ in 0..21 {
+            if !done {
+                if height < hp && index == ((target >> (height % 64)) ^ 1) {
+                    auth[height % 20] = node;
+                }
+                if sp > 0 && heights[(sp - 1) % 21] == height {
+                    let left = stack[(sp - 1) % 21];
+                    sp = sp - 1;
+                    let mut a = *base;
+                    set_word(&mut a, 3, 2);
+                    set_word(&mut a, 4, 0);
+                    set_word(&mut a, 5, word(height));
+                    set_word(&mut a, 6, word(index >> 1));
+                    node = rand_hash(hs, &mut a, &left, &node);
+                    height = height.wrapping_add(1);
+                    index = index >> 1;
+                } else {
+                    done = true;
+                }
+            }
+        }
+        stack[sp % 21] = node;
+        heights[sp % 21] = height;
+        sp = sp.wrapping_add(1);
+    }
+    (stack[0], auth)
+}
+
+/// XMSS's key pair from SK_SEED, SK_PRF and PUB_SEED, each n bytes (the reference implementation's
+/// xmss_core_seed_keypair; liboqs draws them in that order). Writes the public key and the private key with
+/// idx 0. False, writing nothing, if the OID is unknown or a length is wrong. The caller draws the seeds from
+/// `getrandom`.
+pub fn keygen(mt: bool, oid: u32, sk_seed: &[u8], sk_prf: &[u8], pub_seed: &[u8], pk: &mut [u8], sk: &mut [u8]) -> bool {
+    let p = params(mt, oid);
+    let n = (p.n % 65);
+    if !p.valid || sk_seed.len() != n || sk_prf.len() != n || pub_seed.len() != n {
+        return false;
+    }
+    if pk.len() != public_len(mt, oid) || sk.len() != secret_len(mt, oid) {
+        return false;
+    }
+    let seed = take(pub_seed, 0, n);
+    let secret = take(sk_seed, 0, n);
+    let hs = hashes(p, &seed);
+    let mut base = [0u8; 32];
+    set_word(&mut base, 0, word((p.d % 13).wrapping_sub(1)));
+    let (root, _) = treehash(&hs, &secret, &base, 0);
+    let ib = idx_bytes(p) % 9;
+    copy_in(pk, 0, &oid.to_be_bytes());
+    copy_in(pk, 4, &root[..n]);
+    copy_in(pk, 4 + n, pub_seed);
+    for i in 0..sk.len() {
+        sk[i] = 0;
+    }
+    copy_in(sk, 0, &oid.to_be_bytes());
+    copy_in(sk, 4 + ib, sk_seed);
+    copy_in(sk, 4 + ib + n, sk_prf);
+    copy_in(sk, 4 + ib + 2 * n, &root[..n]);
+    copy_in(sk, 4 + ib + 3 * n, pub_seed);
+    true
+}
+
+/// The message digest H_msg(r ‖ root ‖ toByte(idx, n), M) (RFC 8391 section 5.1).
+fn h_msg(hs: &Hashes, r: &[u8; 64], root: &[u8; 64], idx: u64, msg: &[u8]) -> [u8; 64] {
+    let n = (hs.p.n % 65);
+    let mut key = [0u8; 192];
+    for i in 0..64usize {
+        if i < n {
+            key[i] = r[i];
+            key[n + i] = root[i];
+        }
+    }
+    let b = idx.to_be_bytes();
+    for i in 0..8usize {
+        key[(3 * n).wrapping_sub(8).wrapping_add(i) % 192] = b[i];
+    }
+    let pb = pad(hs.p, 2);
+    let len = if hs.p.n % 65 == 24 { 4usize } else { hs.p.n % 65 };
+    hash(hs, false, &pb[..len], &key[..(3 * n) % 193], msg, &[])
+}
+
+/// Signs `msg` with the private key `sk` at its index, which it advances first, into `sig` (signature_len long).
+/// False, with `sk` unchanged, if the OID is unknown, a length is wrong, or every leaf has signed.
+pub fn sign(mt: bool, sk: &mut [u8], msg: &[u8], sig: &mut [u8]) -> bool {
+    let mut oid = 0u32;
+    for i in 0..4usize {
+        oid = (oid << 8) | byte_at(sk, i) as u32;
+    }
+    let p = params(mt, oid);
+    let n = (p.n % 65);
+    if !p.valid || sk.len() != secret_len(mt, oid) || sig.len() != signature_len(mt, oid) {
+        return false;
+    }
+    let ib = idx_bytes(p) % 9;
+    let mut idx = 0u64;
+    for i in 0..8usize {
+        if i < ib {
+            idx = (idx << 8) | byte_at(sk, 4 + i) as u64;
+        }
+    }
+    let h = p.h % 61;
+    if (idx >> (h % 64)) != 0 {
+        return false;
+    }
+    // The next index goes into the key before anything else.
+    let next = idx.wrapping_add(1).to_be_bytes();
+    for i in 0..8usize {
+        if i < ib {
+            copy_in(sk, 4 + i, &[next[(8 - ib + i) % 8]]);
+        }
+    }
+    let sk_seed = take(sk, 4 + ib, n);
+    let sk_prf = take(sk, 4 + ib + n, n);
+    let root = take(sk, 4 + ib + 2 * n, n);
+    let pub_seed = take(sk, 4 + ib + 3 * n, n);
+    let hs = hashes(p, &pub_seed);
+    let mut idx32 = [0u8; 32];
+    let b = idx.to_be_bytes();
+    for i in 0..8usize {
+        idx32[24 + i] = b[i];
+    }
+    let pb = pad(p, 3);
+    let len = if p.n % 65 == 24 { 4usize } else { p.n % 65 };
+    let r = hash(&hs, false, &pb[..len], &sk_prf[..n], &idx32, &[]);
+    let mut m = h_msg(&hs, &r, &root, idx, msg);
+    let cur = idx.to_be_bytes();
+    for i in 0..8usize {
+        if i < ib {
+            copy_in(sig, i, &[cur[(8 - ib + i) % 8]]);
+        }
+    }
+    copy_in(sig, ib, &r[..n]);
+    let hp = hp_of(p) % 21;
+    let wl = wots_len(p) % 132;
+    let mut at = ib + n;
+    let mut tree = idx >> (hp % 64);
+    let mut leaf_i = (idx & (1u64 << hp).wrapping_sub(1)) as usize;
+    for layer in 0..12usize {
+        if layer < p.d {
+            let mut base = [0u8; 32];
+            set_word(&mut base, 0, word(layer));
+            set_tree(&mut base, tree);
+            let (top, auth) = treehash(&hs, &sk_seed, &base, leaf_i);
+            let mut ots = base;
+            set_word(&mut ots, 3, 0);
+            set_word(&mut ots, 4, word(leaf_i));
+            let d = digits(p, &m);
+            for j in 0..131usize {
+                if j < wl {
+                    let s = wots_sk(&hs, &sk_seed, &ots, j);
+                    set_word(&mut ots, 5, word(j));
+                    let v = chain(&hs, &s, 0, d[j], &mut ots);
+                    copy_in(sig, at, &v[..n]);
+                    at = at.wrapping_add(n);
+                }
+            }
+            for k in 0..20usize {
+                if k < hp {
+                    copy_in(sig, at, &auth[k][..n]);
+                    at = at.wrapping_add(n);
+                }
+            }
+            m = top;
+            leaf_i = (tree & (1u64 << hp).wrapping_sub(1)) as usize;
+            tree = tree >> (hp % 64);
+        }
+    }
+    true
+}
+
+/// Whether `sig` signs `msg` under the public key `pk`, whose OID names the parameter set.
+pub fn verify(mt: bool, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let mut oid = 0u32;
+    for i in 0..4usize {
+        oid = (oid << 8) | byte_at(pk, i) as u32;
+    }
+    let p = params(mt, oid);
+    let n = (p.n % 65);
+    if !p.valid || pk.len() != public_len(mt, oid) || sig.len() != signature_len(mt, oid) {
+        return false;
+    }
+    let root = take(pk, 4, n);
+    let pub_seed = take(pk, 4 + n, n);
+    let hs = hashes(p, &pub_seed);
+    let ib = idx_bytes(p) % 9;
+    let mut idx = 0u64;
+    for i in 0..8usize {
+        if i < ib {
+            idx = (idx << 8) | byte_at(sig, i) as u64;
+        }
+    }
+    let h = p.h % 61;
+    if (idx >> (h % 64)) != 0 {
+        return false;
+    }
+    let r = take(sig, ib, n);
+    let mut m = h_msg(&hs, &r, &root, idx, msg);
+    let hp = hp_of(p) % 21;
+    let wl = wots_len(p) % 132;
+    let mut at = ib + n;
+    let mut tree = idx >> (hp % 64);
+    let mut leaf_i = (idx & (1u64 << hp).wrapping_sub(1)) as usize;
+    for layer in 0..12usize {
+        if layer < p.d {
+            let mut base = [0u8; 32];
+            set_word(&mut base, 0, word(layer));
+            set_tree(&mut base, tree);
+            let mut ots = base;
+            set_word(&mut ots, 3, 0);
+            set_word(&mut ots, 4, word(leaf_i));
+            let d = digits(p, &m);
+            let mut ends = [[0u8; 64]; 131];
+            for j in 0..131usize {
+                if j < wl {
+                    let s = take(sig, at, n);
+                    set_word(&mut ots, 5, word(j));
+                    ends[j] = chain(&hs, &s, d[j], 15u32.wrapping_sub(d[j]), &mut ots);
+                    at = at.wrapping_add(n);
+                }
+            }
+            let mut lt = base;
+            set_word(&mut lt, 3, 1);
+            set_word(&mut lt, 4, word(leaf_i));
+            let mut node = ltree(&hs, &mut ends, &mut lt);
+            let mut index = leaf_i;
+            for k in 0..20usize {
+                if k < hp {
+                    let auth = take(sig, at, n);
+                    at = at.wrapping_add(n);
+                    let mut a = base;
+                    set_word(&mut a, 3, 2);
+                    set_word(&mut a, 4, 0);
+                    set_word(&mut a, 5, word(k));
+                    set_word(&mut a, 6, word(index >> 1));
+                    if index % 2 == 1 {
+                        node = rand_hash(&hs, &mut a, &auth, &node);
+                    } else {
+                        node = rand_hash(&hs, &mut a, &node, &auth);
+                    }
+                    index = index >> 1;
+                }
+            }
+            m = node;
+            leaf_i = (tree & (1u64 << hp).wrapping_sub(1)) as usize;
+            tree = tree >> (hp % 64);
+        }
+    }
+    let mut same = true;
+    for i in 0..64usize {
+        if i < n && m[i] != root[i] {
+            same = false;
+        }
+    }
+    same
+}
