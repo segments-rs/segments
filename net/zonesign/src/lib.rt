@@ -1,0 +1,606 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A whole zone signed: its DNSKEY records, an NSEC (RFC 4034) or NSEC3 (RFC 5155) record for each name, and an RRSIG over
+//! each set that is the zone's own. For a signer that runs offline: no IO, and running out of memory is an error.
+//!
+//! - **Nothing is left out:** each record is at a name that gets a denial record, or hidden below a delegation or a DNAME
+//!   (`names`), and the bitmaps list just the types that are there (`bitmap`). Both are proved. That the records are put
+//!   together right is tested, against BIND's `dnssec-signzone` and `dnssec-verify`, and `ldns-verify-zone`.
+//! - **NSEC3** is as RFC 9276 wants it: no salt, and no extra rounds of hashing.
+//! - **The same input gives the same bytes:** no signature needs random bytes, and nothing here reads a clock.
+//! - **Several signers** (RFC 8901): each signs the same zone with its own key, and lists the public keys of the others too
+//!   (`signed_with`). Then a resolver may have the keys from one server and an answer from another.
+//! - **Signing again:** a signature that the zone has already is kept if it is still good for long enough. It is made again
+//!   with its own dates, and is good if it comes out the same.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod bitmap;
+mod names;
+#[cfg(test)]
+mod tests;
+
+pub use bitmap::bitmap;
+pub use names::{nodes, types_at, Node};
+
+use dnssec::{after, nsec3_hash, Name};
+use dnssign::{Key, Refused, Term};
+use zone::{Added, Record, TtlFrom, Zone};
+
+use names::{name_of, shown};
+
+const SOA: u16 = 6;
+const DS: u16 = 43;
+const RRSIG: u16 = 46;
+const NSEC: u16 = 47;
+const DNSKEY: u16 = 48;
+const NSEC3: u16 = 50;
+const NSEC3PARAM: u16 = 51;
+const CDS: u16 = 59;
+const CDNSKEY: u16 = 60;
+const ZONEMD: u16 = 63;
+const HASH: usize = 20;
+
+/// How the zone says what doesn't exist.
+#[derive(Clone, Copy, Drop)]
+pub enum Denial {
+    Nsec,
+    /// With `opt_out`, delegations without a DS record are left out (RFC 5155 section 6).
+    Nsec3 { opt_out: bool },
+}
+
+/// How to sign.
+#[derive(Clone, Copy, Drop)]
+pub struct Plan {
+    /// The dates of the signatures, in seconds since 1970 modulo 2^32.
+    pub starts: u32,
+    pub expires: u32,
+    pub denial: Denial,
+    /// Keep a signature of the zone's that is good for more than so many seconds after `starts`.
+    pub keep: Option<u32>,
+    /// Add CDS and CDNSKEY records of our keys, and of the other signers' that have the SEP flag, for the parent to read (RFC 7344), in place of any there are.
+    pub publish: bool,
+    /// The type of the CDS records' digests, one that `Key::ds` makes: 2 is SHA-256.
+    pub digest: u8,
+    /// The SOA record's serial number, in place of the one it has, which must not be a later one (RFC 1982).
+    pub serial: Option<u32>,
+}
+
+/// Why a zone isn't signed.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// There is no SOA record at the zone's name.
+    NoSoa,
+    /// The serial number asked for isn't after the zone's own.
+    Serial,
+    /// It has a ZONEMD record, a digest of the zone (RFC 8976), which signing would make wrong.
+    Digest,
+    /// A record's owner isn't a name, or the records are out of order.
+    Name,
+    /// The zone's name is too long for the names of NSEC3 records.
+    LongName,
+    /// Two names have the same hash.
+    Collision,
+    NoKey,
+    /// Another signer's record isn't a key that may sign for the zone (RFC 4034 section 2.1).
+    OtherKey,
+    /// Another signer's key is of an algorithm that none of ours has. Each set needs a signature of every algorithm that the keys
+    /// have (RFC 4035 section 2.2), so all signers have to use the same ones (RFC 8901 section 4).
+    OtherAlgorithm,
+    /// DS records with digests of the type asked for aren't made.
+    DsType,
+    /// This set can't be signed. The owner is in wire form.
+    Set { owner: [u8; 255], owner_len: usize, kind: u16, why: Refused },
+    NoMemory,
+}
+
+fn cannot(owner: &[u8], kind: u16, why: Refused) -> Fault {
+    let mut name = [0u8; 255];
+    let mut len = 0;
+    for k in 0..owner.len() {
+        if k >= 255 {
+            break;
+        }
+        name[k] = owner[k];
+        len = k + 1;
+    }
+    Fault::Set { owner: name, owner_len: len, kind, why }
+}
+
+/// Adds a record.
+fn put(out: &mut Zone, owner: &[u8], kind: u16, ttl: u32, data: &[u8]) -> Result<(), Fault> {
+    let mut name = [0u8; 255];
+    if owner.len() > 255 {
+        return Err(Fault::Name);
+    }
+    for k in 0..owner.len() {
+        name[k] = owner[k];
+    }
+    let r = Record {
+        line: 0,
+        owner: name,
+        owner_len: owner.len(),
+        ttl,
+        ttl_from: TtlFrom::Given,
+        ttl_capped: false,
+        ttl_written: ttl,
+        class: 1,
+        kind,
+        data_len: data.len(),
+        run: 0,
+        generated: false,
+    };
+    match out.add(&r, data) {
+        Ok(Added::Kept) => Ok(()),
+        Ok(Added::OutOfZone) => Err(Fault::Name),
+        Err(_) => Err(Fault::NoMemory),
+    }
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Fault> {
+    match out.try_extend_from_copies(bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Fault::NoMemory),
+    }
+}
+
+fn four(b: &[u8], at: usize) -> Option<u32> {
+    let b = b.get(at..at.checked_add(4)?)?;
+    Some(((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32))
+}
+
+/// The TTL of the SOA record, and that of denials: the smaller one of it and the SOA's last number (RFC 9077).
+fn soa_ttls(zone: &Zone) -> Result<(u32, u32), Fault> {
+    let Some(rr) = zone.get(0) else { return Err(Fault::NoSoa) };
+    if rr.kind != SOA || zone::compare_names(rr.owner, zone.origin()) != 0 {
+        return Err(Fault::NoSoa);
+    }
+    let Some(least) = four(rr.data, rr.data.len().saturating_sub(4)) else { return Err(Fault::NoSoa) };
+    Ok((rr.ttl, if least < rr.ttl { least } else { rr.ttl }))
+}
+
+/// An SOA record's data with this serial number, which is the first of the five numbers at its end.
+fn numbered(data: &[u8], serial: u32) -> Result<Vec<u8>, Fault> {
+    let at = data.len().saturating_sub(20);
+    let (Some(old), Some(head), Some(tail)) = (four(data, at), data.get(..at), data.get(at.saturating_add(4)..)) else { return Err(Fault::NoSoa) };
+    if serial != old && !after(serial, old) {
+        return Err(Fault::Serial);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    append(&mut out, head)?;
+    append(&mut out, &[(serial >> 24) as u8, ((serial >> 16) % 256) as u8, ((serial >> 8) % 256) as u8, (serial % 256) as u8])?;
+    append(&mut out, tail)?;
+    Ok(out)
+}
+
+/// The DNSKEY records of these keys, for the zone with the name `origin`, in wire form.
+pub fn key_records(origin: &[u8], keys: &[Key], ttl: u32, budget: usize) -> Result<Zone, Fault> {
+    let Some(mut out) = Zone::new(origin, budget) else { return Err(Fault::Name) };
+    for k in 0..keys.len() {
+        put(&mut out, origin, DNSKEY, ttl, keys[k].data())?;
+    }
+    let _ = out.finish();
+    Ok(out)
+}
+
+/// The data of the DS record for a DNSKEY record's data, as `Key::ds` gives it: the first bytes, so many. `None` for a type of digest that
+/// nobody should make any more.
+pub fn ds_of(key: &[u8], zone: &Name, digest: u8) -> Option<([u8; 52], usize)> {
+    match digest {
+        2 | 4 | 5 | 6 => {}
+        _ => return None,
+    }
+    let algorithm = *key.get(3)?;
+    let (made, len) = dnssec::ds_digest(digest, zone, key)?;
+    let tag = dnssec::tag_of(key).to_be_bytes();
+    let mut out = [0u8; 52];
+    out[0] = tag[0];
+    out[1] = tag[1];
+    out[2] = algorithm;
+    out[3] = digest;
+    for k in 0..dnssec::DS_DIGEST_MOST {
+        out[4 + k] = made[k];
+    }
+    Some((out, len.checked_add(4)?))
+}
+
+/// Adds the keys of the other signers. Those with the SEP flag are for the parent too.
+fn add_others(out: &mut Zone, others: &Zone, keys: &[Key], apex: &Name, plan: &Plan, ttl: u32) -> Result<(), Fault> {
+    for k in 0..others.len() {
+        let Some(rr) = others.get(k) else { break };
+        if rr.kind != DNSKEY || zone::compare_names(rr.owner, out.origin()) != 0 {
+            continue;
+        }
+        if !dnssec::is_zone_key(rr.data) || rr.data.len() < 5 {
+            return Err(Fault::OtherKey);
+        }
+        let mut known = false;
+        for j in 0..keys.len() {
+            if keys[j].algorithm() == rr.data[3] {
+                known = true;
+            }
+        }
+        if !known {
+            return Err(Fault::OtherAlgorithm);
+        }
+        let mut origin = [0u8; 255];
+        let len = out.origin().len();
+        for j in 0..len {
+            if let (Some(to), Some(from)) = (origin.get_mut(j), out.origin().get(j)) {
+                *to = *from;
+            }
+        }
+        let Some(origin) = origin.get(..len) else { return Err(Fault::Name) };
+        // One that is ours or in the zone already is dropped by `finish`.
+        put(out, origin, DNSKEY, ttl, rr.data)?;
+        if plan.publish && dnssec::is_entry_point(rr.data) {
+            put(out, origin, CDNSKEY, ttl, rr.data)?;
+            let Some((ds, len)) = ds_of(rr.data, apex, plan.digest) else { return Err(Fault::DsType) };
+            put(out, origin, CDS, ttl, ds.get(..len).unwrap_or(&[]))?;
+        }
+    }
+    Ok(())
+}
+
+/// The zone without what signing makes, and with the keys' records: finished.
+fn bare(zone: &Zone, keys: &[Key], others: Option<&Zone>, apex: &Name, plan: &Plan, budget: usize) -> Result<Zone, Fault> {
+    let (soa_ttl, _) = soa_ttls(zone)?;
+    let Some(mut out) = Zone::new(zone.origin(), budget) else { return Err(Fault::Name) };
+    let mut key_ttl = soa_ttl;
+    for k in 0..zone.len() {
+        let Some(rr) = zone.get(k) else { break };
+        let top = zone::compare_names(rr.owner, zone.origin()) == 0;
+        if top && rr.kind == ZONEMD {
+            return Err(Fault::Digest);
+        }
+        if top && rr.kind == DNSKEY {
+            key_ttl = rr.ttl;
+        }
+        let made = match rr.kind {
+            RRSIG | NSEC | NSEC3 => true,
+            NSEC3PARAM => top,
+            CDS | CDNSKEY => top && plan.publish,
+            _ => false,
+        };
+        if made {
+            continue;
+        }
+        match plan.serial {
+            Some(serial) if top && rr.kind == SOA => put(&mut out, rr.owner, SOA, rr.ttl, numbered(rr.data, serial)?.as_slice())?,
+            _ => put(&mut out, rr.owner, rr.kind, rr.ttl, rr.data)?,
+        }
+    }
+    for k in 0..keys.len() {
+        // One that the zone has already is dropped by `finish`.
+        put(&mut out, zone.origin(), DNSKEY, key_ttl, keys[k].data())?;
+        if plan.publish {
+            put(&mut out, zone.origin(), CDNSKEY, key_ttl, keys[k].data())?;
+            let Some((ds, len)) = keys[k].ds(apex, plan.digest) else { return Err(Fault::DsType) };
+            put(&mut out, zone.origin(), CDS, key_ttl, ds.get(..len).unwrap_or(&[]))?;
+        }
+    }
+    if let Some(others) = others {
+        add_others(&mut out, others, keys, apex, plan, key_ttl)?;
+    }
+    if let Denial::Nsec3 { .. } = plan.denial {
+        // SHA-1, no flags, no extra rounds, no salt.
+        put(&mut out, zone.origin(), NSEC3PARAM, 0, &[1, 0, 0, 0, 0])?;
+    }
+    let _ = out.finish();
+    Ok(out)
+}
+
+/// The first record of `zone` that isn't before `owner`.
+fn first_at(zone: &Zone, owner: &[u8]) -> usize {
+    let mut low: usize = 0;
+    let mut high = zone.len();
+    for _ in 0..64 {
+        if low >= high {
+            break;
+        }
+        let mid = low + (high - low) / 2;
+        let before = match zone.get(mid) {
+            Some(rr) => zone::compare_names(rr.owner, owner) < 0,
+            None => false,
+        };
+        if before {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// A signature by the key over a set that `old` has already, if it will be good for more than `keep` seconds after `starts`:
+/// it is one if signing with its dates gives it again.
+fn kept(old: &Zone, key: &Key, apex: &Name, owner: &[u8], name: &Name, kind: u16, ttl: u32, records: &[&[u8]], starts: u32, keep: u32) -> Result<Option<Vec<u8>>, Refused> {
+    let mut best: Option<Vec<u8>> = None;
+    for k in first_at(old, owner)..old.len() {
+        let Some(rr) = old.get(k) else { break };
+        if zone::compare_names(rr.owner, owner) != 0 {
+            break;
+        }
+        if rr.kind != RRSIG || rr.data.len() < 18 {
+            continue;
+        }
+        let d = rr.data;
+        let covers = ((d[0] as u16) << 8) | (d[1] as u16);
+        let tag = ((d[16] as u16) << 8) | (d[17] as u16);
+        if covers != kind || d[2] != key.algorithm() || tag != key.tag() || rr.ttl != ttl {
+            continue;
+        }
+        let (Some(expires), Some(from)) = (four(d, 8), four(d, 12)) else { continue };
+        if after(from, starts) || !after(expires, starts.wrapping_add(keep)) {
+            continue;
+        }
+        // `keep` may be over half the circle of times, on which nothing is after anything.
+        if !after(expires, starts) {
+            continue;
+        }
+        let again = dnssign::sign(key, apex, name, kind, &Term { ttl, starts: from, expires }, records)?;
+        if again.as_slice() == d {
+            best = Some(again);
+        }
+    }
+    Ok(best)
+}
+
+/// What each signature is made with.
+#[derive(Clone, Copy, Drop)]
+struct Signer<'a> {
+    keys: &'a [Key],
+    apex: &'a Name,
+    plan: &'a Plan,
+    old: &'a Zone,
+}
+
+impl<'a> Signer<'a> {
+    /// Adds the signatures over a set, one for each key.
+    fn add(&self, out: &mut Zone, owner: &[u8], name: &Name, kind: u16, ttl: u32, records: &[&[u8]]) -> Result<(), Refused> {
+        let term = Term { ttl, starts: self.plan.starts, expires: self.plan.expires };
+        for k in 0..self.keys.len() {
+            let key = &self.keys[k];
+            let had = match self.plan.keep {
+                Some(keep) => kept(self.old, key, self.apex, owner, name, kind, ttl, records, term.starts, keep)?,
+                None => None,
+            };
+            let data = match had {
+                Some(d) => d,
+                None => dnssign::sign(key, self.apex, name, kind, &term, records)?,
+            };
+            if put(out, owner, RRSIG, ttl, data.as_slice()).is_err() {
+                return Err(Refused::NoMemory);
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the signatures over each set of a node that is the zone's own: at a delegation, only the DS set. Whether there
+    /// are any.
+    fn sets(&self, out: &mut Zone, zone: &Zone, node: &Node, name: &Name) -> Result<bool, Fault> {
+        let mut any = false;
+        let mut datas: Vec<&[u8]> = Vec::new();
+        for k in node.first..node.end {
+            let Some(rr) = zone.get(k) else { break };
+            if datas.try_reserve(1).is_err() || datas.push_within_capacity(rr.data).is_err() {
+                return Err(Fault::NoMemory);
+            }
+            // The set ends where the next record is of another type.
+            if k + 1 < node.end {
+                if let Some(next) = zone.get(k + 1) {
+                    if next.kind == rr.kind {
+                        continue;
+                    }
+                }
+            }
+            if !node.cut || rr.kind == DS {
+                any = true;
+                if let Err(why) = self.add(out, rr.owner, name, rr.kind, rr.ttl, datas.as_slice()) {
+                    return Err(cannot(rr.owner, rr.kind, why));
+                }
+            }
+            datas.truncate(0);
+        }
+        Ok(any)
+    }
+
+    /// Adds a denial record and its signatures.
+    fn denial(&self, out: &mut Zone, owner: &[u8], name: &Name, kind: u16, ttl: u32, data: &[u8]) -> Result<(), Fault> {
+        put(out, owner, kind, ttl, data)?;
+        match self.add(out, owner, name, kind, ttl, &[data]) {
+            Ok(()) => Ok(()),
+            Err(why) => Err(cannot(owner, kind, why)),
+        }
+    }
+}
+
+/// The bitmap of a node's types, with these added.
+fn listed(zone: &Zone, node: &Node, more: &[u16]) -> Result<Vec<u8>, Fault> {
+    let Some(mut types) = types_at(zone, node) else { return Err(Fault::NoMemory) };
+    if types.try_extend_from_copies(more).is_err() {
+        return Err(Fault::NoMemory);
+    }
+    match bitmap(types.as_slice()) {
+        Some(b) => Ok(b),
+        None => Err(Fault::NoMemory),
+    }
+}
+
+/// The name of a node, as it is written and as a `Name`.
+fn named<'z>(zone: &'z Zone, node: &Node) -> Result<(&'z [u8], Name), Fault> {
+    let Some(rr) = zone.get(node.first) else { return Err(Fault::Name) };
+    match name_of(rr.owner) {
+        Some(name) => Ok((rr.owner, name)),
+        None => Err(Fault::Name),
+    }
+}
+
+/// A name's place in the NSEC3 chain. One without records of its own has names below it (RFC 5155 section 7.1).
+#[derive(Clone, Copy, Drop)]
+struct Hashed {
+    hash: [u8; HASH],
+    /// The node, and whether something at it is signed.
+    node: Option<(usize, bool)>,
+}
+
+fn before(a: &[u8; HASH], b: &[u8; HASH]) -> bool
+    ensures { result ≡ specs.before a.now b.now }
+{
+    let mut k = 0;
+    while k < HASH {
+        if a[k] != b[k] {
+            return a[k] < b[k];
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Whether each hash comes before the next one, so that none is there twice.
+fn rising(all: &[Hashed]) -> bool
+    ensures { result ≡ true → specs.Rising all.now }
+{
+    let mut k = 1;
+    while k < all.len() {
+        if !before(&all[k - 1].hash, &all[k].hash) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Puts a name's hash in its place among those there are.
+fn insert(all: &mut Vec<Hashed>, one: Hashed) -> Result<(), Fault> {
+    let mut low: usize = 0;
+    let mut high = all.len();
+    for _ in 0..64 {
+        if low >= high || high > all.len() {
+            break;
+        }
+        let mid = low + (high - low) / 2;
+        if before(&all[mid].hash, &one.hash) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low > all.len() || all.try_insert(low, one).is_err() {
+        return Err(Fault::NoMemory);
+    }
+    Ok(())
+}
+
+/// The owner of an NSEC3 record: the hash in base32hex, then the zone's name.
+fn hashed_owner(hash: &[u8; HASH], origin: &[u8]) -> Result<([u8; 255], usize), Fault> {
+    let mut out = [0u8; 255];
+    if origin.len() > 255 - 33 {
+        return Err(Fault::LongName);
+    }
+    out[0] = 32;
+    for g in 0..4 {
+        let mut v: u64 = 0;
+        for k in 0..5 {
+            v = (v << 8) | hash[5 * g + k] as u64;
+        }
+        for k in 0..8 {
+            let d = ((v >> (35 - 5 * k as u32)) % 32) as u8;
+            out[1 + 8 * g + k] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+        }
+    }
+    for k in 0..origin.len() {
+        out[33 + k] = origin[k];
+    }
+    Ok((out, 33 + origin.len()))
+}
+
+/// The zone signed with each of the keys, in BIND's order. It may take `budget` bytes, twice.
+pub fn signed(zone: &Zone, keys: &[Key], plan: &Plan, budget: usize) -> Result<Zone, Fault> {
+    signed_with(zone, keys, None, plan, budget)
+}
+
+/// The same for one of several signers (RFC 8901). `others` has the DNSKEY records of the others, at the zone's name; what else
+/// is in it doesn't matter. They are listed and signed beside ours, and sign nothing here.
+///
+/// Whoever has one of these keys can sign for the zone. So take them only from who has to have them.
+pub fn signed_with(zone: &Zone, keys: &[Key], others: Option<&Zone>, plan: &Plan, budget: usize) -> Result<Zone, Fault> {
+    if keys.is_empty() {
+        return Err(Fault::NoKey);
+    }
+    let Some(apex) = name_of(zone.origin()) else { return Err(Fault::Name) };
+    let plain = bare(zone, keys, others, &apex, plan, budget)?;
+    let (_, ttl) = soa_ttls(&plain)?;
+    let nodes = nodes(&plain, &apex)?;
+    let Some(mut out) = Zone::new(zone.origin(), budget) else { return Err(Fault::Name) };
+    for k in 0..plain.len() {
+        let Some(rr) = plain.get(k) else { break };
+        put(&mut out, rr.owner, rr.kind, rr.ttl, rr.data)?;
+    }
+    let signer = Signer { keys, apex: &apex, plan, old: zone };
+    match plan.denial {
+        Denial::Nsec => {
+            for i in 0..nodes.len() {
+                let (owner, name) = named(&plain, &nodes[i])?;
+                let _ = signer.sets(&mut out, &plain, &nodes[i], &name)?;
+                // The last one comes round to the first.
+                let next = if i + 1 < nodes.len() { i + 1 } else { 0 };
+                let (next, _) = named(&plain, &nodes[next])?;
+                let types = listed(&plain, &nodes[i], &[RRSIG, NSEC])?;
+                let mut data: Vec<u8> = Vec::new();
+                append(&mut data, next)?;
+                append(&mut data, types.as_slice())?;
+                signer.denial(&mut out, owner, &name, NSEC, ttl, data.as_slice())?;
+            }
+        }
+        Denial::Nsec3 { opt_out } => {
+            let mut all: Vec<Hashed> = Vec::new();
+            let mut last = apex;
+            for i in 0..nodes.len() {
+                let (_, name) = named(&plain, &nodes[i])?;
+                let any = signer.sets(&mut out, &plain, &nodes[i], &name)?;
+                if opt_out && nodes[i].cut && !any {
+                    continue;
+                }
+                insert(&mut all, Hashed { hash: nsec3_hash(&name, 0, &[]), node: Some((i, any)) })?;
+                // The names between it and those above it that have a place already. The names below a name follow it, so
+                // the last one shares the most labels with this one.
+                let depth = name.labels();
+                for up in 1..dnssec::LABELS_MOST {
+                    if depth.saturating_sub(up) <= name.common(&last) || depth.saturating_sub(up) <= apex.labels() {
+                        break;
+                    }
+                    insert(&mut all, Hashed { hash: nsec3_hash(&name.parent(up), 0, &[]), node: None })?;
+                }
+                last = name;
+            }
+            if !rising(all.as_slice()) {
+                return Err(Fault::Collision);
+            }
+            for i in 0..all.len() {
+                let (own, len) = hashed_owner(&all[i].hash, zone.origin())?;
+                let Some(owner) = own.get(..len) else { return Err(Fault::LongName) };
+                let Some(name) = name_of(owner) else { return Err(Fault::LongName) };
+                let next = if i + 1 < all.len() { i + 1 } else { 0 };
+                let mut data: Vec<u8> = Vec::new();
+                append(&mut data, &[1, if opt_out { 1 } else { 0 }, 0, 0, 0, HASH as u8])?;
+                append(&mut data, &all[next].hash)?;
+                if let Some((node, any)) = all[i].node {
+                    let Some(node) = nodes.get(node) else { return Err(Fault::Name) };
+                    let more: &[u16] = if any { &[RRSIG] } else { &[] };
+                    let types = listed(&plain, node, more)?;
+                    append(&mut data, types.as_slice())?;
+                }
+                signer.denial(&mut out, owner, &name, NSEC3, ttl, data.as_slice())?;
+            }
+        }
+    }
+    let _ = out.finish();
+    // Finds records out of order, on which a server's searches rest.
+    if out.index().is_err() {
+        return Err(Fault::Name);
+    }
+    Ok(out)
+}
