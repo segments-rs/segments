@@ -1,0 +1,653 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! From JSON to the bytes of a message.
+//!
+//! What is still to be written stands on a stack, the next thing last. A message has its fields put there in the order of
+//! their numbers. How long a message is shows only at its end, so its head is put before it then.
+
+use crate::Unknown;
+use crate::mask;
+use crate::number::{float, integer, named};
+use crate::special::{NULL, Special, special, type_of};
+use crate::time::{duration, timestamp};
+use crate::wire::{Range, append, enclose, is_plain, is_signed, put_bytes, put_tag, put_value, put_varint, wire_of};
+use json::Kind as Json;
+use protobuf::{LENGTH, VARINT};
+use protobuf_text::{FieldType, Kind, Message, Schema};
+use std::cmp::Ordering;
+
+/// Why JSON is refused, mostly with the place of the byte where it goes wrong.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Memory ran out.
+    Memory,
+    /// This is not one value of JSON, or more than 63 objects and lists stand inside one another.
+    Syntax,
+    /// The message has no field with this name, or there is no such extension, type or name of an enum's value.
+    Unknown(usize),
+    /// The field is there already, or another one of its oneof is.
+    Repeated(usize),
+    /// The field can't have this value.
+    Value(usize),
+    /// The message that starts here lacks a required field.
+    Missing(usize),
+}
+
+/// What is still to be written.
+#[derive(Clone, Copy)]
+enum Task {
+    /// What is inside a message. One that an Any holds has the member `@type` too.
+    Message { message: Message, value: Range, is_held: bool },
+    /// All that a field has.
+    Field { field: FieldType, value: Range },
+    /// One message of a field, with its head.
+    Element { field: FieldType, value: Range },
+    /// An entry of a map.
+    Entry { field: FieldType, key: Range, value: Range },
+    /// The head of the message whose inside starts at `start`. An empty one that an Any holds isn't written.
+    Head { start: usize, number: u32, is_group: bool, is_held: bool },
+}
+
+/// A member of an object, by the field that it names.
+#[derive(Clone, Copy)]
+struct Found {
+    field: FieldType,
+    at: usize,
+    value: Range,
+}
+
+/// An entry of a map, with a number that has the same order as its key, or the key as a string.
+#[derive(Clone, Copy)]
+struct Entry {
+    rank: u64,
+    name: Range,
+    key: Range,
+    value: Range,
+}
+
+#[derive(Drop)]
+struct Text<'a> {
+    schema: &'a Schema,
+    doc: &'a [u8],
+    unknown: Unknown,
+    todo: Vec<Task>,
+    out: Vec<u8>,
+}
+
+/// Reads a message as JSON has it and gives its bytes. The fields come in the order of their numbers, and the entries of a
+/// map in the order of their keys.
+pub fn read(schema: &Schema, message: Message, json: &[u8], unknown: Unknown) -> Result<Vec<u8>, Fault> {
+    let Some(value) = json::root(json) else {
+        return Err(Fault::Syntax);
+    };
+    let mut it = Text { schema, doc: json, unknown, todo: Vec::new(), out: Vec::new() };
+    it.add(Task::Message { message, value, is_held: false })?;
+    // Each value in the text makes a few tasks, so there are far fewer than this.
+    for _ in 0..usize::MAX {
+        let Some(task) = it.todo.pop() else {
+            return Ok(it.out);
+        };
+        it.run(task)?;
+    }
+    Err(Fault::Syntax)
+}
+
+fn done(is_done: bool) -> Result<(), Fault> {
+    if is_done { Ok(()) } else { Err(Fault::Memory) }
+}
+
+fn room<T: Drop>(to: &mut Vec<T>, it: T) -> Result<(), Fault> {
+    match to.try_push(it) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Fault::Memory),
+    }
+}
+
+/// The order of bytes, as of numbers, in which what is cut short comes first.
+fn order(a: &[u8], b: &[u8]) -> Ordering {
+    for i in 0..a.len() {
+        if i >= b.len() {
+            return Ordering::Greater;
+        }
+        match a[i].cmp(&b[i]) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    if a.len() < b.len() { Ordering::Less } else { Ordering::Equal }
+}
+
+fn bytes_of(all: &[u8], at: Range) -> &[u8] {
+    protobuf::bytes_at(all, at.0, at.1)
+}
+
+/// The bits of a kind's integer as a number that has the same order.
+fn rank(kind: Kind, value: u64) -> u64 {
+    if is_signed(kind) { value ^ (1 << 63) } else { value }
+}
+
+/// Whether the whole text is one number of JSON.
+fn is_number(text: &[u8]) -> bool {
+    json::root(text) == Some((0, text.len())) && json::kind(text, 0) == Some(Json::Number)
+}
+
+/// Whether a number has a point or an exponent, which the key of a map may not.
+fn has_fraction(text: &[u8]) -> bool {
+    for &c in text {
+        if c == b'.' || c == b'e' || c == b'E' {
+            return true;
+        }
+    }
+    false
+}
+
+impl<'a> Text<'a> {
+    fn add(&mut self, it: Task) -> Result<(), Fault> {
+        room(&mut self.todo, it)
+    }
+
+    fn kind(&self, value: Range) -> Json {
+        match json::kind(self.doc, value.0) {
+            Some(it) => it,
+            None => Json::Null,
+        }
+    }
+
+    fn run(&mut self, task: Task) -> Result<(), Fault> {
+        match task {
+            Task::Message { message, value, is_held } => self.message(message, value, is_held),
+            Task::Field { field, value } => self.field(field, value),
+            Task::Element { field, value } => self.element(field, value),
+            Task::Entry { field, key, value } => self.entry(field, key, value),
+            Task::Head { start, number, is_group, is_held } => {
+                if is_held && self.out.len() <= start {
+                    return Ok(());
+                }
+                done(enclose(&mut self.out, start, number, is_group))
+            }
+        }
+    }
+
+    /// The bytes that a string says.
+    fn string(&self, value: Range) -> Result<Vec<u8>, Fault> {
+        if self.kind(value) != Json::String {
+            return Err(Fault::Value(value.0));
+        }
+        let Some(mut said) = protobuf::heap::zeroed(value.1.saturating_sub(value.0)) else {
+            return Err(Fault::Memory);
+        };
+        let Some(n) = json::string(self.doc, value, &mut said) else {
+            return Err(Fault::Value(value.0));
+        };
+        said.truncate(n);
+        Ok(said)
+    }
+
+    /// The field with this number of a message with a form of its own.
+    fn own(&self, message: Message, number: u32, value: Range) -> Result<FieldType, Fault> {
+        match self.schema.field_by_number(message, number) {
+            Some(it) => Ok(it),
+            None => Err(Fault::Unknown(value.0)),
+        }
+    }
+
+    fn message(&mut self, message: Message, value: Range, is_held: bool) -> Result<(), Fault> {
+        match special(self.schema.name(message)) {
+            Special::No | Special::Empty => self.fields(message, value, is_held),
+            Special::Any => self.any(message, value),
+            Special::Timestamp => {
+                let said = self.string(value)?;
+                self.pair(timestamp(&said), value)
+            }
+            Special::Duration => {
+                let said = self.string(value)?;
+                self.pair(duration(&said), value)
+            }
+            Special::FieldMask => self.paths(value),
+            Special::Wrapper => {
+                let field = self.own(message, 1, value)?;
+                self.scalar(field, value, !field.is_implicit)
+            }
+            Special::Struct => {
+                if self.kind(value) != Json::Object {
+                    return Err(Fault::Value(value.0));
+                }
+                let field = self.own(message, 1, value)?;
+                self.add(Task::Field { field, value })
+            }
+            Special::ListValue => {
+                if self.kind(value) != Json::Array {
+                    return Err(Fault::Value(value.0));
+                }
+                let field = self.own(message, 1, value)?;
+                self.add(Task::Field { field, value })
+            }
+            Special::Value => {
+                let number = match self.kind(value) {
+                    Json::Null => 1,
+                    Json::Number => 2,
+                    Json::String => 3,
+                    Json::Boolean(_) => 4,
+                    Json::Object => 5,
+                    Json::Array => 6,
+                };
+                let field = self.own(message, number, value)?;
+                if field.kind == Kind::Message { self.add(Task::Element { field, value }) } else { self.scalar(field, value, true) }
+            }
+        }
+    }
+
+    /// Writes the seconds and the nanoseconds of a Timestamp or a Duration.
+    fn pair(&mut self, it: Option<(i64, i32)>, value: Range) -> Result<(), Fault> {
+        let Some((seconds, nanos)) = it else {
+            return Err(Fault::Value(value.0));
+        };
+        if seconds != 0 {
+            done(put_tag(&mut self.out, 1, VARINT) && put_varint(&mut self.out, protobuf::from_i64(seconds)))?;
+        }
+        if nanos != 0 {
+            done(put_tag(&mut self.out, 2, VARINT) && put_varint(&mut self.out, protobuf::from_i32(nanos)))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the paths of a FieldMask.
+    fn paths(&mut self, value: Range) -> Result<(), Fault> {
+        let said = self.string(value)?;
+        if said.is_empty() {
+            return Ok(());
+        }
+        let mut from: usize = 0;
+        for i in 0..said.len().saturating_add(1) {
+            if i < said.len() && said[i] != b',' {
+                continue;
+            }
+            let mut path = Vec::new();
+            match mask::from_json(said.get(from..i).unwrap_or(b""), &mut path) {
+                Some(is_done) => done(is_done && put_bytes(&mut self.out, 1, &path))?,
+                None => return Err(Fault::Value(value.0)),
+            }
+            from = i.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Finds the fields that an object has, and puts them on the stack.
+    fn fields(&mut self, message: Message, value: Range, is_held: bool) -> Result<(), Fault> {
+        let Some(members) = json::members(self.doc, value.0) else {
+            return Err(Fault::Value(value.0));
+        };
+        let mut found: Vec<Found> = Vec::new();
+        for (key, value) in members {
+            let name = self.string(key)?;
+            if is_held && name.as_slice() == b"@type".as_slice() {
+                continue;
+            }
+            let last = name.len().saturating_sub(1);
+            let field = if last > 0 && name[0] == b'[' && name[last] == b']' {
+                self.schema.extension(message, name.get(1..last).unwrap_or(b""))
+            } else {
+                self.schema.field_by_name(message, &name)
+            };
+            match field {
+                Some(field) => room(&mut found, Found { field, at: key.0, value })?,
+                None if self.unknown == Unknown::Omit => {}
+                None => return Err(Fault::Unknown(key.0)),
+            }
+        }
+        found.sort_unstable_by(|a, b| match a.field.number.cmp(&b.field.number) {
+            Ordering::Equal => a.at.cmp(&b.at),
+            other => other,
+        });
+        let mut required: usize = 0;
+        for i in 0..found.len() {
+            let it = found[i];
+            if i > 0 && found[i - 1].field.number == it.field.number {
+                return Err(Fault::Repeated(it.at));
+            }
+            if self.is_absent(it) {
+                continue;
+            }
+            if it.field.is_required {
+                required = required.saturating_add(1);
+            }
+            for k in 0..i {
+                let other = found[k];
+                if it.field.shares_oneof(&other.field) && !self.is_absent(other) {
+                    return Err(Fault::Repeated(if it.at < other.at { other.at } else { it.at }));
+                }
+            }
+        }
+        if required < self.schema.required(message) {
+            return Err(Fault::Missing(value.0));
+        }
+        for i in 0..found.len() {
+            let it = found[found.len() - 1 - i];
+            if !self.is_absent(it) {
+                self.add(Task::Field { field: it.field, value: it.value })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the member is `null`, and that is no value of its field.
+    fn is_absent(&self, it: Found) -> bool {
+        self.kind(it.value) == Json::Null && (it.field.is_repeated || !self.takes_null(it.field))
+    }
+
+    /// Whether `null` is a value of this type.
+    fn takes_null(&self, field: FieldType) -> bool {
+        match field.message() {
+            Some(message) => special(self.schema.name(message)) == Special::Value,
+            None => self.schema.enum_name(&field) == NULL,
+        }
+    }
+
+    fn field(&mut self, field: FieldType, value: Range) -> Result<(), Fault> {
+        if field.is_map {
+            return self.map(field, value);
+        }
+        if !field.is_repeated {
+            return if field.kind == Kind::Message { self.element(field, value) } else { self.scalar(field, value, !field.is_implicit) };
+        }
+        let doc = self.doc;
+        let Some(elements) = json::elements(doc, value.0) else {
+            return Err(Fault::Value(value.0));
+        };
+        if field.kind == Kind::Message {
+            let first = self.todo.len();
+            for value in elements {
+                self.not_null(field, value)?;
+                self.add(Task::Element { field, value })?;
+            }
+            if let Some(all) = self.todo.get_mut(first..) {
+                all.reverse();
+            }
+            return Ok(());
+        }
+        if !field.is_packed {
+            for value in elements {
+                self.not_null(field, value)?;
+                self.scalar(field, value, true)?;
+            }
+            return Ok(());
+        }
+        let start = self.out.len();
+        for value in elements {
+            self.not_null(field, value)?;
+            if let Some(bits) = self.plain(field, value)? {
+                done(put_value(&mut self.out, field.kind, bits))?;
+            }
+        }
+        if self.out.len() == start { Ok(()) } else { done(enclose(&mut self.out, start, field.number, false)) }
+    }
+
+    /// Refuses `null` in a list or a map, unless it is a value there.
+    fn not_null(&self, field: FieldType, value: Range) -> Result<(), Fault> {
+        if self.kind(value) == Json::Null && !self.takes_null(field) { Err(Fault::Value(value.0)) } else { Ok(()) }
+    }
+
+    /// Starts a message of a field.
+    fn element(&mut self, field: FieldType, value: Range) -> Result<(), Fault> {
+        let Some(message) = field.message() else {
+            return Err(Fault::Value(value.0));
+        };
+        self.add(Task::Head { start: self.out.len(), number: field.number, is_group: field.is_group, is_held: false })?;
+        self.add(Task::Message { message, value, is_held: false })
+    }
+
+    /// The fields of a map's entries: the key and the value.
+    fn of_entry(&self, field: FieldType, at: usize) -> Result<(FieldType, FieldType), Fault> {
+        let Some(message) = field.message() else {
+            return Err(Fault::Value(at));
+        };
+        match (self.schema.field_by_number(message, 1), self.schema.field_by_number(message, 2)) {
+            (Some(key), Some(value)) => Ok((key, value)),
+            _ => Err(Fault::Value(at)),
+        }
+    }
+
+    /// The key of a map as a number, which for a string is 0.
+    fn key(&self, field: FieldType, name: &[u8], at: usize) -> Result<u64, Fault> {
+        let bits = if field.kind == Kind::String {
+            Some(0)
+        } else if field.kind == Kind::Bool {
+            if name == b"true" { Some(1) } else if name == b"false" { Some(0) } else { None }
+        } else if is_number(name) && !has_fraction(name) {
+            integer(name, field.kind)
+        } else {
+            None
+        };
+        match bits {
+            Some(bits) => Ok(bits),
+            None => Err(Fault::Value(at)),
+        }
+    }
+
+    fn map(&mut self, field: FieldType, value: Range) -> Result<(), Fault> {
+        let Some(members) = json::members(self.doc, value.0) else {
+            return Err(Fault::Value(value.0));
+        };
+        let (of_key, of_value) = self.of_entry(field, value.0)?;
+        let mut names: Vec<u8> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        for (key, value) in members {
+            self.not_null(of_value, value)?;
+            let name = self.string(key)?;
+            let bits = self.key(of_key, &name, key.0)?;
+            let start = names.len();
+            if of_key.kind == Kind::String {
+                done(append(&mut names, &name))?;
+            }
+            room(&mut entries, Entry { rank: rank(of_key.kind, bits), name: (start, names.len()), key, value })?;
+        }
+        entries.sort_unstable_by(|a, b| match by_key(&names, a, b) {
+            Ordering::Equal => a.key.0.cmp(&b.key.0),
+            other => other,
+        });
+        for i in 1..entries.len() {
+            if by_key(&names, &entries[i - 1], &entries[i]) == Ordering::Equal {
+                return Err(Fault::Repeated(entries[i].key.0));
+            }
+        }
+        for i in 0..entries.len() {
+            // Messages wait on the stack, and what comes first there goes last.
+            if of_value.kind == Kind::Message {
+                let it = entries[entries.len() - 1 - i];
+                self.add(Task::Entry { field, key: it.key, value: it.value })?;
+            } else {
+                let it = entries[i];
+                self.entry(field, it.key, it.value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes an entry of a map, or starts it if its value is a message. It always has both its key and its value.
+    fn entry(&mut self, field: FieldType, key: Range, value: Range) -> Result<(), Fault> {
+        let (of_key, of_value) = self.of_entry(field, value.0)?;
+        let start = self.out.len();
+        let name = self.string(key)?;
+        let bits = self.key(of_key, &name, key.0)?;
+        if of_key.kind == Kind::String {
+            done(put_bytes(&mut self.out, 1, &name))?;
+        } else {
+            done(put_tag(&mut self.out, 1, wire_of(of_key.kind)) && put_value(&mut self.out, of_key.kind, bits))?;
+        }
+        if of_value.kind == Kind::Message {
+            self.add(Task::Head { start, number: field.number, is_group: false, is_held: false })?;
+            return self.element(of_value, value);
+        }
+        let before = self.out.len();
+        self.scalar(of_value, value, true)?;
+        if self.out.len() == before {
+            // The value is a name that the enum doesn't have, so the entry goes too.
+            self.out.truncate(start);
+            return Ok(());
+        }
+        done(enclose(&mut self.out, start, field.number, false))
+    }
+
+    /// Writes a value that is no message, with its tag. A zero is written only if `always`.
+    fn scalar(&mut self, field: FieldType, value: Range, always: bool) -> Result<(), Fault> {
+        if is_plain(field.kind) {
+            let Some(bits) = self.plain(field, value)? else {
+                return Ok(());
+            };
+            if bits == 0 && !always {
+                return Ok(());
+            }
+            return done(put_tag(&mut self.out, field.number, wire_of(field.kind)) && put_value(&mut self.out, field.kind, bits));
+        }
+        let mut said = self.string(value)?;
+        if field.kind == Kind::Bytes {
+            let n = said.len();
+            let Some(mut bytes) = protobuf::heap::zeroed(n) else {
+                return Err(Fault::Memory);
+            };
+            let Some(n) = from_base64(&mut said, &mut bytes) else {
+                return Err(Fault::Value(value.0));
+            };
+            bytes.truncate(n);
+            said = bytes;
+        }
+        if said.is_empty() && !always { Ok(()) } else { done(put_bytes(&mut self.out, field.number, &said)) }
+    }
+
+    /// The 64 bits of a number, a boolean or an enum. None if it is a name that the enum doesn't have, and that is left out.
+    fn plain(&self, field: FieldType, value: Range) -> Result<Option<u64>, Fault> {
+        let fault = Err(Fault::Value(value.0));
+        let kind = self.kind(value);
+        if field.kind == Kind::Bool {
+            return match kind {
+                Json::Boolean(is) => Ok(Some(if is { 1 } else { 0 })),
+                _ => fault,
+            };
+        }
+        let bits = match kind {
+            Json::Number => {
+                let text = bytes_of(self.doc, value);
+                match field.kind {
+                    Kind::Double => float(text, true),
+                    Kind::Float => float(text, false),
+                    Kind::Enum => match integer(text, Kind::Enum) {
+                        Some(bits) if self.schema.allows_number(&field, protobuf::to_i32(bits)) => Some(bits),
+                        _ => None,
+                    },
+                    kind => integer(text, kind),
+                }
+            }
+            Json::String => {
+                let said = self.string(value)?;
+                if field.kind == Kind::Enum {
+                    return match self.schema.value_number(&field, &said) {
+                        Some(number) => Ok(Some(protobuf::from_i32(number))),
+                        None if self.unknown == Unknown::Omit => Ok(None),
+                        None => Err(Fault::Unknown(value.0)),
+                    };
+                }
+                let is_double = field.kind == Kind::Double;
+                if is_double || field.kind == Kind::Float {
+                    match named(&said, is_double) {
+                        Some(bits) => Some(bits),
+                        None => if is_number(&said) { float(&said, is_double) } else { None },
+                    }
+                } else if is_number(&said) {
+                    integer(&said, field.kind)
+                } else {
+                    None
+                }
+            }
+            Json::Null if self.schema.enum_name(&field) == NULL => Some(0),
+            _ => None,
+        };
+        if bits.is_some() { Ok(bits) } else { fault }
+    }
+
+    /// An Any: the member `@type` has the URL of what it holds, whose fields stand beside it, or whose own form is the
+    /// member `value`.
+    fn any(&mut self, message: Message, value: Range) -> Result<(), Fault> {
+        let doc = self.doc;
+        let Some(members) = json::members(doc, value.0) else {
+            return Err(Fault::Value(value.0));
+        };
+        let mut url_at: Option<Range> = None;
+        let mut held: Option<Range> = None;
+        let mut other: Option<usize> = None;
+        for (key, it) in members {
+            let name = self.string(key)?;
+            if name.as_slice() == b"@type".as_slice() {
+                if url_at.is_some() {
+                    return Err(Fault::Repeated(key.0));
+                }
+                url_at = Some(it);
+            } else if name.as_slice() == b"value".as_slice() && held.is_none() {
+                held = Some(it);
+            } else {
+                other = Some(key.0);
+            }
+        }
+        let Some(url_at) = url_at else {
+            return if held.is_none() && other.is_none() { Ok(()) } else { Err(Fault::Value(value.0)) };
+        };
+        let url = self.string(url_at)?;
+        let Some(inner) = self.schema.message_by_name(type_of(&url)) else {
+            return Err(Fault::Unknown(url_at.0));
+        };
+        let number = self.own(message, 1, value)?.number;
+        done(put_bytes(&mut self.out, number, &url))?;
+        self.add(Task::Head { start: self.out.len(), number: 2, is_group: false, is_held: true })?;
+        let of = special(self.schema.name(inner));
+        if of == Special::No {
+            return self.add(Task::Message { message: inner, value, is_held: true });
+        }
+        if let Some(at) = other {
+            if self.unknown == Unknown::Refuse {
+                return Err(Fault::Unknown(at));
+            }
+        }
+        match held {
+            Some(value) => self.add(Task::Message { message: inner, value, is_held: false }),
+            None if of == Special::Empty => Ok(()),
+            None => Err(Fault::Value(value.0)),
+        }
+    }
+}
+
+fn by_key(names: &[u8], a: &Entry, b: &Entry) -> Ordering {
+    match a.rank.cmp(&b.rank) {
+        Ordering::Equal => order(bytes_of(names, a.name), bytes_of(names, b.name)),
+        other => other,
+    }
+}
+
+/// Decodes base64 of either alphabet, with or without padding. Gives how many bytes it is.
+fn from_base64(text: &mut [u8], out: &mut [u8]) -> Option<usize> {
+    let mut end = text.len();
+    if end % 4 == 0 {
+        for _ in 0..2 {
+            if text.get(end.saturating_sub(1)) == Some(&b'=') {
+                end = end.saturating_sub(1);
+            }
+        }
+    }
+    let mut is_standard = false;
+    let mut is_url = false;
+    for i in 0..end {
+        let Some(c) = text.get_mut(i) else { break };
+        if *c == b'+' {
+            is_standard = true;
+            *c = b'-';
+        } else if *c == b'/' {
+            is_standard = true;
+            *c = b'_';
+        } else if *c == b'-' || *c == b'_' {
+            is_url = true;
+        }
+    }
+    if is_standard && is_url {
+        return None;
+    }
+    base64::decode_url(text.get(..end)?, out)
+}

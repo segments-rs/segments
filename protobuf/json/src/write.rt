@@ -1,0 +1,498 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! From the bytes of a message to JSON.
+//!
+//! The crate `protobuf_text` first puts the bytes in order: each field once, or its values one after another, by their
+//! numbers, and only the member of a oneof that counts. After that one pass over them is enough. The same is done for
+//! what an Any holds.
+
+use crate::Unknown;
+use crate::mask;
+use crate::number::{Shown, decimal, shown};
+use crate::special::{NULL, Special, special, type_of};
+use crate::time::{Line, show_duration, show_timestamp};
+use crate::wire::{Range, append, from_wire, is_narrow, is_plain, record, value_at, wire_of};
+use json::{DEPTH_MOST, Writer};
+use protobuf::{LENGTH, VARINT, bytes_at};
+use protobuf_text::{FieldType, Kind, Message, Schema, Unknown as Rest};
+use std::str;
+
+/// Why no JSON is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteFault {
+    /// Memory ran out.
+    Memory,
+    /// The bytes are no message.
+    Malformed,
+    /// The field with this number is unknown, and `Unknown::Refuse` was asked for.
+    Unknown(u32),
+    /// A message lacks a required field.
+    Missing,
+    /// More than 63 objects and lists would stand inside one another.
+    TooDeep,
+    /// The field with this number is a `string` and not UTF-8.
+    NotUtf8(u32),
+    /// An Any holds a type that the schema doesn't have.
+    Type,
+    /// A Timestamp, a Duration, a FieldMask or a Value that JSON has no form for, such as a time in the year 10000.
+    Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Message,
+    /// The entries of a Struct are the members of an object.
+    Struct,
+    /// The values of a ListValue are the elements of a list.
+    List,
+    /// What an Any holds is still to be written, as the member `value`.
+    Held,
+    /// That is written, and only the end of the Any's object is missing.
+    Shut,
+}
+
+/// A message that is not written to its end. Each has an object or a list of its own open.
+#[derive(Clone, Copy)]
+struct Frame {
+    message: Message,
+    mode: Mode,
+    /// The next record.
+    at: usize,
+    end: usize,
+    /// The number of the field whose list or map is open, or 0.
+    open: u32,
+    is_map: bool,
+}
+
+#[derive(Drop)]
+struct Walk<'a> {
+    schema: &'a Schema,
+    unknown: Unknown,
+    /// The message, and after it what each Any held.
+    bytes: Vec<u8>,
+    frames: Vec<Frame>,
+    out: Writer,
+}
+
+/// Writes the message that these bytes are as JSON, without whitespace. `read` gives the same message back, unless
+/// `unknown` left something out.
+pub fn write(schema: &Schema, message: Message, bytes: &[u8], unknown: Unknown) -> Result<Vec<u8>, WriteFault>
+    ensures { elim result [ Ok text ↦ specs.IsJson text | Err _ ↦ ⊤ ] }
+{
+    let bytes = settled(schema, message, bytes, unknown)?;
+    let end = bytes.len();
+    let mut it = Walk { schema, unknown, bytes, frames: Vec::new(), out: Writer::new() };
+    it.begin(message, (0, end))?;
+    // A step passes a record or ends a message, so there are far fewer than this.
+    for _ in 0..usize::MAX {
+        if !it.step()? {
+            break;
+        }
+    }
+    let Walk { out, .. } = it;
+    match out.finish() {
+        Ok(text) => Ok(text),
+        Err(json::Fault::Memory) => Err(WriteFault::Memory),
+        Err(json::Fault::Depth) => Err(WriteFault::TooDeep),
+        Err(_) => Err(WriteFault::Malformed),
+    }
+}
+
+/// The same message with each field once, or its values one after another, by their numbers.
+fn settled(schema: &Schema, message: Message, bytes: &[u8], unknown: Unknown) -> Result<Vec<u8>, WriteFault> {
+    let rest = match unknown {
+        Unknown::Refuse => Rest::Refuse,
+        Unknown::Omit => Rest::Omit,
+    };
+    let text = match protobuf_text::write(schema, message, bytes, rest, usize::MAX) {
+        Ok(text) => text,
+        Err(fault) => {
+            return Err(match fault {
+                protobuf_text::WriteFault::Memory | protobuf_text::WriteFault::TooLong => WriteFault::Memory,
+                protobuf_text::WriteFault::Malformed => WriteFault::Malformed,
+                protobuf_text::WriteFault::Unknown(number) => WriteFault::Unknown(number),
+                protobuf_text::WriteFault::Missing => WriteFault::Missing,
+                protobuf_text::WriteFault::TooDeep => WriteFault::TooDeep,
+                protobuf_text::WriteFault::NotUtf8(number) => WriteFault::NotUtf8(number),
+            });
+        }
+    };
+    match protobuf_text::read(schema, message, &text) {
+        Ok(bytes) => Ok(bytes),
+        Err(protobuf_text::Fault::Memory) => Err(WriteFault::Memory),
+        Err(_) => Err(WriteFault::Malformed),
+    }
+}
+
+fn text(bytes: &[u8]) -> Result<&str, WriteFault> {
+    match str::from_utf8(bytes) {
+        Ok(it) => Ok(it),
+        Err(_) => Err(WriteFault::Malformed),
+    }
+}
+
+fn done(is_done: bool) -> Result<(), WriteFault> {
+    if is_done { Ok(()) } else { Err(WriteFault::Memory) }
+}
+
+/// The last record with this number and wire type in a range.
+fn find(bytes: &[u8], at: Range, number: u32, wire: u32) -> Result<Option<(u64, Range)>, WriteFault> {
+    let mut found = None;
+    let mut p = at.0;
+    while p < at.1 {
+        let Some(it) = record(bytes, p, at.1) else {
+            return Err(WriteFault::Malformed);
+        };
+        if it.number == number && it.wire == wire {
+            found = Some((it.value, it.inside));
+        }
+        p = it.next;
+    }
+    Ok(found)
+}
+
+impl<'a> Walk<'a> {
+    fn push(&mut self, message: Message, mode: Mode, inside: Range) -> Result<(), WriteFault> {
+        // More would not fit in the JSON.
+        if self.frames.len() >= DEPTH_MOST {
+            return Err(WriteFault::TooDeep);
+        }
+        let it = Frame { message, mode, at: inside.0, end: inside.1, open: 0, is_map: false };
+        done(self.frames.try_push(it).is_ok())
+    }
+
+    /// Writes one record, or the end of a message. Gives whether there is more.
+    fn step(&mut self) -> Result<bool, WriteFault> {
+        let Some(&top) = self.frames.last() else {
+            return Ok(false);
+        };
+        let last = self.frames.len().saturating_sub(1);
+        if top.mode == Mode::Held {
+            if let Some(it) = self.frames.get_mut(last) {
+                it.mode = Mode::Shut;
+            }
+            self.begin(top.message, (top.at, top.end))?;
+            return Ok(true);
+        }
+        if top.mode == Mode::Shut || top.at >= top.end {
+            if top.open != 0 {
+                self.close(top.is_map);
+            }
+            if top.mode == Mode::List {
+                self.out.end_array();
+            } else {
+                self.out.end_object();
+            }
+            let _ = self.frames.pop();
+            return Ok(true);
+        }
+        let Some(it) = record(&self.bytes, top.at, top.end) else {
+            return Err(WriteFault::Malformed);
+        };
+        if let Some(frame) = self.frames.get_mut(last) {
+            frame.at = it.next;
+        }
+        match top.mode {
+            Mode::List => {
+                self.value(top.message, it.inside)?;
+                return Ok(true);
+            }
+            Mode::Struct => {
+                match find(&self.bytes, it.inside, 1, LENGTH)? {
+                    Some((_, name)) => self.out.key(text(bytes_at(&self.bytes, name.0, name.1))?),
+                    None => self.out.key(""),
+                }
+                let inside = find(&self.bytes, it.inside, 2, LENGTH)?;
+                self.value(top.message, match inside { Some((_, inside)) => inside, None => (0, 0) })?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        let Some(field) = self.schema.field_by_number(top.message, it.number) else {
+            return Err(WriteFault::Unknown(it.number));
+        };
+        if top.open != 0 && top.open != it.number {
+            self.close(top.is_map);
+        }
+        if !field.is_repeated {
+            if let Some(frame) = self.frames.get_mut(last) {
+                frame.open = 0;
+            }
+            self.key(&field)?;
+            self.one(&field, it.value, it.inside)?;
+            return Ok(true);
+        }
+        if top.open != it.number {
+            if let Some(frame) = self.frames.get_mut(last) {
+                frame.open = it.number;
+                frame.is_map = field.is_map;
+            }
+            self.key(&field)?;
+            if field.is_map {
+                self.out.begin_object();
+            } else {
+                self.out.begin_array();
+            }
+        }
+        if field.is_map {
+            self.entry(&field, it.inside)?;
+        } else if is_plain(field.kind) && it.wire == LENGTH {
+            let wire = wire_of(field.kind);
+            let mut p = it.inside.0;
+            while p < it.inside.1 {
+                let Some((value, next)) = value_at(&self.bytes, p, it.inside.1, wire) else {
+                    return Err(WriteFault::Malformed);
+                };
+                self.one(&field, value, (0, 0))?;
+                p = next;
+            }
+        } else {
+            self.one(&field, it.value, it.inside)?;
+        }
+        Ok(true)
+    }
+
+    /// Ends the open list or map.
+    fn close(&mut self, is_map: bool) {
+        if is_map {
+            self.out.end_object();
+        } else {
+            self.out.end_array();
+        }
+    }
+
+    /// Writes the name of a field.
+    fn key(&mut self, field: &FieldType) -> Result<(), WriteFault> {
+        if !field.is_extension {
+            self.out.key(text(self.schema.json_name(field))?);
+            return Ok(());
+        }
+        let mut name = Vec::new();
+        done(append(&mut name, b"[") && append(&mut name, self.schema.field_name(field)) && append(&mut name, b"]"))?;
+        self.out.key(text(&name)?);
+        Ok(())
+    }
+
+    /// Writes an entry of a map. What the entry lacks is a zero.
+    fn entry(&mut self, field: &FieldType, inside: Range) -> Result<(), WriteFault> {
+        let Some(message) = field.message() else {
+            return Err(WriteFault::Malformed);
+        };
+        let (Some(key), Some(value)) = (self.schema.field_by_number(message, 1), self.schema.field_by_number(message, 2)) else {
+            return Err(WriteFault::Malformed);
+        };
+        let (raw, name) = find(&self.bytes, inside, 1, wire_of(key.kind))?.unwrap_or((0, (0, 0)));
+        if key.kind == Kind::String {
+            self.out.key(text(bytes_at(&self.bytes, name.0, name.1))?);
+        } else if key.kind == Kind::Bool {
+            self.out.key(if raw != 0 { "true" } else { "false" });
+        } else {
+            let mut room = [0u8; 21];
+            self.out.key(text(decimal(from_wire(key.kind, raw), key.kind, &mut room))?);
+        }
+        let absent = if value.kind == Kind::Enum { protobuf::from_i32(self.schema.first_number(&value)) } else { 0 };
+        let (raw, inside) = find(&self.bytes, inside, 2, wire_of(value.kind))?.unwrap_or((absent, (0, 0)));
+        self.one(&value, raw, inside)
+    }
+
+    /// Writes one value of a field, or starts it if it is a message.
+    fn one(&mut self, field: &FieldType, raw: u64, inside: Range) -> Result<(), WriteFault> {
+        match field.message() {
+            Some(message) => self.begin(message, inside),
+            None => self.scalar(field, raw, inside),
+        }
+    }
+
+    /// Writes a value that is no message.
+    fn scalar(&mut self, field: &FieldType, raw: u64, inside: Range) -> Result<(), WriteFault> {
+        let value = from_wire(field.kind, raw);
+        match field.kind {
+            Kind::Bool => self.out.boolean(value != 0),
+            Kind::Double => return self.float(value, true),
+            Kind::Float => return self.float(value, false),
+            Kind::String => self.out.string(text(bytes_at(&self.bytes, inside.0, inside.1))?),
+            Kind::Bytes => {
+                let encoded = to_base64(bytes_at(&self.bytes, inside.0, inside.1))?;
+                self.out.string(text(&encoded)?);
+            }
+            Kind::Enum => {
+                let number = protobuf::to_i32(value);
+                if self.schema.enum_name(field) == NULL {
+                    self.out.null();
+                    return Ok(());
+                }
+                match self.schema.value_name(field, number) {
+                    Some(name) => self.out.string(text(name)?),
+                    None => self.out.integer(protobuf::to_i64(value)),
+                }
+            }
+            kind if is_narrow(kind) => self.out.integer(protobuf::to_i64(value)),
+            kind => {
+                let mut room = [0u8; 21];
+                self.out.string(text(decimal(value, kind, &mut room))?);
+            }
+        }
+        Ok(())
+    }
+
+    fn float(&mut self, bits: u64, is_double: bool) -> Result<(), WriteFault> {
+        match shown(bits, is_double) {
+            Some(Shown::Number(x)) => self.out.float(x),
+            Some(Shown::Name(name)) => self.out.string(name),
+            None => return Err(WriteFault::Value),
+        }
+        Ok(())
+    }
+
+    /// Starts a message, or writes all of one that is no object or list in JSON.
+    fn begin(&mut self, message: Message, inside: Range) -> Result<(), WriteFault> {
+        match special(self.schema.name(message)) {
+            Special::No | Special::Empty => {
+                self.out.begin_object();
+                self.push(message, Mode::Message, inside)
+            }
+            Special::Any => self.any(inside),
+            Special::Timestamp => self.time(inside, true),
+            Special::Duration => self.time(inside, false),
+            Special::FieldMask => self.paths(inside),
+            Special::Struct => {
+                self.out.begin_object();
+                self.push(message, Mode::Struct, inside)
+            }
+            Special::ListValue => {
+                self.out.begin_array();
+                self.push(message, Mode::List, inside)
+            }
+            Special::Value => self.value(message, inside),
+            Special::Wrapper => {
+                let Some(field) = self.schema.field_by_number(message, 1) else {
+                    return Err(WriteFault::Malformed);
+                };
+                let (raw, inside) = find(&self.bytes, inside, 1, wire_of(field.kind))?.unwrap_or((0, (0, 0)));
+                self.scalar(&field, raw, inside)
+            }
+        }
+    }
+
+    /// Writes a Timestamp or a Duration.
+    fn time(&mut self, inside: Range, is_timestamp: bool) -> Result<(), WriteFault> {
+        let (seconds, _) = find(&self.bytes, inside, 1, VARINT)?.unwrap_or((0, (0, 0)));
+        let (nanos, _) = find(&self.bytes, inside, 2, VARINT)?.unwrap_or((0, (0, 0)));
+        let (seconds, nanos) = (protobuf::to_i64(seconds), protobuf::to_i32(nanos));
+        let shown: Option<Line> = if is_timestamp { show_timestamp(seconds, nanos) } else { show_duration(seconds, nanos) };
+        let Some(line) = shown else {
+            return Err(WriteFault::Value);
+        };
+        self.out.string(text(line.text())?);
+        Ok(())
+    }
+
+    fn paths(&mut self, inside: Range) -> Result<(), WriteFault> {
+        let mut all = Vec::new();
+        let mut p = inside.0;
+        while p < inside.1 {
+            let Some(it) = record(&self.bytes, p, inside.1) else {
+                return Err(WriteFault::Malformed);
+            };
+            if p > inside.0 {
+                done(append(&mut all, b","))?;
+            }
+            match mask::to_json(bytes_at(&self.bytes, it.inside.0, it.inside.1), &mut all) {
+                Some(is_done) => done(is_done)?,
+                None => return Err(WriteFault::Value),
+            }
+            p = it.next;
+        }
+        self.out.string(text(&all)?);
+        Ok(())
+    }
+
+    /// Writes or starts a Value, which has exactly one of its fields.
+    fn value(&mut self, message: Message, inside: Range) -> Result<(), WriteFault> {
+        if inside.0 >= inside.1 {
+            return Err(WriteFault::Value);
+        }
+        let Some(it) = record(&self.bytes, inside.0, inside.1) else {
+            return Err(WriteFault::Malformed);
+        };
+        match it.number {
+            1 => self.out.null(),
+            2 => match shown(it.value, true) {
+                Some(Shown::Number(x)) => self.out.float(x),
+                // A string would read back as one.
+                _ => return Err(WriteFault::Value),
+            },
+            3 => self.out.string(text(bytes_at(&self.bytes, it.inside.0, it.inside.1))?),
+            4 => self.out.boolean(it.value != 0),
+            5 => {
+                self.out.begin_object();
+                return self.push(message, Mode::Struct, it.inside);
+            }
+            6 => {
+                self.out.begin_array();
+                return self.push(message, Mode::List, it.inside);
+            }
+            _ => return Err(WriteFault::Malformed),
+        }
+        Ok(())
+    }
+
+    /// Starts an Any: the URL of what it holds, and then that, whose fields stand beside it.
+    fn any(&mut self, inside: Range) -> Result<(), WriteFault> {
+        let url = find(&self.bytes, inside, 1, LENGTH)?;
+        let held = find(&self.bytes, inside, 2, LENGTH)?.unwrap_or((0, (0, 0))).1;
+        self.out.begin_object();
+        let Some((_, url)) = url else {
+            if held.0 < held.1 {
+                return Err(WriteFault::Type);
+            }
+            self.out.end_object();
+            return Ok(());
+        };
+        let url = bytes_at(&self.bytes, url.0, url.1);
+        let Some(message) = self.schema.message_by_name(type_of(url)) else {
+            return Err(WriteFault::Type);
+        };
+        self.out.key("@type");
+        self.out.string(text(url)?);
+        let bytes = settled(self.schema, message, bytes_at(&self.bytes, held.0, held.1), self.unknown)?;
+        let start = self.bytes.len();
+        done(append(&mut self.bytes, &bytes))?;
+        let inside = (start, self.bytes.len());
+        if special(self.schema.name(message)) == Special::No {
+            return self.push(message, Mode::Message, inside);
+        }
+        self.out.key("value");
+        self.push(message, Mode::Held, inside)
+    }
+}
+
+/// Bytes in base64's standard alphabet, with padding.
+fn to_base64(bytes: &[u8]) -> Result<Vec<u8>, WriteFault> {
+    let Some(size) = base64::encoded_len(bytes.len()) else {
+        return Err(WriteFault::Memory);
+    };
+    let Some(mut out) = protobuf::heap::zeroed(size) else {
+        return Err(WriteFault::Memory);
+    };
+    let Some(end) = base64::encode(bytes, &mut out, 0) else {
+        return Err(WriteFault::Memory);
+    };
+    out.truncate(end);
+    for i in 0..out.len() {
+        let Some(c) = out.get_mut(i) else { break };
+        if *c == b'-' {
+            *c = b'+';
+        } else if *c == b'_' {
+            *c = b'/';
+        }
+    }
+    for _ in 0..3 {
+        if out.len() % 4 == 0 {
+            break;
+        }
+        done(append(&mut out, b"="))?;
+    }
+    Ok(out)
+}
