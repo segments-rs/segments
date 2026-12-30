@@ -1,0 +1,628 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! iptfsd is one end of a tunnel for IP packets whose datagrams all have one size and leave at a steady rate, whether or
+//! not there is anything to send (IP-TFS, RFC 9347). Who watches the line learns that there is a tunnel, and nothing of
+//! how much goes through it, or when.
+//!
+//! The packets are ESP (RFC 4303) with AES-GCM (RFC 4106) in UDP (RFC 3948), so the other end can be Linux's own IPsec. That
+//! one sends only when it has something to send, so its direction isn't hidden: for both, use iptfsd at both ends. The two ends
+//! agree on their keys by IKEv2 (`ike`), or the settings have fixed ones.
+//!
+//! The rate is fixed, which RFC 9347 allows only where it is known to fit, or it adapts to what gets lost on the way, as
+//! TCP's does (RFC 5348). Then the rate can be seen to change. It follows the losses and the round trips, and not what goes
+//! through the tunnel, but for the time that the two machines take for their work. If nothing gets lost, it is fixed too.
+//! Both ends have to be iptfsd for that, or another program that sends such reports, which Linux doesn't.
+//!
+//! rexecd opens its descriptors, and iptfsd needs no privilege. `docs/IPTFS.md` has a whole configuration:
+//!
+//! - 2: the log.
+//! - 3: a UDP socket that is connected to the other end (`listen { udp: .. peer: .. }`).
+//! - 4: a TUN interface, without packet information (`listen { tun: .. }`).
+//! - 5: a file with an `re.qed.iptfs.v1.Tunnel` (`proto/re/qed/iptfs/v1/tunnel.proto`) in the form that rexecd writes. It has
+//!   secrets, so it is one of the service's `secrets`.
+//!
+//! It exits with 1 if its settings are wrong, and with 2 if it has used up its packet numbers and needs new keys.
+//!
+//! `main`'s allowlist (`specs.allowed`) has the calls for that and no more, and iptfsd never panics, whatever comes in. All
+//! the datagrams that it sends have one size, however long it runs (`specs.OneSize`). That they leave at a steady rate is up
+//! to the machine too, and isn't proved.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod control;
+mod tunnel;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tunnel_tests;
+
+use control::Control;
+use esp::{Incoming, Outgoing};
+use ike::{Agent, Event, Identity, Message, RANDOM};
+use settings::{Next, Settings, Value};
+use std::os::linux as sys;
+use tunnel::{copied, Tunnel};
+
+const LOG: u32 = 2;
+const SOCKET: u32 = 3;
+const TUN: u32 = 4;
+const CONFIG: u32 = 5;
+
+/// CLOCK_REALTIME and CLOCK_MONOTONIC.
+const REAL: u32 = 0;
+const STEADY: u32 = 1;
+/// MSG_DONTWAIT, and MSG_NOSIGNAL with it.
+const NOW: u32 = 0x40;
+const NOW_QUIETLY: u32 = 0x4040;
+
+/// The largest datagram that it makes.
+const SIZE_MOST: usize = 9000;
+/// The largest that can come.
+const COMES_MOST: usize = 65535;
+/// How many packets may wait to be sent. As long as so many do, the interface isn't read, and the kernel keeps or drops
+/// what comes.
+const QUEUE: usize = 256;
+/// How often the agent for the keys is asked whether something is to be done, in nanoseconds.
+const TICK: u64 = 10_000_000;
+/// No more than one line about a refusal in this time.
+const COMPLAINS: u64 = 1_000_000_000;
+
+/// A key and its salt, as `esp` takes them.
+#[derive(Clone, Copy, Drop)]
+struct Key {
+    bytes: [u8; 36],
+    size: usize,
+    ghost fits: { size ≤ 36 },
+}
+
+impl Key {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.size]
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Fixed {
+    send_spi: u32,
+    send_key: Key,
+    receive_spi: u32,
+    receive_key: Key,
+}
+
+/// Where the keys come from.
+#[derive(Clone, Copy, Drop)]
+enum Keys {
+    Fixed(Fixed),
+    /// Both ends agree on them, by IKEv2.
+    Agreed(Identity),
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Plan {
+    keys: Keys,
+    /// Of each datagram.
+    size: usize,
+    /// Nanoseconds from one datagram to the next, or the least of them if the rate adapts.
+    interval: u64,
+    adapts: bool,
+    extended: bool,
+    window: u64,
+    /// How long a missing packet is waited for, in nanoseconds.
+    patience: u64,
+    whole: bool,
+    ghost sized: { (80 ≤ size) × (size ≤ 9000) × (size % 4 ≡ 0) },
+    ghost paced: { 1 ≤ interval × interval ≤ 1000000000 },
+}
+
+fn digit(b: u8) -> Option<u8>
+    ensures { elim result [ Some n ↦ n < 16 | None ↦ ⊤ ] }
+{
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 40 or 72 digits.
+fn key(value: Value) -> Option<Key> {
+    let Value::Text(text) = value else { return None };
+    if text.len() != 40 && text.len() != 72 {
+        return None;
+    }
+    let mut bytes = [0u8; 36];
+    for (to, pair) in bytes.iter_mut().zip(text.chunks(2)) {
+        let [a, b] = pair else { return None };
+        *to = digit(*a)? * 16 + digit(*b)?;
+    }
+    Some(Key { bytes, size: text.len() / 2 })
+}
+
+fn number(value: Value, least: u64, most: u64) -> Option<u64>
+    ensures { elim result [ Some n ↦ (least ≤ n) × (n ≤ most) | None ↦ ⊤ ] }
+{
+    let n = value.number()?;
+    if n < least || n > most { None } else { Some(n) }
+}
+
+/// A name, for `key_exchange`.
+#[derive(Clone, Copy, Drop)]
+struct Name {
+    bytes: [u8; 64],
+    size: usize,
+    ghost fits: { size ≤ 64 },
+}
+
+fn name(value: Value) -> Option<Name> {
+    let mut bytes = [0u8; 64];
+    let size = value.unescaped(&mut bytes)?;
+    Some(Name { bytes, size })
+}
+
+/// 64 to 128 digits.
+fn secret(value: Value) -> Option<Name> {
+    let Value::Text(text) = value else { return None };
+    if text.len() > 128 || text.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 64];
+    for (to, pair) in bytes.iter_mut().zip(text.chunks(2)) {
+        let [a, b] = pair else { return None };
+        *to = digit(*a)? * 16 + digit(*b)?;
+    }
+    Some(Name { bytes, size: text.len() / 2 })
+}
+
+/// What `key_exchange` has.
+#[derive(Clone, Copy, Drop)]
+struct Exchange {
+    shared: Name,
+    own: Name,
+    other: Name,
+    starts: bool,
+    renews: u64,
+}
+
+impl Exchange {
+    fn identity(&self, extended: bool, adapts: bool) -> Option<Identity> {
+        Identity::new(
+            &self.shared.bytes[..self.shared.size],
+            &self.own.bytes[..self.own.size],
+            &self.other.bytes[..self.other.size],
+            self.starts,
+            extended,
+            adapts,
+            self.renews.saturating_mul(1000),
+        )
+    }
+}
+
+/// The fields of `key_exchange`, up to its end.
+fn exchange(settings: &mut Settings) -> Option<Exchange> {
+    let mut shared = None;
+    let mut own = None;
+    let mut other = None;
+    let mut starts = false;
+    let mut renews: u64 = 3600;
+    for _ in 0..6 {
+        match settings.next() {
+            Next::Field(b"shared_secret", value) => shared = Some(secret(value)?),
+            Next::Field(b"name", value) => own = Some(name(value)?),
+            Next::Field(b"peer_name", value) => other = Some(name(value)?),
+            Next::Field(b"starts", value) => starts = value.boolean()?,
+            Next::Field(b"new_keys_after_s", value) => renews = number(value, 10, 86_400)?,
+            Next::Close => {
+                return Some(Exchange { shared: shared?, own: own?, other: other?, starts, renews });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The settings. None if one is missing or can't be.
+fn plan(text: &[u8]) -> Option<Plan> {
+    let mut settings = Settings::new(text, b"re.qed.iptfs.v1.Tunnel")?;
+    let mut send_spi = None;
+    let mut send_key = None;
+    let mut receive_spi = None;
+    let mut receive_key = None;
+    let mut size: u64 = 0;
+    let mut rate: u64 = 0;
+    let mut extended = false;
+    let mut window: u64 = 3;
+    let mut patience: u64 = 100;
+    let mut whole = false;
+    let mut adapts = false;
+    let mut agreed = None;
+    // Each of the fields once, and the end.
+    for _ in 0..13 {
+        match settings.next() {
+            Next::Field(b"send_spi", value) => send_spi = Some(number(value, 256, 4294967295)? as u32),
+            Next::Field(b"send_key", value) => send_key = Some(key(value)?),
+            Next::Field(b"receive_spi", value) => receive_spi = Some(number(value, 256, 4294967295)? as u32),
+            Next::Field(b"receive_key", value) => receive_key = Some(key(value)?),
+            Next::Field(b"packet_size", value) => size = number(value, 80, SIZE_MOST as u64)?,
+            Next::Field(b"packets_per_second", value) => rate = number(value, 1, 1_000_000)?,
+            Next::Field(b"extended_numbers", value) => extended = value.boolean()?,
+            Next::Field(b"reorder_window", value) => window = number(value, 0, 1024)?,
+            Next::Field(b"lost_after_ms", value) => patience = number(value, 1, 10_000)?,
+            Next::Field(b"whole_packets", value) => whole = value.boolean()?,
+            Next::Field(b"adapts_to_loss", value) => adapts = value.boolean()?,
+            Next::Open(b"key_exchange") => agreed = Some(exchange(&mut settings)?),
+            Next::End => {
+                if size < 80 || size > 9000 || size % 4 != 0 || rate < 1 || rate > 1_000_000 || patience > 10_000 {
+                    return None;
+                }
+                let keys = match (agreed, send_spi, send_key, receive_spi, receive_key) {
+                    // The fields may stand in any order, so it is only now that all are known.
+                    (Some(agreed), None, None, None, None) => {
+                        let agreed: Exchange = agreed;
+                        Keys::Agreed(agreed.identity(extended, adapts)?)
+                    }
+                    (None, Some(send_spi), Some(send_key), Some(receive_spi), Some(receive_key)) => {
+                        let (a, b): (Key, Key) = (send_key, receive_key);
+                        // One key for both directions would use the same vectors twice.
+                        if a.bytes() == b.bytes() {
+                            return None;
+                        }
+                        Keys::Fixed(Fixed { send_spi, send_key, receive_spi, receive_key })
+                    }
+                    _ => return None,
+                };
+                return Some(Plan {
+                    keys,
+                    size: size as usize,
+                    interval: 1_000_000_000 / rate,
+                    adapts,
+                    extended,
+                    window,
+                    patience: patience * 1_000_000,
+                    whole,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// A little-endian word of 8 bytes.
+fn word(bytes: &[u8; 16], at: usize) -> u64
+    requires { at ≤ 8 }
+{
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = (value << 8) | bytes[at + k] as u64;
+    }
+    value
+}
+
+/// A clock's time in nanoseconds, or None if Linux refuses. After the year 2554 it starts again at 0.
+fn clock(which: u32) -> Option<u64>
+    requires { (which ≡ 0) ⊎ (which ≡ 1) }
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(which, &mut time) != 0 {
+        return None;
+    }
+    Some(word(&time, 0).wrapping_mul(1_000_000_000).wrapping_add(word(&time, 8)))
+}
+
+/// Waits up to `most` nanoseconds: whether there is something to read from the interface, if it is asked for, and from the
+/// socket.
+fn wait(most: u64, tun: bool) -> (bool, bool)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    // struct pollfd: the descriptor, or -1 for none, POLLIN, and room for what is there.
+    let mut fds = if tun {
+        [TUN as u8, 0, 0, 0, 1, 0, 0, 0, SOCKET as u8, 0, 0, 0, 1, 0, 0, 0]
+    } else {
+        [255, 255, 255, 255, 1, 0, 0, 0, SOCKET as u8, 0, 0, 0, 1, 0, 0, 0]
+    };
+    let seconds = (most / 1_000_000_000).to_le_bytes();
+    let rest = (most % 1_000_000_000).to_le_bytes();
+    let mut time = [
+        seconds[0], seconds[1], seconds[2], seconds[3], seconds[4], seconds[5], seconds[6], seconds[7], rest[0], rest[1],
+        rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+    ];
+    if sys::ppoll(&mut fds, 2, Some(&mut time), 0) <= 0 {
+        return (false, false);
+    }
+    // An error counts too, so that reading clears it.
+    (fds[6] != 0, fds[14] != 0)
+}
+
+/// Sends one datagram of `size` bytes with what waits, or with padding alone. False if the numbers are used up.
+fn send(tunnel: &mut Tunnel, control: &Control, now: u64, size: usize) -> bool
+    requires { (80 ≤ size) × (size ≤ 9000) × (size % 4 ≡ 0) }
+    ensures io { specs.Keeps size io.old io.new }
+    always io { specs.Own (specs.Keeps size io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut packet = [0u8; SIZE_MOST];
+    if !tunnel.fills(control, now, size, &mut packet) {
+        return false;
+    }
+    // If it can't leave now it is lost, as it could be on the way.
+    sys::sendto(SOCKET, &packet[..size], NOW_QUIETLY, None, 0);
+    true
+}
+
+/// Sends a message about keys, if there is one. It begins with 4 zeros, which no ESP packet does (RFC 7296, 3.1).
+fn speak(message: &Message)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let bytes = message.datagram();
+    if !marked(bytes) {
+        return;
+    }
+    sys::sendto(SOCKET, bytes, NOW_QUIETLY, None, 0);
+}
+
+/// Whether a datagram is a message about keys, and not ESP.
+fn marked(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.marked bytes.now }
+{
+    bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+}
+
+/// Gives the agent random bytes if it needs some.
+fn feed(agent: &mut Agent)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if !agent.thirsty() {
+        return;
+    }
+    let mut random = [0u8; RANDOM];
+    if sys::getrandom(&mut random, 0) == RANDOM as isize {
+        agent.feed(&random);
+    }
+}
+
+/// What is left of time for the log, so that nobody can fill it from outside.
+#[derive(Clone, Copy, Drop)]
+struct Voice {
+    quiet_until: u64,
+}
+
+/// Does what the agent found.
+fn follow(event: &Event, tunnel: &mut Tunnel, control: &mut Control, voice: &mut Voice, now: u64)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    match event {
+        Event::Nothing => {}
+        Event::Keys(child) => {
+            if !tunnel.has_any() {
+                control.restarts(now / 1000);
+            }
+            if tunnel.keys(child, now) {
+                if child.reports {
+                    control.asks();
+                }
+                log(b"iptfsd: new keys\n");
+            }
+        }
+        Event::Closing => tunnel.closing(now),
+        Event::Closed => {
+            tunnel.closed();
+            log(b"iptfsd: the keys are closed\n");
+        }
+        Event::Refused(why) => {
+            if now >= voice.quiet_until {
+                voice.quiet_until = now.saturating_add(COMPLAINS);
+                let digits = [(why / 10000) as u8 + 48, (why / 1000 % 10) as u8 + 48, (why / 100 % 10) as u8 + 48,
+                    (why / 10 % 10) as u8 + 48, (why % 10) as u8 + 48];
+                let mut line = *b"iptfsd: no agreement on keys, for the reason 00000 of RFC 7296, 3.10.1\n";
+                line[45..50].copy_from_slice(&digits);
+                log(&line);
+            }
+        }
+        Event::Stranger => {
+            if now >= voice.quiet_until {
+                voice.quiet_until = now.saturating_add(COMPLAINS);
+                log(b"iptfsd: the other end has another name or another secret\n");
+            }
+        }
+    }
+}
+
+/// Lets the agent do what is due.
+fn tend(agent: &mut Agent, tunnel: &mut Tunnel, control: &mut Control, voice: &mut Voice, now: u64)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    feed(agent);
+    let mut out = Message::none();
+    let event = agent.tick(now / 1_000_000, tunnel.number(), tunnel.heard() / 1_000_000, &mut out);
+    speak(&out);
+    follow(&event, tunnel, control, voice, now);
+}
+
+/// Reads one packet from the interface and puts it in the queue. What is no IP packet, or longer than `longest`, is dropped.
+fn enqueue(tunnel: &mut Tunnel, longest: usize, buffer: &mut [u8; COMES_MOST])
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let n = sys::read(TUN, buffer);
+    if n <= 0 || n as usize > longest {
+        return;
+    }
+    let Some(bytes) = buffer.get(..n as usize) else { return };
+    let Some(packet) = copied(bytes) else { return };
+    tunnel.push(packet);
+}
+
+/// Writes these packets to the interface, and leaves none.
+fn deliver(packets: &mut Vec<Vec<u8>>)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    for packet in packets.iter() {
+        sys::write(TUN, packet);
+    }
+    packets.clear();
+}
+
+/// Receives one datagram, and does what it asks for, or adds the packets that are whole with it.
+fn receive(
+    agent: &mut Option<Agent>,
+    tunnel: &mut Tunnel,
+    control: &mut Control,
+    voice: &mut Voice,
+    buffer: &mut [u8; COMES_MOST],
+    packets: &mut Vec<Vec<u8>>,
+)
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let n = sys::recvfrom_no_address(SOCKET, buffer, NOW, 0);
+    let now = clock(STEADY).unwrap_or(0);
+    if n <= 0 {
+        return;
+    }
+    let Some(datagram) = buffer.get_mut(..n as usize) else { return };
+    if !marked(datagram) {
+        tunnel.takes(control, now, datagram, packets);
+        return;
+    }
+    let Some(agent) = agent else { return };
+    let Some(message) = datagram.get_mut(4..) else { return };
+    feed(agent);
+    let mut out = Message::none();
+    let event = agent.receive(now / 1_000_000, message, &mut out);
+    speak(&out);
+    follow(&event, tunnel, control, voice, now);
+}
+
+/// Waits, for `most` nanoseconds at most, and takes what comes then from the interface and from the other end.
+fn hear(
+    most: u64,
+    size: usize,
+    agent: &mut Option<Agent>,
+    tunnel: &mut Tunnel,
+    control: &mut Control,
+    voice: &mut Voice,
+    buffer: &mut [u8; COMES_MOST],
+    packets: &mut Vec<Vec<u8>>,
+)
+    requires { 80 ≤ size }
+    ensures io { specs.sizes io.new ≡ specs.sizes io.old }
+    always io { specs.Own (λ calls. specs.sizes calls ≡ specs.sizes io.old) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (from_tun, from_socket) = wait(most, tunnel.has_room(QUEUE));
+    if from_tun {
+        // A packet that can't be cut has to fit, with ESP's 34 bytes and the longer header, of 24, as the other end may ask
+        // for reports at any time. If it didn't, it would hold up all after it.
+        let longest = if tunnel.is_whole() { size - 58 } else { COMES_MOST };
+        enqueue(tunnel, longest, buffer);
+    }
+    if from_socket {
+        receive(agent, tunnel, control, voice, buffer, packets);
+        deliver(packets);
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own specs.OneSize io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; 1024];
+    let n = sys::pread64(CONFIG, &mut text, 0);
+    let read = if n <= 0 { None } else { text.get(..n as usize) };
+    let Some(plan) = plan(read.unwrap_or(&[])) else {
+        log(b"iptfsd: its settings (fd 5) aren't good\n");
+        return 1;
+    };
+    // The initialization vectors count up from the time in nanoseconds. A packet takes longer than one, so none of an
+    // earlier run with this key comes again, as long as the clock isn't set back.
+    let (Some(start), Some(begin)) = (clock(REAL), clock(STEADY)) else {
+        log(b"iptfsd: it can't read the clocks\n");
+        return 1;
+    };
+    let mut tunnel = Tunnel::new(plan.window, plan.extended, plan.whole);
+    let mut agent = match plan.keys {
+        Keys::Agreed(who) => Some(Agent::new(who)),
+        Keys::Fixed(fixed) => {
+            let Some(out) = Outgoing::new(fixed.send_spi, fixed.send_key.bytes(), plan.extended, start) else { return 1 };
+            let Some(incoming) = Incoming::new(fixed.receive_spi, fixed.receive_key.bytes(), plan.extended) else { return 1 };
+            tunnel.fixed(out, incoming);
+            None
+        }
+    };
+    let mut voice = Voice { quiet_until: 0 };
+    let mut packets = Vec::new();
+    let mut buffer = [0u8; COMES_MOST];
+    let mut control = Control::new(plan.adapts, plan.interval, begin / 1000);
+    let mut between = control.between();
+    // When the last datagram should have left. The first one leaves at once.
+    let mut left = begin.saturating_sub(between);
+    let mut tended = 0;
+    log(b"iptfsd: runs\n");
+    'running: loop {
+        let now = clock(STEADY).unwrap_or(left);
+        if let Some(agent) = &mut agent {
+            if now >= tended {
+                tend(agent, &mut tunnel, &mut control, &mut voice, now);
+                tended = now.saturating_add(TICK);
+            }
+        }
+        tunnel.turns(now);
+        control.check(now / 1000);
+        // If the rate went up, the time that has passed is no reason for several datagrams at once.
+        if control.between() < between && left < now.saturating_sub(control.between()) {
+            left = now.saturating_sub(control.between());
+        }
+        between = control.between();
+        let due = left.saturating_add(between);
+        if now >= due {
+            // Keys that are agreed on are renewed long before their numbers end. If that fails, it is quiet until there are others.
+            if tunnel.has_keys() && !send(&mut tunnel, &control, now, plan.size) && agent.is_none() {
+                log(b"iptfsd: the packet numbers are used up, so it needs new keys\n");
+                return 2;
+            }
+            left = if now - due > control.catches_up() { now } else { due };
+        }
+        // Even if it is late already, it looks for what came, or a machine that is too slow for the rate would only send.
+        let mut most = left.saturating_add(between).saturating_sub(now);
+        let lost = tunnel.checks(now, plan.patience, &mut packets);
+        deliver(&mut packets);
+        if lost < most {
+            most = lost;
+        }
+        if agent.is_some() && tended.saturating_sub(now) < most {
+            most = tended.saturating_sub(now);
+        }
+        hear(most, plan.size, &mut agent, &mut tunnel, &mut control, &mut voice, &mut buffer, &mut packets);
+    }
+}

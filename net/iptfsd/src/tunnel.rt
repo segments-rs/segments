@@ -1,0 +1,297 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The keys that are in use, one set or, while they change, two. All times are in nanoseconds.
+
+use crate::control::Control;
+use aggfrag::{Header, Receiver, Sender, NEXT_HEADER};
+use esp::{Incoming, Outgoing, PAYLOAD};
+use ike::Child;
+
+/// How long to wait for a sign that the other end has the new keys, before they are used without one.
+const SIGN: u64 = 1_000_000_000;
+/// How long a packet that went out in part may hold up the new keys. After that, the rest of it is dropped.
+const HOLDS: u64 = 500_000_000;
+/// How long the old keys still open what was under way when they were closed, and how long at most if they never are.
+const LINGERS: u64 = 2_000_000_000;
+const KEPT: u64 = 60_000_000_000;
+
+/// What comes with one key.
+#[derive(Drop)]
+struct Inbound {
+    incoming: Incoming,
+    receiver: Receiver,
+    /// Whether anything came with it.
+    used: bool,
+    /// When the packet that is missing now was first missed.
+    missed: Option<u64>,
+}
+
+impl Inbound {
+    /// Counts what is missing as lost if it was waited for long enough. Returns how long to wait at most now.
+    fn checks(&mut self, now: u64, patience: u64, packets: &mut Vec<Vec<u8>>) -> u64 {
+        let Some(since) = self.missed else { return 18446744073709551615 };
+        let passed = now.saturating_sub(since);
+        if passed < patience {
+            return patience - passed;
+        }
+        self.receiver.give_up(packets);
+        self.missed = if self.receiver.waits() { Some(now) } else { None };
+        if self.missed.is_some() { patience } else { 18446744073709551615 }
+    }
+}
+
+#[derive(Drop)]
+pub struct Tunnel {
+    /// What it sends with. None until there are keys.
+    sends: Option<Outgoing>,
+    /// What it will send with, and from when on at the latest, and whether no packet may be cut then.
+    then: Option<Outgoing>,
+    until: u64,
+    then_whole: bool,
+    sender: Sender,
+    whole: bool,
+    newest: Option<Inbound>,
+    before: Option<Inbound>,
+    before_until: u64,
+    /// The numbers of the datagrams that came begin at 1 with each key. For the losses they go on after this one.
+    counted: u64,
+    base: u64,
+    /// When a datagram came last that was right.
+    heard: u64,
+    /// How far datagrams after a missing one may get.
+    window: u64,
+    extended: bool,
+    /// Whether the settings say that no packet may be cut.
+    always_whole: bool,
+}
+
+impl Tunnel {
+    pub fn new(window: u64, extended: bool, always_whole: bool) -> Tunnel {
+        Tunnel {
+            sends: None,
+            then: None,
+            until: 0,
+            then_whole: false,
+            sender: Sender::new(!always_whole),
+            whole: always_whole,
+            newest: None,
+            before: None,
+            before_until: 0,
+            counted: 0,
+            base: 0,
+            heard: 0,
+            window,
+            extended,
+            always_whole,
+        }
+    }
+
+    /// The keys from the settings, for good.
+    pub fn fixed(&mut self, sends: Outgoing, incoming: Incoming) {
+        self.sends = Some(sends);
+        self.newest = Some(Inbound { incoming, receiver: Receiver::new(self.window), used: false, missed: None });
+    }
+
+    /// New keys. False if they can't be.
+    pub fn keys(&mut self, child: &Child, now: u64) -> bool {
+        let (Some(sends), Some(incoming)) = (
+            Outgoing::new(child.send_spi, &child.send_key, self.extended, 0),
+            Incoming::new(child.receive_spi, &child.receive_key, self.extended),
+        ) else {
+            return false;
+        };
+        // Keys that nothing came with may be unknown to the other end. It still has the ones before them then.
+        if let Some(newest) = self.newest.take() {
+            if newest.used {
+                self.before = Some(newest);
+            }
+        }
+        self.newest = Some(Inbound { incoming, receiver: Receiver::new(self.window), used: false, missed: None });
+        self.before_until = now.saturating_add(KEPT);
+        self.then = Some(sends);
+        self.then_whole = child.whole || self.always_whole;
+        self.until = if child.ready { now } else { now.saturating_add(SIGN) };
+        true
+    }
+
+    /// The other end closed the old keys, or agreed that they are.
+    pub fn closing(&mut self, now: u64) {
+        self.may_turn(now);
+        self.before_until = now.saturating_add(LINGERS);
+    }
+
+    fn may_turn(&mut self, now: u64) {
+        if now < self.until {
+            self.until = now;
+        }
+    }
+
+    /// There are no keys any more. A packet that went out in part is dropped, with those that wait.
+    pub fn closed(&mut self) {
+        self.sends = None;
+        self.then = None;
+        self.newest = None;
+        self.before = None;
+        self.counted = 0;
+        self.base = 0;
+        self.sender = Sender::new(!self.whole);
+    }
+
+    /// Turns to the new keys if it is time. A packet that went out in part has to be finished with the old ones first.
+    pub fn turns(&mut self, now: u64) {
+        if now >= self.before_until && self.before.is_some() {
+            self.before = None;
+        }
+        if self.then.is_none() || now < self.until {
+            return;
+        }
+        if self.sender.offset() != 0 {
+            if now < self.until.saturating_add(HOLDS) {
+                return;
+            }
+            self.sender.abandon();
+        }
+        self.sends = self.then.take();
+        if self.whole != self.then_whole {
+            // Those that wait were let in under another rule.
+            self.whole = self.then_whole;
+            self.sender = Sender::new(!self.whole);
+        }
+    }
+
+    /// Whether it is time to finish the packet that went out in part, and begin no other.
+    fn ends(&self, now: u64) -> bool {
+        self.then.is_some() && now >= self.until
+    }
+
+    /// Whether there are keys, also if they aren't used yet.
+    pub fn has_any(&self) -> bool {
+        self.newest.is_some()
+    }
+
+    /// Whether there are keys to send with.
+    pub fn has_keys(&self) -> bool {
+        self.sends.is_some()
+    }
+
+    /// Whether another packet may come from the interface.
+    pub fn has_room(&self, most: usize) -> bool {
+        self.sends.is_some() && self.sender.len() < most
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    pub fn push(&mut self, packet: Vec<u8>) {
+        self.sender.push(packet);
+    }
+
+    /// How many datagrams went out with the present keys.
+    pub fn number(&self) -> u64 {
+        match &self.sends {
+            Some(sends) => sends.number(),
+            None => 0,
+        }
+    }
+
+    pub fn heard(&self) -> u64 {
+        self.heard
+    }
+
+    /// Makes the next datagram, of `size` bytes, with what waits or with padding alone. False if there is no key, or if its
+    /// numbers are used up.
+    pub fn fills(&mut self, control: &Control, now: u64, size: usize, packet: &mut [u8]) -> bool
+        requires { (80 ≤ size) × (size ≤ 9000) × (size % 4 ≡ 0) × (size ≤ length packet.old) }
+        ensures { length packet.new ≡ length packet.old }
+    {
+        let ends = self.ends(now);
+        let Some(sends) = &mut self.sends else { return false };
+        // The payload that needs no padding of ESP's own.
+        let payload = size - 34;
+        let header = Header { offset: self.sender.offset(), congestion: control.report(now / 1000) };
+        header.write(&mut packet[PAYLOAD..PAYLOAD + payload]);
+        let data = &mut packet[PAYLOAD + header.size()..PAYLOAD + payload];
+        if ends {
+            self.sender.finish(data);
+        } else {
+            self.sender.fill(data);
+        }
+        sends.seal(NEXT_HEADER, payload, packet).is_some()
+    }
+
+    /// Takes a datagram that came, and adds the packets that are whole with it.
+    pub fn takes(&mut self, control: &mut Control, now: u64, datagram: &mut [u8], packets: &mut Vec<Vec<u8>>) {
+        let mut newer = false;
+        let mut opened = None;
+        if let Some(newest) = &mut self.newest {
+            newer = newest.used;
+            opened = newest.incoming.open(datagram);
+        }
+        let first = opened.is_some() && !newer;
+        if first {
+            // The other end uses the new keys, so it has them.
+            self.may_turn(now);
+            self.base = self.counted;
+        }
+        let slot = if opened.is_some() { &mut self.newest } else { &mut self.before };
+        let Some(inbound) = slot else { return };
+        let old = opened.is_none();
+        if old {
+            opened = inbound.incoming.open(datagram);
+        }
+        let Some(opened) = opened else { return };
+        inbound.used = true;
+        self.heard = now;
+        if opened.next != NEXT_HEADER {
+            return;
+        }
+        let Some(payload) = datagram.get(PAYLOAD..PAYLOAD + opened.size) else { return };
+        // Once something came with the new keys, what is still under way with the old ones says nothing of losses.
+        if !old || !newer {
+            let number = self.base.saturating_add(opened.number);
+            if number > self.counted {
+                self.counted = number;
+            }
+            if let Some(Header { congestion: Some(report), .. }) = Header::read(payload) {
+                control.heard(number, now / 1000, &report);
+            }
+        }
+        let Some(payload) = copied(payload) else { return };
+        let last = inbound.receiver.last();
+        inbound.receiver.take(opened.number, payload, packets);
+        // If others were given since, it is another one that is missing.
+        inbound.missed = if !inbound.receiver.waits() {
+            None
+        } else if inbound.receiver.last() == last && inbound.missed.is_some() {
+            inbound.missed
+        } else {
+            Some(now)
+        };
+    }
+
+    /// Counts datagrams as lost that were waited for long enough. Returns how long to wait at most now.
+    pub fn checks(&mut self, now: u64, patience: u64, packets: &mut Vec<Vec<u8>>) -> u64 {
+        let mut most = 18446744073709551615;
+        if let Some(before) = &mut self.before {
+            most = before.checks(now, patience, packets);
+        }
+        if let Some(newest) = &mut self.newest {
+            let other = newest.checks(now, patience, packets);
+            if other < most {
+                most = other;
+            }
+        }
+        most
+    }
+}
+
+/// A copy of the bytes, or None if memory ran out.
+pub fn copied(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if out.try_extend_from_copies(bytes).is_err() {
+        return None;
+    }
+    Some(out)
+}
