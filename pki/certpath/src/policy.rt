@@ -1,0 +1,277 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Certificate policies (RFC 5280 section 6.1, as RFC 9618 changed it): under which rules each authority says that it gave a
+//! certificate, from the anchor down. An authority may translate the policies of another one into its own.
+//!
+//! RFC 5280's tree of policies can grow without bound for a path that someone made for that. Here each certificate has one entry
+//! per policy, with the set of the anchor's policies that led there.
+
+use super::{Reason, Rules};
+use certificate::{Certificate, ANY_POLICY};
+use refusals::one;
+
+/// The most policies that a certificate may name, or translate.
+const MOST: usize = 64;
+
+/// One policy that holds for the certificate that was read last.
+#[derive(Clone, Copy, Drop)]
+struct Node<'a> {
+    policy: &'a [u8],
+    /// Which of `Policies::origins` led to it, one bit each.
+    origins: u64,
+    /// Whether that certificate translates it, so that the next one has it under another name.
+    mapped: bool,
+}
+
+#[derive(Drop)]
+pub struct Policies<'a> {
+    nodes: Vec<Node<'a>>,
+    /// Whether any policy still holds.
+    any: bool,
+    /// The translations in the certificate that was read last: pairs of identifiers.
+    pairs: &'a [u8],
+    /// The policies as the anchor's domain calls them.
+    origins: Vec<&'a [u8]>,
+    /// After how many certificates a policy has to be there, may no longer be translated, and `anyPolicy` no longer counts.
+    explicit: u64,
+    mapping: u64,
+    any_left: u64,
+}
+
+fn push<'a, T: Copy>(list: &mut Vec<T>, item: T) -> Result<(), Reason> {
+    if list.len() >= MOST {
+        return Err(Reason::TooMuch);
+    }
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Reason::NoMemory) } else { Ok(()) }
+}
+
+/// The policy at the start of certificatePolicies, and what follows it.
+fn policy<'a>(list: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Reason> {
+    let Ok((inside, rest)) = one(list, der::SEQUENCE) else { return Err(Reason::Unreadable) };
+    match one(inside, der::OBJECT_IDENTIFIER) {
+        Ok((id, _)) => Ok((id, rest)),
+        Err(_) => Err(Reason::Unreadable),
+    }
+}
+
+/// The translation at the start of policyMappings, the issuer's name for it first, and what follows it.
+fn pair<'a>(list: &'a [u8]) -> Result<(&'a [u8], &'a [u8], &'a [u8]), Reason> {
+    let Ok((inside, rest)) = one(list, der::SEQUENCE) else { return Err(Reason::Unreadable) };
+    let Ok((from, after)) = one(inside, der::OBJECT_IDENTIFIER) else { return Err(Reason::Unreadable) };
+    match one(after, der::OBJECT_IDENTIFIER) {
+        Ok((to, after)) => if after.is_empty() { Ok((from, to, rest)) } else { Err(Reason::Unreadable) },
+        Err(_) => Err(Reason::Unreadable),
+    }
+}
+
+/// Whether the pairs translate `from`, and into `to` if that is given.
+fn translates(pairs: &[u8], from: &[u8], to: Option<&[u8]>) -> bool {
+    let mut rest = pairs;
+    for _ in 0..MOST {
+        let Ok((a, b, after)) = pair(rest) else { return false };
+        if a == from && (to.is_none() || to == Some(b)) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has(nodes: &Vec<Node>, policy: &[u8]) -> bool {
+    for n in nodes {
+        if n.policy == policy {
+            return true;
+        }
+    }
+    false
+}
+
+fn less(a: u64, b: Option<u64>) -> u64 {
+    match b {
+        Some(b) => if b < a { b } else { a },
+        None => a,
+    }
+}
+
+impl<'a> Policies<'a> {
+    /// The state before the first certificate of a path with this many.
+    pub fn new(rules: &Rules, count: usize) -> Policies<'a> {
+        let late = (count as u64).saturating_add(1);
+        Policies {
+            nodes: Vec::new(),
+            any: true,
+            pairs: &[],
+            origins: Vec::new(),
+            explicit: if rules.explicit_policy { 0 } else { late },
+            mapping: if rules.no_mapping { 0 } else { late },
+            any_left: if rules.no_any_policy { 0 } else { late },
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.any || !self.nodes.is_empty()
+    }
+
+    /// The bit of a policy that `anyPolicy` stood for, so that it is one of the anchor's domain.
+    fn origin(&mut self, policy: &'a [u8]) -> Result<u64, Reason> {
+        let mut bit = 1u64;
+        for known in &self.origins {
+            if *known == policy {
+                return Ok(bit);
+            }
+            bit = bit << 1;
+        }
+        push(&mut self.origins, policy)?;
+        Ok(bit)
+    }
+
+    /// Which origins lead to a policy that the next certificate names.
+    fn leading_to(&self, policy: &[u8]) -> u64 {
+        let mut origins = 0u64;
+        for n in &self.nodes {
+            if if n.mapped { translates(self.pairs, n.policy, Some(policy)) } else { n.policy == policy } {
+                origins = origins | n.origins;
+            }
+        }
+        origins
+    }
+
+    /// Reads the next certificate, from the anchor down. The last one is the one in question.
+    pub fn take(&mut self, c: &Certificate<'a>, last: bool) -> Result<(), Reason> {
+        let mut nodes = Vec::new();
+        let mut any = false;
+        if let Some(list) = c.extensions.policies {
+            let mut rest = list;
+            let mut names_any = false;
+            for _ in 0..MOST {
+                if rest.is_empty() {
+                    break;
+                }
+                let (id, after) = policy(rest)?;
+                rest = after;
+                if id == ANY_POLICY {
+                    names_any = true;
+                    continue;
+                }
+                if has(&nodes, id) {
+                    continue;
+                }
+                let mut origins = self.leading_to(id);
+                if origins == 0 && self.any {
+                    origins = self.origin(id)?;
+                }
+                if origins != 0 {
+                    push(&mut nodes, Node { policy: id, origins, mapped: false })?;
+                }
+            }
+            if !rest.is_empty() {
+                return Err(Reason::TooMuch);
+            }
+            if names_any && (self.any_left > 0 || (!last && c.self_issued())) {
+                any = self.any;
+                self.pass_on(&mut nodes)?;
+            }
+        }
+        self.nodes = nodes;
+        self.any = any;
+        self.pairs = &[];
+        if self.explicit == 0 && !self.holds() {
+            return Err(Reason::NoPolicy);
+        }
+        if last {
+            self.explicit = self.explicit.saturating_sub(1);
+            if c.extensions.explicit_policy == Some(0) {
+                self.explicit = 0;
+            }
+            return Ok(());
+        }
+        if let Some(pairs) = c.extensions.mappings {
+            self.translate(pairs)?;
+        }
+        if !c.self_issued() {
+            self.explicit = self.explicit.saturating_sub(1);
+            self.mapping = self.mapping.saturating_sub(1);
+            self.any_left = self.any_left.saturating_sub(1);
+        }
+        self.explicit = less(self.explicit, c.extensions.explicit_policy);
+        self.mapping = less(self.mapping, c.extensions.no_mapping);
+        self.any_left = less(self.any_left, c.extensions.no_any_policy);
+        Ok(())
+    }
+
+    /// A certificate that names `anyPolicy` keeps all policies that held before, under the names that they have now.
+    fn pass_on(&self, nodes: &mut Vec<Node<'a>>) -> Result<(), Reason> {
+        for n in &self.nodes {
+            if !n.mapped {
+                if !has(nodes, n.policy) {
+                    push(nodes, Node { policy: n.policy, origins: self.leading_to(n.policy), mapped: false })?;
+                }
+                continue;
+            }
+            let mut rest = self.pairs;
+            for _ in 0..MOST {
+                if rest.is_empty() {
+                    break;
+                }
+                let (from, to, after) = pair(rest)?;
+                if from == n.policy && !has(nodes, to) {
+                    push(nodes, Node { policy: to, origins: self.leading_to(to), mapped: false })?;
+                }
+                rest = after;
+            }
+        }
+        Ok(())
+    }
+
+    fn translate(&mut self, pairs: &'a [u8]) -> Result<(), Reason> {
+        let mut rest = pairs;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (from, to, after) = pair(rest)?;
+            // Nobody may translate all policies at once.
+            if from == ANY_POLICY || to == ANY_POLICY {
+                return Err(Reason::Unreadable);
+            }
+            if self.mapping > 0 && self.any && !has(&self.nodes, from) {
+                let origins = self.origin(from)?;
+                push(&mut self.nodes, Node { policy: from, origins, mapped: false })?;
+            }
+            rest = after;
+        }
+        if !rest.is_empty() {
+            return Err(Reason::TooMuch);
+        }
+        let mut kept = Vec::new();
+        for n in &self.nodes {
+            let mapped = translates(pairs, n.policy, None);
+            // Where it may no longer be translated, a policy that is ends here.
+            if !mapped || self.mapping > 0 {
+                push(&mut kept, Node { policy: n.policy, origins: n.origins, mapped })?;
+            }
+        }
+        self.nodes = kept;
+        self.pairs = pairs;
+        Ok(())
+    }
+
+    /// The policies that hold for the last certificate, as the anchor's domain calls them, out of those that `rules` accepts. An
+    /// empty list means that none does, which is a fault only if one has to. The other answer is whether any policy holds.
+    pub fn finish(&self, rules: &Rules) -> Result<(Vec<&'a [u8]>, bool), Reason> {
+        let mut reached = 0u64;
+        for n in &self.nodes {
+            reached = reached | n.origins;
+        }
+        let mut found = Vec::new();
+        let mut bit = 1u64;
+        for id in &self.origins {
+            if reached & bit != 0 && rules.accepts(id) {
+                push(&mut found, *id)?;
+            }
+            bit = bit << 1;
+        }
+        if self.explicit == 0 && found.is_empty() && !self.any { Err(Reason::NoPolicy) } else { Ok((found, self.any)) }
+    }
+}

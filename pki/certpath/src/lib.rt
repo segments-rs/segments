@@ -1,0 +1,524 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Whether a certificate leads to an authority that you trust (RFC 5280 section 6). `find` looks for the certificates in
+//! between among those that you have, tries every way that there is, and checks all of a way before it takes it.
+//!
+//! ```
+//! let anchors = [Anchor::new(root)];
+//! let rules = Rules::at(time);
+//! match certpath::find(&signer, &others, &anchors, &rules) {
+//!     Ok(path) => path.anchor(),
+//!     Err(fault) => fault.reason.text(),
+//! }
+//! ```
+//!
+//! **What is proved:** the `links` of a `Path`, which are what was noted of each certificate, say that all were valid at the time
+//! that you asked about and were found to be signed by the next one, and that all but the first belong to authorities that may
+//! sign certificates and have no more authorities under them than they allow. `specs/Path.antt` says so, and a `Path` can't be
+//! made otherwise. That the notes are right is tested, not proved: that the signature was checked with this certificate and this
+//! key, and that `signature` computes the right answer.
+//!
+//! **What it doesn't know:** whether a certificate has been revoked, which `revocation` says, and what an anchor is good for,
+//! which is the caller's to decide. It never reads a clock or the network.
+//!
+//! Limits: 16 certificates in a path, 100 signature checks unless `Rules` says otherwise, and a bound on all other work. So
+//! certificates that someone made to waste time only cost a little.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod link;
+mod names;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+pub use link::{check, judge, Link};
+
+use certificate::{name, Certificate};
+use policy::Policies;
+use refusals::{Id, Refusal};
+
+/// The most certificates in a path.
+pub const LONGEST: usize = 16;
+/// How much a search may do besides checking signatures, in comparisons of two names.
+const WORK: u32 = 200_000;
+/// What it costs to check a whole path once it is found.
+const WHOLE: u32 = 1000;
+
+/// An authority that the caller trusts.
+#[derive(Clone, Copy, Drop)]
+pub struct Anchor<'a> {
+    /// The contents of its Name.
+    pub name: &'a [u8],
+    /// The contents of its SubjectPublicKeyInfo.
+    pub key: &'a [u8],
+    pub certificate: Option<Certificate<'a>>,
+    /// Whether what the certificate says about itself holds too: its times, and which certificates it may sign. Roots mostly
+    /// say nothing that matters, but one that has ended should end.
+    pub limited: bool,
+}
+
+impl<'a> Anchor<'a> {
+    /// An anchor that is held to its own certificate.
+    pub fn new(c: Certificate<'a>) -> Anchor<'a> {
+        Anchor { name: c.subject, key: c.key, certificate: Some(c), limited: true }
+    }
+
+    /// An anchor that is only a name and a key.
+    pub fn bare(name: &'a [u8], key: &'a [u8]) -> Anchor<'a> {
+        Anchor { name, key, certificate: None, limited: false }
+    }
+
+    fn limits(&self) -> Option<Certificate<'a>> {
+        if self.limited { self.certificate } else { None }
+    }
+}
+
+/// What a path has to be good for.
+#[derive(Clone, Copy, Drop)]
+pub struct Rules<'a> {
+    /// When, in seconds since 1970.
+    pub time: u64,
+    /// Bits of keyUsage, one of which the certificate in question has to have. With 0, any will do.
+    pub usage: u16,
+    /// What the certificate and all authorities in between have to be for, if they say what they are for.
+    pub purpose: Option<&'a [u8]>,
+    /// The policies that the caller accepts. With none, any will do.
+    pub policies: &'a [&'a [u8]],
+    /// Whether one of them has to hold, whether authorities may not translate policies, and whether `anyPolicy` doesn't count.
+    pub explicit_policy: bool,
+    pub no_mapping: bool,
+    pub no_any_policy: bool,
+    /// How many signatures may be checked.
+    pub signatures: u32,
+}
+
+impl<'a> Rules<'a> {
+    pub fn at(time: u64) -> Rules<'a> {
+        Rules { time, usage: 0, purpose: None, policies: &[], explicit_policy: false, no_mapping: false, no_any_policy: false, signatures: 100 }
+    }
+
+    fn accepts(&self, policy: &[u8]) -> bool {
+        for p in self.policies {
+            if *p == policy {
+                return true;
+            }
+        }
+        self.policies.is_empty()
+    }
+}
+
+/// Why there is no path.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Reason {
+    /// There is no certificate of its issuer, and no anchor.
+    NoIssuer,
+    NotYetValid,
+    Expired,
+    /// What is wrong with its signature.
+    Signature(Refusal),
+    /// It has signed a certificate, but it isn't an authority's, or that one may not sign certificates, or not so far down.
+    NotAuthority,
+    MayNotSign,
+    TooDeep,
+    /// A critical extension that isn't known here.
+    Critical(Id),
+    /// It isn't for what it is used for: keyUsage, or extendedKeyUsage.
+    Usage,
+    Purpose,
+    /// It has a name that an authority above it may not give.
+    NotPermitted,
+    Excluded,
+    /// No policy holds, and one has to.
+    NoPolicy,
+    /// An extension that matters here isn't well formed, or not of a kind that is known.
+    Unreadable,
+    /// More work than is allowed.
+    TooMuch,
+    NoMemory,
+}
+
+impl Reason {
+    /// The reason for a person to read, as the end of a sentence that begins with the certificate.
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Reason::NoIssuer => b"was signed by an authority that is neither trusted nor given",
+            Reason::NotYetValid => b"was not valid yet",
+            Reason::Expired => b"had expired",
+            Reason::Signature(why) => why.text(),
+            Reason::NotAuthority => b"is not an authority's, so it can't sign others",
+            Reason::MayNotSign => b"is an authority's that may not sign certificates",
+            Reason::TooDeep => b"allows fewer authorities under it than there are",
+            Reason::Critical(_) => b"has a critical extension that this program doesn't know",
+            Reason::Usage => b"is not for signatures of this kind",
+            Reason::Purpose => b"is for another purpose",
+            Reason::NotPermitted => b"has a name that an authority above it may not give",
+            Reason::Excluded => b"has a name that an authority above it is forbidden to give",
+            Reason::NoPolicy => b"was not given under any policy that is accepted here",
+            Reason::Unreadable => b"has an extension that can't be read",
+            Reason::TooMuch => b"takes more work to check than is allowed",
+            Reason::NoMemory => b"doesn't fit into memory",
+        }
+    }
+}
+
+/// Which certificate is meant.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Place {
+    /// The one in question.
+    First,
+    /// One of the others that the caller gave, by its number.
+    Other(usize),
+    Anchor(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Fault {
+    pub reason: Reason,
+    pub place: Place,
+    /// The anchor that this way came to, by its number. Its signature is there, and something else is wrong. `None` if the way came to
+    /// none.
+    pub anchor: Option<usize>,
+}
+
+/// A certificate's way to an anchor, all of it checked.
+#[derive(Drop)]
+pub struct Path<'a> {
+    others: Vec<usize>,
+    anchor: usize,
+    policies: Vec<&'a [u8]>,
+    any_policy: bool,
+    links: Vec<Link>,
+    time: u64,
+    ghost sound: { specs.Sound links time },
+}
+
+impl<'a> Path<'a> {
+    /// The authorities in between, from the certificate's issuer up: their numbers among the others that `find` was given.
+    pub fn others(&self) -> &[usize] {
+        self.others.as_slice()
+    }
+
+    /// The number of the anchor.
+    pub fn anchor(&self) -> usize {
+        self.anchor
+    }
+
+    /// The policies that hold, as the anchor's domain calls them.
+    pub fn policies(&self) -> &[&'a [u8]] {
+        self.policies.as_slice()
+    }
+
+    /// Whether every policy holds.
+    pub fn any_policy(&self) -> bool {
+        self.any_policy
+    }
+
+    /// What was checked of each certificate, from the one in question up.
+    pub fn links(&self) -> &[Link]
+        ensures { specs.Sound result.now self.now.time }
+    {
+        self.links.as_slice()
+    }
+}
+
+/// Takes `cost` from a budget.
+fn spend(left: &mut u32, cost: u32) -> Result<(), Reason> {
+    if *left < cost {
+        *left = 0;
+        return Err(Reason::TooMuch);
+    }
+    *left = *left - cost;
+    Ok(())
+}
+
+fn push<T: Copy>(list: &mut Vec<T>, item: T) -> Result<(), Reason> {
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Reason::NoMemory) } else { Ok(()) }
+}
+
+/// Whether a signature was right, for a certificate and an issuer, by their numbers.
+#[derive(Clone, Copy, Drop)]
+struct Known {
+    child: usize,
+    issuer: usize,
+    answer: Result<(), Refusal>,
+}
+
+/// Everything that a search looks at, and what it has found out.
+#[derive(Drop)]
+struct Search<'a, 's> {
+    first: &'s Certificate<'a>,
+    others: &'s [Certificate<'a>],
+    anchors: &'s [Anchor<'a>],
+    rules: &'s Rules<'s>,
+    known: Vec<Known>,
+    signatures: u32,
+    work: u32,
+    fault: Fault,
+    /// How far the search came until the fault: the further, the more it says.
+    far: usize,
+}
+
+impl<'a, 's> Search<'a, 's> {
+    fn place(way: &Vec<usize>, level: usize) -> Place {
+        if level == 0 {
+            return Place::First;
+        }
+        match way.get(level - 1) {
+            Some(n) => Place::Other(*n),
+            None => Place::First,
+        }
+    }
+
+    fn certificate(&self, place: Place) -> Option<Certificate<'a>> {
+        match place {
+            Place::First => Some(*self.first),
+            Place::Other(n) => match self.others.get(n) {
+                Some(c) => Some(*c),
+                None => None,
+            },
+            Place::Anchor(n) => match self.anchors.get(n) {
+                Some(a) => a.certificate,
+                None => None,
+            },
+        }
+    }
+
+    /// Remembers why a way ended, unless another came further.
+    fn note(&mut self, far: usize, reason: Reason, place: Place, anchor: Option<usize>) {
+        if far > self.far {
+            self.far = far;
+            self.fault = Fault { reason, place, anchor };
+        }
+    }
+
+    /// Whether `child` is signed with this key. Each pair is computed once.
+    fn signed(&mut self, child: usize, c: &Certificate, issuer: usize, key: &[u8]) -> Result<Result<(), Refusal>, Reason> {
+        for k in &self.known {
+            if k.child == child && k.issuer == issuer {
+                return Ok(k.answer);
+            }
+        }
+        spend(&mut self.signatures, 1)?;
+        let answer = check(c, key);
+        push(&mut self.known, Known { child, issuer, answer })?;
+        Ok(answer)
+    }
+
+    /// Whether this one is already in the way, by its name and key.
+    fn is_in(&self, way: &Vec<usize>, c: &Certificate) -> bool {
+        if c.key == self.first.key && name::same(c.subject, self.first.subject) {
+            return true;
+        }
+        for n in way {
+            if let Some(one) = self.others.get(*n) {
+                if c.key == one.key && name::same(c.subject, one.subject) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn run(&mut self) -> Result<Path<'a>, Reason> {
+        let mut way = Vec::new();
+        let mut links = Vec::new();
+        for n in 0..self.anchors.len() {
+            let a = self.anchors[n];
+            // An anchor may itself be the certificate in question, if the caller has all of it.
+            if let Some(own) = a.certificate {
+                if own.der == self.first.der {
+                    push(&mut links, Link::new(self.first, true, self.first.issuer))?;
+                    match self.whole(&way, links, None, n) {
+                        Ok(path) => return Ok(path),
+                        Err(fault) => {
+                            self.note(1000, fault.reason, fault.place, fault.anchor);
+                            return Err(fault.reason);
+                        }
+                    }
+                }
+            }
+        }
+        let count = self.anchors.len().saturating_add(self.others.len());
+        let mut next = [0usize; LONGEST];
+        let mut level = 0usize;
+        for _ in 0..WORK {
+            spend(&mut self.work, 1)?;
+            if level >= LONGEST {
+                return Err(Reason::TooMuch);
+            }
+            let own = Search::place(&way, level);
+            let Some(child) = self.certificate(own) else { return Err(Reason::NoIssuer) };
+            let turn = next[level];
+            next[level] = turn.saturating_add(1);
+            // All candidates twice: the first time without those whose key's identifier isn't the one that the child names.
+            if turn >= count.saturating_mul(2) {
+                self.note(4 * level + 1, Reason::NoIssuer, own, None);
+                if level == 0 {
+                    return Err(Reason::NoIssuer);
+                }
+                level = level - 1;
+                let _ = way.pop();
+                let _ = links.pop();
+                continue;
+            }
+            let again = turn >= count;
+            let number = if again { turn - count } else { turn };
+            let (subject, key, id, limits) = if number < self.anchors.len() {
+                let a = &self.anchors[number];
+                (a.name, a.key, match a.certificate { Some(c) => c.extensions.key_id, None => None }, None)
+            } else {
+                match self.others.get(number - self.anchors.len()) {
+                    Some(c) => (c.subject, c.key, c.extensions.key_id, Some(*c)),
+                    None => continue,
+                }
+            };
+            let differs = match (child.extensions.issuer_key_id, id) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            if differs != again || !name::same(child.issuer, subject) {
+                continue;
+            }
+            if let Some(c) = &limits {
+                if self.is_in(&way, c) {
+                    continue;
+                }
+            }
+            let child_number = match own { Place::Other(n) => n, _ => usize::MAX };
+            if let Err(why) = self.signed(child_number, &child, number, key)? {
+                self.note(4 * level + 2, Reason::Signature(why), own, None);
+                continue;
+            }
+            let Some(c) = limits else {
+                let mut found = Vec::new();
+                for l in &links {
+                    push(&mut found, *l)?;
+                }
+                push(&mut found, Link::new(&child, true, subject))?;
+                spend(&mut self.work, WHOLE)?;
+                let own_limits = match self.anchors.get(number) { Some(a) => a.limits(), None => None };
+                match self.whole(&way, found, own_limits, number) {
+                    Ok(path) => return Ok(path),
+                    Err(fault) => {
+                        self.note(1000, fault.reason, fault.place, fault.anchor);
+                        continue;
+                    }
+                }
+            };
+            // No use going on from one that no path can have.
+            let place = number.saturating_sub(self.anchors.len());
+            if let Some(why) = link::useless(&c, self.rules.time) {
+                self.note(4 * level + 3, why, Place::Other(place), None);
+                continue;
+            }
+            if level + 1 >= LONGEST {
+                self.note(4 * level + 3, Reason::TooMuch, own, None);
+                continue;
+            }
+            push(&mut way, place)?;
+            push(&mut links, Link::new(&child, true, subject))?;
+            level = level + 1;
+            next[level] = 0;
+        }
+        Err(Reason::TooMuch)
+    }
+
+    /// Checks a way that leads to an anchor, all of it: from the one in question to the last below the anchor, and the anchor's
+    /// own certificate if it is held to that.
+    fn whole(&mut self, way: &Vec<usize>, links: Vec<Link>, limits: Option<Certificate<'a>>, anchor: usize) -> Result<Path<'a>, Fault> {
+        let count = links.len();
+        let mut links = links;
+        let mut all = Vec::new();
+        let first = Place::First;
+        for level in 0..count {
+            let place = Search::place(way, level);
+            let Some(c) = self.certificate(place) else { return Err(Fault { reason: Reason::NoIssuer, place, anchor: Some(anchor) }) };
+            if let Err(reason) = push(&mut all, (c, place)) {
+                return Err(Fault { reason, place, anchor: Some(anchor) });
+            }
+        }
+        if let Some(c) = limits {
+            let place = Place::Anchor(anchor);
+            if let Err(reason) = push(&mut links, Link::anchor(&c)) {
+                return Err(Fault { reason, place, anchor: Some(anchor) });
+            }
+            if let Err(reason) = push(&mut all, (c, place)) {
+                return Err(Fault { reason, place, anchor: Some(anchor) });
+            }
+        }
+        if let Some((level, reason)) = judge(links.as_slice(), self.rules.time) {
+            return Err(Fault { reason, place: match all.get(level) { Some((_, place)) => *place, None => first }, anchor: Some(anchor) });
+        }
+        let mut n = 0usize;
+        for (c, place) in &all {
+            if let Some(id) = c.extensions.unknown {
+                return Err(Fault { reason: Reason::Critical(id), place: *place, anchor: Some(anchor) });
+            }
+            if let Some(purpose) = self.rules.purpose {
+                if !c.extensions.serves(purpose) {
+                    return Err(Fault { reason: Reason::Purpose, place: *place, anchor: Some(anchor) });
+                }
+            }
+            // The names in one that has its issuer's name are the same authority's, so only the first of the path counts.
+            if n == 0 || !c.self_issued() {
+                for m in n.saturating_add(1)..all.len() {
+                    if let Some((above, _)) = all.get(m) {
+                        if let Err(reason) = names::fit(c, above, &mut self.work) {
+                            return Err(Fault { reason, place: *place, anchor: Some(anchor) });
+                        }
+                    }
+                }
+            }
+            n = n.saturating_add(1);
+        }
+        let own = self.first.extensions.usage;
+        if self.rules.usage != 0 && own.is_some() && own.unwrap_or(0) & self.rules.usage == 0 {
+            return Err(Fault { reason: Reason::Usage, place: first, anchor: Some(anchor) });
+        }
+        let mut policies = Policies::new(self.rules, count);
+        for i in 0..count {
+            let level = count - 1 - i;
+            if let Some((c, place)) = all.get(level) {
+                if let Err(reason) = policies.take(c, level == 0) {
+                    return Err(Fault { reason, place: *place, anchor: Some(anchor) });
+                }
+            }
+        }
+        let (policies, any_policy) = match policies.finish(self.rules) {
+            Ok(v) => v,
+            Err(reason) => return Err(Fault { reason, place: first, anchor: Some(anchor) }),
+        };
+        let mut others = Vec::new();
+        for n in way {
+            if let Err(reason) = push(&mut others, *n) {
+                return Err(Fault { reason, place: first, anchor: Some(anchor) });
+            }
+        }
+        Ok(Path { others, anchor, policies, any_policy, links, time: self.rules.time })
+    }
+}
+
+/// Finds a way from `first` to one of the anchors, through any of the others, in any order. The others may be anything: whoever
+/// signed a document chose them. If there is none, the fault is that of the way that came furthest.
+pub fn find<'a>(first: &Certificate<'a>, others: &[Certificate<'a>], anchors: &[Anchor<'a>], rules: &Rules) -> Result<Path<'a>, Fault> {
+    let mut search = Search {
+        first,
+        others,
+        anchors,
+        rules,
+        known: Vec::new(),
+        signatures: rules.signatures,
+        work: WORK,
+        fault: Fault { reason: Reason::NoIssuer, place: Place::First, anchor: None },
+        far: 0,
+    };
+    match search.run() {
+        Ok(path) => Ok(path),
+        Err(Reason::TooMuch) => Err(Fault { reason: Reason::TooMuch, place: Place::First, anchor: None }),
+        Err(Reason::NoMemory) => Err(Fault { reason: Reason::NoMemory, place: Place::First, anchor: None }),
+        Err(_) => Err(search.fault),
+    }
+}
