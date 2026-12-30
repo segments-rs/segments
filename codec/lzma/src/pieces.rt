@@ -1,0 +1,314 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Data that isn't in memory, read piece by piece.
+
+use crate::Error;
+use crate::decoder::{Decoder, ENOUGH, settings_of};
+use crate::view::View;
+use byte_source::{Fault, Source};
+
+ghost { use Rattle.byte_source.types as faults };
+ghost { from native.List use drop, length, take };
+
+/// How much is read at once
+const WINDOW: usize = 131072;
+/// How much data is made at once
+const PIECE: usize = 65536;
+/// What stands before the stream, and the start of the stream
+const FRONT: usize = 14;
+
+/// What comes next
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub(crate) enum Stage {
+    /// The settings, and the start of the stream
+    Front,
+    /// More of the stream
+    Data,
+    /// Nothing, since it isn't LZMA
+    Broken,
+}
+
+/// The data of an entry of a ZIP file with the method 14, piece by piece.
+///
+/// It lends its source to each call of `fill`, which has to be the same one each time, and so has the `View`, which says what
+/// part of it is the LZMA data. `All` is all of it.
+///
+/// ```
+/// let mut pieces = lzma::Pieces::new(size, 64 << 20);
+/// loop {
+///     let n = pieces.fill(&mut source, &All)?;
+///     if n == 0 {
+///         break;
+///     }
+///     .. pieces.waiting() ..
+///     pieces.consume(n);
+/// }
+/// ```
+///
+/// **It needs memory for the window,** which the file chooses: how far back in the data a match can reach. That is at most as
+/// long as the data, and at most what `new` allows, or else the answer is `Error::Window`. A quarter of it, about 300 KB and the
+/// table of chances come on top. That table has 16 KB as a rule, and 6 MB at the most.
+#[derive(Drop)]
+pub struct Pieces {
+    /// The place in the LZMA data where `bytes` starts
+    at: usize,
+    /// What was read of it and not used yet, but for what the decoder says
+    bytes: Vec<u8>,
+    /// Whether the LZMA data ends there
+    all: bool,
+    stage: Stage,
+    decoder: Decoder,
+    /// How long the data is
+    size: usize,
+    /// The largest window that it takes
+    most_window: usize,
+    /// The data made last, and as much before it as a match can reach. Of the first `made` bytes, `taken` were taken.
+    out: Vec<u8>,
+    made: usize,
+    taken: usize,
+}
+
+impl Pieces {
+    /// For data that is `size` bytes long, with a window of up to `most_window` bytes. It reads nothing yet, and takes no memory.
+    pub fn new(size: usize, most_window: usize) -> Pieces
+        ensures good { specs.Fine result }
+        ensures starts { (file : List ℕ) → specs.Owes result file (specs.unzip size file) }
+        ensures waits { specs.waits result ≡ [] }
+        ensures same { (result.size ≡ size) × (result.most_window ≡ most_window) }
+    {
+        Pieces {
+            at: 0,
+            bytes: Vec::new(),
+            all: false,
+            stage: Stage::Front,
+            decoder: Decoder::idle(),
+            size,
+            most_window,
+            out: Vec::new(),
+            made: 0,
+            taken: 0,
+        }
+    }
+
+    /// Reads more of the LZMA data.
+    fn more<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<(), Error>
+        requires ready { S-Source.ready source.old }
+        requires good { specs.Fine self.old × (self.old.all ≡ false) }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures good { specs.Fine self.new }
+        ensures same { self.new ≡ record self.old { bytes = self.new.bytes; all = self.new.all } }
+        ensures owes {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → (whole : _) → specs.Owes self.old file whole → specs.Owes self.new file whole
+        }
+        ensures errors { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        let there = match view.read(source, self.at + self.bytes.len(), WINDOW) {
+            Ok(there) => there,
+            Err(Fault::NoMemory) => return Err(Error::NoMemory),
+            Err(fault) => return Err(Error::Unread(fault)),
+        };
+        // No source is so long.
+        if there.len() > usize::MAX - self.at - self.bytes.len() || self.bytes.len() > usize::MAX / 32 {
+            return Err(Error::NoMemory);
+        }
+        if self.bytes.try_extend_from_copies(&there).is_err() {
+            return Err(Error::NoMemory);
+        }
+        if there.len() < WINDOW {
+            self.all = true;
+        }
+        Ok(())
+    }
+
+    /// Lets go of the bytes that were used.
+    fn forget(&mut self)
+        requires { specs.Fine self.old × (self.old.decoder.coder.at ≤ length self.old.bytes) }
+        ensures is { self.new ≡ specs.forgotten self.old }
+    {
+        let n = self.decoder.coder.at;
+        if n > 0 {
+            let len = self.bytes.len();
+            self.bytes.copy_within(n..len, 0);
+            self.bytes.truncate(len - n);
+            self.at += n;
+            self.decoder.coder.at = 0;
+        }
+    }
+
+    /// Reads the settings and the start of the stream.
+    fn open(&mut self) -> Result<(), Error>
+        requires { specs.Fine self.old × (self.old.stage ≡ types.pieces-Stage.Front) × ((self.old.all ≡ true) ⊎ (14 ≤ length self.old.bytes)) }
+        ensures good { specs.Fine self.new }
+        ensures same { (self.new.size ≡ self.old.size) × (self.new.most_window ≡ self.old.most_window) }
+        ensures owes { (file : List ℕ) (whole : _) → specs.Owes self.old file whole → specs.Owes self.new file whole }
+        ensures errors {
+            (e : _) → result ≡ Err e
+              → (e ≡ types.Error.NoMemory)
+                ⊎ ((e ≡ types.Error.Invalid) × ((file : List ℕ) (whole : _) → specs.Owes self.old file whole → whole ≡ None))
+                ⊎ ((e ≡ types.Error.Window)
+                  × ((file : List ℕ) (whole : _) → specs.Owes self.old file whole → specs.NeedsWindow self.old.most_window self.old.size file))
+        }
+        ensures wide { result ≡ Err types.Error.Window → self.old.most_window < self.old.size }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        if self.bytes.len() < FRONT || self.bytes[2] != 5 || self.bytes[3] != 0 {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        let Some(settings) = settings_of(self.bytes.as_slice().split_at(4).1) else {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        };
+        if settings.window > self.most_window && self.size > self.most_window {
+            return Err(Error::Window);
+        }
+        match Decoder::start(settings, self.size, self.bytes.as_slice().split_at(9).1) {
+            Ok(decoder) => self.decoder = decoder,
+            Err(Error::Invalid) => {
+                self.stage = Stage::Broken;
+                return Err(Error::Invalid);
+            }
+            Err(_) => return Err(Error::NoMemory),
+        }
+        self.decoder.coder.at = FRONT;
+        self.stage = Stage::Data;
+        Ok(())
+    }
+
+    /// Makes room for some more data. Everything was taken, so what no match can reach may go.
+    fn room(&mut self) -> Result<(), Error>
+        requires { specs.Fine self.old × (self.old.made ≤ self.old.taken) }
+        ensures good { specs.Fine self.new }
+        ensures same {
+            self.new ≡ record self.old { out = self.new.out; made = self.new.made; taken = self.new.taken }
+        }
+        ensures taken { self.new.taken ≡ self.new.made }
+        ensures room {
+            result ≡ Ok tt
+              → (self.new.made + specs.LONGEST ≤ length self.new.out) ⊎ (self.new.made + self.new.decoder.left ≤ length self.new.out)
+        }
+        ensures owes { (file : List ℕ) (whole : _) → specs.Owes self.old file whole → specs.Owes self.new file whole }
+        ensures errors { (e : _) → result ≡ Err e → e ≡ types.Error.NoMemory }
+    {
+        let window = self.decoder.settings.window;
+        let spare = if window / 4 < PIECE { PIECE } else { window / 4 };
+        if self.out.len() - self.made < PIECE && self.made > window && self.made - window > spare {
+            // Of the place in the data only the lowest four bits matter, and they stay.
+            let gone = (self.made - window) / 16 * 16;
+            self.out.copy_within(gone..self.made, 0);
+            self.made -= gone;
+            self.taken = self.made;
+        }
+        let want = if self.decoder.left < PIECE { self.decoder.left } else { PIECE };
+        if self.out.len() - self.made < want && self.out.try_resize(self.made + want, 0).is_err() {
+            return Err(Error::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// Sees to it that some of the data waits, if there is more, and says how many bytes that is.
+    pub fn fill<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<usize, Error>
+        requires ready { S-Source.ready source.old }
+        requires good { specs.Fine self.old }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures good { specs.Fine self.new }
+        ensures same { (self.new.size ≡ self.old.size) × (self.new.most_window ≡ self.old.most_window) }
+        ensures owes {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → (whole : _) → specs.Owes self.old file whole → specs.Owes self.new file whole
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e
+              → specs.CantRead S-Source.fails e
+                ⊎ ((e ≡ types.Error.Invalid)
+                  × ((file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+                    → (whole : _) → specs.Owes self.old file whole → whole ≡ None))
+                ⊎ ((e ≡ types.Error.Window)
+                  × ((file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+                    → (whole : _) → specs.Owes self.old file whole → specs.NeedsWindow self.old.most_window self.old.size file))
+        }
+        ensures wide { result ≡ Err types.Error.Window → self.old.most_window < self.old.size }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+        ensures waits { (n : ℕ) → result ≡ Ok n → n ≡ length (specs.waits self.new) }
+        ensures ends {
+            result ≡ Ok 0
+            → (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → (whole : _) → specs.Owes self.new file whole → whole ≡ Some []
+        }
+    {
+        'steps: while self.taken >= self.made {
+            if self.stage == Stage::Broken {
+                return Err(Error::Invalid);
+            }
+            if self.stage == Stage::Data && self.decoder.over {
+                return Ok(0);
+            }
+            let used = self.decoder.coder.at;
+            if !self.all && (used > self.bytes.len() || self.bytes.len() - used < ENOUGH) {
+                if used <= self.bytes.len() {
+                    self.forget();
+                }
+                self.more(source, view)?;
+                continue;
+            }
+            if self.stage == Stage::Front {
+                self.open()?;
+                continue;
+            }
+            self.room()?;
+            match self.decoder.go(&self.bytes, self.all, self.out.as_mut_slice(), self.made) {
+                Ok(made) => self.made = made,
+                Err(error) => {
+                    self.stage = Stage::Broken;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.made - self.taken)
+    }
+
+    /// The data that waits.
+    pub fn waiting(&self) -> &[u8]
+        requires { specs.Fine self.now }
+        ensures { result.now ≡ specs.waits self.now }
+    {
+        self.out.split_at(self.made).0.split_at(self.taken).1
+    }
+
+    /// Takes the first `n` bytes of the data that waits.
+    pub fn consume(&mut self, n: usize)
+        requires good { specs.Fine self.old }
+        requires there { n ≤ length (specs.waits self.old) }
+        ensures good { specs.Fine self.new }
+        ensures same { (self.new.size ≡ self.old.size) × (self.new.most_window ≡ self.old.most_window) }
+        ensures waits { specs.waits self.new ≡ drop n (specs.waits self.old) }
+        ensures gives {
+            (file : List ℕ) (whole : _) → specs.Owes self.old file whole
+              → (rest : _) × (whole ≡ specs.in_front (take n (specs.waits self.old)) rest) × specs.Owes self.new file rest
+        }
+        ensures left { specs.left self.new + n ≡ specs.left self.old }
+    {
+        self.taken += n;
+    }
+
+    /// From now on it takes any window. Then only what has a limit for the data may go on.
+    pub fn allow(&mut self, most_window: usize)
+        ensures is { self.new ≡ record self.old { most_window = most_window } }
+        ensures small { self.new.size < 2 ^ 64 }
+    {
+        self.most_window = most_window;
+    }
+}
