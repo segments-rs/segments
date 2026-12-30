@@ -1,0 +1,539 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! DNSSEC signing (RFC 4034 section 3), with every algorithm that a zone may still use. `Key` is a zone's key, with its DNSKEY
+//! and DS data, and `sign` makes the data of the RRSIG record over a set.
+//!
+//! | Number | Algorithm | Private key |
+//! |---|---|---|
+//! | 8, 10 | RSA with SHA-256 or SHA-512 (RFC 5702), of 2,048 to 4,096 bits | `Key::rsa` |
+//! | 13, 14 | ECDSA P-256 and P-384 (RFC 6605) | the number, in 32 or 48 bytes |
+//! | 15, 16 | Ed25519 and Ed448 (RFC 8080) | any 32 or 57 bytes |
+//! | 17 | SM2 with SM3 (RFC 9563) | the number, in 32 bytes |
+//! | 18 | ML-DSA-44 (draft-westerbaan-dnssec-mldsa) | any 32 bytes |
+//! | 19 | ML-DSA-44 in a Merkle tree ladder (draft-kaizer-dnsop-ml-dsa-mtl-dnssec-07), one tree for each set | any 32 bytes |
+//! | 23 | GOST R 34.10-2012 (RFC 9558) | the number, in 32 bytes, its lowest byte first |
+//!
+//! The others are retired, or have SHA-1, which nobody should sign with any more (RFC 9904, 9905 and 9906).
+//!
+//! `covered` builds the bytes that are hashed, and is proved to build those of RFC 4034 section 3.1.8.1. What isn't proved,
+//! but tested: the lower case of names in the records' data (`dnswire::canonical_data`), the hash and the signature scheme.
+//!
+//! No signature needs random bytes: those of ECDSA, SM2 and GOST have RFC 6979's nonce, and ML-DSA's is its variant without them. So the
+//! same key, records and dates give the same signature. Each is checked before it is given out, by `dnssec`, as a resolver
+//! would. No IO, and running out of memory is `Refused::NoMemory`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use dnssec::{after, tag_of, Name};
+use dnswire::{Record, CLASS_IN};
+
+pub const TYPE_RRSIG: u16 = 46;
+pub const RSASHA256: u8 = 8;
+pub const RSASHA512: u8 = 10;
+pub const P256: u8 = 13;
+pub const P384: u8 = 14;
+pub const ED25519: u8 = 15;
+pub const ED448: u8 = 16;
+pub const SM2: u8 = 17;
+pub const MLDSA44: u8 = 18;
+pub const MTL: u8 = 19;
+pub const GOST2012: u8 = 23;
+/// The longest DNSKEY record's data: flags, protocol, algorithm and ML-DSA-44's key.
+const KEY_MOST: usize = 4 + mldsa::PK44;
+/// The longest DS record's data that `Key::ds` makes: with a SHA-384 digest.
+pub const DS_MOST: usize = 4 + dnssec::DS_DIGEST_MOST;
+const DATA_MOST: usize = 65535;
+
+/// Why a set isn't signed.
+#[derive(Clone, Copy, Drop)]
+pub enum Refused {
+    /// The owner isn't in the zone.
+    Outside,
+    /// Signatures aren't signed (RFC 4035 section 2.2).
+    Type,
+    /// The end isn't after the start.
+    Dates,
+    /// There is no record.
+    Empty,
+    /// This record's data isn't valid for its type, or has a compressed name.
+    Data(usize),
+    /// Two records are the same.
+    Twice,
+    /// The signature that was made doesn't verify: the computer made a mistake. Such a signature may give the key away.
+    Broken,
+    NoMemory,
+}
+
+/// What a key signs with.
+#[derive(Clone, Copy, Drop)]
+enum Secret {
+    Rsa(rsa::PrivateKey),
+    P256([u8; 32]),
+    P384([u8; 48]),
+    Ed25519(ed25519::PrivateKey),
+    Ed448(ed448::PrivateKey),
+    Sm2(sm2::PrivateKey),
+    MlDsa([u8; mldsa::SK44]),
+    /// The bytes that the key is made of choose each tree's series too.
+    Mtl([u8; mldsa::SK44], [u8; 32]),
+    Gost(gost3410::PrivateKey),
+}
+
+/// A zone's key.
+#[derive(Clone, Copy, Drop)]
+pub struct Key {
+    secret: Secret,
+    algorithm: u8,
+    data: [u8; KEY_MOST],
+    len: usize,
+    tag: u16,
+    /// How many bytes an RSA key's modulus has, and 0 for others.
+    size: usize,
+}
+
+/// `N` bytes, if there are exactly as many.
+fn exactly<const N: usize>(from: &[u8]) -> Option<[u8; N]> {
+    if from.len() != N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for k in 0..N {
+        if k < from.len() {
+            out[k] = from[k];
+        }
+    }
+    Some(out)
+}
+
+/// The key with these public bytes. `None` if there are too many.
+fn made(secret: Secret, algorithm: u8, size: usize, entry: bool, public: &[u8]) -> Option<Key> {
+    let mut data = [0u8; KEY_MOST];
+    if public.len() > KEY_MOST - 4 {
+        return None;
+    }
+    // RFC 4034 section 2.1: the flags, the protocol and the algorithm.
+    data[0] = 1;
+    data[1] = if entry { 1 } else { 0 };
+    data[2] = 3;
+    data[3] = algorithm;
+    for k in 0..public.len() {
+        if k < KEY_MOST - 4 {
+            data[4 + k] = public[k];
+        }
+    }
+    let len = 4 + public.len();
+    let tag = tag_of(data.get(..len)?);
+    Some(Key { secret, algorithm, data, len, tag, size })
+}
+
+impl Key {
+    /// The key of an algorithm other than RSA's with these private bytes: the module's table says what they are. `None` if the
+    /// algorithm isn't in it, there are more or fewer bytes, or the number isn't below the curve's order or is 0. With `entry` it
+    /// has the SEP flag, as a key that a DS record names should (RFC 4034 section 2.1.1).
+    pub fn new(algorithm: u8, private: &[u8], entry: bool) -> Option<Key> {
+        match algorithm {
+            P256 => {
+                let private = exactly(private)?;
+                let point = p256::public_key(&private)?;
+                made(Secret::P256(private), P256, 0, entry, &point[1..])
+            }
+            P384 => {
+                let private = exactly(private)?;
+                let point = p384::public_key(&private)?;
+                made(Secret::P384(private), P384, 0, entry, &point[1..])
+            }
+            ED25519 => {
+                let private = ed25519::PrivateKey::new(&exactly(private)?);
+                made(Secret::Ed25519(private), ED25519, 0, entry, &private.public_key())
+            }
+            ED448 => {
+                let private = ed448::PrivateKey::new(&exactly(private)?);
+                made(Secret::Ed448(private), ED448, 0, entry, &private.public_key())
+            }
+            SM2 => {
+                let private = sm2::PrivateKey::new(&exactly(private)?)?;
+                made(Secret::Sm2(private), SM2, 0, entry, &private.public_key().to_bytes())
+            }
+            GOST2012 => {
+                let private = gost3410::PrivateKey::new(&gost3410::curves::TC26_A, &exactly(private)?)?;
+                made(Secret::Gost(private), GOST2012, 0, entry, &private.public_key().to_bytes())
+            }
+            MLDSA44 | MTL => {
+                let seed = exactly(private)?;
+                let mut public = [0u8; mldsa::PK44];
+                let mut key = [0u8; mldsa::SK44];
+                mldsa::keygen44(&seed, &mut public, &mut key);
+                made(if algorithm == MTL { Secret::Mtl(key, seed) } else { Secret::MlDsa(key) }, algorithm, 0, entry, &public)
+            }
+            _ => None,
+        }
+    }
+
+    /// The RSA key, for `RSASHA256` or `RSASHA512`. `None` for another algorithm, or if its modulus isn't one that DNSSEC allows and
+    /// `dnssec` checks: 2,048 to 4,096 bits, in steps of 64.
+    pub fn rsa(algorithm: u8, private: &rsa::PrivateKey, entry: bool) -> Option<Key> {
+        let public = private.public_key();
+        let size = public.size();
+        if (algorithm != RSASHA256 && algorithm != RSASHA512) || size < rsa::LEAST || size > rsa::MOST || public.bits() % 64 != 0 {
+            return None;
+        }
+        // RFC 3110 section 2: the exponent after its length, without zeros in front, and the modulus.
+        let exponent = public.exponent().to_be_bytes();
+        let mut zeros: usize = 0;
+        for k in 0..7usize {
+            if zeros == k && exponent[k] == 0 {
+                zeros = k + 1;
+            }
+        }
+        let digits = exponent.get(zeros..)?;
+        let mut parts = [0u8; 9 + rsa::MOST];
+        parts[0] = digits.len() as u8;
+        for k in 0..digits.len() {
+            if k < 8 {
+                parts[1 + k] = digits[k];
+            }
+        }
+        let start = 1 + digits.len();
+        let end = start.checked_add(size)?;
+        public.write_modulus(parts.get_mut(start..end)?);
+        made(Secret::Rsa(*private), algorithm, size, entry, parts.get(..end)?)
+    }
+
+    /// The DNSKEY record's data.
+    pub fn data(&self) -> &[u8] {
+        match self.data.get(..self.len) {
+            Some(d) => d,
+            None => &self.data,
+        }
+    }
+
+    pub fn algorithm(&self) -> u8 {
+        self.algorithm
+    }
+
+    pub fn tag(&self) -> u16 {
+        self.tag
+    }
+
+    /// The data of the DS record with a digest of this type, for the parent of `zone`: the first bytes, so many. A CDS record
+    /// has the same. `None` but for SHA-256 (2), SHA-384 (4), Streebog (5) and SM3 (6): nobody should make others any more.
+    pub fn ds(&self, zone: &Name, digest: u8) -> Option<([u8; DS_MOST], usize)> {
+        match digest {
+            2 | 4 | 5 | 6 => {}
+            _ => return None,
+        }
+        let (made, len) = dnssec::ds_digest(digest, zone, self.data())?;
+        let tag = self.tag.to_be_bytes();
+        let mut out = [0u8; DS_MOST];
+        out[0] = tag[0];
+        out[1] = tag[1];
+        out[2] = self.algorithm;
+        out[3] = digest;
+        for k in 0..dnssec::DS_DIGEST_MOST {
+            out[4 + k] = made[k];
+        }
+        Some((out, len.checked_add(4)?))
+    }
+
+    /// How long the key's signatures are.
+    fn length(&self) -> usize
+        ensures { result ≡ specs.signature_length self.now.algorithm self.now.size }
+    {
+        if self.algorithm == RSASHA256 || self.algorithm == RSASHA512 {
+            self.size
+        } else if self.algorithm == P384 {
+            96
+        } else if self.algorithm == ED448 {
+            114
+        } else if self.algorithm == MLDSA44 {
+            2420
+        } else if self.algorithm == MTL {
+            2568
+        } else if self.algorithm == P256 || self.algorithm == ED25519 || self.algorithm == SM2 || self.algorithm == GOST2012 {
+            64
+        } else {
+            0
+        }
+    }
+
+    /// What the algorithm makes of the bytes, not checked yet.
+    fn signed(&self, bytes: &[u8]) -> Result<Vec<u8>, Refused> {
+        let mut out: Vec<u8> = Vec::new();
+        let kept = match &self.secret {
+            Secret::Rsa(private) => {
+                if out.try_resize(self.size, 0).is_err() {
+                    return Err(Refused::NoMemory);
+                }
+                let done = if self.algorithm == RSASHA512 {
+                    let mut h = sha512::Sha512::new();
+                    h.update(bytes);
+                    private.sign_pkcs1(rsa::Hash::Sha512, &h.finish(), out.as_mut_slice())
+                } else {
+                    private.sign_pkcs1(rsa::Hash::Sha256, &sha256::digest(bytes), out.as_mut_slice())
+                };
+                if !done {
+                    return Err(Refused::Broken);
+                }
+                true
+            }
+            Secret::P256(private) => {
+                let Some((r, s)) = p256::sign_digest(private, &sha256::digest(bytes)) else { return Err(Refused::Broken) };
+                append(&mut out, &r) && append(&mut out, &s)
+            }
+            Secret::P384(private) => {
+                let mut h = sha512::Sha512::new384();
+                h.update(bytes);
+                let Some((r, s)) = p384::sign_digest(private, &h.finish384()) else { return Err(Refused::Broken) };
+                append(&mut out, &r) && append(&mut out, &s)
+            }
+            Secret::Ed25519(private) => append(&mut out, &private.sign(bytes)),
+            Secret::Ed448(private) => append(&mut out, &private.sign(bytes)),
+            Secret::Sm2(private) => {
+                let Some(value) = private.sign(sm2::IDENTITY, bytes) else { return Err(Refused::Broken) };
+                append(&mut out, &value)
+            }
+            Secret::Gost(private) => {
+                let Some(value) = private.sign(&streebog::digest(bytes)) else { return Err(Refused::Broken) };
+                append(&mut out, &value)
+            }
+            Secret::MlDsa(private) => {
+                let mut value = [0u8; mldsa::SIG44];
+                if !mldsa::sign44(private, bytes, &[], &[0; 32], &mut value) {
+                    return Err(Refused::Broken);
+                }
+                append(&mut out, &value)
+            }
+            Secret::Mtl(private, seed) => {
+                let mut value = [0u8; mtl::SIGNATURE];
+                if !mtl::sign(private, seed, bytes, &mut value) {
+                    return Err(Refused::Broken);
+                }
+                append(&mut out, &value)
+            }
+        };
+        if kept { Ok(out) } else { Err(Refused::NoMemory) }
+    }
+
+    /// The key's signature of the bytes, if it verifies: a computer that makes a mistake here may give the key away.
+    fn signature(&self, bytes: &[u8]) -> Result<Vec<u8>, Refused>
+        ensures { elim result [ Ok s ↦ length s ≡ specs.signature_length self.now.algorithm self.now.size | Err _ ↦ ⊤ ] }
+    {
+        let out = self.signed(bytes)?;
+        if out.len() != self.length() || !dnssec::signs(self.data(), bytes, out.as_slice()) {
+            return Err(Refused::Broken);
+        }
+        Ok(out)
+    }
+}
+
+/// A signature's dates, in seconds since 1970 modulo 2^32, and the set's TTL.
+#[derive(Clone, Copy, Drop)]
+pub struct Term {
+    pub ttl: u32,
+    pub starts: u32,
+    pub expires: u32,
+}
+
+/// Whether `a` comes before `b` in the order of a set's records (RFC 4034 section 6.3).
+fn before(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.before a.now b.now }
+{
+    let mut k = 0;
+    while k < a.len() {
+        if k >= b.len() {
+            return false;
+        }
+        if a[k] < b[k] {
+            return true;
+        }
+        if a[k] > b[k] {
+            return false;
+        }
+        k += 1;
+    }
+    a.len() < b.len()
+}
+
+/// Appends the bytes: false if there is no memory.
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ bytes.now }
+{
+    match out.try_extend_from_copies(bytes) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+/// How many labels an RRSIG counts: not a leading `*` (RFC 4034 section 3.1.3).
+fn counted(owner: &Name) -> u8
+    ensures { result ≡ specs.counted owner.now }
+{
+    let n = owner.labels();
+    let wire = owner.wire();
+    let wild = wire.len() > 1 && wire[0] == 1 && wire[1] == b'*';
+    ((if wild { n.saturating_sub(1) } else { n }) % 256) as u8
+}
+
+/// The first 18 bytes of an RRSIG record's data: all but the signer and the signature.
+fn head(algorithm: u8, tag: u16, labels: u8, kind: u16, term: &Term) -> [u8; 18]
+    ensures { result ≡ specs.head algorithm tag labels kind term.now }
+{
+    let k = kind.to_be_bytes();
+    let t = term.ttl.to_be_bytes();
+    let e = term.expires.to_be_bytes();
+    let s = term.starts.to_be_bytes();
+    let g = tag.to_be_bytes();
+    [k[0], k[1], algorithm, labels, t[0], t[1], t[2], t[3], e[0], e[1], e[2], e[3], s[0], s[1], s[2], s[3], g[0], g[1]]
+}
+
+/// What stands between a record's owner and its data: type, class IN, TTL and length.
+fn middle(kind: u16, ttl: u32, len: u16) -> [u8; 10]
+    ensures { result ≡ specs.middle kind ttl len }
+{
+    let k = kind.to_be_bytes();
+    let t = ttl.to_be_bytes();
+    let l = len.to_be_bytes();
+    [k[0], k[1], 0, 1, t[0], t[1], t[2], t[3], l[0], l[1]]
+}
+
+/// The bytes that a signature covers (RFC 4034 section 3.1.8.1): the RRSIG's own data without the signature, then each
+/// record. The records' data is in canonical form and order already; if two are out of order or the same, it refuses.
+pub fn covered(algorithm: u8, tag: u16, zone: &Name, owner: &Name, kind: u16, term: &Term, records: &[Vec<u8>]) -> Result<Vec<u8>, Refused>
+    ensures {
+        elim result [
+          Ok bytes ↦ (bytes ≡ specs.covered algorithm tag zone.now owner.now kind term.now records.now)
+            × specs.Ascending records.now × specs.Fit records.now
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if !append(&mut out, &head(algorithm, tag, counted(owner), kind, term)) || !append(&mut out, zone.wire()) {
+        return Err(Refused::NoMemory);
+    }
+    let mut k = 0;
+    while k < records.len() {
+        let data = records[k].as_slice();
+        if data.len() > DATA_MOST {
+            return Err(Refused::Data(k));
+        }
+        if k > 0 && !before(records[k - 1].as_slice(), data) {
+            return Err(Refused::Twice);
+        }
+        if !append(&mut out, owner.wire()) || !append(&mut out, &middle(kind, term.ttl, data.len() as u16)) || !append(&mut out, data) {
+            return Err(Refused::NoMemory);
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+
+/// A letter in lower case; other bytes stay.
+fn small(c: u8) -> u8
+    ensures { result ≡ specs.lower_byte c }
+{
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// Whether two strings of bytes are the same but for the case of letters.
+fn alike(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → specs.lower a.now ≡ specs.lower b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if small(a[k]) != small(b[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// One record's data in canonical form, which differs from the data only in the case of letters.
+fn canonical(kind: u16, data: &[u8], at: usize) -> Result<Vec<u8>, Refused>
+    ensures { elim result [ Ok d ↦ specs.lower d ≡ specs.lower data.now | Err _ ↦ ⊤ ] }
+{
+    if data.len() > DATA_MOST {
+        return Err(Refused::Data(at));
+    }
+    let whole = Record { owner: 0, kind, class: CLASS_IN, ttl: 0, data: 0, length: data.len(), end: data.len() };
+    let mut buf = [0u8; DATA_MOST];
+    let Some(n) = dnswire::canonical_data(data, &whole, &mut buf) else { return Err(Refused::Data(at)) };
+    let Some(made) = buf.get(..n) else { return Err(Refused::Data(at)) };
+    if !alike(made, data) {
+        return Err(Refused::Data(at));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if !append(&mut out, made) {
+        return Err(Refused::NoMemory);
+    }
+    Ok(out)
+}
+
+/// The records' data in canonical form, in canonical order. `covered` checks the order again.
+fn sorted(kind: u16, records: &[&[u8]]) -> Result<Vec<Vec<u8>>, Refused> {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for at in 0..records.len() {
+        let one = canonical(kind, records[at], at)?;
+        // Its place, by halves: all before `low` come before it, and none from `high` on.
+        let mut low: usize = 0;
+        let mut high = all.len();
+        for _ in 0..64 {
+            if low >= high || high > all.len() {
+                break;
+            }
+            // A zone's records come in order mostly, so the last is looked at first.
+            let mid = if high == all.len() { high - 1 } else { low + (high - low) / 2 };
+            if before(all[mid].as_slice(), one.as_slice()) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        if low > all.len() || all.try_insert(low, one).is_err() {
+            return Err(Refused::NoMemory);
+        }
+    }
+    Ok(all)
+}
+
+/// The data of the RRSIG record over the set of `owner` and `kind`, whose records have this data, in any order and any case.
+pub fn sign(key: &Key, zone: &Name, owner: &Name, kind: u16, term: &Term, records: &[&[u8]]) -> Result<Vec<u8>, Refused>
+    ensures {
+        elim result [
+          Ok d ↦ (specs.within owner.now zone.now ≡ true) × (kind ≢ 46)
+            × (signature : List ℕ) × (length signature ≡ specs.signature_length key.now.algorithm key.now.size)
+            × (d ≡ specs.head key.now.algorithm key.now.tag (specs.counted owner.now) kind term.now ++ specs.encode zone.now ++ signature)
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !owner.within(zone) {
+        return Err(Refused::Outside);
+    }
+    if kind == TYPE_RRSIG {
+        return Err(Refused::Type);
+    }
+    if !after(term.expires, term.starts) {
+        return Err(Refused::Dates);
+    }
+    if records.is_empty() {
+        return Err(Refused::Empty);
+    }
+    let all = sorted(kind, records)?;
+    let bytes = covered(key.algorithm, key.tag, zone, owner, kind, term, all.as_slice())?;
+    let signature = key.signature(bytes.as_slice())?;
+    let mut out: Vec<u8> = Vec::new();
+    if !append(&mut out, &head(key.algorithm, key.tag, counted(owner), kind, term)) || !append(&mut out, zone.wire()) || !append(&mut out, signature.as_slice()) {
+        return Err(Refused::NoMemory);
+    }
+    Ok(out)
+}
