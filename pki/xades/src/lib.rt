@@ -1,0 +1,828 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reads and makes signatures in XML: XMLDSig (W3C) with the properties of XAdES (ETSI EN 319 132).
+//!
+//! ```
+//! let file = xml::Document::read(bytes)?;
+//! let signed = Signed::read(file)?;
+//! for (n, signature) in signed.signatures().iter().enumerate() {
+//!     signed.verify(n, &key)?;                      // the key made this signature
+//!     for reference in &signature.references {
+//!         signed.is_right(n, reference, &files, &sbox)?;   // and this is what it was made over
+//!         reference.target;                          // which says what "this" is
+//!     }
+//! }
+//! ```
+//!
+//! **What was signed is what the references name, and nothing else.** A signature over an element somewhere in a document says
+//! nothing about the rest. Whoever moves the signed element to where nobody looks, and puts another one in its place, has a document
+//! with a good signature (that is called signature wrapping). So `extent` tells whether all of the document is signed, and a program
+//! that reads more than that has to compare `Reference::target` with the element that it reads.
+//!
+//! - An `Id` that two elements have is refused.
+//! - Of the transforms, those are known that leave out signatures, base64, and the canonical forms. Anything else, such as another
+//!   XPath filter or XSLT, is `Unsupported`, since it could leave out what somebody wants to hide.
+//! - Nothing is fetched. A reference to a file beside the document is looked up among the `files` that the caller has.
+//!
+//! This crate says whether bytes and keys fit. Whether the signer's certificate is any good is for the crate `validate`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod cover;
+mod evidence;
+mod names;
+mod octets;
+mod write;
+#[cfg(test)]
+mod tests;
+
+pub use evidence::{Kind, Mark, Piece, Token};
+pub use write::{add_archive, add_evidence, add_stamp, address, decimal, moment, side_by_side, Content, Draft, Plan};
+pub use names::{decode, encode, hash, name_of, name_of_scheme, time, unknown, Named, ASIC, DSIG, XADES, XADES_141};
+
+use cades::Level;
+use certificate::Certificate;
+use gost28147::Sbox;
+use names::{scheme, BASE64, ENVELOPED, EXCLUSIVE, FILTER_2, INCLUSIVE, RUSSIA, RUSSIA_94, XPATH};
+use octets::append;
+use refusals::Refusal;
+use signature::{PublicKey, Scheme};
+use xml::{Document, Form, Trouble, What};
+
+/// How many signatures a document may have, how many references all of them together, and how many transforms a reference.
+const SIGNATURES_MOST: usize = 256;
+const REFERENCES_MOST: usize = 16384;
+const STEPS_MOST: usize = 16;
+/// How often all of the parts of a document are looked through at most, one for one, to find what the references name.
+const LOOKS_MOST: u64 = 1 << 32;
+
+/// The types by which a reference says what it is to: a list of references, an object in a signature, and the signer's own statements.
+const MANIFEST: &[u8] = b"http://www.w3.org/2000/09/xmldsig#Manifest";
+const OBJECT: &[u8] = b"http://www.w3.org/2000/09/xmldsig#Object";
+const PROPERTIES: &[u8] = b"http://uri.etsi.org/01903#SignedProperties";
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+/// What a trouble in a document means for its signatures.
+pub(crate) fn refusal(t: Trouble) -> Refusal {
+    match t.what {
+        What::NoMemory => Refusal::NoMemory,
+        What::TooDeep | What::TooLarge => Refusal::TooLarge,
+        What::Unsupported => unknown(),
+        _ => Refusal::Malformed,
+    }
+}
+
+pub(crate) fn ok<T>(result: Result<T, Trouble>) -> Result<T, Refusal>
+    where T: Drop
+{
+    match result {
+        Ok(value) => Ok(value),
+        Err(t) => Err(refusal(t)),
+    }
+}
+
+/// A canonical form, as a signature names it.
+#[derive(Drop)]
+pub(crate) struct Canon {
+    uri: Vec<u8>,
+    prefixes: Vec<u8>,
+}
+
+impl Canon {
+    /// The form that new signatures have.
+    pub(crate) fn exclusive() -> Result<Canon, Refusal> {
+        let mut uri = Vec::new();
+        for c in EXCLUSIVE {
+            push(&mut uri, *c)?;
+        }
+        Ok(Canon { uri, prefixes: Vec::new() })
+    }
+
+    pub(crate) fn form(&self) -> Result<Form<'_>, Refusal> {
+        match Form::named(self.uri.as_slice(), self.prefixes.as_slice()) {
+            Some(form) => Ok(form),
+            None => Err(unknown()),
+        }
+    }
+}
+
+/// One of the steps between what a reference names and the bytes that are hashed.
+#[derive(Drop)]
+pub(crate) enum Step {
+    /// Without the signature that the step is in.
+    Enveloped,
+    /// Without any signature, wherever it is, or only without those right below the outermost element.
+    NoSignatures,
+    NoTopSignatures,
+    Base64,
+    Canonical(Canon),
+    Unknown,
+}
+
+/// What a reference names.
+#[derive(Drop)]
+pub enum Target {
+    /// All of the document.
+    Document,
+    /// An element of it, by its number.
+    Element(usize),
+    /// A file beside it, as the signature names it. A name is written like in a web address, so a space is `%20`.
+    File(Vec<u8>),
+    /// Nothing is named. The signer and the reader have to know it from elsewhere.
+    Nothing,
+}
+
+/// What a signed thing is for.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Role {
+    Content,
+    /// The signature's own properties, such as its time.
+    Properties,
+    /// The value of another signature, of this number.
+    Signature(usize),
+    /// A list of references, which follow it.
+    Manifest,
+}
+
+/// Something that is signed, by its hash.
+#[derive(Drop)]
+pub struct Reference {
+    pub target: Target,
+    pub role: Role,
+    /// Its own `Id`, by which time stamps and descriptions name it, and its element.
+    pub id: Option<Vec<u8>>,
+    pub element: usize,
+    /// Whether it stands in a manifest, and not in the signature's own list.
+    pub is_listed: bool,
+    /// Whether comments are signed too.
+    comments: bool,
+    pub(crate) steps: Vec<Step>,
+    pub hash: Result<Named, Refusal>,
+    pub digest: Vec<u8>,
+}
+
+/// How much of a document a signature is over.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Extent {
+    /// Everything but signatures, and perhaps files beside the document too.
+    Whole,
+    /// What the signature has inside itself, and the document has nothing else.
+    Inside,
+    /// Files beside the document, which has nothing but signatures. `is_over_inside` says whether it is over something in itself too.
+    Files,
+    /// Only a part of the document, or a mixture. It is a part too if something stands in the signature that it isn't over, and that
+    /// isn't there for the signature.
+    Part,
+    /// Something that is picked in a way that isn't supported.
+    Unknown,
+    /// Another signature.
+    Signature,
+    /// Nothing but its own properties.
+    Nothing,
+}
+
+/// The hash of the signer's certificate, as a signature names it.
+#[derive(Drop)]
+struct Bound {
+    hash: Result<Named, Refusal>,
+    digest: Vec<u8>,
+}
+
+/// A signature in a document.
+#[derive(Drop)]
+pub struct Signature {
+    pub element: usize,
+    info: usize,
+    /// The element with the signature's value, which is what time stamps are over.
+    pub value: usize,
+    key_info: Option<usize>,
+    canon: Canon,
+    pub scheme: Result<Scheme, Refusal>,
+    /// The signature's value, as the crate `signature` takes it.
+    bytes: Vec<u8>,
+    pub references: Vec<Reference>,
+    /// The signed properties and the unsigned ones, by the numbers of their elements. The signed ones are only here if they are
+    /// signed.
+    pub properties: Option<usize>,
+    pub(crate) unsigned: Option<usize>,
+    /// The hashes of the signer's certificate.
+    bound: Vec<Bound>,
+    /// The time that the signer claims.
+    pub time: Option<u64>,
+    pub(crate) pieces: Vec<Piece>,
+    pub(crate) tokens: Vec<Token>,
+    /// Whether it stands where countersignatures do, and isn't over the signature that it stands in.
+    is_misplaced: bool,
+}
+
+/// A document with its signatures, in their order in the document.
+#[derive(Drop)]
+pub struct Signed<'a> {
+    pub(crate) file: Document<'a>,
+    signatures: Vec<Signature>,
+}
+
+impl<'a> Signed<'a> {
+    /// Finds the signatures of a document. One that has none gives an empty list.
+    pub fn read(file: Document<'a>) -> Result<Signed<'a>, Refusal> {
+        let mut out = Signed { file, signatures: Vec::new() };
+        let root = out.file.root();
+        let mut before = None;
+        let mut references = 0usize;
+        for _ in 0..=SIGNATURES_MOST {
+            let Some(element) = out.file.find(root, before, DSIG, b"Signature") else { return out.with_countersignatures() };
+            if out.signatures.len() >= SIGNATURES_MOST {
+                break;
+            }
+            before = Some(element);
+            let one = out.signature(element, &mut references)?;
+            push(&mut out.signatures, one)?;
+        }
+        Err(Refusal::TooLarge)
+    }
+
+    pub fn signatures(&self) -> &[Signature] {
+        self.signatures.as_slice()
+    }
+
+    pub fn document(&self) -> &Document<'a> {
+        &self.file
+    }
+
+    pub(crate) fn child(&self, parent: usize, space: &[u8], name: &[u8]) -> Result<Option<usize>, Refusal> {
+        ok(self.file.child(parent, space, name))
+    }
+
+    pub(crate) fn needed(&self, parent: usize, space: &[u8], name: &[u8]) -> Result<usize, Refusal> {
+        match self.child(parent, space, name)? {
+            Some(own) => Ok(own),
+            None => Err(Refusal::Malformed),
+        }
+    }
+
+    pub(crate) fn attribute(&self, element: usize, name: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
+        ok(self.file.attribute(element, b"", name))
+    }
+
+    pub(crate) fn text(&self, element: usize) -> Result<Vec<u8>, Refusal> {
+        ok(self.file.text(element))
+    }
+
+    /// The bytes of a base64 text.
+    pub(crate) fn bytes(&self, element: usize) -> Result<Vec<u8>, Refusal> {
+        decode(self.text(element)?.as_slice())
+    }
+
+    /// The canonical form that an element names.
+    pub(crate) fn canon(&self, element: usize) -> Result<Canon, Refusal> {
+        let Some(uri) = self.attribute(element, b"Algorithm")? else { return Err(Refusal::Malformed) };
+        let prefixes = match self.child(element, EXCLUSIVE, b"InclusiveNamespaces")? {
+            Some(list) => self.attribute(list, b"PrefixList")?.unwrap_or(Vec::new()),
+            None => Vec::new(),
+        };
+        Ok(Canon { uri, prefixes })
+    }
+
+    /// The form that holds where nothing names one.
+    pub(crate) fn default_canon() -> Result<Canon, Refusal> {
+        let mut uri = Vec::new();
+        for c in INCLUSIVE {
+            push(&mut uri, *c)?;
+        }
+        Ok(Canon { uri, prefixes: Vec::new() })
+    }
+
+    /// A hash's name and value, from the two elements right below another one.
+    fn digest(&self, parent: usize) -> Result<(Result<Named, Refusal>, Vec<u8>), Refusal> {
+        let method = self.needed(parent, DSIG, b"DigestMethod")?;
+        let Some(uri) = self.attribute(method, b"Algorithm")? else { return Err(Refusal::Malformed) };
+        let value = self.needed(parent, DSIG, b"DigestValue")?;
+        let mut named = hash(uri.as_slice());
+        // Russia's older hash may have its parameters named, and only one set of them is known.
+        if let Some(parameters) = self.child(method, RUSSIA, b"NamedParameters")? {
+            if self.attribute(parameters, b"URI")?.as_deref() != Some(RUSSIA_94) {
+                named = Err(unknown());
+            }
+        }
+        Ok((named, self.bytes(value)?))
+    }
+
+    fn signature(&self, element: usize, references: &mut usize) -> Result<Signature, Refusal> {
+        let info = self.needed(element, DSIG, b"SignedInfo")?;
+        let value = self.needed(element, DSIG, b"SignatureValue")?;
+        let key_info = self.child(element, DSIG, b"KeyInfo")?;
+        let canon = self.canon(self.needed(info, DSIG, b"CanonicalizationMethod")?)?;
+        let method = self.needed(info, DSIG, b"SignatureMethod")?;
+        let Some(uri) = self.attribute(method, b"Algorithm")? else { return Err(Refusal::Malformed) };
+        let scheme = scheme(uri.as_slice());
+        let raw = self.bytes(value)?;
+        let bytes = match &scheme {
+            Ok(Scheme::Ecdsa(_)) => halves(raw.as_slice())?,
+            _ => raw,
+        };
+        let mut out = Signature {
+            element, info, value, key_info, canon, scheme, bytes, references: Vec::new(), properties: None, unsigned: None,
+            bound: Vec::new(), time: None, pieces: Vec::new(), tokens: Vec::new(), is_misplaced: false,
+        };
+        self.references(&mut out, info, false, references)?;
+        // Lists of references, and what those name. A list in a list isn't followed.
+        for n in 0..out.references.len() {
+            let Some(Reference { role: Role::Manifest, target: Target::Element(list), .. }) = out.references.get(n) else { continue };
+            let list = *list;
+            self.references(&mut out, list, true, references)?;
+        }
+        if out.references.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        self.properties(&mut out)?;
+        self.collect(&mut out)?;
+        Ok(out)
+    }
+
+    /// Adds the references right below an element.
+    fn references(&self, out: &mut Signature, parent: usize, is_listed: bool, count: &mut usize) -> Result<(), Refusal> {
+        let mut before = None;
+        for _ in 0..=REFERENCES_MOST {
+            let Some(element) = self.file.next(parent, before) else { return Ok(()) };
+            before = Some(element);
+            if !self.file.is(element, DSIG, b"Reference") {
+                continue;
+            }
+            *count = count.saturating_add(1);
+            if *count > REFERENCES_MOST || (*count as u64).saturating_mul(self.file.len() as u64) > LOOKS_MOST {
+                break;
+            }
+            let one = self.reference(out.element, element, is_listed)?;
+            push(&mut out.references, one)?;
+        }
+        Err(Refusal::TooLarge)
+    }
+
+    fn reference(&self, signature: usize, element: usize, is_listed: bool) -> Result<Reference, Refusal> {
+        let (target, comments) = match self.attribute(element, b"URI")? {
+            None => (Target::Nothing, false),
+            Some(uri) => self.target(uri)?,
+        };
+        let mut steps = Vec::new();
+        if let Some(list) = self.child(element, DSIG, b"Transforms")? {
+            let mut before = None;
+            for _ in 0..=STEPS_MOST {
+                let Some(own) = self.file.next(list, before) else { break };
+                before = Some(own);
+                if steps.len() >= STEPS_MOST || !self.file.is(own, DSIG, b"Transform") {
+                    return Err(Refusal::Malformed);
+                }
+                push(&mut steps, self.step(own)?)?;
+            }
+        }
+        let (hash, digest) = self.digest(element)?;
+        let mut role = Role::Content;
+        if let Target::Element(own) = &target {
+            let kind = self.attribute(element, b"Type")?;
+            let is_list = match &kind {
+                Some(kind) => kind.as_slice() == MANIFEST,
+                None => false,
+            };
+            // By what it is, and not only by what the signature calls it.
+            if self.file.is(*own, XADES, b"SignedProperties") && self.file.is_in(*own, signature) {
+                role = Role::Properties;
+            } else if is_list && !is_listed && self.file.is(*own, DSIG, b"Manifest") {
+                role = Role::Manifest;
+            }
+        }
+        Ok(Reference { target, role, id: self.attribute(element, b"Id")?, element, is_listed, comments, steps, hash, digest })
+    }
+
+    /// What a `URI` names, and whether with comments.
+    fn target(&self, uri: Vec<u8>) -> Result<(Target, bool), Refusal> {
+        let all = uri.as_slice();
+        if all.is_empty() {
+            return Ok((Target::Document, false));
+        }
+        let Some(name) = all.strip_prefix(b"#".as_slice()) else { return Ok((Target::File(uri), false)) };
+        if name == b"xpointer(/)" {
+            return Ok((Target::Document, true));
+        }
+        let (id, comments) = match name.strip_prefix(b"xpointer(id(".as_slice()) {
+            Some(rest) => match rest {
+                [b'\'', id @ .., b'\'', b')', b')'] | [b'"', id @ .., b'"', b')', b')'] => (id, true),
+                _ => return Err(unknown()),
+            },
+            None => (name, false),
+        };
+        match ok(self.file.by_id(id))? {
+            Some(element) => Ok((Target::Element(element), comments)),
+            None => Err(Refusal::Malformed),
+        }
+    }
+
+    fn step(&self, element: usize) -> Result<Step, Refusal> {
+        let Some(uri) = self.attribute(element, b"Algorithm")? else { return Err(Refusal::Malformed) };
+        let name = uri.as_slice();
+        if name == ENVELOPED {
+            return Ok(Step::Enveloped);
+        }
+        if name == BASE64 {
+            return Ok(Step::Base64);
+        }
+        if Form::named(name, b"").is_some() {
+            return Ok(Step::Canonical(self.canon(element)?));
+        }
+        // Two languages, of which only the sentences are known that everybody uses to leave out signatures.
+        if name == XPATH {
+            let own = self.needed(element, DSIG, b"XPath")?;
+            let text = self.text(own)?;
+            if let Some(rest) = text.trim_ascii().strip_prefix(b"not(ancestor-or-self::".as_slice()) {
+                if let Some(called) = rest.strip_suffix(b")".as_slice()) {
+                    if self.is_signature(own, called)? {
+                        return Ok(Step::NoSignatures);
+                    }
+                }
+            }
+        }
+        if name == FILTER_2 {
+            let own = self.needed(element, FILTER_2, b"XPath")?;
+            let text = self.text(own)?;
+            let filter = self.attribute(own, b"Filter")?;
+            let leaves_out = match &filter {
+                Some(filter) => filter.as_slice() == b"subtract",
+                None => false,
+            };
+            if leaves_out {
+                let text = text.trim_ascii();
+                if let Some(called) = text.strip_prefix(b"/descendant::".as_slice()) {
+                    if self.is_signature(own, called)? {
+                        return Ok(Step::NoSignatures);
+                    }
+                }
+                if let Some(called) = text.strip_prefix(b"/*/".as_slice()) {
+                    if self.is_signature(own, called)? {
+                        return Ok(Step::NoTopSignatures);
+                    }
+                }
+            }
+        }
+        Ok(Step::Unknown)
+    }
+
+    /// Whether a name with a prefix, at this place, is a signature's.
+    fn is_signature(&self, at: usize, called: &[u8]) -> Result<bool, Refusal> {
+        let Some(prefix) = called.strip_suffix(b":Signature".as_slice()) else { return Ok(false) };
+        match self.file.space_of(at, prefix) {
+            Some(space) => Ok(space == DSIG),
+            None => Ok(false),
+        }
+    }
+
+    /// The signer's own statements, if they are signed.
+    fn properties(&self, out: &mut Signature) -> Result<(), Refusal> {
+        let mut signed = None;
+        for r in &out.references {
+            if let (Role::Properties, Target::Element(own), false) = (r.role, &r.target, r.is_listed) {
+                if signed.is_some() {
+                    return Err(Refusal::Malformed);
+                }
+                signed = Some(*own);
+            }
+        }
+        // They stand in an object of the signature's own, and say whose they are.
+        let mut around = None;
+        let mut before = None;
+        for _ in 0..self.file.len() {
+            let Some(object) = self.file.next(out.element, before) else { break };
+            before = Some(object);
+            if !self.file.is(object, DSIG, b"Object") {
+                continue;
+            }
+            if let Some(own) = self.child(object, XADES, b"QualifyingProperties")? {
+                if around.is_some() {
+                    return Err(Refusal::Malformed);
+                }
+                around = Some(own);
+            }
+        }
+        let Some(around) = around else { return if signed.is_some() { Err(Refusal::Malformed) } else { Ok(()) } };
+        if let Some(target) = self.attribute(around, b"Target")? {
+            let own = self.attribute(out.element, b"Id")?;
+            let is_ours = match (target.as_slice().strip_prefix(b"#".as_slice()), &own) {
+                (Some(target), Some(own)) => target == own.as_slice(),
+                _ => false,
+            };
+            if !is_ours {
+                return Err(Refusal::Malformed);
+            }
+        }
+        if let Some(list) = self.child(around, XADES, b"UnsignedProperties")? {
+            out.unsigned = self.child(list, XADES, b"UnsignedSignatureProperties")?;
+        }
+        let Some(signed) = signed else { return Ok(()) };
+        if self.child(around, XADES, b"SignedProperties")? != Some(signed) {
+            return Err(Refusal::Malformed);
+        }
+        out.properties = Some(signed);
+        let Some(own) = self.child(signed, XADES, b"SignedSignatureProperties")? else { return Ok(()) };
+        if let Some(at) = self.child(own, XADES, b"SigningTime")? {
+            out.time = time(self.text(at)?.as_slice());
+        }
+        for name in [b"SigningCertificateV2".as_slice(), b"SigningCertificate".as_slice()] {
+            let Some(list) = self.child(own, XADES, name)? else { continue };
+            // The first is the signer's own, and others are those above it.
+            let Some(first) = self.file.next(list, None) else { return Err(Refusal::Malformed) };
+            if !self.file.is(first, XADES, b"Cert") {
+                return Err(Refusal::Malformed);
+            }
+            let (hash, digest) = self.digest(self.needed(first, XADES, b"CertDigest")?)?;
+            push(&mut out.bound, Bound { hash, digest })?;
+        }
+        Ok(())
+    }
+
+    /// Finds out which signatures are over others.
+    fn with_countersignatures(self) -> Result<Signed<'a>, Refusal> {
+        let mut out = self;
+        for n in 0..out.signatures.len() {
+            for k in 0..REFERENCES_MOST {
+                let Some(one) = out.signatures.get(n) else { break };
+                let Some(r) = one.references.get(k) else { break };
+                let Target::Element(own) = &r.target else { continue };
+                let own = *own;
+                let mut other = None;
+                for m in 0..out.signatures.len() {
+                    if let Some(s) = out.signatures.get(m) {
+                        if m != n && s.value == own {
+                            other = Some(m);
+                        }
+                    }
+                }
+                let Some(m) = other else { continue };
+                if let Some(one) = out.signatures.get_mut(n) {
+                    if let Some(r) = one.references.get_mut(k) {
+                        r.role = Role::Signature(m);
+                    }
+                }
+            }
+        }
+        for n in 0..out.signatures.len() {
+            let is_misplaced = out.is_misplaced(n);
+            if let Some(one) = out.signatures.get_mut(n) {
+                one.is_misplaced = is_misplaced;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether this key made a signature. This says nothing yet about what the signature is over: see `is_right`.
+    pub fn verify(&self, n: usize, key: &PublicKey) -> Result<(), Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        let scheme = s.scheme?;
+        let mut own = Vec::new();
+        ok(self.file.canonical(Some(s.info), &[], &s.canon.form()?, &mut own))?;
+        signature::verify(&scheme, key, own.as_slice(), s.bytes.as_slice())
+    }
+
+    /// The signature's own bytes.
+    pub fn value(&self, n: usize) -> &[u8] {
+        match self.signatures.get(n) {
+            Some(s) => s.bytes.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// Whether what a reference names still has the hash that was signed, and is what the reference says that it is. `sbox` is the
+    /// signer's, for GOST 34.311.
+    pub fn is_right(&self, n: usize, reference: &Reference, files: &[(&[u8], &[u8])], sbox: &Sbox) -> Result<bool, Refusal> {
+        let hash = reference.hash?.with(sbox);
+        if hash.is_broken() {
+            return Err(Refusal::WeakHash);
+        }
+        let is_misplaced = match self.signatures.get(n) {
+            Some(s) => s.is_misplaced,
+            None => return Err(Refusal::Malformed),
+        };
+        if !self.is_as_said(reference)? || self.leaves_nothing(n, reference) || (reference.role != Role::Properties && is_misplaced) {
+            return Ok(false);
+        }
+        let mut own = Vec::new();
+        self.octets(n, reference, files, None, &mut own)?;
+        Ok(hash.digest(own.as_slice()).bytes() == reference.digest.as_slice())
+    }
+
+    /// Whether a reference is to the kind of thing that it says. Its type is signed, and the place of what it names isn't: somebody can
+    /// have moved that to where it means something else.
+    fn is_as_said(&self, reference: &Reference) -> Result<bool, Refusal> {
+        let Some(kind) = self.attribute(reference.element, b"Type")? else { return Ok(true) };
+        let kind = kind.as_slice();
+        let Target::Element(own) = &reference.target else { return Ok(kind != OBJECT && kind != PROPERTIES && kind != MANIFEST) };
+        let own = *own;
+        if kind == OBJECT {
+            let is_right_below = match self.file.parent(own) {
+                Some(parent) => self.file.is(parent, DSIG, b"Signature"),
+                None => false,
+            };
+            // Some programs say it of the signature's key too. Slovakia's format has its objects outside of signatures.
+            if self.file.is(own, DSIG, b"KeyInfo") || is_right_below {
+                return Ok(is_right_below && (self.file.is(own, DSIG, b"KeyInfo") || self.file.is(own, DSIG, b"Object")));
+            }
+            for s in &self.signatures {
+                if self.file.is_in(own, s.element) {
+                    return Ok(false);
+                }
+            }
+            return Ok(self.file.is(own, DSIG, b"Object"));
+        }
+        if kind == PROPERTIES {
+            return Ok(reference.role == Role::Properties);
+        }
+        // A list in a list isn't followed, and is a list all the same.
+        Ok(kind != MANIFEST || self.file.is(own, DSIG, b"Manifest"))
+    }
+
+    /// Whether the steps leave out the very thing that is named, since it is in a signature itself. Then nothing at all is signed.
+    fn leaves_nothing(&self, n: usize, reference: &Reference) -> bool {
+        let (Target::Element(own), Some(signature)) = (&reference.target, self.signatures.get(n)) else { return false };
+        for step in &reference.steps {
+            let only_top = match step {
+                Step::Enveloped => {
+                    if self.file.is_in(*own, signature.element) {
+                        return true;
+                    }
+                    continue;
+                }
+                Step::NoSignatures => false,
+                Step::NoTopSignatures => true,
+                Step::Base64 | Step::Canonical(_) | Step::Unknown => continue,
+            };
+            for s in &self.signatures {
+                if self.file.is_in(*own, s.element) && (!only_top || self.file.parent(s.element) == Some(self.file.root())) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a signature stands where countersignatures do, and isn't over the signature that it stands in.
+    fn is_misplaced(&self, n: usize) -> bool {
+        let Some(s) = self.signatures.get(n) else { return false };
+        let Some(place) = self.file.parent(s.element) else { return false };
+        if !self.file.is(place, XADES, b"CounterSignature") {
+            return false;
+        }
+        for r in &s.references {
+            if let Role::Signature(m) = r.role {
+                if let Some(other) = self.signatures.get(m) {
+                    if self.file.is_in(place, other.element) && self.is_nearest(place, other.element) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether `signature` is around `inner`, and no other signature is in between.
+    fn is_nearest(&self, inner: usize, signature: usize) -> bool {
+        for s in &self.signatures {
+            if s.element != signature && self.file.is_in(inner, s.element) && self.file.is_in(s.element, signature) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a certificate can be the signer's, by what the signature says. `None` if it says nothing that is signed.
+    pub fn is_bound_to(&self, n: usize, c: &Certificate, sbox: &Sbox) -> Result<Option<bool>, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        if s.bound.is_empty() {
+            return Ok(None);
+        }
+        for own in &s.bound {
+            let hash = own.hash?.with(sbox);
+            // An old hash is enough here. Whoever can make two certificates with one hash still needs an authority to sign both.
+            if hash.digest(c.der).bytes() != own.digest.as_slice() {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
+    /// Whether a signature has certificates or news of them among what was added after signing.
+    pub(crate) fn has_evidence(&self, n: usize) -> bool {
+        match self.signatures.get(n) {
+            Some(Signature { unsigned: Some(list), .. }) => self.has(*list, b"CertificateValues") || self.has(*list, b"RevocationValues"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_archived(&self, n: usize) -> bool {
+        match self.signatures.get(n) {
+            Some(Signature { unsigned: Some(list), .. }) => self.has(*list, b"ArchiveTimeStamp"),
+            _ => false,
+        }
+    }
+
+    fn has(&self, list: usize, name: &[u8]) -> bool {
+        self.file.find(list, None, XADES, name).is_some() || self.file.find(list, None, XADES_141, name).is_some()
+    }
+
+    /// The rules that the signer names, by an address or a number as it is written there, and what the signature is said to mean.
+    pub fn policy(&self, n: usize) -> Result<Option<Vec<u8>>, Refusal> {
+        self.named(n, b"SigPolicyId")
+    }
+
+    pub fn commitment(&self, n: usize) -> Result<Option<Vec<u8>>, Refusal> {
+        self.named(n, b"CommitmentTypeId")
+    }
+
+    /// The identifier in the first signed property of this name.
+    fn named(&self, n: usize, name: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        let Some(signed) = s.properties else { return Ok(None) };
+        let Some(own) = self.file.find(signed, None, XADES, name) else { return Ok(None) };
+        let Some(id) = self.child(own, XADES, b"Identifier")? else { return Err(Refusal::Malformed) };
+        let text = self.text(id)?;
+        let mut out = Vec::new();
+        append(&mut out, text.as_slice().trim_ascii())?;
+        Ok(Some(out))
+    }
+
+    /// Whether there are evidence records, which aren't checked here.
+    pub fn has_records(&self, n: usize) -> bool {
+        match self.signatures.get(n) {
+            Some(Signature { unsigned: Some(list), .. }) => self.file.find(*list, None, b"http://uri.etsi.org/19132/v1.1.1#", b"SealingEvidenceRecords").is_some(),
+            _ => false,
+        }
+    }
+
+    /// Which parts a signature has, by their names in the standard. That they are any good is another question.
+    pub fn level(&self, n: usize) -> Result<Level, Refusal> {
+        let Some(s) = self.signatures.get(n) else { return Err(Refusal::Malformed) };
+        if s.bound.is_empty() {
+            return Ok(Level::Plain);
+        }
+        let mut out = if s.time.is_some() { Level::Basic } else { Level::Old };
+        let Some(list) = s.unsigned else { return Ok(out) };
+        let is_stamped = self.has(list, b"SignatureTimeStamp");
+        if is_stamped {
+            out = Level::Stamped;
+        }
+        if self.has(list, b"CompleteCertificateRefs") || self.has(list, b"CompleteCertificateRefsV2") {
+            out = Level::Named;
+            if self.has(list, b"SigAndRefsTimeStamp") || self.has(list, b"SigAndRefsTimeStampV2") || self.has(list, b"RefsOnlyTimeStamp") || self.has(list, b"RefsOnlyTimeStampV2") {
+                out = Level::NamedStamped;
+            }
+        }
+        if is_stamped && (self.has(list, b"CertificateValues") || self.has(list, b"RevocationValues")) {
+            out = Level::Long;
+        }
+        if self.has(list, b"ArchiveTimeStamp") {
+            out = Level::Archive;
+        }
+        Ok(out)
+    }
+}
+
+impl Reference {
+    /// Whether nothing is left out but signatures.
+    pub(crate) fn is_whole(&self) -> bool {
+        for step in &self.steps {
+            match step {
+                Step::Enveloped | Step::NoSignatures | Step::NoTopSignatures | Step::Canonical(_) => {}
+                Step::Base64 | Step::Unknown => return false,
+            }
+        }
+        true
+    }
+
+    pub(crate) fn has_unknown_step(&self) -> bool {
+        for step in &self.steps {
+            if let Step::Unknown = step {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this can be computed at all.
+    pub fn is_supported(&self) -> bool {
+        !self.has_unknown_step() && self.hash.is_ok()
+    }
+}
+
+/// XML has an ECDSA signature as two numbers of the same length, one after the other. Everywhere else it is a SEQUENCE of two.
+pub fn halves(raw: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let half = raw.len() / 2;
+    if half == 0 || raw.len() % 2 != 0 || half > 66 {
+        return Err(Refusal::Malformed);
+    }
+    let (r, s) = raw.split_at(half);
+    let mut out = Vec::new();
+    if der::write_unsigned(&mut out, r) && der::write_unsigned(&mut out, s) && der::enclose(&mut out, 0, der::SEQUENCE) { Ok(out) } else { Err(Refusal::NoMemory) }
+}
