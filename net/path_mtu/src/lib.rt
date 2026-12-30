@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Finds the largest packet that a path takes (path MTU discovery), for TCP, QUIC and tunnels: by probes that the other side
+//! acknowledges (RFC 8899), and with the help of routers' "packet too big" messages (RFC 1191, RFC 8201).
+//!
+//! It sends nothing and has no clock. The owner asks `probe` when it may send, sends one packet of that size that must not be
+//! fragmented, and says what became of it. Between these calls, `size` is what every other packet may have.
+//!
+//! What is proved, whatever calls come in whatever order:
+//!
+//! - `size` is never below `least` and never above `most`.
+//! - Only `arrived`, for the very size of the probe that is on its way, raises `size`. No message from a router does, so one
+//!   that somebody forged can't make packets vanish. The most that it can do is to make them smaller, down to `least`.
+//! - Every probe is larger than `size`, and each answer or loss leaves less to try, so a search comes to its end.
+//! - If a packet arrives exactly when the path takes its size, the search ends with the largest size that the path takes.
+//!
+//! All sizes are of whole IP packets with their headers.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// How many times a size is tried before it counts as too large (MAX_PROBES of RFC 8899).
+pub const TRIES: u8 = 3;
+
+/// IPv6 packets of this size get through everywhere (RFC 8200).
+pub const LEAST_V6: u16 = 1280;
+
+/// What RFC 8899 recommends to start from over IPv4: 1,200 bytes behind the headers of IP and UDP.
+pub const LEAST_V4: u16 = 1228;
+
+/// What is known of one path.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct PathMtu {
+    least: u16,
+    most: u16,
+    size: u16,
+    /// The largest size that is still worth a try.
+    limit: u16,
+    /// The size of the probe that is on its way, or 0.
+    sent: u16,
+    /// How many probes of the size `next` were lost.
+    lost: u8,
+    /// The size to try next, or 0 if the search is over.
+    next: u16,
+    /// The time of the last news, and how long after it a finished search starts again.
+    since: u64,
+    again: u64,
+
+    ghost ordered: { (0 < least) × (least ≤ size) × (size ≤ limit) × (limit ≤ most) },
+    ghost trying: { ((next ≡ 0) × (size ≡ limit) × (lost ≡ 0)) ⊎ ((size < next) × (next ≤ limit)) },
+    ghost counted: { lost < 3 },
+    ghost one: { (sent ≡ 0) ⊎ (sent ≡ next) },
+}
+
+/// What `too_big` made of a router's message.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Verdict {
+    /// It says nothing new, or can't be true.
+    Ignored,
+    /// Packets of `size` don't get through any more: `size` is now `least`. Send the lost data again in smaller packets.
+    Smaller,
+    /// The probe was too large, and `size` stays.
+    Bounded,
+}
+
+/// The size to try between `size`, which fits, and `limit`: the middle, or 0 if there is none left.
+fn middle(size: u16, limit: u16) -> u16
+    requires { size ≤ limit }
+    ensures { result ≡ specs.middle size limit }
+{
+    if size == limit { 0 } else { limit - (limit - size) / 2 }
+}
+
+impl PathMtu {
+    /// A new path. `least` is a size that gets through for sure, such as `LEAST_V4` or `LEAST_V6`, and `most` is what the
+    /// own link takes. A finished search starts again after the time `again`, in the unit of the clock: RFC 8899 has 600
+    /// seconds, and RFC 8201 allows no less than 300. With 0, it never rests. If
+    /// `least` is 0, it counts as 1, and a smaller `most` counts as `least`.
+    pub fn new(least: u16, most: u16, again: u64) -> PathMtu
+        ensures path { (result.least ≡ max least 1) × (result.most ≡ max most result.least) × (result.again ≡ again) }
+        ensures starts { (result.size ≡ result.least) × (result.sent ≡ 0) }
+        ensures around { (m : ℕ) → result.least ≤ m → m ≤ result.most → specs.Around result m }
+    {
+        let least = if least == 0 { 1 } else { least };
+        let most = if most < least { least } else { most };
+        // The link's own size is right on most paths, so it goes first.
+        let next = if most == least { 0 } else { most };
+        PathMtu { least, most, size: least, limit: most, sent: 0, lost: 0, next, since: 0, again }
+    }
+
+    /// The size that every packet may have now.
+    pub fn size(&self) -> u16
+        ensures { result ≡ self.now.size }
+        ensures between { (self.now.least ≤ result) × (result ≤ self.now.most) }
+    {
+        self.size
+    }
+
+    /// Whether larger sizes are left to try before a new search starts.
+    pub fn searching(&self) -> bool
+        ensures { result ≡ ltb 0 (specs.left self.now) }
+        ensures found { result ≡ false → (m : ℕ) → specs.Around self.now m → self.now.size ≡ m }
+    {
+        self.next != 0
+    }
+
+    /// The size of the probe to send now, if one is due. Send it as one packet that isn't fragmented (the DF bit over IPv4),
+    /// padded to this size, and then call `arrived` or `lost`. RFC 8899 wants a round trip or more between two probes.
+    pub fn probe(&mut self, now: u64) -> Option<u16>
+        ensures path { specs.Same self.old self.new }
+        ensures same { self.new.size ≡ self.old.size }
+        ensures due {
+            elim result
+                [ Some it ↦ (self.old.size < it) × (it ≤ self.old.most) × (self.new.sent ≡ it)
+                | None ↦ self.new ≡ self.old ]
+        }
+        ensures one { 0 < self.old.sent → result ≡ None }
+        ensures less { 0 < specs.left self.old → specs.left self.new ≡ specs.left self.old }
+        ensures around { (m : ℕ) → m ≤ self.old.most → specs.Around self.old m → specs.Around self.new m }
+    {
+        if self.sent != 0 {
+            return None;
+        }
+        if self.next == 0 {
+            if self.size == self.most || now < self.since || now - self.since < self.again {
+                return None;
+            }
+            self.limit = self.most;
+            self.next = self.most;
+        }
+        self.sent = self.next;
+        Some(self.next)
+    }
+
+    /// The other side has got the probe of this size, which is now the size for every packet. False, and nothing changes, if no
+    /// probe of this size is on its way.
+    pub fn arrived(&mut self, size: u16, now: u64) -> bool
+        ensures path { specs.Same self.old self.new }
+        ensures exact { result ≡ specs.on_its_way self.old size }
+        ensures ignored { result ≡ false → self.new ≡ self.old }
+        ensures larger { result ≡ true → (self.new.size ≡ size) × (self.old.size < size) }
+        ensures less { result ≡ true → specs.left self.new < specs.left self.old }
+        ensures around { (m : ℕ) → size ≤ m → specs.Around self.old m → specs.Around self.new m }
+    {
+        if self.sent == 0 || self.sent != size {
+            return false;
+        }
+        self.size = size;
+        self.sent = 0;
+        self.lost = 0;
+        self.next = middle(size, self.limit);
+        self.since = now;
+        true
+    }
+
+    /// The probe of this size didn't arrive, though other packets sent after it did. After `TRIES` of them, only smaller sizes
+    /// are tried. If nothing gets through, it says nothing about sizes, so don't call this. False, and nothing changes, if no
+    /// probe of this size is on its way.
+    pub fn lost(&mut self, size: u16, now: u64) -> bool
+        ensures path { specs.Same self.old self.new }
+        ensures exact { result ≡ specs.on_its_way self.old size }
+        ensures ignored { result ≡ false → self.new ≡ self.old }
+        ensures same { self.new.size ≡ self.old.size }
+        ensures patient {
+            result ≡ true → self.old.lost + 1 < 3
+            → (self.new.limit ≡ self.old.limit) × (self.new.next ≡ self.old.next)
+        }
+        ensures less { result ≡ true → specs.left self.new < specs.left self.old }
+        ensures around { (m : ℕ) → m < size → specs.Around self.old m → specs.Around self.new m }
+    {
+        if self.sent == 0 || self.sent != size {
+            return false;
+        }
+        self.sent = 0;
+        self.since = now;
+        if self.lost + 1 < TRIES {
+            self.lost += 1;
+        } else {
+            self.lost = 0;
+            self.limit = size - 1;
+            self.next = middle(self.size, self.limit);
+        }
+        true
+    }
+
+    /// A router says that a packet was too big, and that its next link takes `reported` bytes. Check first that the message
+    /// quotes a packet of this very connection, with a sequence number that is on its way: anyone can send one.
+    ///
+    /// Old routers report 0, which is ignored here as every size below `least` is, and the probes find the size.
+    pub fn too_big(&mut self, reported: u32, now: u64) -> Verdict
+        ensures path { specs.Same self.old self.new }
+        ensures exact { result ≡ specs.judge self.old reported }
+        ensures never_larger { self.new.size ≤ self.old.size }
+        ensures ignored { result ≡ types.Ignored → self.new ≡ self.old }
+        ensures smaller { result ≡ types.Smaller → self.new.size ≡ self.old.least }
+        ensures bounded { result ≡ types.Bounded → (self.new.size ≡ self.old.size) × (specs.left self.new ≤ specs.left self.old) }
+        ensures around { (m : ℕ) → m ≤ reported → specs.Around self.old m → specs.Around self.new m }
+    {
+        if reported < self.least as u32 {
+            return Verdict::Ignored;
+        }
+        if reported < self.size as u32 {
+            self.size = self.least;
+            self.limit = reported as u16;
+            self.lost = 0;
+            self.sent = 0;
+            self.next = if self.limit == self.size { 0 } else { self.limit };
+            self.since = now;
+            return Verdict::Smaller;
+        }
+        // Only a probe is larger than `size`: the one that is on its way, or one that was given up for lost.
+        if (self.sent != 0 || self.lost != 0) && reported < self.next as u32 {
+            self.limit = reported as u16;
+            self.lost = 0;
+            self.sent = 0;
+            self.next = if self.limit == self.size { 0 } else { self.limit };
+            self.since = now;
+            return Verdict::Bounded;
+        }
+        Verdict::Ignored
+    }
+
+    /// Packets of `size` stopped getting through, while smaller ones do, and no router said why (a black hole). `size` is now
+    /// `least`, and the search starts again below the old size. False, and nothing changes, if it is `least` already.
+    pub fn black_hole(&mut self, now: u64) -> bool
+        ensures path { specs.Same self.old self.new }
+        ensures exact { result ≡ ltb self.old.least self.old.size }
+        ensures ignored { result ≡ false → self.new ≡ self.old }
+        ensures smaller { self.new.size ≡ self.old.least }
+        ensures around { (m : ℕ) → self.old.least ≤ m → m < self.old.size → specs.Around self.new m }
+    {
+        if self.size == self.least {
+            return false;
+        }
+        self.limit = self.size - 1;
+        self.size = self.least;
+        self.lost = 0;
+        self.sent = 0;
+        self.next = middle(self.size, self.limit);
+        self.since = now;
+        true
+    }
+}
