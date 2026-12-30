@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The signature that Amazon Web Services wants on each request: Signature Version 4, with a secret access key. What comes
+//! out is proved to be what AWS's documentation defines, over the proved SHA-256 and HMAC.
+//!
+//! `authorization` gives the value of the `Authorization` field. The caller says which header fields are signed, and sends
+//! just those with the same values. AWS wants `host` and every `x-amz-` field among them.
+//!
+//! The definition is in [AWS's guide](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use date_calc_format::civil;
+use sha256::{digest, hmac};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_curl;
+
+/// Why a request isn't signed.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Refusal {
+    /// The path, the query, a field or the scope isn't in the form that is signed.
+    Form,
+    NoMemory,
+}
+
+/// A header field that is signed: its name in small letters, and its value without spaces around it.
+#[derive(Clone, Copy, Drop)]
+pub struct Field<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// A request, in the form that is signed.
+#[derive(Clone, Copy, Drop)]
+pub struct Request<'a> {
+    pub method: &'a [u8],
+    /// The path as it is sent. For every service but S3, each `%` in it has to be written `%25` here once more.
+    pub path: &'a [u8],
+    /// The query, its parameters in order and each with a `=`, or nothing.
+    pub query: &'a [u8],
+    /// The signed fields, in the order of their names.
+    pub fields: &'a [Field<'a>],
+    pub body: &'a [u8],
+}
+
+/// Where and when a signature counts.
+#[derive(Clone, Copy, Drop)]
+pub struct Scope<'a> {
+    /// The value of the field `x-amz-date`, which `stamp` makes.
+    pub time: &'a [u8; 16],
+    pub region: &'a [u8],
+    pub service: &'a [u8],
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Refusal>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ bytes.now }
+{
+    match out.try_extend_from_copies(bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Refusal::NoMemory),
+    }
+}
+
+/// The digit of `specs.hex_digit`.
+fn hex(digit: u8) -> u8
+    requires { digit < 16 }
+    ensures { result ≡ specs.hex_digit digit }
+{
+    if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }
+}
+
+fn put_hex(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Refusal>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ specs.hex bytes.now }
+{
+    for &byte in bytes {
+        put(out, &[hex(byte / 16), hex(byte % 16)])?;
+    }
+    Ok(())
+}
+
+/// The time as AWS writes it, such as `20150830T123600Z`, from seconds since 1970.
+pub fn stamp(seconds: u64) -> [u8; 16] {
+    let (year, month, day) = civil(seconds);
+    let of_day = seconds % 86400;
+    let two = |n: u64| -> [u8; 2] { [b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8] };
+    let century = two(year / 100);
+    let years = two(year % 100);
+    let months = two(month);
+    let days = two(day);
+    let hours = two(of_day / 3600);
+    let minutes = two(of_day / 60 % 60);
+    let left = two(of_day % 60);
+    [
+        century[0], century[1], years[0], years[1], months[0], months[1], days[0], days[1], b'T', hours[0], hours[1], minutes[0],
+        minutes[1], left[0], left[1], b'Z',
+    ]
+}
+
+/// Whether a text is one visible word, or nothing: no space and no line ending, which would end a line of what is signed.
+fn is_word(text: &[u8]) -> bool {
+    for &c in text {
+        if c < 33 || c > 126 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a name of a field, a region or a service has only small letters, digits and `-`.
+fn is_small(text: &[u8]) -> bool {
+    for &c in text {
+        if !((c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-') {
+            return false;
+        }
+    }
+    !text.is_empty()
+}
+
+/// Whether a value is sent as it is signed: visible characters, with single spaces between them.
+fn is_value(text: &[u8]) -> bool {
+    let mut before = b' ';
+    for &c in text {
+        if c < 32 || c > 126 || (c == b' ' && before == b' ') {
+            return false;
+        }
+        before = c;
+    }
+    text.is_empty() || before != b' '
+}
+
+/// Whether `a` comes before `b`, byte by byte.
+fn before(a: &[u8], b: &[u8]) -> bool {
+    for (i, &c) in a.iter().enumerate() {
+        match b.get(i) {
+            None => return false,
+            Some(&d) if c != d => return c < d,
+            Some(_) => {}
+        }
+    }
+    a.len() < b.len()
+}
+
+/// Whether everything has the form that is signed, so that AWS reads the same out of the request as we do.
+fn has_form(request: &Request, scope: &Scope) -> bool {
+    if request.path.first() != Some(&b'/') || !is_word(request.path) || !is_word(request.query) {
+        return false;
+    }
+    if request.method.is_empty() || !is_word(request.method) || !is_small(scope.region) || !is_small(scope.service) || !is_word(scope.time) {
+        return false;
+    }
+    let mut last: &[u8] = &[];
+    for field in request.fields {
+        if !is_small(field.name) || !is_value(field.value) || !before(last, field.name) {
+            return false;
+        }
+        last = field.name;
+    }
+    !last.is_empty()
+}
+
+/// The names of the signed fields.
+fn put_names(out: &mut Vec<u8>, fields: &[Field]) -> Result<(), Refusal>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ specs.names fields.now }
+{
+    let mut first = true;
+    for field in fields {
+        if !first {
+            put(out, b";")?;
+        }
+        put(out, field.name)?;
+        first = false;
+    }
+    Ok(())
+}
+
+fn put_fields(out: &mut Vec<u8>, fields: &[Field]) -> Result<(), Refusal>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ specs.field_lines fields.now }
+{
+    for field in fields {
+        put(out, field.name)?;
+        put(out, b":")?;
+        put(out, field.value)?;
+        put(out, b"\n")?;
+    }
+    Ok(())
+}
+
+/// The canonical request.
+fn canonical(request: &Request) -> Result<Vec<u8>, Refusal>
+    ensures {
+        (text : List ℕ) → result ≡ Ok text
+          → text ≡ specs.canonical request.now.method.now request.now.path.now request.now.query.now request.now.fields.now request.now.body.now
+    }
+{
+    let mut out = Vec::new();
+    put(&mut out, request.method)?;
+    put(&mut out, b"\n")?;
+    put(&mut out, request.path)?;
+    put(&mut out, b"\n")?;
+    put(&mut out, request.query)?;
+    put(&mut out, b"\n")?;
+    put_fields(&mut out, request.fields)?;
+    put(&mut out, b"\n")?;
+    put_names(&mut out, request.fields)?;
+    put(&mut out, b"\n")?;
+    put_hex(&mut out, &digest(request.body))?;
+    Ok(out)
+}
+
+/// The scope as a signature names it.
+fn put_scope(out: &mut Vec<u8>, scope: &Scope) -> Result<(), Refusal>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ specs.scope scope.now.time.now scope.now.region.now scope.now.service.now }
+{
+    let (date, _) = scope.time.split_at(8);
+    put(out, date)?;
+    put(out, b"/")?;
+    put(out, scope.region)?;
+    put(out, b"/")?;
+    put(out, scope.service)?;
+    put(out, b"/aws4_request")
+}
+
+/// The text whose HMAC is the signature.
+fn to_sign(request: &Request, scope: &Scope) -> Result<Vec<u8>, Refusal>
+    ensures {
+        (text : List ℕ) → result ≡ Ok text
+          → text ≡ specs.to_sign
+              (specs.canonical request.now.method.now request.now.path.now request.now.query.now request.now.fields.now request.now.body.now)
+              scope.now.time.now scope.now.region.now scope.now.service.now
+    }
+{
+    let text = canonical(request)?;
+    let mut out = Vec::new();
+    put(&mut out, b"AWS4-HMAC-SHA256\n")?;
+    put(&mut out, scope.time)?;
+    put(&mut out, b"\n")?;
+    put_scope(&mut out, scope)?;
+    put(&mut out, b"\n")?;
+    put_hex(&mut out, &digest(&text))?;
+    Ok(out)
+}
+
+/// The key for one day, region and service.
+fn signing_key(secret: &[u8], scope: &Scope) -> Result<[u8; 32], Refusal>
+    ensures {
+        (key : List ℕ) → result ≡ Ok key
+          → key ≡ specs.signing_key secret.now scope.now.time.now scope.now.region.now scope.now.service.now
+    }
+{
+    let mut start = Vec::new();
+    put(&mut start, b"AWS4")?;
+    put(&mut start, secret)?;
+    let (date, _) = scope.time.split_at(8);
+    let of_day = hmac(&start, date);
+    let of_region = hmac(&of_day, scope.region);
+    let of_service = hmac(&of_region, scope.service);
+    Ok(hmac(&of_service, b"aws4_request"))
+}
+
+/// The value of the `Authorization` field for a request, by the access key with this `id` and `secret`.
+pub fn authorization(request: &Request, scope: &Scope, id: &[u8], secret: &[u8]) -> Result<Vec<u8>, Refusal>
+    ensures {
+        (value : List ℕ) → result ≡ Ok value
+          → value ≡ specs.authorization request.now.method.now request.now.path.now request.now.query.now request.now.fields.now
+              request.now.body.now scope.now.time.now scope.now.region.now scope.now.service.now id.now secret.now
+    }
+{
+    if !has_form(request, scope) || id.is_empty() || !is_word(id) {
+        return Err(Refusal::Form);
+    }
+    let text = to_sign(request, scope)?;
+    let key = signing_key(secret, scope)?;
+    let mut out = Vec::new();
+    put(&mut out, b"AWS4-HMAC-SHA256 Credential=")?;
+    put(&mut out, id)?;
+    put(&mut out, b"/")?;
+    put_scope(&mut out, scope)?;
+    put(&mut out, b", SignedHeaders=")?;
+    put_names(&mut out, request.fields)?;
+    put(&mut out, b", Signature=")?;
+    put_hex(&mut out, &hmac(&key, &text))?;
+    Ok(out)
+}
