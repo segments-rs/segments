@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A pack: many objects in one file, most of them as the difference to another one.
+
+use crate::bytes::{digest, piece, push, word};
+use crate::delta::{apply, number};
+use crate::index::Index;
+use crate::loose::checked;
+use crate::{Error, Object, zlib};
+use git_object::{Hash, Id, Kind};
+
+/// How many differences may lead from an object to a whole one. git makes 50 at most if it isn't told otherwise, and never more
+/// than 4095.
+pub const LONGEST_CHAIN: usize = 4095;
+
+/// More than the longest head has: ten bytes for the kind and the length, and an id.
+pub(crate) const HEAD_MOST: usize = 64;
+
+/// What stands at a place in a pack.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub(crate) enum What {
+    Whole(Kind),
+    /// The difference to the object that begins there.
+    After(usize),
+    /// The difference to the object with this id.
+    AfterId(Id),
+}
+
+/// The head of an object in a pack.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Head {
+    pub what: What,
+    /// How long the object is, or the delta.
+    pub len: usize,
+    /// Where its zlib stream begins.
+    pub body: usize,
+}
+
+/// The objects of a pack, without its hash. And how many it says that it has.
+pub(crate) fn open(file: &[u8], hash: Hash) -> Option<(&[u8], usize)> {
+    let (body, _) = file.split_at_checked(file.len().checked_sub(hash.len())?)?;
+    let version = word(body, 4)?;
+    if piece(body, 0, 4)? != b"PACK" || (version != 2 && version != 3) {
+        return None;
+    }
+    Some((body, word(body, 8)? as usize))
+}
+
+/// Reads what stands before the stream at `at`.
+pub(crate) fn head(body: &[u8], hash: Hash, at: usize) -> Option<Head> {
+    let (_, input) = body.split_at_checked(at)?;
+    head_of(input, hash, at)
+}
+
+/// The same from the bytes that begin at `at`. [`HEAD_MOST`] of them are enough.
+pub(crate) fn head_of(input: &[u8], hash: Hash, at: usize) -> Option<Head> {
+    // The file's own head has 12 bytes.
+    if at < 12 {
+        return None;
+    }
+    let (&first, rest) = input.split_first()?;
+    let low = (first % 16) as usize;
+    let (len, rest) = if first < 128 {
+        (low, rest)
+    } else {
+        let (more, rest) = number(rest, 9)?;
+        (more.checked_mul(16)?.checked_add(low)?, rest)
+    };
+    let (what, rest) = match first / 16 % 8 {
+        1 => (What::Whole(Kind::Commit), rest),
+        2 => (What::Whole(Kind::Tree), rest),
+        3 => (What::Whole(Kind::Blob), rest),
+        4 => (What::Whole(Kind::Tag), rest),
+        6 => {
+            let (back, rest) = distance(rest)?;
+            if back == 0 {
+                return None;
+            }
+            (What::After(at.checked_sub(back)?), rest)
+        }
+        7 => {
+            let (id, rest) = rest.split_at_checked(hash.len())?;
+            (What::AfterId(Id::from_bytes(hash, id)?), rest)
+        }
+        _ => return None,
+    };
+    Some(Head { what, len, body: at.checked_add(input.len().checked_sub(rest.len())?)? })
+}
+
+/// How far back the other object begins: groups of seven bits, the highest first, and one more for each group that follows, so
+/// that every distance has one form only.
+fn distance(input: &[u8]) -> Option<(usize, &[u8])> {
+    let (&byte, mut rest) = input.split_first()?;
+    let mut n = (byte % 128) as usize;
+    let mut goes_on = byte >= 128;
+    for _ in 0..9 {
+        if !goes_on {
+            return Some((n, rest));
+        }
+        let (&byte, after) = rest.split_first()?;
+        n = n.checked_add(1)?.checked_mul(128)?.checked_add((byte % 128) as usize)?;
+        goes_on = byte >= 128;
+        rest = after;
+    }
+    None
+}
+
+/// The data of the stream at `at`, which has to have `len` bytes, and how many bytes the stream has.
+pub(crate) fn unpacked(body: &[u8], at: usize, len: usize, most: usize) -> Result<(Vec<u8>, usize), Error> {
+    if len > most {
+        return Err(Error::TooLong);
+    }
+    let Some((_, input)) = body.split_at_checked(at) else { return Err(Error::Invalid) };
+    let (data, used) = match zlib::unpack(input, len) {
+        Ok(it) => it,
+        // Longer than the pack says, so it isn't this object.
+        Err(Error::TooLong) => return Err(Error::Invalid),
+        Err(e) => return Err(e),
+    };
+    if data.len() == len { Ok((data, used)) } else { Err(Error::Invalid) }
+}
+
+/// A pack and its index, both borrowed.
+#[derive(Clone, Copy, Drop)]
+pub struct Pack<'a> {
+    file: &'a [u8],
+    body: &'a [u8],
+    hash: Hash,
+    index: Index<'a>,
+}
+
+impl<'a> Pack<'a> {
+    /// The pack with this index. It reads only a few bytes of both, so it is quick for every length: see [`Pack::is_whole`]. The
+    /// index has to be the one of this pack.
+    pub fn open(file: &'a [u8], index: &'a [u8], hash: Hash) -> Result<Pack<'a>, Error> {
+        let index = Index::open(index, hash)?;
+        let Some((body, count)) = open(file, hash) else { return Err(Error::Invalid) };
+        let Some((_, own)) = file.split_at_checked(body.len()) else { return Err(Error::Invalid) };
+        if own != index.pack_hash() || count != index.len() {
+            return Err(Error::Invalid);
+        }
+        Ok(Pack { file, body, hash, index })
+    }
+
+    /// Its index.
+    pub fn index(&self) -> &Index<'a> {
+        &self.index
+    }
+
+    /// Whether the hashes at the end of both files are theirs. It reads all of them.
+    pub fn is_whole(&self) -> bool {
+        let Some((_, own)) = self.file.split_at_checked(self.body.len()) else { return false };
+        self.index.is_whole() && digest(self.hash, self.body).as_bytes() == own
+    }
+
+    /// The object with this id. None if the pack doesn't have it. No object on the way to it may have more than `most` bytes.
+    pub fn read(&self, id: &Id, most: usize) -> Result<Option<Object>, Error>
+        ensures { (it : _) → result ≡ Ok (Some it) → specs.has_id id.now it }
+    {
+        let Some(place) = self.index.find(id) else { return Ok(None) };
+        let Some(at) = self.index.offset(place) else { return Err(Error::Invalid) };
+        let object = checked(self.read_at(at, most)?, id)?;
+        Ok(Some(object))
+    }
+
+    /// The object that begins there. Unlike [`Pack::read`], this has no id to compare with.
+    pub fn read_at(&self, at: usize, most: usize) -> Result<Object, Error> {
+        // First to a whole object, and then back with one difference after the other.
+        let mut later = Vec::new();
+        let mut at = at;
+        for _ in 0..LONGEST_CHAIN + 1 {
+            let Some(head) = head(self.body, self.hash, at) else { return Err(Error::Invalid) };
+            let base = match head.what {
+                What::Whole(kind) => {
+                    let (data, _) = unpacked(self.body, head.body, head.len, most)?;
+                    return self.changed(Object { kind, data }, later, most);
+                }
+                What::After(base) => base,
+                What::AfterId(id) => {
+                    let Some(place) = self.index.find(&id) else { return Err(Error::Missing) };
+                    let Some(base) = self.index.offset(place) else { return Err(Error::Invalid) };
+                    base
+                }
+            };
+            if !push(&mut later, head) {
+                return Err(Error::NoMemory);
+            }
+            at = base;
+        }
+        Err(Error::Invalid)
+    }
+
+    /// The object after these differences, the last one first.
+    fn changed(&self, first: Object, later: Vec<Head>, most: usize) -> Result<Object, Error> {
+        let Object { kind, mut data } = first;
+        for head in later.iter().rev() {
+            // A delta can be longer than what it makes, but not by much.
+            let (delta, _) = unpacked(self.body, head.body, head.len, most.saturating_mul(2).saturating_add(64))?;
+            data = apply(&data, &delta, most)?;
+        }
+        Ok(Object { kind, data })
+    }
+}
