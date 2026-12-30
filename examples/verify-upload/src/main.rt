@@ -1,0 +1,511 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `verify-upload`: a web service that says who signed an uploaded document, when, and whether that holds. It gives the same answers as
+//! `verify`, from the same crates: `//cli/findings` has the words, and the crates under it do the work.
+//!
+//! systemd accepts the connection (`Accept=yes`) and passes it as fd 0 and fd 1, and from fd 3 on, as open files
+//! (`OpenFile=`), the private key (P-256, in DER) and the certificate chain (DER). Two more files may be there: the states' lists that
+//! `trustlists` keeps, and a trust bundle in place of the one in this program. The order doesn't matter: each file shows
+//! what it is.
+//!
+//! **What somebody uploads can't stay here or go elsewhere.** One process serves one request and ends. `main`'s allowlist
+//! (`specs.allowed`) has `read`, `write` to fd 1 and fd 2 only, `pread64` and `fstat` for its files, `clock_gettime`, `getrandom`, two
+//! socket options, and the heap's own work. It can't open a file or a connection, it never panics, and it reads only from
+//! fd 0 (`specs.OnConnection`). Its log has a time, a status, a size and the number of the trust bundle, and nothing
+//! of a file.
+//!
+//! The pure parts are in `upload`: the request, the form, the check and the page.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use bundle::Bundle;
+use byte_search::find;
+use p256::public_key;
+use std::os::linux as sys;
+use tls_server::{Server, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+use upload::request::{self, Head, Method, Request, Wants, HEAD_MOST};
+use upload::{answer, page, refusal, response, Response, Trusted};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const LOG: u32 = 2;
+/// The handshake and the head of the request have this many seconds.
+const DEADLINE: u64 = 10;
+/// The whole form has this many: 32 MB in that time is about 1 Mbit/s.
+const UPLOAD: u64 = 240;
+/// So long the client has to take in the answer.
+const ANSWER: u64 = 60;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// systemd's `OpenFile=` passes files from fd 3 on.
+const FILE_FIRST: u32 = 3;
+const FILE_END: u32 = 9;
+const KEY_MOST: usize = 256;
+/// The states' lists are the longest file.
+const FILE_MOST: u64 = 1 << 28;
+
+/// Sends bytes to the client. False if it is gone, or hasn't taken them in by `deadline`.
+fn write_all(bytes: &[u8], deadline: u64) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        if monotonic() >= deadline {
+            return false;
+        }
+        let n = sys::write(OUTPUT, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// A little-endian word of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize, size: usize) -> u64 {
+    let mut value: u64 = 0;
+    for k in (0..size).rev() {
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Seconds on the clock that nobody can set, or zero if Linux refuses.
+fn monotonic() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    word(&time, 0, 8)
+}
+
+/// Seconds since 1970, or zero if Linux refuses.
+fn realtime() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    word(&time, 0, 8)
+}
+
+/// Waits at most until `deadline` for the next bytes. Each read gets only the time that is left.
+fn read_until(buf: &mut [u8], deadline: u64) -> isize
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = monotonic();
+    if now >= deadline {
+        return -110;
+    }
+    let left = deadline - now;
+    let left = if left > 255 { 255 } else { left };
+    let timeout = [left as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(INPUT, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    sys::read(INPUT, buf)
+}
+
+fn read_exact(buf: &mut [u8], deadline: u64) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = read_until(&mut buf[got..], deadline);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the client, its header included. `None` if the connection ends, times out, or sends a record
+/// longer than TLS allows.
+fn read_record(record: &mut [u8], deadline: u64) -> Option<usize>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST || !read_exact(&mut record[..5], deadline) {
+        return None;
+    }
+    // Not a TLS record: the TLS server answers its header with an alert.
+    if record[0] < 20 || record[0] > 23 || record[1] != 3 {
+        return Some(5);
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 || !read_exact(&mut record[5..5 + len], deadline) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+// ---- The files
+
+/// What is behind a file descriptor.
+#[derive(Drop)]
+enum Opened {
+    /// No file.
+    Nothing,
+    /// An empty or endless file, or one that can't be read.
+    Useless,
+    Whole(Vec<u8>),
+}
+
+/// Reads a whole regular file by `pread64`, so that `read` stays on the connection.
+fn slurp(fd: u32) -> Opened
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return Opened::Nothing;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > FILE_MOST {
+        return Opened::Useless;
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(size as usize).is_err() {
+        return Opened::Useless;
+    }
+    let mut part = [0u8; 16384];
+    // Each turn reads at least a byte.
+    for _ in 0..size {
+        let n = sys::pread64(fd, &mut part, out.len());
+        if n < 0 || n as usize > part.len() {
+            return Opened::Useless;
+        }
+        if n == 0 {
+            break;
+        }
+        if !der::append(&mut out, &part[..n as usize]) {
+            return Opened::Useless;
+        }
+    }
+    if out.len() as u64 == size { Opened::Whole(out) } else { Opened::Useless }
+}
+
+/// The name of the curve P-256 in DER, 1.2.840.10045.3.1.7.
+const P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// What stands before the scalar: the version, 1, and the start of a string of 32 bytes.
+const SCALAR: &[u8] = &[0x02, 0x01, 0x01, 0x04, 0x20];
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1. The curve's name is before the scalar in one, and after it in
+/// the other. How long `find` takes depends on the bytes, so it looks on both sides of the scalar and never at it.
+fn private_key(der: &[u8]) -> Option<[u8; 32]> {
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    let at = find(der, SCALAR)?;
+    let (before, rest) = der.split_at(at + SCALAR.len());
+    if rest.len() < 32 {
+        return None;
+    }
+    let (scalar, after) = rest.split_at(32);
+    if find(before, P256).is_none() && find(after, P256).is_none() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = scalar[i];
+    }
+    Some(key)
+}
+
+/// Whether these are certificates.
+fn are_certificates(chain: &[u8]) -> bool {
+    match certificate::read_all(chain) {
+        Ok(all) => !all.is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Whether these are certificates, and the first one is for this key.
+fn has_key(chain: &[u8], public: &[u8]) -> bool {
+    let Ok(all) = certificate::read_all(chain) else { return false };
+    match all.first() {
+        Some(own) => find(own.key, public).is_some(),
+        None => false,
+    }
+}
+
+/// What is in the files.
+#[derive(Drop)]
+struct Files {
+    key: [u8; 32],
+    chain: Vec<u8>,
+    lists: Vec<u8>,
+    bundle: Vec<u8>,
+    /// The bundle's number, for the log.
+    number: u64,
+}
+
+/// How every program for Linux starts.
+const PROGRAM: &[u8] = b"\x7fELF";
+
+/// Reads the files. `None` unless there are a key and a chain whose certificate has that key, and a trust bundle, and nothing else.
+/// **A bundle that can't be read has to stop the program:** the one inside it may still trust an authority that the newer one doesn't.
+/// Only programs are left alone, because emulators start this one with some of theirs still open.
+fn files() -> Option<Files>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut key = None;
+    let mut f = Files { key: [0; 32], chain: Vec::new(), lists: Vec::new(), bundle: Vec::new(), number: 0 };
+    for fd in FILE_FIRST..FILE_END {
+        let file = match slurp(fd) {
+            Opened::Nothing => continue,
+            Opened::Useless => return None,
+            Opened::Whole(file) => file,
+        };
+        if let Some(own) = private_key(file.as_slice()) {
+            key = Some(own);
+        } else if lists::is_store(file.as_slice()) {
+            f.lists = file;
+        } else if Bundle::read(file.as_slice()).is_ok() {
+            f.bundle = file;
+        } else if are_certificates(file.as_slice()) {
+            f.chain = file;
+        } else if !file.starts_with(PROGRAM) {
+            return None;
+        }
+    }
+    f.key = key?;
+    let public = public_key(&f.key)?;
+    if !has_key(f.chain.as_slice(), &public) {
+        return None;
+    }
+    if f.bundle.is_empty() {
+        f.bundle = carried::bundle()?;
+    }
+    f.number = Bundle::read(f.bundle.as_slice()).ok()?.number;
+    Some(f)
+}
+
+// ---- The connection
+
+/// The TLS connection and the buffers that it needs.
+#[derive(Drop)]
+struct Client {
+    tls: Server,
+    out: [u8; OUT_MOST],
+    record: [u8; RECORD_MOST],
+    data: [u8; PLAIN],
+}
+
+/// What came of waiting for more of the request.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Got {
+    More,
+    /// The client ended the connection or took too long.
+    Nothing,
+    /// There is nobody to answer any more.
+    Broken,
+}
+
+/// Reads one record. What the client says in it goes to `into`, which gets `most` bytes at most.
+fn receive(c: &mut Client, f: &Files, into: &mut Vec<u8>, most: usize, deadline: u64) -> Got
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(n) = read_record(&mut c.record, deadline) else { return Got::Nothing };
+    if n > c.record.len() {
+        return Got::Broken;
+    }
+    match c.tls.receive(&c.record[..n], f.chain.as_slice(), &f.key, &mut c.out, &mut c.data) {
+        Step::Nothing => Got::More,
+        Step::Write(n) => if n <= c.out.len() && write_all(&c.out[..n], deadline) { Got::More } else { Got::Broken },
+        Step::Fatal(n) => {
+            if n <= c.out.len() {
+                write_all(&c.out[..n], deadline);
+            }
+            Got::Broken
+        }
+        Step::Closed => Got::Nothing,
+        Step::Data(n) => {
+            if n > c.data.len() {
+                return Got::Broken;
+            }
+            // What comes after the request isn't read.
+            let room = most.saturating_sub(into.len());
+            let n = if n > room { room } else { n };
+            if der::append(into, &c.data[..n]) { Got::More } else { Got::Broken }
+        }
+    }
+}
+
+/// Sends bytes to the client, one record after another.
+fn send(c: &mut Client, bytes: &[u8], deadline: u64) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for part in bytes.chunks(PLAIN) {
+        match c.tls.send(part, &mut c.out) {
+            Some(n) if n <= c.out.len() => if !write_all(&c.out[..n], deadline) {
+                return false;
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Reads the head of the request. The error is what to answer, or nothing.
+fn head(c: &mut Client, f: &Files, bytes: &mut Vec<u8>) -> Result<Head, Option<Response>>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let deadline = monotonic().saturating_add(DEADLINE);
+    // Each record of a client that isn't there yet takes a turn too, and the handshake has a few.
+    for _ in 0..2 * HEAD_MOST {
+        if !bytes.is_empty() {
+            match request::read(bytes.as_slice()) {
+                Request::Whole(head) => return Ok(head),
+                Request::Refused(status) => return Err(Some(refusal(status, Wants::Text))),
+                Request::More => {}
+            }
+        }
+        // The form may begin in the same record as the head ends.
+        match receive(c, f, bytes, HEAD_MOST + PLAIN, deadline) {
+            Got::More => {}
+            Got::Nothing => return Err(if c.tls.is_open() && !bytes.is_empty() { Some(refusal(408, Wants::Text)) } else { None }),
+            Got::Broken => return Err(None),
+        }
+    }
+    Err(None)
+}
+
+/// The response to a request. `None` if there is nobody to answer.
+fn respond(c: &mut Client, f: &Files, head: &Head, bytes: &mut Vec<u8>) -> Option<Response>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if bytes.get(head.target.0..head.target.1) != Some(b"/") {
+        return Some(refusal(404, head.wants));
+    }
+    if head.method != Method::Post {
+        return Some(page::start());
+    }
+    let whole = head.len.saturating_add(head.body);
+    let deadline = monotonic().saturating_add(UPLOAD);
+    if head.waits && bytes.len() < whole && !send(c, b"HTTP/1.1 100 Continue\r\n\r\n", deadline) {
+        return None;
+    }
+    if bytes.try_reserve(whole.saturating_sub(bytes.len())).is_err() {
+        return Some(refusal(503, head.wants));
+    }
+    // Each turn brings a byte of the form, or a record without any, and TLS allows few of those.
+    for _ in 0..2 * whole {
+        if bytes.len() >= whole {
+            break;
+        }
+        match receive(c, f, bytes, whole, deadline) {
+            Got::More => {}
+            Got::Nothing => return Some(refusal(408, head.wants)),
+            Got::Broken => return None,
+        }
+    }
+    let body = bytes.get(head.len..whole)?;
+    let kind = bytes.get(head.kind.0..head.kind.1)?;
+    let trusted = Trusted { bundle: f.bundle.as_slice(), lists: f.lists.as_slice() };
+    Some(answer(kind, body, head.wants, &trusted, realtime()))
+}
+
+/// One line about the request: when, the status, how long the form was, and the number of the trust bundle that counts. Nothing in it
+/// comes from the client but that length.
+fn note(status: u16, size: usize, bundle: u64)
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = text::Text::new();
+    line.add(b"verify-upload: ");
+    line.time(realtime());
+    line.add(b" status ");
+    line.number(status as u64);
+    line.add(b", form of ");
+    line.number(size as u64);
+    line.add(b" bytes, trust bundle ");
+    line.number(bundle);
+    line.add(b"\n");
+    log(line.bytes.as_slice());
+}
+
+/// Serves the connection: the TLS handshake, one request, one response.
+fn serve(f: &Files, random: &[u8; RANDOM_LEN])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(INPUT, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    let mut c = Client { tls: Server::new(random), out: [0; OUT_MOST], record: [0; RECORD_MOST], data: [0; PLAIN] };
+    let mut bytes = Vec::new();
+    let mut size = 0usize;
+    let own = match head(&mut c, f, &mut bytes) {
+        Ok(head) => {
+            size = head.body;
+            respond(&mut c, f, &head, &mut bytes)
+        }
+        Err(own) => own,
+    };
+    let Some(own) = own else { return };
+    note(own.status, size, f.number);
+    // Even a request that is wrong gets no body if it begins like this, since the client doesn't expect one.
+    let Some(all) = response(&own, bytes.starts_with(b"HEAD ")) else { return };
+    let deadline = monotonic().saturating_add(ANSWER);
+    if !send(&mut c, all.as_slice(), deadline) {
+        return;
+    }
+    if let Some(n) = c.tls.close(&mut c.out) {
+        if n > c.out.len() || !write_all(&c.out[..n], deadline) {
+            return;
+        }
+    }
+    // Closing with bytes unread makes the kernel reset the connection, and a reset can overtake the answer.
+    let deadline = monotonic().saturating_add(2);
+    for _ in 0..4096 {
+        if read_until(&mut c.record, deadline) <= 0 {
+            return;
+        }
+    }
+}
+
+/// The whole program keeps to `specs.allowed`, and reads only from fd 0 and writes only to fd 1 and, for its log, fd 2.
+fn main() -> u8
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let Some(f) = files() else {
+        log(b"verify-upload: a file is missing or can't be used: the key, the chain, the states' lists or the trust bundle\n");
+        return 1;
+    };
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != RANDOM_LEN as isize {
+        log(b"verify-upload: no random bytes\n");
+        return 1;
+    }
+    serve(&f, &random);
+    0
+}
