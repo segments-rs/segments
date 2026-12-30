@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A whole message as dig writes it, from `;; ->>HEADER<<-` to the blank line after the last section.
+
+use crate::rdata::{put_class, put_option, put_type, rdata};
+use crate::tsig::{put_tsig, CLASS_ANY, TYPE_TSIG};
+use crate::write::{put, put_byte, put_indent, put_number};
+use crate::xfr::{read_through, Reading};
+use crate::{header, name_text, question, record, tables, Record, HEADER_LEN, TYPE_OPT};
+
+/// Which parts to write. `short` writes only the answers' data, one per line, as `dig +short` does.
+#[derive(Clone, Copy, Drop)]
+pub struct Show {
+    pub comments: bool,
+    pub question: bool,
+    pub answer: bool,
+    pub authority: bool,
+    pub additional: bool,
+    pub short: bool,
+}
+
+impl Show {
+    /// What dig writes by default.
+    pub fn all() -> Show {
+        Show { comments: true, question: true, answer: true, authority: true, additional: true, short: false }
+    }
+}
+
+/// The columns of a record line: TTL, class, type, data.
+const TTL_COLUMN: usize = 24;
+const CLASS_COLUMN: usize = 32;
+const TYPE_COLUMN: usize = 40;
+const DATA_COLUMN: usize = 48;
+
+/// One record: `owner<tabs>ttl<tab>class<tab>type<tab>data`, and a newline.
+fn put_record(msg: &[u8], r: &Record, out: &mut [u8], n: usize) -> Option<usize> {
+    let line = n;
+    let (w, _) = name_text(msg, r.owner, out, n)?;
+    let w = put_indent(out, line, w, TTL_COLUMN);
+    let w = put_number(out, w, r.ttl as u64);
+    let w = put_indent(out, line, w, CLASS_COLUMN);
+    let w = put_class(out, w, r.class);
+    let w = put_indent(out, line, w, TYPE_COLUMN);
+    let w = put_type(out, w, r.kind);
+    let w = put_indent(out, line, w, DATA_COLUMN);
+    // BIND writes nothing for an OPT record without options, where another type's empty data is `\# 0`.
+    let w = if r.kind == TYPE_OPT && r.length == 0 {
+        w
+    } else if r.kind == TYPE_TSIG && r.class == CLASS_ANY {
+        match put_tsig(msg, r, out, w) {
+            Some(end) => end,
+            None => rdata(msg, r, out, w),
+        }
+    } else {
+        rdata(msg, r, out, w)
+    };
+    Some(put_byte(out, w, b'\n'))
+}
+
+/// The EDNS lines of an OPT record (RFC 6891).
+fn put_opt(msg: &[u8], r: &Record, out: &mut [u8], n: usize) -> Option<usize> {
+    let w = put(out, n, b";; OPT PSEUDOSECTION:\n; EDNS: version: ");
+    let w = put_number(out, w, ((r.ttl >> 16) & 0xff) as u64);
+    let w = put(out, w, b", flags:");
+    let w = if r.ttl & 0x8000 != 0 { put(out, w, b" do") } else { w };
+    let w = put(out, w, b"; udp: ");
+    let w = put_number(out, w, r.class as u64);
+    let mut w = put_byte(out, w, b'\n');
+    let mut p = r.data;
+    for _ in 0..1024 {
+        if p >= r.end {
+            return Some(w);
+        }
+        let code = crate::two(msg, p)?;
+        let len = crate::two(msg, p.checked_add(2)?)? as usize;
+        let start = p.checked_add(4)?;
+        let stop = start.checked_add(len)?;
+        if stop > r.end {
+            return None;
+        }
+        w = put_option(out, w, code, msg.get(start..stop)?);
+        w = put_byte(out, w, b'\n');
+        p = stop;
+    }
+    None
+}
+
+/// The message in text, or `None` if it isn't a well-formed message. Returns its length in `out`.
+pub fn render(msg: &[u8], show: &Show, out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let reading = read_through(msg, None)?;
+    if reading.malformed || second_opt(msg, &reading) {
+        return None;
+    }
+    let mut at = At::start(&reading);
+    let n = part_unclipped(msg, show, &reading, &mut at, 0, out)?;
+    if n > out.len() {
+        return Some(out.len());
+    }
+    Some(n)
+}
+
+/// How far `render_part` has come through a message.
+#[derive(Clone, Copy, Drop)]
+pub struct At {
+    /// The header and the question are written.
+    head: bool,
+    /// The section (0 to 2, then 3 at the end), how many of its records are done, and where the next one starts.
+    section: usize,
+    done: usize,
+    next: usize,
+}
+
+impl At {
+    pub fn start(reading: &Reading) -> At {
+        At { head: false, section: 0, done: 0, next: reading.records_at }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.section >= 3
+    }
+}
+
+/// The next part of the message's text into `out`, as far as `reading` says the message can be read. A record isn't
+/// begun with less than `room` bytes left in `out`, so a message of any length can be written through one buffer:
+/// call it until `at.ended()`.
+pub fn render_part(msg: &[u8], show: &Show, reading: &Reading, at: &mut At, room: usize, out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let n = part_unclipped(msg, show, reading, at, room, out)?;
+    if n > out.len() {
+        return Some(out.len());
+    }
+    Some(n)
+}
+
+/// The first OPT record of the additional section, which is EDNS's.
+fn edns_record(msg: &[u8], reading: &Reading) -> Option<Record> {
+    let before = reading.answers.saturating_add(reading.authority);
+    let mut p = reading.records_at;
+    for i in 0..before.saturating_add(reading.additional) {
+        let r = record(msg, p)?;
+        if i >= before && r.kind == TYPE_OPT {
+            return Some(r);
+        }
+        p = r.end;
+    }
+    None
+}
+
+/// Whether the additional section has more than one OPT record.
+fn second_opt(msg: &[u8], reading: &Reading) -> bool {
+    let before = reading.answers.saturating_add(reading.authority);
+    let mut p = reading.records_at;
+    let mut seen = false;
+    for i in 0..before.saturating_add(reading.additional) {
+        let Some(r) = record(msg, p) else { return false };
+        if i >= before && r.kind == TYPE_OPT {
+            if seen {
+                return true;
+            }
+            seen = true;
+        }
+        p = r.end;
+    }
+    false
+}
+
+/// Whether the additional section's last record is a TSIG record.
+fn ends_signed(msg: &[u8], reading: &Reading) -> bool {
+    if reading.additional == 0 {
+        return false;
+    }
+    let mut p = reading.records_at;
+    let mut last = false;
+    for _ in 0..reading.answers.saturating_add(reading.authority).saturating_add(reading.additional) {
+        let Some(r) = record(msg, p) else { return false };
+        last = r.kind == TYPE_TSIG && r.class == CLASS_ANY;
+        p = r.end;
+    }
+    last
+}
+
+fn part_unclipped(msg: &[u8], show: &Show, reading: &Reading, at: &mut At, room: usize, out: &mut [u8]) -> Option<usize> {
+    let opt = edns_record(msg, reading);
+    let signed = ends_signed(msg, reading);
+    let mut w: usize = 0;
+    if !at.head {
+        at.head = true;
+        if !show.short {
+            w = put_head(msg, show, reading, opt, out)?;
+        }
+    }
+    for _ in 0..4 {
+        if at.section >= 3 {
+            break;
+        }
+        let (count, wanted, title): (usize, bool, &[u8]) = match at.section {
+            0 => (reading.answers, show.answer || show.short, b";; ANSWER SECTION:\n"),
+            1 => (reading.authority, show.authority && !show.short, b";; AUTHORITY SECTION:\n"),
+            _ => (reading.additional, show.additional && !show.short, b";; ADDITIONAL SECTION:\n"),
+        };
+        // The OPT record and the TSIG record that ends the message have places of their own.
+        let mut shown = count;
+        if at.section == 2 && opt.is_some() {
+            shown = shown.saturating_sub(1);
+        }
+        if at.section == 2 && signed {
+            shown = shown.saturating_sub(1);
+        }
+        let titled = wanted && shown > 0 && show.comments && !show.short;
+        if at.done == 0 {
+            if room > 0 && count > 0 && out.len().saturating_sub(w) < room {
+                return Some(w);
+            }
+            if titled {
+                w = put(out, w, title);
+            }
+        }
+        for _ in at.done..count {
+            if room > 0 && at.done > 0 && out.len().saturating_sub(w) < room {
+                return Some(w);
+            }
+            let r = record(msg, at.next)?;
+            let is_edns = match opt {
+                Some(o) => o.owner == r.owner,
+                None => false,
+            };
+            if wanted && show.short {
+                w = rdata(msg, &r, out, w);
+                w = put_byte(out, w, b'\n');
+            } else if wanted && at.section == 2 && signed && at.done.saturating_add(1) == count {
+                if show.comments {
+                    if titled {
+                        w = put_byte(out, w, b'\n');
+                    }
+                    w = put(out, w, b";; TSIG PSEUDOSECTION:\n");
+                }
+                w = put_record(msg, &r, out, w)?;
+                if show.comments {
+                    w = put_byte(out, w, b'\n');
+                }
+            } else if wanted && !is_edns {
+                w = put_record(msg, &r, out, w)?;
+            }
+            at.next = r.end;
+            at.done = at.done.saturating_add(1);
+        }
+        if titled && !(at.section == 2 && signed) {
+            w = put_byte(out, w, b'\n');
+        }
+        at.section = at.section.saturating_add(1);
+        at.done = 0;
+    }
+    Some(w)
+}
+
+/// The header's lines, the EDNS lines and the question.
+fn put_head(msg: &[u8], show: &Show, reading: &Reading, opt: Option<Record>, out: &mut [u8]) -> Option<usize> {
+    let h = header(msg)?;
+    let mut w: usize = 0;
+    if show.comments {
+        let extended = match opt {
+            Some(r) => {
+                let e = r.ttl >> 24;
+                if e > 255 { 0 } else { (e as u16) * 16 }
+            }
+            None => 0,
+        };
+        let rcode = extended | h.rcode();
+        w = put(out, w, b";; ->>HEADER<<- opcode: ");
+        w = match tables::opcode_name(h.opcode()) {
+            Some(name) => put(out, w, name),
+            None => put_number(out, w, h.opcode() as u64),
+        };
+        w = put(out, w, b", status: ");
+        w = match tables::rcode_name(rcode) {
+            Some(name) => put(out, w, name),
+            None => put_number(out, w, rcode as u64),
+        };
+        w = put(out, w, b", id: ");
+        w = put_number(out, w, h.id as u64);
+        w = put(out, w, b"\n;; flags:");
+        let flags: [(u16, &[u8]); 7] =
+            [(0x8000, b" qr"), (0x0400, b" aa"), (0x0200, b" tc"), (0x0100, b" rd"), (0x0080, b" ra"), (0x0020, b" ad"), (0x0010, b" cd")];
+        for k in 0..7 {
+            let (bit, name) = flags[k];
+            if h.flags & bit != 0 {
+                w = put(out, w, name);
+            }
+        }
+        w = put(out, w, b"; QUERY: ");
+        w = put_number(out, w, h.questions as u64);
+        w = put(out, w, b", ANSWER: ");
+        w = put_number(out, w, h.answers as u64);
+        w = put(out, w, b", AUTHORITY: ");
+        w = put_number(out, w, h.authority as u64);
+        w = put(out, w, b", ADDITIONAL: ");
+        w = put_number(out, w, h.additional as u64);
+        w = put(out, w, b"\n\n");
+        if let Some(r) = opt {
+            w = put_opt(msg, &r, out, w)?;
+        }
+    }
+
+    if show.question && reading.questions > 0 {
+        if show.comments {
+            w = put(out, w, b";; QUESTION SECTION:\n");
+        }
+        let mut q = HEADER_LEN;
+        for _ in 0..reading.questions {
+            let r = question(msg, q)?;
+            // BIND counts the question's columns from after its `;`.
+            w = put_byte(out, w, b';');
+            let line = w;
+            let (x, _) = name_text(msg, r.owner, out, w)?;
+            w = put_indent(out, line, x, CLASS_COLUMN);
+            w = put_class(out, w, r.class);
+            w = put_indent(out, line, w, TYPE_COLUMN);
+            w = put_type(out, w, r.kind);
+            w = put_byte(out, w, b'\n');
+            q = r.end;
+        }
+        if show.comments {
+            w = put_byte(out, w, b'\n');
+        }
+    }
+
+    Some(w)
+}
