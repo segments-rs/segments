@@ -1,0 +1,799 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! SLH-DSA (FIPS 205): stateless hash-based signatures, all twelve parameter sets, SHA2 and SHAKE, small (s) and
+//! fast (f), at 128, 192 and 256 bits. Key generation from seeds, pure signing with a context string,
+//! deterministic or hedged, and verification.
+//!
+//! FIPS 205 builds each XMSS tree and each FORS tree recursively (xmss_node, fors_node) and recomputes the tree
+//! for every node of an authentication path. Here a tree is computed once, left to right, keeping a stack of at
+//! most 15 nodes (treehash): the stack yields the tree's root, and the authentication path of one leaf is caught
+//! as its nodes appear. The result is FIPS 205's (tools/vectors/slhdsa_tests.py checks a Python copy of this
+//! structure, and the crate, against OpenSSL). For the SHA2 sets the first block, PK.seed and zeros, is hashed
+//! once per key and the hash state copied for every call, as FIPS 205 section 11.2 allows.
+//!
+//! The secrets are SK.seed and SK.prf, which only ever enter hashes. Every branch, loop bound and index depends on
+//! the parameter set or on public values: positions in a tree, and the digits and indices of the message digest,
+//! which the signature reveals.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use keccak::Shake256;
+use sha256::{Hmac as Hmac256, Sha256};
+use sha512::{Hmac as Hmac512, Sha512};
+
+/// A parameter set (FIPS 205 table 2). w = 16 for all, so len = 2n + 3.
+#[derive(Clone, Copy, Drop)]
+pub struct Params {
+    n: usize,
+    h: usize,
+    d: usize,
+    hp: usize,
+    a: usize,
+    k: usize,
+    m: usize,
+    sha2: bool,
+}
+
+pub const SHA2_128S: Params = Params { n: 16, h: 63, d: 7, hp: 9, a: 12, k: 14, m: 30, sha2: true };
+pub const SHAKE_128S: Params = Params { n: 16, h: 63, d: 7, hp: 9, a: 12, k: 14, m: 30, sha2: false };
+pub const SHA2_128F: Params = Params { n: 16, h: 66, d: 22, hp: 3, a: 6, k: 33, m: 34, sha2: true };
+pub const SHAKE_128F: Params = Params { n: 16, h: 66, d: 22, hp: 3, a: 6, k: 33, m: 34, sha2: false };
+pub const SHA2_192S: Params = Params { n: 24, h: 63, d: 7, hp: 9, a: 14, k: 17, m: 39, sha2: true };
+pub const SHAKE_192S: Params = Params { n: 24, h: 63, d: 7, hp: 9, a: 14, k: 17, m: 39, sha2: false };
+pub const SHA2_192F: Params = Params { n: 24, h: 66, d: 22, hp: 3, a: 8, k: 33, m: 42, sha2: true };
+pub const SHAKE_192F: Params = Params { n: 24, h: 66, d: 22, hp: 3, a: 8, k: 33, m: 42, sha2: false };
+pub const SHA2_256S: Params = Params { n: 32, h: 64, d: 8, hp: 8, a: 14, k: 22, m: 47, sha2: true };
+pub const SHAKE_256S: Params = Params { n: 32, h: 64, d: 8, hp: 8, a: 14, k: 22, m: 47, sha2: false };
+pub const SHA2_256F: Params = Params { n: 32, h: 68, d: 17, hp: 4, a: 9, k: 35, m: 49, sha2: true };
+pub const SHAKE_256F: Params = Params { n: 32, h: 68, d: 17, hp: 4, a: 9, k: 35, m: 49, sha2: false };
+
+/// Signature lengths, (1 + k(1 + a) + h + d·len)·n.
+pub const SIG_128S: usize = 7856;
+pub const SIG_128F: usize = 17088;
+pub const SIG_192S: usize = 16224;
+pub const SIG_192F: usize = 35664;
+pub const SIG_256S: usize = 29792;
+pub const SIG_256F: usize = 49856;
+
+/// A public key's length, PK.seed ‖ PK.root.
+pub fn public_len(p: Params) -> usize {
+    2 * (p.n % 33)
+}
+
+/// A private key's length, SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root.
+pub fn secret_len(p: Params) -> usize {
+    4 * (p.n % 33)
+}
+
+pub fn signature_len(p: Params) -> usize {
+    let n = p.n % 33;
+    let len = 2 * n + 3;
+    (1 + (p.k % 36) * (1 + p.a % 15) + p.h % 69 + (p.d % 23) * len) * n
+}
+
+// ADRS types (FIPS 205 section 4.2).
+const WOTS_HASH: u32 = 0;
+const WOTS_PK: u32 = 1;
+const TREE: u32 = 2;
+const FORS_TREE: u32 = 3;
+const FORS_ROOTS: u32 = 4;
+const WOTS_PRF: u32 = 5;
+const FORS_PRF: u32 = 6;
+
+// ADRS words: the layer, the type, the key pair, the chain or tree height, the hash or tree index.
+const LAYER: usize = 0;
+const TYPE: usize = 16;
+const KEYPAIR: usize = 20;
+const HEIGHT: usize = 24;
+const INDEX: usize = 28;
+
+/// The longest WOTS+ public key before compression, len·n, and the most FORS roots, k·n.
+const WOTS_BYTES: usize = 2144;
+const ROOT_BYTES: usize = 1120;
+
+const ZEROS: [u8; 128] = [0u8; 128];
+
+fn byte_at(src: &[u8], at: usize) -> u8 {
+    match src.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+fn copy_in(dst: &mut [u8], at: usize, src: &[u8]) {
+    for i in 0..src.len() {
+        let idx = at.wrapping_add(i);
+        if idx < dst.len() {
+            dst[idx] = src[i];
+        }
+    }
+}
+
+/// `len` (at most 32) bytes of `src` from `at`, zero beyond.
+fn take(src: &[u8], at: usize, len: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32usize {
+        if i < len {
+            out[i] = byte_at(src, at.wrapping_add(i));
+        }
+    }
+    out
+}
+
+fn word(x: usize) -> u32 {
+    (x % 4294967296) as u32
+}
+
+fn set_word(adrs: &mut [u8; 32], at: usize, v: u32) {
+    let b = v.to_be_bytes();
+    for i in 0..4usize {
+        adrs[at.wrapping_add(i) % 32] = b[i];
+    }
+}
+
+fn get_word(adrs: &[u8; 32], at: usize) -> u32 {
+    let mut v = 0u32;
+    for i in 0..4usize {
+        v = (v << 8) | adrs[at.wrapping_add(i) % 32] as u32;
+    }
+    v
+}
+
+/// The tree address: 12 bytes, of which the first four are zero here, since no tree index needs more than 64 bits.
+fn set_tree(adrs: &mut [u8; 32], tree: u64) {
+    let b = tree.to_be_bytes();
+    for i in 0..4usize {
+        adrs[4 + i] = 0;
+    }
+    for i in 0..8usize {
+        adrs[8 + i] = b[i];
+    }
+}
+
+fn type_clear(adrs: &mut [u8; 32], t: u32) {
+    set_word(adrs, TYPE, t);
+    for i in 20..32usize {
+        adrs[i] = 0;
+    }
+}
+
+/// ADRSc (FIPS 205 section 11.2): the layer's low byte, the tree address's low 8 bytes, the type's low byte, and
+/// the last 12 bytes.
+fn compress(adrs: &[u8; 32]) -> [u8; 22] {
+    let mut c = [0u8; 22];
+    c[0] = adrs[3];
+    for i in 0..8usize {
+        c[1 + i] = adrs[8 + i];
+    }
+    c[9] = adrs[19];
+    for i in 0..12usize {
+        c[10 + i] = adrs[20 + i];
+    }
+    c
+}
+
+/// The hash states that every tweakable hash starts from, for one PK.seed.
+#[derive(Clone, Copy, Drop)]
+struct Hashes {
+    p: Params,
+    /// SHAKE256 after PK.seed.
+    shake: Shake256,
+    /// SHA-256 after PK.seed and zeros to 64 bytes.
+    small: Sha256,
+    /// SHA-512 after PK.seed and zeros to 128 bytes.
+    wide: Sha512,
+}
+
+fn hashes(p: Params, pk_seed: &[u8; 32]) -> Hashes {
+    let n = p.n % 33;
+    let mut shake = Shake256::new();
+    shake.update(&pk_seed[..n]);
+    let mut small = Sha256::new();
+    small.update(&pk_seed[..n]);
+    small.update(&ZEROS[..(64 - n) % 129]);
+    let mut wide = Sha512::new();
+    wide.update(&pk_seed[..n]);
+    wide.update(&ZEROS[..(128 - n) % 129]);
+    Hashes { p, shake, small, wide }
+}
+
+/// A tweakable hash of `m` at `adrs`: F and PRF when `wide` is false, H and T_l when it is true. They differ only
+/// for SHA2 at 192 and 256 bits, where H and T_l use SHA-512 (FIPS 205 section 11.2.2). Bytes past n are zero.
+fn thash(hs: &Hashes, adrs: &[u8; 32], m: &[u8], wide: bool) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let mut out = [0u8; 32];
+    if hs.p.sha2 {
+        let c = compress(adrs);
+        if wide && n > 16 {
+            let mut h = hs.wide;
+            h.update(&c);
+            h.update(m);
+            let d = h.finish();
+            for i in 0..32usize {
+                out[i] = d[i];
+            }
+        } else {
+            let mut h = hs.small;
+            h.update(&c);
+            h.update(m);
+            out = h.finish();
+        }
+        for i in 0..32usize {
+            if i >= n {
+                out[i] = 0;
+            }
+        }
+    } else {
+        let mut h = hs.shake;
+        h.update(adrs);
+        h.update(m);
+        let mut r = h.finish();
+        r.read(&mut out[..n]);
+    }
+    out
+}
+
+/// H of two nodes, left ‖ right.
+fn pair(hs: &Hashes, adrs: &[u8; 32], left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let mut buf = [0u8; 64];
+    for i in 0..32usize {
+        if i < n {
+            buf[i] = left[i];
+            buf[n + i] = right[i];
+        }
+    }
+    thash(hs, adrs, &buf[..(2 * n) % 65], true)
+}
+
+// ---- WOTS+ (FIPS 205 section 5), w = 16.
+
+/// The len base-16 digits of an n-byte message: the message's, then its checksum's three.
+fn digits(p: Params, m: &[u8; 32]) -> [u32; 67] {
+    let len1 = (2 * (p.n % 33)) % 65;
+    let mut out = [0u32; 67];
+    let mut csum = 0u32;
+    for i in 0..64usize {
+        if i < len1 {
+            let byte = m[(i / 2) % 32] as u32;
+            let d = if i % 2 == 0 { byte >> 4 } else { byte & 15 };
+            out[i] = d;
+            csum = csum.wrapping_add(15 - d);
+        }
+    }
+    csum = csum << 4;
+    out[len1 % 67] = (csum >> 12) & 15;
+    out[(len1 + 1) % 67] = (csum >> 8) & 15;
+    out[(len1 + 2) % 67] = (csum >> 4) & 15;
+    out
+}
+
+/// `steps` applications of F from hash address `start`.
+fn chain(hs: &Hashes, x: &[u8; 32], start: u32, steps: u32, adrs: &mut [u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let mut v = *x;
+    for t in 0..15u32 {
+        if t < steps {
+            set_word(adrs, INDEX, start.wrapping_add(t));
+            v = thash(hs, adrs, &v[..n], false);
+        }
+    }
+    v
+}
+
+/// The secret value of chain i at the key pair `adrs` names.
+fn wots_sk(hs: &Hashes, sk_seed: &[u8; 32], adrs: &[u8; 32], i: usize) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let mut a = *adrs;
+    type_clear(&mut a, WOTS_PRF);
+    set_word(&mut a, KEYPAIR, get_word(adrs, KEYPAIR));
+    set_word(&mut a, HEIGHT, word(i));
+    thash(hs, &a, &sk_seed[..n], false)
+}
+
+/// T_len of the chains' ends, at the key pair's WOTS_PK address.
+fn wots_compress(hs: &Hashes, adrs: &[u8; 32], ends: &[u8; WOTS_BYTES]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let len = (2 * n + 3) % 68;
+    let mut a = *adrs;
+    type_clear(&mut a, WOTS_PK);
+    set_word(&mut a, KEYPAIR, get_word(adrs, KEYPAIR));
+    thash(hs, &a, &ends[..(len * n) % (WOTS_BYTES + 1)], true)
+}
+
+/// wots_pkGen (FIPS 205 algorithm 6).
+fn wots_pkgen(hs: &Hashes, sk_seed: &[u8; 32], adrs: &mut [u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let len = (2 * n + 3) % 68;
+    let mut ends = [0u8; WOTS_BYTES];
+    for i in 0..67usize {
+        if i < len {
+            let s = wots_sk(hs, sk_seed, adrs, i);
+            set_word(adrs, HEIGHT, word(i));
+            let v = chain(hs, &s, 0, 15, adrs);
+            for j in 0..32usize {
+                if j < n {
+                    ends[(i * n + j) % WOTS_BYTES] = v[j];
+                }
+            }
+        }
+    }
+    wots_compress(hs, adrs, &ends)
+}
+
+/// wots_sign (FIPS 205 algorithm 7), into `sig` from `at`.
+fn wots_sign(hs: &Hashes, m: &[u8; 32], sk_seed: &[u8; 32], adrs: &mut [u8; 32], sig: &mut [u8], at: usize) {
+    let n = hs.p.n % 33;
+    let len = (2 * n + 3) % 68;
+    let msg = digits(hs.p, m);
+    for i in 0..67usize {
+        if i < len {
+            let s = wots_sk(hs, sk_seed, adrs, i);
+            set_word(adrs, HEIGHT, word(i));
+            let v = chain(hs, &s, 0, msg[i], adrs);
+            copy_in(sig, at.wrapping_add(i * n), &v[..n]);
+        }
+    }
+}
+
+/// wots_pkFromSig (FIPS 205 algorithm 8), the signature read from `sig` at `at`.
+fn wots_pk_from_sig(hs: &Hashes, sig: &[u8], at: usize, m: &[u8; 32], adrs: &mut [u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let len = (2 * n + 3) % 68;
+    let msg = digits(hs.p, m);
+    let mut ends = [0u8; WOTS_BYTES];
+    for i in 0..67usize {
+        if i < len {
+            let s = take(sig, at.wrapping_add(i * n), n);
+            set_word(adrs, HEIGHT, word(i));
+            let v = chain(hs, &s, msg[i], 15u32.wrapping_sub(msg[i]), adrs);
+            for j in 0..32usize {
+                if j < n {
+                    ends[(i * n + j) % WOTS_BYTES] = v[j];
+                }
+            }
+        }
+    }
+    wots_compress(hs, adrs, &ends)
+}
+
+// ---- Trees, by treehash.
+
+/// FORS's secret value at global leaf index `g` of the key pair `adrs` names (fors_skGen, FIPS 205 algorithm 14).
+fn fors_sk(hs: &Hashes, sk_seed: &[u8; 32], adrs: &[u8; 32], g: u32) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let mut a = *adrs;
+    type_clear(&mut a, FORS_PRF);
+    set_word(&mut a, KEYPAIR, get_word(adrs, KEYPAIR));
+    set_word(&mut a, INDEX, g);
+    thash(hs, &a, &sk_seed[..n], false)
+}
+
+/// The root of a tree of 2^z leaves and the authentication path of leaf `target`. An XMSS tree at `adrs`
+/// (leaves are WOTS+ public keys) or, when `fors` is set, FORS tree `tree` of the key pair `adrs` names (leaves
+/// are F of FORS secrets). Each node is made once, left to right; a stack holds the roots of the finished
+/// subtrees, and a node joins the path when it is the sibling of the target's ancestor at its height.
+fn treehash(
+    hs: &Hashes, sk_seed: &[u8; 32], adrs: &[u8; 32], z: usize, target: usize, tree: usize, fors: bool,
+) -> ([u8; 32], [[u8; 32]; 14]) {
+    let z = z % 15;
+    let a_bits = hs.p.a % 15;
+    let mut stack = [[0u8; 32]; 15];
+    let mut heights = [0usize; 15];
+    let mut sp = 0usize;
+    let mut auth = [[0u8; 32]; 14];
+    for i in 0..(1usize << z) {
+        let mut node = [0u8; 32];
+        if fors {
+            let g = word((tree << a_bits).wrapping_add(i));
+            let s = fors_sk(hs, sk_seed, adrs, g);
+            let mut a = *adrs;
+            set_word(&mut a, HEIGHT, 0);
+            set_word(&mut a, INDEX, g);
+            node = thash(hs, &a, &s[..hs.p.n % 33], false);
+        } else {
+            let mut a = *adrs;
+            type_clear(&mut a, WOTS_HASH);
+            set_word(&mut a, KEYPAIR, word(i));
+            node = wots_pkgen(hs, sk_seed, &mut a);
+        }
+        let mut height = 0usize;
+        let mut index = i;
+        let mut done = false;
+        for _ in 0..15 {
+            if !done {
+                if height < z && index == ((target >> (height % 64)) ^ 1) {
+                    auth[height % 14] = node;
+                }
+                if sp > 0 && heights[(sp - 1) % 15] == height {
+                    let left = stack[(sp - 1) % 15];
+                    sp = sp - 1;
+                    height = height.wrapping_add(1);
+                    index = index >> 1;
+                    let mut a = *adrs;
+                    if fors {
+                        set_word(&mut a, HEIGHT, word(height));
+                        set_word(&mut a, INDEX, word((tree << (a_bits.wrapping_sub(height % 15) % 64)).wrapping_add(index)));
+                    } else {
+                        type_clear(&mut a, TREE);
+                        set_word(&mut a, HEIGHT, word(height));
+                        set_word(&mut a, INDEX, word(index));
+                    }
+                    node = pair(hs, &a, &left, &node);
+                } else {
+                    done = true;
+                }
+            }
+        }
+        stack[sp % 15] = node;
+        heights[sp % 15] = height;
+        sp = sp.wrapping_add(1);
+    }
+    (stack[0], auth)
+}
+
+/// Climbs from `node`, at leaf `leaf` of a tree of 2^z leaves, by the path in `sig` from `at`. `adrs` already
+/// names the tree and its type, with the leaf's index at height 0.
+fn climb(hs: &Hashes, node: &[u8; 32], leaf: usize, z: usize, sig: &[u8], at: usize, adrs: &mut [u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let mut v = *node;
+    for k in 0..14usize {
+        if k < z {
+            let auth = take(sig, at.wrapping_add(k * n), n);
+            set_word(adrs, HEIGHT, word(k + 1));
+            let index = get_word(adrs, INDEX);
+            if (leaf >> k) & 1 == 0 {
+                set_word(adrs, INDEX, index / 2);
+                v = pair(hs, adrs, &v, &auth);
+            } else {
+                set_word(adrs, INDEX, index.wrapping_sub(1) / 2);
+                v = pair(hs, adrs, &auth, &v);
+            }
+        }
+    }
+    v
+}
+
+/// xmss_pkFromSig (FIPS 205 algorithm 11): the root that an XMSS signature at `at` gives for `m`.
+fn xmss_pk_from_sig(hs: &Hashes, leaf: usize, sig: &[u8], at: usize, m: &[u8; 32], adrs: &[u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let len = (2 * n + 3) % 68;
+    let mut a = *adrs;
+    type_clear(&mut a, WOTS_HASH);
+    set_word(&mut a, KEYPAIR, word(leaf));
+    let node = wots_pk_from_sig(hs, sig, at, m, &mut a);
+    type_clear(&mut a, TREE);
+    set_word(&mut a, INDEX, word(leaf));
+    climb(hs, &node, leaf, hs.p.hp % 15, sig, at.wrapping_add(len * n), &mut a)
+}
+
+/// FORS's indices: k digits of a bits from the start of the digest (base_2b, FIPS 205 algorithm 4).
+fn fors_indices(p: Params, digest: &[u8; 64]) -> [usize; 35] {
+    let a = p.a % 15;
+    let mut out = [0usize; 35];
+    let mut total = 0u64;
+    let mut bits = 0usize;
+    let mut at = 0usize;
+    for i in 0..35usize {
+        if i < p.k {
+            for _ in 0..2 {
+                if bits < a {
+                    total = (total << 8) | digest[at % 64] as u64;
+                    at = at.wrapping_add(1);
+                    bits = bits.wrapping_add(8);
+                }
+            }
+            bits = bits.wrapping_sub(a);
+            out[i] = ((total >> (bits % 64)) & (1u64 << a).wrapping_sub(1)) as usize;
+        }
+    }
+    out
+}
+
+/// fors_sign (FIPS 205 algorithm 16), into `sig` from `at`.
+fn fors_sign(hs: &Hashes, digest: &[u8; 64], sk_seed: &[u8; 32], adrs: &[u8; 32], sig: &mut [u8], at: usize) {
+    let n = hs.p.n % 33;
+    let a = hs.p.a % 15;
+    let idx = fors_indices(hs.p, digest);
+    let mut at = at;
+    for i in 0..35usize {
+        if i < hs.p.k {
+            let x = idx[i];
+            let s = fors_sk(hs, sk_seed, adrs, word((i << a).wrapping_add(x)));
+            copy_in(sig, at, &s[..n]);
+            at = at.wrapping_add(n);
+            let (_, auth) = treehash(hs, sk_seed, adrs, a, x, i, true);
+            for j in 0..14usize {
+                if j < a {
+                    copy_in(sig, at, &auth[j][..n]);
+                    at = at.wrapping_add(n);
+                }
+            }
+        }
+    }
+}
+
+/// fors_pkFromSig (FIPS 205 algorithm 17), the signature read from `sig` at `at`.
+fn fors_pk_from_sig(hs: &Hashes, sig: &[u8], at: usize, digest: &[u8; 64], adrs: &[u8; 32]) -> [u8; 32] {
+    let n = hs.p.n % 33;
+    let a = hs.p.a % 15;
+    let k = hs.p.k % 36;
+    let idx = fors_indices(hs.p, digest);
+    let mut roots = [0u8; ROOT_BYTES];
+    let mut t = *adrs;
+    for i in 0..35usize {
+        if i < k {
+            let x = idx[i];
+            let base = at.wrapping_add(i * (a + 1) * n);
+            let s = take(sig, base, n);
+            set_word(&mut t, HEIGHT, 0);
+            set_word(&mut t, INDEX, word((i << a).wrapping_add(x)));
+            let leaf = thash(hs, &t, &s[..n], false);
+            let root = climb(hs, &leaf, x, a, sig, base.wrapping_add(n), &mut t);
+            for j in 0..32usize {
+                if j < n {
+                    roots[(i * n + j) % ROOT_BYTES] = root[j];
+                }
+            }
+        }
+    }
+    let mut r = *adrs;
+    type_clear(&mut r, FORS_ROOTS);
+    set_word(&mut r, KEYPAIR, get_word(adrs, KEYPAIR));
+    thash(hs, &r, &roots[..(k * n) % (ROOT_BYTES + 1)], true)
+}
+
+// ---- The message.
+
+/// PRF_msg(SK.prf, opt_rand, M') with M' = 0 ‖ |ctx| ‖ ctx ‖ M (FIPS 205 section 10.2.1).
+fn prf_msg(p: Params, sk_prf: &[u8; 32], opt: &[u8; 32], ctx: &[u8], msg: &[u8]) -> [u8; 32] {
+    let n = p.n % 33;
+    let prefix = [0u8, (ctx.len() % 256) as u8];
+    let mut out = [0u8; 32];
+    if p.sha2 {
+        if n == 16 {
+            let mut h = Hmac256::new(&sk_prf[..n]);
+            h.update(&opt[..n]);
+            h.update(&prefix);
+            h.update(ctx);
+            h.update(msg);
+            out = h.finish();
+        } else {
+            let mut h = Hmac512::new512(&sk_prf[..n]);
+            h.update(&opt[..n]);
+            h.update(&prefix);
+            h.update(ctx);
+            h.update(msg);
+            let d = h.finish();
+            for i in 0..32usize {
+                out[i] = d[i];
+            }
+        }
+        for i in 0..32usize {
+            if i >= n {
+                out[i] = 0;
+            }
+        }
+    } else {
+        let mut h = Shake256::new();
+        h.update(&sk_prf[..n]);
+        h.update(&opt[..n]);
+        h.update(&prefix);
+        h.update(ctx);
+        h.update(msg);
+        let mut r = h.finish();
+        r.read(&mut out[..n]);
+    }
+    out
+}
+
+/// H_msg(R, PK.seed, PK.root, M'): m bytes, zero beyond. SHA2 uses MGF1 over the SHA-2 digest of the inputs.
+fn h_msg(p: Params, r: &[u8; 32], pk_seed: &[u8; 32], root: &[u8; 32], ctx: &[u8], msg: &[u8]) -> [u8; 64] {
+    let n = p.n % 33;
+    let m = p.m % 65;
+    let prefix = [0u8, (ctx.len() % 256) as u8];
+    let mut out = [0u8; 64];
+    if p.sha2 {
+        if n == 16 {
+            let mut h = Sha256::new();
+            h.update(&r[..n]);
+            h.update(&pk_seed[..n]);
+            h.update(&root[..n]);
+            h.update(&prefix);
+            h.update(ctx);
+            h.update(msg);
+            let inner = h.finish();
+            for c in 0..2usize {
+                let mut g = Sha256::new();
+                g.update(&r[..n]);
+                g.update(&pk_seed[..n]);
+                g.update(&inner);
+                g.update(&[0, 0, 0, (c % 256) as u8]);
+                let block = g.finish();
+                for i in 0..32usize {
+                    out[32 * c + i] = block[i];
+                }
+            }
+        } else {
+            let mut h = Sha512::new();
+            h.update(&r[..n]);
+            h.update(&pk_seed[..n]);
+            h.update(&root[..n]);
+            h.update(&prefix);
+            h.update(ctx);
+            h.update(msg);
+            let inner = h.finish();
+            let mut g = Sha512::new();
+            g.update(&r[..n]);
+            g.update(&pk_seed[..n]);
+            g.update(&inner);
+            g.update(&[0, 0, 0, 0]);
+            out = g.finish();
+        }
+        for i in 0..64usize {
+            if i >= m {
+                out[i] = 0;
+            }
+        }
+    } else {
+        let mut h = Shake256::new();
+        h.update(&r[..n]);
+        h.update(&pk_seed[..n]);
+        h.update(&root[..n]);
+        h.update(&prefix);
+        h.update(ctx);
+        h.update(msg);
+        let mut x = h.finish();
+        x.read(&mut out[..m]);
+    }
+    out
+}
+
+/// The hypertree's tree index and the leaf index within it, from the digest after FORS's ⌈k·a/8⌉ bytes.
+fn tree_and_leaf(p: Params, digest: &[u8; 64]) -> (u64, usize) {
+    let md = ((p.k % 36) * (p.a % 15) + 7) / 8;
+    let tree_bits = (p.h % 69).wrapping_sub(p.hp % 15);
+    let tb = tree_bits.wrapping_add(7) / 8;
+    let hp = p.hp % 15;
+    let mut tree = 0u64;
+    for i in 0..9usize {
+        if i < tb {
+            tree = (tree << 8) | digest[(md + i) % 64] as u64;
+        }
+    }
+    if tree_bits < 64 {
+        tree = tree & (1u64 << (tree_bits % 64)).wrapping_sub(1);
+    }
+    let mut leaf = 0usize;
+    for i in 0..2usize {
+        if i < (hp + 7) / 8 {
+            leaf = (leaf << 8) | digest[(md + tb + i) % 64] as usize;
+        }
+    }
+    (tree, leaf & (1usize << hp).wrapping_sub(1))
+}
+
+// ---- The scheme.
+
+/// slh_keygen_internal (FIPS 205 algorithm 18): from SK.seed, SK.prf and PK.seed, each n bytes, writes the public
+/// key PK.seed ‖ PK.root and the private key SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root. False, writing nothing, if a
+/// length is wrong. The caller draws the three seeds from `getrandom`.
+pub fn keygen(p: Params, sk_seed: &[u8], sk_prf: &[u8], pk_seed: &[u8], pk: &mut [u8], sk: &mut [u8]) -> bool {
+    let n = p.n % 33;
+    if sk_seed.len() != n || sk_prf.len() != n || pk_seed.len() != n || pk.len() != 2 * n || sk.len() != 4 * n {
+        return false;
+    }
+    let seed = take(pk_seed, 0, n);
+    let secret = take(sk_seed, 0, n);
+    let hs = hashes(p, &seed);
+    let mut adrs = [0u8; 32];
+    set_word(&mut adrs, LAYER, word((p.d % 23).wrapping_sub(1)));
+    let (root, _) = treehash(&hs, &secret, &adrs, p.hp % 15, 0, 0, false);
+    copy_in(sk, 0, sk_seed);
+    copy_in(sk, n, sk_prf);
+    copy_in(sk, 2 * n, pk_seed);
+    copy_in(sk, 3 * n, &root[..n]);
+    copy_in(pk, 0, pk_seed);
+    copy_in(pk, n, &root[..n]);
+    true
+}
+
+/// SLH-DSA.Sign (FIPS 205 algorithm 22): signs `msg` with context `ctx` (at most 255 bytes) into `sig`, which must
+/// be exactly signature_len(p) long. `addrnd` is empty for deterministic signing, which uses PK.seed in its place,
+/// or n fresh random bytes for hedged signing. False, with `sig` unspecified, if a length is wrong.
+pub fn sign(p: Params, sk: &[u8], msg: &[u8], ctx: &[u8], addrnd: &[u8], sig: &mut [u8]) -> bool {
+    let n = p.n % 33;
+    if sk.len() != 4 * n || ctx.len() > 255 || sig.len() != signature_len(p) {
+        return false;
+    }
+    if addrnd.len() != 0 && addrnd.len() != n {
+        return false;
+    }
+    let sk_seed = take(sk, 0, n);
+    let sk_prf = take(sk, n, n);
+    let pk_seed = take(sk, 2 * n, n);
+    let root = take(sk, 3 * n, n);
+    let hs = hashes(p, &pk_seed);
+    let opt = if addrnd.len() == 0 { pk_seed } else { take(addrnd, 0, n) };
+    let r = prf_msg(p, &sk_prf, &opt, ctx, msg);
+    let digest = h_msg(p, &r, &pk_seed, &root, ctx, msg);
+    let (tree, leaf) = tree_and_leaf(p, &digest);
+    let mut adrs = [0u8; 32];
+    set_tree(&mut adrs, tree);
+    type_clear(&mut adrs, FORS_TREE);
+    set_word(&mut adrs, KEYPAIR, word(leaf));
+    copy_in(sig, 0, &r[..n]);
+    fors_sign(&hs, &digest, &sk_seed, &adrs, sig, n);
+    let mut m = fors_pk_from_sig(&hs, sig, n, &digest, &adrs);
+    // The hypertree (ht_sign, FIPS 205 algorithm 12): each layer's XMSS tree signs the root of the one below.
+    let len = 2 * n + 3;
+    let hp = p.hp % 15;
+    let mut at = n + (p.k % 36) * (1 + p.a % 15) * n;
+    let mut tree = tree;
+    let mut leaf = leaf;
+    for j in 0..22usize {
+        if j < p.d {
+            let mut layer = [0u8; 32];
+            set_word(&mut layer, LAYER, word(j));
+            set_tree(&mut layer, tree);
+            let (top, auth) = treehash(&hs, &sk_seed, &layer, hp, leaf, 0, false);
+            let mut a = layer;
+            type_clear(&mut a, WOTS_HASH);
+            set_word(&mut a, KEYPAIR, word(leaf));
+            wots_sign(&hs, &m, &sk_seed, &mut a, sig, at);
+            at = at.wrapping_add(len * n);
+            for t in 0..14usize {
+                if t < hp {
+                    copy_in(sig, at, &auth[t][..n]);
+                    at = at.wrapping_add(n);
+                }
+            }
+            m = top;
+            leaf = (tree & (1u64 << hp).wrapping_sub(1)) as usize;
+            tree = tree >> hp;
+        }
+    }
+    true
+}
+
+/// SLH-DSA.Verify (FIPS 205 algorithm 24): whether `sig` signs `msg` with context `ctx` under `pk`.
+pub fn verify(p: Params, pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+    let n = p.n % 33;
+    if pk.len() != 2 * n || ctx.len() > 255 || sig.len() != signature_len(p) {
+        return false;
+    }
+    let pk_seed = take(pk, 0, n);
+    let root = take(pk, n, n);
+    let hs = hashes(p, &pk_seed);
+    let r = take(sig, 0, n);
+    let digest = h_msg(p, &r, &pk_seed, &root, ctx, msg);
+    let (tree, leaf) = tree_and_leaf(p, &digest);
+    let mut adrs = [0u8; 32];
+    set_tree(&mut adrs, tree);
+    type_clear(&mut adrs, FORS_TREE);
+    set_word(&mut adrs, KEYPAIR, word(leaf));
+    let mut m = fors_pk_from_sig(&hs, sig, n, &digest, &adrs);
+    // ht_verify (FIPS 205 algorithm 13).
+    let len = 2 * n + 3;
+    let hp = p.hp % 15;
+    let mut at = n + (p.k % 36) * (1 + p.a % 15) * n;
+    let mut tree = tree;
+    let mut leaf = leaf;
+    for j in 0..22usize {
+        if j < p.d {
+            let mut layer = [0u8; 32];
+            set_word(&mut layer, LAYER, word(j));
+            set_tree(&mut layer, tree);
+            m = xmss_pk_from_sig(&hs, leaf, sig, at, &m, &layer);
+            at = at.wrapping_add((len + hp) * n);
+            leaf = (tree & (1u64 << hp).wrapping_sub(1)) as usize;
+            tree = tree >> hp;
+        }
+    }
+    m == root
+}
