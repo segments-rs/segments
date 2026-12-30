@@ -1,0 +1,514 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The objects of a PDF file (ISO 32000-2), read strictly.
+//!
+//! ```
+//! let file = Document::open(bytes)?;
+//! let catalog = file.dict(file.trailer().get(b"Root")?)?;
+//! ```
+//!
+//! **A damaged file is refused, not repaired.** Programs that show PDFs repair them, each in its own way, and that has been used to
+//! make one file look different to two of them. So everything here has to stand where the file's own tables say. What is refused, and
+//! where, is in `Trouble`.
+//!
+//! **A file can be opened as it was before.** Whoever changes a PDF may add to its end, and the older file is still there in front.
+//! `Document::open(&bytes[..end])` is that older file, if one ended there, with its own objects.
+//!
+//! Every number that a file gives is only believed within limits, and nothing in a file makes this panic or run on without an end.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod lock;
+mod stream;
+mod table;
+mod tail;
+mod text;
+mod token;
+#[cfg(test)]
+mod tests;
+
+pub use lock::Lock;
+pub use token::{Dict, List, Reader, Span, Value};
+
+use table::Entry;
+
+/// How many objects a file may have, how much may be compressed in it, in bytes, and how many references may follow each other.
+const OBJECTS_MOST: usize = 1 << 22;
+const UNPACKED_MOST: usize = 1 << 28;
+const FOLLOW_MOST: usize = 32;
+
+/// What isn't as it should be.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum What {
+    /// It doesn't begin or end as a PDF.
+    NoStart,
+    NoEnd,
+    /// The table of objects, or the list of what is in a compressed part.
+    Table,
+    /// Another object than the table says, or none.
+    Object,
+    /// A reference to an object by another generation than it has. Some programs follow it all the same, and others find nothing.
+    Generation,
+    Value,
+    Text,
+    Dictionary,
+    /// The same name twice in a dictionary, or the same number in a stream of objects.
+    Twice,
+    /// A stream without its end where its length says.
+    Stream,
+    /// A filter that isn't known here, and data that doesn't fit its filter.
+    Filter,
+    Compressed,
+    /// Something else than the format asks for in this place.
+    Kind,
+    /// It is encrypted in a way that isn't known here.
+    Encrypted,
+    /// It is encrypted, and neither of its passwords is the one that was given.
+    Password,
+    /// Something in it isn't what the file's key makes readable.
+    Locked,
+    TooDeep,
+    TooLarge,
+    NoMemory,
+}
+
+/// Why a file can't be read, and the byte where that was seen. Inside of something compressed, the number counts from its start.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Trouble {
+    pub what: What,
+    pub at: usize,
+}
+
+impl What {
+    /// For a person to read, after the name of the file and a colon.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            What::NoStart => b"it isn't a PDF",
+            What::NoEnd => b"it doesn't end as a PDF does. It may have been cut short",
+            What::Table => b"its table of objects is damaged",
+            What::Object => b"an object isn't where the file's table says",
+            What::Generation => b"it refers to an object that was replaced, which programs understand differently",
+            What::Value => b"something here isn't a value",
+            What::Text => b"a string has no end",
+            What::Dictionary => b"a dictionary is damaged",
+            What::Twice => b"a dictionary has the same name twice, or a list of objects the same number",
+            What::Stream => b"a stream doesn't end where its length says",
+            What::Filter => b"it uses a kind of compression that isn't supported",
+            What::Compressed => b"its compressed data is damaged",
+            What::Kind => b"something here is of another kind than it has to be",
+            What::Encrypted => b"it is encrypted in a way that isn't supported",
+            What::Password => b"it is encrypted, and needs its password",
+            What::Locked => b"something in it can't be decrypted",
+            What::TooDeep => b"its values are nested too deeply",
+            What::TooLarge => b"it is too large",
+            What::NoMemory => b"there isn't enough memory",
+        }
+    }
+}
+
+/// Objects that were compressed together.
+#[derive(Drop)]
+struct Unpacked {
+    /// Where their stream is in the file, and how long it is there.
+    at: usize,
+    length: usize,
+    data: Vec<u8>,
+    /// Their numbers, and where each begins in the data.
+    objects: Vec<(u32, usize)>,
+}
+
+/// A file, or an earlier state of it.
+#[derive(Drop)]
+pub struct Document<'a> {
+    bytes: &'a [u8],
+    /// The key, if the file is encrypted.
+    lock: Option<&'a Lock>,
+    entries: Vec<Entry>,
+    unpacked: Vec<Unpacked>,
+    /// Whether all of them are there. Until then, the entries have the numbers of the streams, and nothing in one can be read.
+    is_unpacked: bool,
+    trailer: Dict<'a>,
+    /// Where the newest table is, and whether it is a stream.
+    table: usize,
+    is_stream: bool,
+}
+
+/// An object: a value, and the data after it if it is a stream.
+#[derive(Clone, Copy, Drop)]
+pub struct Object<'a> {
+    pub value: Value<'a>,
+    pub data: Option<&'a [u8]>,
+    /// Whether it is written in the file itself, not in something compressed, and where it begins there.
+    pub place: Option<usize>,
+}
+
+const NOTHING: Object<'static> = Object { value: Value::Null, data: None, place: None };
+
+fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Trouble>
+    where T: Drop
+{
+    if list.try_reserve(1).is_ok() && list.push_within_capacity(item).is_ok() { Ok(()) } else { Err(Trouble { what: What::NoMemory, at: 0 }) }
+}
+
+impl<'a> Document<'a> {
+    /// Opens a file that isn't encrypted.
+    pub fn open(bytes: &'a [u8]) -> Result<Document<'a>, Trouble> {
+        Document::open_with(bytes, None)
+    }
+
+    /// The key of an encrypted file, with one of its two passwords. `None` if the file isn't encrypted. The password for reading is
+    /// often empty.
+    pub fn lock(bytes: &[u8], password: &[u8]) -> Result<Option<Lock>, Trouble> {
+        let start = table::start(bytes)?;
+        let (entries, trailer, is_stream) = table::read(bytes, start)?;
+        let Some(own) = trailer.get(b"Encrypt")? else { return Ok(None) };
+        // Nothing in this dictionary is encrypted, and it isn't compressed.
+        let file = Document { bytes, lock: None, entries, unpacked: Vec::new(), is_unpacked: false, trailer, table: start, is_stream };
+        Ok(Some(Lock::new(&file.how(own)?, password, start)?))
+    }
+
+    /// The dictionary that says how the file is encrypted.
+    fn how<'s>(&'s self, own: Value<'s>) -> Result<Dict<'s>, Trouble> {
+        let value = match own {
+            Value::Ref(number, generation) => match self.entries.get(number as usize) {
+                Some(Entry::At(at, own)) if *own as u32 == generation => head(self.bytes, None, number, Some(generation), *at)?.0,
+                _ => Value::Null,
+            },
+            own => own,
+        };
+        match value {
+            Value::Dict(dict) => Ok(dict),
+            _ => Err(Trouble { what: What::Encrypted, at: self.table }),
+        }
+    }
+
+    /// The file as it was when it had this many bytes.
+    pub fn earlier(&self, end: usize) -> Result<Document<'a>, Trouble> {
+        match self.bytes.get(..end) {
+            Some(own) => Document::open_with(own, self.lock),
+            None => Err(Trouble { what: What::NoEnd, at: end }),
+        }
+    }
+
+    /// Opens a file with the key that `lock` gave for it, or for a later state of it.
+    pub fn open_with(bytes: &'a [u8], lock: Option<&'a Lock>) -> Result<Document<'a>, Trouble> {
+        if !bytes.starts_with(b"%PDF-") {
+            return Err(Trouble { what: What::NoStart, at: 0 });
+        }
+        let start = table::start(bytes)?;
+        let (entries, trailer, is_stream) = table::read(bytes, start)?;
+        let mut out = Document { bytes, lock: None, entries, unpacked: Vec::new(), is_unpacked: false, trailer, table: start, is_stream };
+        if let Some(own) = trailer.get(b"Encrypt")? {
+            let Some(lock) = lock else { return Err(Trouble { what: What::Password, at: start }) };
+            // Another key than the one that a later state has would be a change that nobody may make.
+            if !lock.is_for(&out.how(own)?) {
+                return Err(Trouble { what: What::Encrypted, at: start });
+            }
+            out.lock = Some(lock);
+        }
+        out.unpack()?;
+        out.is_unpacked = true;
+        Ok(out)
+    }
+
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    /// The dictionary that says where everything begins.
+    pub fn trailer(&self) -> Dict<'a> {
+        self.trailer
+    }
+
+    /// Where the newest table of objects is, and whether it is written as a stream. An addition to the file has to use the same kind.
+    pub fn table(&self) -> (usize, bool) {
+        (self.table, self.is_stream)
+    }
+
+    /// One more than the highest number of an object.
+    pub fn next_number(&self) -> usize {
+        self.entries.len().max(1)
+    }
+
+    /// Unpacks every stream of objects that the table names.
+    fn unpack(&mut self) -> Result<(), Trouble> {
+        // For each object that is such a stream, its place among the unpacked, plus one.
+        let mut places: Vec<u32> = Vec::new();
+        // For each number, the last of them that has it. Programs disagree about which one counts if a stream has two.
+        let mut holders: Vec<u32> = Vec::new();
+        let mut room = UNPACKED_MOST;
+        for number in 0..self.entries.len() {
+            let Some(Entry::In(holder, index)) = self.entries.get(number) else { continue };
+            let (holder, index) = (*holder, *index);
+            if places.is_empty() {
+                for _ in 0..self.entries.len() {
+                    push(&mut places, 0)?;
+                    push(&mut holders, 0)?;
+                }
+            }
+            let damaged = Trouble { what: What::Table, at: self.table };
+            let Some(place) = places.get(holder as usize) else { return Err(damaged) };
+            let mut place = *place;
+            if place == 0 {
+                let Some(Entry::At(at, _)) = self.entries.get(holder as usize) else { return Err(damaged) };
+                let at = *at;
+                let own = self.unpacked_at(holder, at, room)?;
+                room = room.saturating_sub(own.data.len());
+                // There are no more of them than objects.
+                place = u32::try_from(self.unpacked.len().saturating_add(1)).unwrap_or(0);
+                for (number, _) in &own.objects {
+                    if let Some(holder) = holders.get_mut(*number as usize) {
+                        if *holder == place {
+                            return Err(Trouble { what: What::Twice, at });
+                        }
+                        *holder = place;
+                    }
+                }
+                push(&mut self.unpacked, own)?;
+                if let Some(slot) = places.get_mut(holder as usize) {
+                    *slot = place;
+                }
+            }
+            if let Some(entry) = self.entries.get_mut(number) {
+                *entry = Entry::In(place.wrapping_sub(1), index);
+            }
+        }
+        Ok(())
+    }
+
+    /// Unpacks the stream of objects with this number.
+    fn unpacked_at(&self, number: u32, at: usize, room: usize) -> Result<Unpacked, Trouble> {
+        let wrong = |what: What| Trouble { what, at };
+        let (object, _) = self.written(number, None, at)?;
+        let (Value::Dict(dict), Some(raw)) = (object.value, object.data) else { return Err(wrong(What::Kind)) };
+        let data = self.opened(&dict, raw, room, at)?;
+        let (Some(Value::Int(count)), Some(Value::Int(first))) = (dict.get(b"N")?, dict.get(b"First")?) else { return Err(wrong(What::Table)) };
+        if count < 0 || first < 0 || count > OBJECTS_MOST as i64 || first as u64 > data.len() as u64 {
+            return Err(wrong(What::Table));
+        }
+        let mut objects = Vec::new();
+        let mut rest = Reader::new(data.as_slice(), 0);
+        for _ in 0..count as usize {
+            let (Some(own), Some(offset)) = (rest.number(), rest.number()) else { return Err(wrong(What::Table)) };
+            let from = (first as usize).saturating_add(offset as usize);
+            if own > u32::MAX as u64 || rest.at > first as usize || from > data.len() {
+                return Err(wrong(What::Table));
+            }
+            push(&mut objects, (own as u32, from))?;
+        }
+        Ok(Unpacked { at, length: raw.len(), data, objects })
+    }
+
+    /// Whether an object is written in the same place in both of two states of a file. It is the same then, but what it refers to
+    /// may differ.
+    pub fn is_same_place(&self, other: &Document, number: u32) -> bool {
+        match (self.entries.get(number as usize), other.entries.get(number as usize)) {
+            (Some(Entry::At(a, g)), Some(Entry::At(b, h))) => a == b && g == h,
+            (Some(Entry::In(a, i)), Some(Entry::In(b, k))) => match (self.unpacked.get(*a as usize), other.unpacked.get(*b as usize)) {
+                (Some(a), Some(b)) => i == k && a.at == b.at && a.length == b.length,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether the file has an object with this number.
+    pub fn has(&self, number: u32) -> bool {
+        match self.entries.get(number as usize) {
+            Some(Entry::At(_, _) | Entry::In(_, _)) => true,
+            _ => false,
+        }
+    }
+
+    /// The generation that references to this object have to name.
+    pub fn generation(&self, number: u32) -> u32 {
+        match self.entries.get(number as usize) {
+            Some(Entry::At(_, generation)) => *generation as u32,
+            _ => 0,
+        }
+    }
+
+    /// An object by its number and generation. What the file doesn't have counts as `null`, as the format says. It says so too of one
+    /// that is there with another generation, but as not every program goes by that, it is refused.
+    pub fn object<'s>(&'s self, number: u32, generation: u32) -> Result<Object<'s>, Trouble> {
+        match self.entries.get(number as usize) {
+            Some(Entry::At(at, own)) if *own as u32 == generation => Ok(self.written(number, Some(generation), *at)?.0),
+            Some(Entry::In(place, index)) if generation == 0 => Ok(Object { value: self.packed(number, *place, *index)?, data: None, place: None }),
+            Some(Entry::At(at, _)) => Err(Trouble { what: What::Generation, at: *at }),
+            Some(Entry::In(_, _)) => Err(Trouble { what: What::Generation, at: self.table }),
+            _ => Ok(NOTHING),
+        }
+    }
+
+    /// What an object is without the data that may follow it, for one whose data can't be read.
+    pub fn bare<'s>(&'s self, number: u32) -> Result<Object<'s>, Trouble> {
+        match self.entries.get(number as usize) {
+            Some(Entry::At(at, own)) => Ok(Object { value: head(self.bytes, self.lock, number, Some(*own as u32), *at)?.0, data: None, place: Some(*at) }),
+            _ => self.object(number, 0),
+        }
+    }
+
+    /// The value of an object that was compressed with others.
+    fn packed<'s>(&'s self, number: u32, place: u32, index: u32) -> Result<Value<'s>, Trouble> {
+        let wrong = Trouble { what: What::Object, at: self.table };
+        let Some(unpacked) = self.unpacked.get(place as usize) else { return Err(wrong) };
+        let Some((own, from)) = unpacked.objects.get(index as usize) else { return Err(wrong) };
+        if *own != number {
+            return Err(wrong);
+        }
+        match Reader::new(unpacked.data.as_slice(), *from).next()? {
+            Some(value) => Ok(value),
+            None => Err(wrong),
+        }
+    }
+
+    /// The object that is written in the file at `at`: its value, and its data if it is a stream. And where the next byte after it is.
+    fn written<'s>(&'s self, number: u32, generation: Option<u32>, at: usize) -> Result<(Object<'s>, usize), Trouble> {
+        let (value, rest) = head(self.bytes, self.lock, number, generation, at)?;
+        let mut rest = rest;
+        if rest.take(b"endobj") {
+            return Ok((Object { value, data: None, place: Some(at) }, rest.at));
+        }
+        let is_stream = {
+            let mut next = rest;
+            next.take(b"stream")
+        };
+        let (true, Value::Dict(dict)) = (is_stream, value) else { return Err(Trouble { what: What::Object, at }) };
+        let length = match dict.get(b"Length")? {
+            Some(Value::Int(n)) => n,
+            Some(Value::Ref(other, generation)) => self.number_in(other, generation)?,
+            _ => return Err(Trouble { what: What::Stream, at }),
+        };
+        let (data, after) = body(self.bytes, &mut rest, length)?;
+        if !after {
+            return Err(Trouble { what: What::Stream, at });
+        }
+        Ok((Object { value, data: Some(data), place: Some(at) }, rest.at))
+    }
+
+    /// A number that is an object of its own.
+    fn number_in(&self, number: u32, generation: u32) -> Result<i64, Trouble> {
+        let value = match self.entries.get(number as usize) {
+            Some(Entry::At(at, own)) if *own as u32 == generation => head(self.bytes, None, number, Some(generation), *at)?.0,
+            Some(Entry::At(at, _)) => return Err(Trouble { what: What::Generation, at: *at }),
+            // So the length of a stream of objects can't be in one, as the format wants it.
+            Some(Entry::In(place, index)) if generation == 0 && self.is_unpacked => self.packed(number, *place, *index)?,
+            _ => Value::Null,
+        };
+        match value {
+            Value::Int(n) => Ok(n),
+            _ => Err(Trouble { what: What::Stream, at: self.table }),
+        }
+    }
+
+    /// The object that a value stands for: itself, or what it refers to.
+    pub fn follow<'s>(&'s self, value: Value<'s>) -> Result<Object<'s>, Trouble> {
+        let mut out = Object { value, data: None, place: None };
+        for _ in 0..FOLLOW_MOST {
+            match out.value {
+                Value::Ref(number, generation) => out = self.object(number, generation)?,
+                _ => return Ok(out),
+            }
+        }
+        Err(Trouble { what: What::TooDeep, at: self.table })
+    }
+
+    /// What stands under a name, with references followed. `Null` if there is nothing.
+    pub fn at<'s>(&'s self, dict: &Dict<'s>, name: &[u8]) -> Result<Object<'s>, Trouble> {
+        match dict.get(name)? {
+            Some(value) => self.follow(value),
+            None => Ok(NOTHING),
+        }
+    }
+
+    /// The same, if it is a dictionary. `None` if there is nothing.
+    pub fn dict_at<'s>(&'s self, dict: &Dict<'s>, name: &[u8]) -> Result<Option<Dict<'s>>, Trouble> {
+        match self.at(dict, name)?.value {
+            Value::Dict(own) => Ok(Some(own)),
+            Value::Null => Ok(None),
+            _ => Err(Trouble { what: What::Kind, at: dict.span.from }),
+        }
+    }
+
+    /// The same, if it is a list.
+    pub fn list_at<'s>(&'s self, dict: &Dict<'s>, name: &[u8]) -> Result<Option<List<'s>>, Trouble> {
+        match self.at(dict, name)?.value {
+            Value::List(own) => Ok(Some(own)),
+            Value::Null => Ok(None),
+            _ => Err(Trouble { what: What::Kind, at: dict.span.from }),
+        }
+    }
+
+    /// The document's own dictionary, from which everything in it can be reached.
+    pub fn catalog<'s>(&'s self) -> Result<Dict<'s>, Trouble> {
+        match self.dict_at(&self.trailer, b"Root")? {
+            Some(catalog) => Ok(catalog),
+            None => Err(Trouble { what: What::Kind, at: self.table }),
+        }
+    }
+
+    /// The data of a stream without its encryption and its compression.
+    fn opened(&self, dict: &Dict, data: &[u8], most: usize, at: usize) -> Result<Vec<u8>, Trouble> {
+        let own = match self.lock {
+            Some(lock) => lock.stream(data, at)?,
+            None => None,
+        };
+        match &own {
+            Some(own) => stream::unpack(dict, own.as_slice(), most, at),
+            None => stream::unpack(dict, data, most, at),
+        }
+    }
+
+    /// What a stream has compressed, at most `most` bytes.
+    pub fn unpacked(&self, object: &Object, most: usize) -> Result<Vec<u8>, Trouble> {
+        let at = object.place.unwrap_or(0);
+        match (object.value, object.data) {
+            (Value::Dict(dict), Some(data)) => self.opened(&dict, data, most, at),
+            _ => Err(Trouble { what: What::Kind, at }),
+        }
+    }
+}
+
+/// The number and the value of an object in the file, and what follows them.
+fn head<'a>(bytes: &'a [u8], lock: Option<&'a Lock>, number: u32, generation: Option<u32>, at: usize) -> Result<(Value<'a>, Reader<'a>), Trouble> {
+    let wrong = Trouble { what: What::Object, at };
+    let mut rest = Reader::locked(bytes, lock, at);
+    let (Some(own), Some(version)) = (rest.number(), rest.number()) else { return Err(wrong) };
+    if own != number as u64 || !rest.take(b"obj") {
+        return Err(wrong);
+    }
+    if let Some(generation) = generation {
+        if version != generation as u64 {
+            return Err(wrong);
+        }
+    }
+    match rest.next()? {
+        Some(value) => Ok((value, rest)),
+        None => Err(wrong),
+    }
+}
+
+/// The data of a stream, and whether it ends as it has to.
+fn body<'a>(bytes: &'a [u8], rest: &mut Reader<'a>, length: i64) -> Result<(&'a [u8], bool), Trouble> {
+    let wrong = rest.wrong(What::Stream);
+    if !rest.take(b"stream") || length < 0 {
+        return Err(wrong);
+    }
+    // One line break, of either kind that the format allows.
+    let from = match (rest.byte(rest.at), rest.byte(rest.at.saturating_add(1))) {
+        (Some(13), Some(10)) => rest.at.saturating_add(2),
+        (Some(10), _) => rest.at.saturating_add(1),
+        _ => return Err(wrong),
+    };
+    let to = from.saturating_add(length as usize);
+    let Some(data) = bytes.get(from..to) else { return Err(wrong) };
+    rest.at = to;
+    let ends = rest.take(b"endstream") && rest.take(b"endobj");
+    Ok((data, ends))
+}

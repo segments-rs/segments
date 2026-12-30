@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Encrypted files (ISO 32000-2, section 7.6), if they use AES-256. The older ways, with RC4 and AES-128, aren't supported.
+//!
+//! The strings and the data of streams are encrypted, each with AES-256 in CBC mode. The numbers, the names and the table of objects
+//! aren't, and neither is a signature's value. The key of the file is itself encrypted, with a key that is made from a password. There
+//! are two passwords: the owner's, and one for whoever may only read. The latter is often empty.
+
+use crate::{push, Dict, Trouble, Value, What};
+use aes::Aes;
+use sha256::Sha256;
+use sha512::Sha512;
+
+/// A longer password isn't read further, as the format wants it.
+const PASSWORD_MOST: usize = 127;
+
+/// How often a password is hashed at most: the last byte of a round is at most 255, and has to be at most the number of rounds less 32.
+const ROUNDS_MOST: usize = 288;
+
+/// The key of a file.
+#[derive(Drop)]
+pub struct Lock {
+    aes: Aes,
+    /// The dictionary that says how the file is encrypted, as it is written there.
+    dict: Vec<u8>,
+    opens_strings: bool,
+    opens_streams: bool,
+}
+
+/// Encrypts in CBC mode, a byte at a time, and gives what comes out to a hash that the first block chooses.
+#[derive(Drop)]
+struct Round {
+    aes: Aes,
+    /// The last block that came out, with the next bytes over it.
+    block: [u8; 16],
+    filled: usize,
+    hash: Option<Chosen>,
+}
+
+#[derive(Drop)]
+enum Chosen {
+    Sha256(Sha256),
+    Sha384(Sha512),
+    Sha512(Sha512),
+}
+
+impl Round {
+    fn add(&mut self, data: &[u8]) {
+        for b in data {
+            if let Some(own) = self.block.get_mut(self.filled) {
+                *own ^= *b;
+            }
+            self.filled = self.filled.saturating_add(1);
+            if self.filled < 16 {
+                continue;
+            }
+            self.filled = 0;
+            self.aes.encrypt(&mut self.block);
+            if self.hash.is_none() {
+                let mut sum = 0u32;
+                for b in &self.block {
+                    sum = sum.wrapping_add(*b as u32);
+                }
+                // 256 is 1 modulo 3, so the block as a number has the same rest as the sum of its bytes.
+                self.hash = Some(match sum % 3 {
+                    0 => Chosen::Sha256(Sha256::new()),
+                    1 => Chosen::Sha384(Sha512::new384()),
+                    _ => Chosen::Sha512(Sha512::new()),
+                });
+            }
+            match &mut self.hash {
+                Some(Chosen::Sha256(own)) => own.update(&self.block),
+                Some(Chosen::Sha384(own) | Chosen::Sha512(own)) => own.update(&self.block),
+                None => {}
+            }
+        }
+    }
+}
+
+/// The first bytes of a hash, and how many of them count.
+#[derive(Clone, Copy, Drop)]
+struct Hashed {
+    bytes: [u8; 64],
+    length: usize,
+}
+
+impl Hashed {
+    fn new(hash: &[u8]) -> Hashed {
+        let mut bytes = [0u8; 64];
+        for (to, from) in bytes.iter_mut().zip(hash) {
+            *to = *from;
+        }
+        Hashed { bytes, length: hash.len().min(64) }
+    }
+
+    fn all(&self) -> &[u8] {
+        self.bytes.get(..self.length).unwrap_or(b"")
+    }
+
+    fn part<const N: usize>(&self, from: usize) -> [u8; N] {
+        let mut out = [0u8; N];
+        for (to, own) in out.iter_mut().zip(self.bytes.get(from..).unwrap_or(b"")) {
+            *to = *own;
+        }
+        out
+    }
+}
+
+/// The hash of a password (algorithm 2.B). `salt` is what the file gives with it, and `more` is what the owner's password is bound to.
+/// Files from before the standard, whose revision is 5, hash only once.
+fn hash(password: &[u8], salt: &[u8], more: &[u8], is_standard: bool) -> [u8; 32] {
+    let mut first = Sha256::new();
+    first.update(password);
+    first.update(salt);
+    first.update(more);
+    let mut own = Hashed::new(&first.finish());
+    if !is_standard {
+        return own.part(0);
+    }
+    for done in 1..=ROUNDS_MOST {
+        let mut round = Round { aes: Aes::new128(&own.part(0)), block: own.part(16), filled: 0, hash: None };
+        for _ in 0..64u32 {
+            round.add(password);
+            round.add(own.all());
+            round.add(more);
+        }
+        let last = round.block[15] as usize;
+        own = match round.hash {
+            Some(Chosen::Sha256(hash)) => Hashed::new(&hash.finish()),
+            Some(Chosen::Sha384(hash)) => Hashed::new(&hash.finish384()),
+            Some(Chosen::Sha512(hash)) => Hashed::new(&hash.finish()),
+            None => own,
+        };
+        if done >= 64 && last.saturating_add(32) <= done {
+            break;
+        }
+    }
+    own.part(0)
+}
+
+/// Decrypts whole blocks in CBC mode.
+fn cbc(aes: &Aes, start: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if out.try_reserve(data.len()).is_err() {
+        return None;
+    }
+    let mut before = *start;
+    let mut rest = data;
+    for _ in 0..data.len() / 16 {
+        let (own, after) = rest.split_first_chunk::<16>()?;
+        let mut block = *own;
+        aes.decrypt(&mut block);
+        for (b, c) in block.iter().zip(&before) {
+            if out.push_within_capacity(*b ^ *c).is_err() {
+                return None;
+            }
+        }
+        before = *own;
+        rest = after;
+    }
+    if rest.is_empty() { Some(out) } else { None }
+}
+
+impl Lock {
+    /// The key of a file with this dictionary. `Encrypted` if it uses anything but AES-256, and `Password` if neither of its passwords
+    /// is this one.
+    pub(crate) fn new(dict: &Dict, password: &[u8], at: usize) -> Result<Lock, Trouble> {
+        let wrong = |what: What| Trouble { what, at };
+        let is_named = |name: &[u8], want: &[u8]| -> Result<bool, Trouble> {
+            Ok(match dict.get(name)? {
+                Some(Value::Name(own)) => own.is(want),
+                _ => false,
+            })
+        };
+        let revision = match (dict.get(b"V")?, dict.get(b"R")?) {
+            (Some(Value::Int(5)), Some(Value::Int(own))) if own == 5 || own == 6 => own,
+            _ => return Err(wrong(What::Encrypted)),
+        };
+        if !is_named(b"Filter", b"Standard")? {
+            return Err(wrong(What::Encrypted));
+        }
+        let (opens_strings, opens_streams) = (is_aes(dict, b"StrF", at)?, is_aes(dict, b"StmF", at)?);
+        let strings = |name: &[u8], least: usize| -> Result<Vec<u8>, Trouble> {
+            match dict.get(name)? {
+                Some(value) => match value.string()? {
+                    Some(own) if own.len() >= least => Ok(own),
+                    _ => Err(wrong(What::Encrypted)),
+                },
+                None => Err(wrong(What::Encrypted)),
+            }
+        };
+        let (user, owner) = (strings(b"U", 48)?, strings(b"O", 48)?);
+        let (user_key, owner_key) = (strings(b"UE", 32)?, strings(b"OE", 32)?);
+        let password = password.get(..password.len().min(PASSWORD_MOST)).unwrap_or(b"");
+        let bound = user.get(..48).unwrap_or(b"");
+        let mut found = None;
+        for (check, key, more) in [(&user, &user_key, b"".as_slice()), (&owner, &owner_key, bound)] {
+            let (Some(want), Some(first), Some(second), Some(key)) = (check.get(..32), check.get(32..40), check.get(40..48), key.get(..32)) else { continue };
+            if hash(password, first, more, revision == 6).as_slice() == want {
+                found = cbc(&Aes::new256(&hash(password, second, more, revision == 6)), &[0u8; 16], key);
+                break;
+            }
+        }
+        let Some(key) = found else { return Err(wrong(What::Password)) };
+        let Some((key, _)) = key.split_first_chunk::<32>() else { return Err(wrong(What::Encrypted)) };
+        let aes = Aes::new256(key);
+        // What may be done with the file is encrypted with its key too, so that this can be checked.
+        let marks = strings(b"Perms", 16)?;
+        let Some((marks, _)) = marks.split_first_chunk::<16>() else { return Err(wrong(What::Encrypted)) };
+        let mut marks = *marks;
+        aes.decrypt(&mut marks);
+        if marks[9] != b'a' || marks[10] != b'd' || marks[11] != b'b' {
+            return Err(wrong(What::Encrypted));
+        }
+        let mut own = Vec::new();
+        for b in dict.span.bytes() {
+            push(&mut own, *b)?;
+        }
+        Ok(Lock { aes, dict: own, opens_strings, opens_streams })
+    }
+
+    /// Whether a file with this dictionary has this key.
+    pub(crate) fn is_for(&self, dict: &Dict) -> bool {
+        self.dict.as_slice() == dict.span.bytes()
+    }
+
+    /// A string without its encryption. `at` is where it is, for the message.
+    pub(crate) fn string(&self, data: Vec<u8>, at: usize) -> Result<Vec<u8>, Trouble> {
+        if self.opens_strings { self.open(data.as_slice(), at) } else { Ok(data) }
+    }
+
+    /// The data of a stream without its encryption, or nothing if it has none.
+    pub(crate) fn stream(&self, data: &[u8], at: usize) -> Result<Option<Vec<u8>>, Trouble> {
+        if self.opens_streams { Ok(Some(self.open(data, at)?)) } else { Ok(None) }
+    }
+
+    /// The first block is where CBC starts, and the last bytes say how many of them were added to fill the last block.
+    fn open(&self, data: &[u8], at: usize) -> Result<Vec<u8>, Trouble> {
+        let wrong = Trouble { what: What::Locked, at };
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        if data.len() % 16 != 0 || data.len() < 32 {
+            return Err(wrong);
+        }
+        let Some((start, rest)) = data.split_first_chunk::<16>() else { return Err(wrong) };
+        let Some(mut out) = cbc(&self.aes, start, rest) else { return Err(Trouble { what: What::NoMemory, at }) };
+        let count = match out.last() {
+            Some(n) => *n as usize,
+            None => return Err(wrong),
+        };
+        let whole = out.len().saturating_sub(count);
+        if count == 0 || count > 16 {
+            return Err(wrong);
+        }
+        for b in out.as_slice().get(whole..).unwrap_or(b"") {
+            if *b as usize != count {
+                return Err(wrong);
+            }
+        }
+        out.truncate(whole);
+        Ok(out)
+    }
+}
+
+/// Whether the strings, or the streams, are encrypted with AES-256. `false` if they aren't encrypted at all.
+fn is_aes(dict: &Dict, name: &[u8], at: usize) -> Result<bool, Trouble> {
+    let wrong = Trouble { what: What::Encrypted, at };
+    let own = match dict.get(name)? {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::Name(own)) => own,
+        _ => return Err(wrong),
+    };
+    if own.is(b"Identity") {
+        return Ok(false);
+    }
+    let Some(Value::Dict(filters)) = dict.get(b"CF")? else { return Err(wrong) };
+    let mut rest = filters.entries();
+    for _ in filters.span.from..filters.span.to {
+        let Some((called, value, _, _)) = rest.entry()? else { break };
+        if !called.is_same(&own) {
+            continue;
+        }
+        let Value::Dict(filter) = value else { return Err(wrong) };
+        return match filter.get(b"CFM")? {
+            Some(Value::Name(way)) if way.is(b"AESV3") => Ok(true),
+            _ => Err(wrong),
+        };
+    }
+    Err(wrong)
+}
