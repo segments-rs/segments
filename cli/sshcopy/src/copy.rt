@@ -1,0 +1,414 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Copies of files. Each goes to a new file beside the one that it is to be, named after the size of what is copied and the time when that
+//! was changed. It gets its name when all of it is there and what was copied is still the same, so nobody ever sees half a file.
+//!
+//! Many parts are on their way at once, and may arrive in any order. None is asked for that lies `WINDOW` or more after the first one that is
+//! missing. So a file that was left behind can only have holes in its last `WINDOW` bytes, and a copy that goes on starts before those.
+
+use crate::disk::{self, Made};
+use crate::session::{failed, refused, Handle, Session, Stop};
+use crate::PROGRAM;
+use ssh_dial::system::{add, close};
+use ssh_dial::{tell, Rules};
+use ssh_sftp::{reply, Ask, How, Reply, EOF, FOLDER, KIND, OK, PART_MOST, PLAIN};
+
+const PARTS: usize = 64;
+const WINDOW: u64 = 2097152;
+
+/// How a copy is made.
+#[derive(Clone, Copy, Drop)]
+pub struct Way {
+    /// It may replace a file.
+    pub replace: bool,
+    /// It may go on with a file that an earlier copy left behind.
+    pub again: bool,
+}
+
+/// A part of the file that was asked for, or sent, and has no answer yet. With a length of 0 it is none.
+#[derive(Clone, Copy, Drop)]
+struct Part {
+    number: u32,
+    from: u64,
+    len: u32,
+}
+
+const NONE: Part = Part { number: 0, from: 0, len: 0 };
+
+/// Adds a number to a text.
+pub fn add_number(out: &mut Vec<u8>, number: u64) -> bool {
+    let mut digits = [b'0'; 20];
+    let mut from = 19;
+    let mut left = number;
+    for i in 0..20 {
+        digits[19 - i] = b'0' + (left % 10) as u8;
+        if left > 0 {
+            from = 19 - i;
+        }
+        left /= 10;
+    }
+    add(out, digits.get(from..).unwrap_or(b""))
+}
+
+/// The name of the file that a copy to `to` goes to first.
+fn part_name(to: &[u8], size: u64, changed: u64) -> Option<Vec<u8>> {
+    let mut name: Vec<u8> = Vec::new();
+    let fine = add(&mut name, to) && add(&mut name, b".") && add_number(&mut name, size) && add(&mut name, b"-")
+        && add_number(&mut name, changed) && add(&mut name, b".part");
+    if fine { Some(name) } else { None }
+}
+
+/// The last name in a path, if it names a file.
+fn base(path: &[u8]) -> Option<&[u8]> {
+    let mut from = 0;
+    for i in 0..path.len() {
+        if path[i] == b'/' {
+            from = i + 1;
+        }
+    }
+    let name = path.get(from..)?;
+    if name.is_empty() || name == b"." || name == b".." { None } else { Some(name) }
+}
+
+/// A file of that name in a folder.
+fn within(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let mut path: Vec<u8> = Vec::new();
+    let fine = add(&mut path, folder) && (folder.ends_with(b"/") || add(&mut path, b"/")) && add(&mut path, name);
+    if fine { Some(path) } else { None }
+}
+
+fn is(mode: u32, kind: u32) -> bool {
+    mode & KIND == kind
+}
+
+/// Where the first part without an answer starts, or `at` if there is none.
+fn lowest(parts: &[Part; PARTS], at: u64) -> u64 {
+    let mut low = at;
+    for part in parts {
+        if part.len > 0 && part.from < low {
+            low = part.from;
+        }
+    }
+    low
+}
+
+fn part_of(parts: &[Part; PARTS], number: u32) -> Option<usize>
+    ensures { elim result [ Some k ↦ k < 64 | None ↦ ⊤ ] }
+{
+    for k in 0..PARTS {
+        if parts[k].len > 0 && parts[k].number == number {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn memory() -> Stop
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    failed(&[b"there isn't enough memory"])
+}
+
+fn changed_meanwhile() -> Stop
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    failed(&[b"the file was changed while it was copied, or is longer than it says"])
+}
+
+fn left_behind(part: &[u8]) -> Stop
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    failed(&[part, b" is there from an earlier copy: --continue goes on with it, if you trust whoever can write in that folder"])
+}
+
+/// Copies a file from the server. `way.again` is set once there is a file that the next try can go on with.
+pub fn get(session: &mut Session<'_>, rules: &mut Rules<'_>, from: &[u8], to: &[u8], way: &mut Way) -> Result<(), Stop>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(known) = session.stat(rules, &Ask::Stat(from))? else { return Err(failed(&[b"the server has no such file"])) };
+    let mode = known.mode.unwrap_or(PLAIN | 0o600);
+    if !is(mode, PLAIN) {
+        return Err(failed(&[if is(mode, FOLDER) { b"that is a folder, and only files are copied".as_slice() } else { b"that isn't a file with bytes in it" }]));
+    }
+    let (Some(size), Some(changed)) = (known.size, known.changed) else {
+        return Err(failed(&[b"the server doesn't say how long the file is, or when it was changed"]));
+    };
+
+    let mut path: Vec<u8> = Vec::new();
+    if !add(&mut path, to) {
+        return Err(memory());
+    }
+    let mut there = disk::look(&path);
+    if let Ok(Some(about)) = there {
+        if is(about.mode, FOLDER) {
+            let Some(name) = base(from) else { return Err(failed(&[b"the file needs a name here"])) };
+            let Some(inner) = within(to, name) else { return Err(memory()) };
+            path = inner;
+            there = disk::look(&path);
+        }
+    }
+    match there {
+        Ok(None) => {}
+        Ok(Some(about)) => {
+            if !is(about.mode, PLAIN) {
+                return Err(failed(&[&path, b" is there, and isn't a file"]));
+            }
+            if !way.replace {
+                return Err(failed(&[&path, b" is there already: --replace replaces it"]));
+            }
+        }
+        Err(()) => return Err(failed(&[b"can't look at ", &path])),
+    }
+
+    let Some(part) = part_name(&path, size, changed as u64) else { return Err(memory()) };
+    let (fd, start) = match disk::make(&part, mode | 0o600) {
+        Made::File(fd) => {
+            way.again = true;
+            (fd, 0)
+        }
+        Made::IsThere => {
+            if !way.again {
+                return Err(left_behind(&part));
+            }
+            let Some(fd) = disk::again(&part) else { return Err(failed(&[b"can't write to ", &part])) };
+            match disk::about(fd) {
+                Some(about) if is(about.mode, PLAIN) && about.size <= size => (fd, about.size.saturating_sub(WINDOW)),
+                _ => {
+                    close(fd);
+                    return Err(failed(&[&part, b" isn't from a copy of this file"]));
+                }
+            }
+        }
+        Made::No => return Err(failed(&[b"can't make ", &part])),
+    };
+    let done = match session.open(rules, &Ask::Open(from, How::Read)) {
+        Ok(Ok(handle)) => {
+            let done = fetch(session, rules, &handle, fd, start, size);
+            match done {
+                Ok(()) => match session.stat(rules, &Ask::FileStat(handle.text())) {
+                    Ok(Some(now)) if now.size == known.size && now.changed == known.changed => match session.status(rules, &Ask::Close(handle.text())) {
+                        Ok(_) => Ok(()),
+                        Err(stop) => Err(stop),
+                    },
+                    Ok(_) => Err(changed_meanwhile()),
+                    Err(stop) => Err(stop),
+                },
+                Err(stop) => Err(stop),
+            }
+        }
+        Ok(Err(status)) => Err(refused(b"can't open the file", status)),
+        Err(stop) => Err(stop),
+    };
+    let kept = done.is_ok() && disk::keep(fd);
+    close(fd);
+    done?;
+    if !kept {
+        return Err(failed(&[&part, b" can't be put on the disk"]));
+    }
+    if !disk::rename(&part, &path, way.replace) {
+        return Err(failed(&[b"the copy is whole, but can't be named ", &path, b": it is ", &part]));
+    }
+    Ok(())
+}
+
+/// Copies the bytes from `start` to `size`, and sees that the file ends there.
+fn fetch(session: &mut Session<'_>, rules: &mut Rules<'_>, handle: &Handle, fd: u32, start: u64, size: u64) -> Result<(), Stop>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut parts = [NONE; PARTS];
+    let mut at = start;
+    loop {
+        let low = lowest(&parts, at);
+        let mut busy = false;
+        for k in 0..PARTS {
+            if parts[k].len == 0 && at < size && at.saturating_sub(low) < WINDOW {
+                let len = (size - at).min(PART_MOST as u64) as u32;
+                let number = session.ask(rules, &Ask::Read(handle.text(), at, len))?;
+                parts[k] = Part { number, from: at, len };
+                at = at.saturating_add(len as u64);
+            }
+            if parts[k].len > 0 {
+                busy = true;
+            }
+        }
+        if !busy {
+            break;
+        }
+        let (a, b) = session.message(rules)?;
+        let k = match reply(session.bytes(a, b)) {
+            Some((number, Reply::Data(data))) => {
+                let Some(k) = part_of(&parts, number) else { return Err(failed(&[b"the server answers what it wasn't asked"])) };
+                let part = parts[k];
+                let count = data.len();
+                if count == 0 || count > part.len as usize {
+                    return Err(failed(&[b"the server sent another part of the file than it was asked for"]));
+                }
+                if !disk::write_at(fd, data, part.from) {
+                    return Err(failed(&[b"the file can't be written: is the disk full?"]));
+                }
+                parts[k].from = part.from.saturating_add(count as u64);
+                parts[k].len = part.len.saturating_sub(count as u32);
+                k
+            }
+            Some((_, Reply::Status(EOF, _))) => return Err(changed_meanwhile()),
+            Some((_, Reply::Status(status, _))) => return Err(refused(b"can't read the file", status)),
+            _ => return Err(failed(&[b"the server doesn't keep to SFTP's rules"])),
+        };
+        // A server may give less than it was asked for.
+        if parts[k].len > 0 {
+            parts[k].number = session.ask(rules, &Ask::Read(handle.text(), parts[k].from, parts[k].len))?;
+        }
+    }
+    session.ask(rules, &Ask::Read(handle.text(), size, 1))?;
+    let (a, b) = session.message(rules)?;
+    match reply(session.bytes(a, b)) {
+        Some((_, Reply::Status(EOF, _))) => Ok(()),
+        _ => Err(changed_meanwhile()),
+    }
+}
+
+/// Copies a file to the server.
+pub fn put(session: &mut Session<'_>, rules: &mut Rules<'_>, from: &[u8], to: &[u8], way: &mut Way) -> Result<(), Stop>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(fd) = disk::read(from) else { return Err(failed(&[b"can't read ", from])) };
+    let done = put_open(session, rules, fd, from, to, way);
+    close(fd);
+    done
+}
+
+fn put_open(session: &mut Session<'_>, rules: &mut Rules<'_>, fd: u32, from: &[u8], to: &[u8], way: &mut Way) -> Result<(), Stop>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(about) = disk::about(fd) else { return Err(failed(&[b"can't read ", from])) };
+    if !is(about.mode, PLAIN) {
+        return Err(failed(&[from, if is(about.mode, FOLDER) { b" is a folder, and only files are copied".as_slice() } else { b" isn't a file with bytes in it" }]));
+    }
+    if way.replace && !session.replaces {
+        return Err(failed(&[b"the server can't replace a file in one step"]));
+    }
+
+    let mut path: Vec<u8> = Vec::new();
+    if !add(&mut path, to) {
+        return Err(memory());
+    }
+    let mut there = session.stat(rules, &Ask::Stat(&path))?;
+    if let Some(found) = there {
+        if is(found.mode.unwrap_or(0), FOLDER) {
+            let Some(name) = base(from) else { return Err(failed(&[b"the file needs a name there"])) };
+            let Some(inner) = within(to, name) else { return Err(memory()) };
+            path = inner;
+            there = session.stat(rules, &Ask::Stat(&path))?;
+        }
+    }
+    if let Some(found) = there {
+        if !is(found.mode.unwrap_or(PLAIN), PLAIN) {
+            return Err(failed(&[&path, b" is there on the server, and isn't a file"]));
+        }
+        if !way.replace {
+            return Err(failed(&[&path, b" is there on the server already: --replace replaces it"]));
+        }
+    }
+
+    let Some(part) = part_name(&path, about.size, about.changed.0) else { return Err(memory()) };
+    let (handle, start) = match session.stat(rules, &Ask::Stat(&part))? {
+        None => match session.open(rules, &Ask::Open(&part, How::New(about.mode % 512 | 0o600)))? {
+            Ok(handle) => {
+                way.again = true;
+                (handle, 0)
+            }
+            Err(status) => return Err(refused(b"can't make the file", status)),
+        },
+        Some(found) => {
+            if !way.again {
+                return Err(left_behind(&part));
+            }
+            let size = found.size.unwrap_or(u64::MAX);
+            if !is(found.mode.unwrap_or(PLAIN), PLAIN) || size > about.size {
+                return Err(failed(&[&part, b" isn't from a copy of this file"]));
+            }
+            match session.open(rules, &Ask::Open(&part, How::Again))? {
+                Ok(handle) => (handle, size.saturating_sub(WINDOW)),
+                Err(status) => return Err(refused(b"can't open the file that an earlier copy left", status)),
+            }
+        }
+    };
+    bring(session, rules, &handle, fd, start, about.size)?;
+    if disk::about(fd) != Some(about) {
+        return Err(changed_meanwhile());
+    }
+    match session.stat(rules, &Ask::FileStat(handle.text()))? {
+        Some(found) if found.size == Some(about.size) => {}
+        _ => return Err(failed(&[b"the file isn't as long on the server as it is here"])),
+    }
+    let status = session.status(rules, &Ask::Close(handle.text()))?;
+    if status != OK {
+        return Err(refused(b"can't finish the file", status));
+    }
+    let what = if way.replace { Ask::Replace(&part, &path) } else { Ask::Rename(&part, &path) };
+    match session.status(rules, &what) {
+        Ok(OK) => Ok(()),
+        Ok(_) => Err(failed(&[b"the copy is whole, but the server can't name it ", &path, b": it is ", &part])),
+        Err(Stop::Lost) => {
+            tell(PROGRAM, &[b"the connection was lost while the server named the file: look whether it is there"]);
+            Err(Stop::Failed)
+        }
+        Err(stop) => Err(stop),
+    }
+}
+
+/// Sends the bytes from `start` to `size`, and sees that the file ends there.
+fn bring(session: &mut Session<'_>, rules: &mut Rules<'_>, handle: &Handle, fd: u32, start: u64, size: u64) -> Result<(), Stop>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut parts = [NONE; PARTS];
+    let mut bytes = [0u8; PART_MOST];
+    let mut at = start;
+    loop {
+        let low = lowest(&parts, at);
+        let mut busy = false;
+        for k in 0..PARTS {
+            if parts[k].len == 0 && at < size && at.saturating_sub(low) < WINDOW {
+                let len = (size - at).min(PART_MOST as u64) as usize;
+                let Some(room) = bytes.get_mut(..len) else { return Err(Stop::Failed) };
+                match disk::read_at(fd, room, at) {
+                    Some(n) if n == len => {}
+                    Some(_) => return Err(changed_meanwhile()),
+                    None => return Err(failed(&[b"the file can't be read"])),
+                }
+                let number = session.ask(rules, &Ask::Write(handle.text(), at, bytes.get(..len).unwrap_or(b"")))?;
+                parts[k] = Part { number, from: at, len: len as u32 };
+                at = at.saturating_add(len as u64);
+            }
+            if parts[k].len > 0 {
+                busy = true;
+            }
+        }
+        if !busy {
+            break;
+        }
+        let (a, b) = session.message(rules)?;
+        match reply(session.bytes(a, b)) {
+            Some((number, Reply::Status(OK, _))) => {
+                let Some(k) = part_of(&parts, number) else { return Err(failed(&[b"the server answers what it wasn't asked"])) };
+                parts[k] = NONE;
+            }
+            Some((_, Reply::Status(status, _))) => return Err(refused(b"can't write the file", status)),
+            _ => return Err(failed(&[b"the server doesn't keep to SFTP's rules"])),
+        }
+    }
+    let mut more = [0u8; 1];
+    match disk::read_at(fd, &mut more, size) {
+        Some(0) => Ok(()),
+        _ => Err(changed_meanwhile()),
+    }
+}
