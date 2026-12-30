@@ -1,0 +1,412 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A signed list of files, as segments.rs and each Rattle release publish one: `SHA256SUMS`, whose lines are a
+//! file's SHA-256 in hex, two spaces and its path, and `SHA256SUMS.asc`, the release key's OpenPGP signature of it.
+//!
+//! `check` takes a signature in one shape only: ASCII armour around one version 4 signature packet of a binary
+//! document (RFC 9580), by an ECDSA key on P-384 over SHA-512, whose hashed area holds exactly its creation time and
+//! its issuer's fingerprint, and at most the `manu` notation that GnuPG 2.5 adds, and whose unhashed area holds at
+//! most the issuer's key ID. The key is the caller's, or `RELEASE_KEY`. Anything else is refused.
+//!
+//! `hash_of` finds a file's hash in a list. That a path is in the list says nothing until `check` has passed.
+//! The list has no end date, so an old list with its old signature passes too: `check` returns when it was signed.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+
+use sha512::Sha512;
+
+/// The longest signature this takes, decoded.
+pub const SIG_MOST: usize = 384;
+/// How far in the future a signature's creation time may be, for clocks that differ.
+pub const SKEW: u64 = 300;
+
+const BEGIN: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\n";
+const END: &[u8] = b"-----END PGP SIGNATURE-----\n";
+
+/// A P-384 signing key: its version 4 fingerprint, its point, and the seconds since 1970 from which and until which
+/// it may sign.
+#[derive(Clone, Copy, Drop)]
+pub struct Key {
+    pub fingerprint: [u8; 20],
+    pub point: [u8; 97],
+    pub from: u64,
+    pub until: u64,
+}
+
+/// Andrii Co.'s release signing key: the subkey 6A76478B E786DD85 4C7D5758 9D4DAF56 97B8C0DE of
+/// E9544B15 4F39D88C 08FA56B2 A0414659 C0DE5EA1, as `dist/rattle-script/signers` has it.
+pub const RELEASE_KEY: Key = Key {
+    fingerprint: *b"\x6a\x76\x47\x8b\xe7\x86\xdd\x85\x4c\x7d\x57\x58\x9d\x4d\xaf\x56\x97\xb8\xc0\xde",
+    point: *b"\x04\xa1\x35\xf7\x88\xcd\xf6\xef\x7c\x2a\x40\xb2\x56\x40\xd4\xaf\xc0\xc6\x4a\x30\x01\xe3\xd5\x4a\x12\x36\x34\x30\x8f\xce\xd5\x31\xba\x3a\x37\xb3\x48\x31\x42\xb4\x82\xa5\x53\x69\x8d\x65\xc8\xfd\x98\xd4\xc6\x53\xf4\x65\xac\x0e\x0e\xe8\xc9\x8f\xcb\xab\x92\x54\x8e\x31\x43\x63\x12\x40\x9d\xda\xe2\x88\x2a\x1a\x86\xd4\x3f\x52\xbe\x18\x74\xbd\xca\x1d\x30\x26\x91\x7a\xae\x7c\x5b\x3d\xbd\x0d\x0f",
+    from: 1797851234,
+    until: 2112420833,
+};
+
+/// Why a signature is refused.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not the ASCII armour of one signature.
+    Armour,
+    /// A packet, field or subpacket out of the one accepted shape.
+    Shape,
+    /// Made by another key.
+    Signer,
+    /// Made outside the key's time, or in the future.
+    Time,
+    /// The digest or the ECDSA signature doesn't check.
+    Invalid,
+}
+
+/// What a refusal means, in a few words.
+pub fn explain(r: Refusal) -> &'static [u8] {
+    match r {
+        Refusal::Armour => b"the signature isn't one armoured OpenPGP signature",
+        Refusal::Shape => b"the signature isn't in the one shape accepted (v4, binary, ECDSA P-384, SHA-512)",
+        Refusal::Signer => b"the signature is by another key",
+        Refusal::Time => b"the signature was made outside its key's time, or this computer's clock is wrong",
+        Refusal::Invalid => b"the signature doesn't check: the list was changed after it was signed",
+    }
+}
+
+fn byte(data: &[u8], at: usize) -> Option<usize> {
+    Some(*data.get(at)? as usize)
+}
+
+fn be16(data: &[u8], at: usize) -> Option<usize> {
+    byte(data, at)?.checked_mul(256)?.checked_add(byte(data, at.checked_add(1)?)?)
+}
+
+/// Whether `bytes` holds `pattern` at `at`.
+fn holds(bytes: &[u8], at: usize, pattern: &[u8]) -> bool
+    ensures { result ≡ true → specs.Holds bytes.now at pattern.now }
+{
+    if at > bytes.len() {
+        return false;
+    }
+    let (_, rest) = bytes.split_at(at);
+    if pattern.len() > rest.len() {
+        return false;
+    }
+    let (front, _) = rest.split_at(pattern.len());
+    front == pattern
+}
+
+/// The value of a base64 character of the standard alphabet.
+fn sextet(c: u8) -> Option<u32> {
+    if c >= b'A' && c <= b'Z' {
+        Some((c - b'A') as u32)
+    } else if c >= b'a' && c <= b'z' {
+        Some((c - b'a') as u32 + 26)
+    } else if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u32 + 52)
+    } else if c == b'+' {
+        Some(62)
+    } else if c == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// The bytes inside the armour, into `out`. Returns how many. The checksum line, where there is one, must have its
+/// form, but its value isn't checked: the signature itself is (RFC 9580 section 6.1).
+fn dearmour(text: &[u8], out: &mut [u8; SIG_MOST]) -> Option<usize> {
+    if !holds(text, 0, BEGIN) {
+        return None;
+    }
+    let mut at = BEGIN.len();
+    let mut n: usize = 0;
+    let mut group: u32 = 0;
+    let mut have: usize = 0;
+    let mut pad: usize = 0;
+    'chars: for _ in 0..text.len() {
+        let c = *text.get(at)?;
+        if c == b'\n' {
+            at = at.checked_add(1)?;
+            let first = *text.get(at)?;
+            if first == b'=' || first == b'-' {
+                break 'chars;
+            }
+            continue 'chars;
+        }
+        let v = if c == b'=' && have >= 2 {
+            pad = pad.checked_add(1)?;
+            0
+        } else if pad > 0 {
+            return None;
+        } else {
+            sextet(c)?
+        };
+        group = ((group & 0x3ffff) << 6) | v;
+        have = have.checked_add(1)?;
+        if have == 4 {
+            if (pad == 1 && group & 0xff != 0) || (pad == 2 && group & 0xffff != 0) || pad > 2 {
+                return None;
+            }
+            *out.get_mut(n)? = (group >> 16 & 255) as u8;
+            n = n.checked_add(1)?;
+            if pad < 2 {
+                *out.get_mut(n)? = (group >> 8 & 255) as u8;
+                n = n.checked_add(1)?;
+            }
+            if pad < 1 {
+                *out.get_mut(n)? = (group & 255) as u8;
+                n = n.checked_add(1)?;
+            }
+            have = 0;
+            group = 0;
+        }
+        at = at.checked_add(1)?;
+    }
+    if have != 0 || n == 0 {
+        return None;
+    }
+    if *text.get(at)? == b'=' {
+        for i in 1..5 {
+            sextet(*text.get(at.checked_add(i)?)?)?;
+        }
+        at = at.checked_add(5)?;
+        if *text.get(at)? != b'\n' {
+            return None;
+        }
+        at = at.checked_add(1)?;
+    }
+    if holds(text, at, END) && at.checked_add(END.len())? == text.len() { Some(n) } else { None }
+}
+
+/// An MPI of at most 384 bits at `at`, minimally encoded, as 48 big-endian bytes. Returns it and where it ends.
+fn mpi384(data: &[u8], at: usize) -> Option<([u8; 48], usize)> {
+    let bits = be16(data, at)?;
+    if bits == 0 || bits > 384 {
+        return None;
+    }
+    let len = (bits + 7) / 8;
+    let start = at.checked_add(2)?;
+    let top = byte(data, start)?;
+    // The top byte holds exactly the bits the count leaves for it, so the count is the number's own.
+    let top_bits = bits - (len - 1) * 8;
+    if top >> (top_bits - 1) != 1 {
+        return None;
+    }
+    let mut out = [0u8; 48];
+    for i in 0..len {
+        let b = *data.get(start.checked_add(i)?)?;
+        *out.get_mut(48 - len + i)? = b;
+    }
+    Some((out, start.checked_add(len)?))
+}
+
+/// What a signature packet in the accepted shape says.
+#[derive(Clone, Copy, Drop)]
+struct Sig {
+    created: u64,
+    issuer: [u8; 20],
+    /// Where the hashed part starts and ends: from the version to the end of the hashed subpackets.
+    from: usize,
+    to: usize,
+    left: [u8; 2],
+    r: [u8; 48],
+    s: [u8; 48],
+}
+
+/// The signature packet that `sig` is, whole, if it has the accepted shape.
+fn packet(sig: &[u8]) -> Option<Sig> {
+    // Tag 2 with a one-byte length, in the old format or the new.
+    let head = byte(sig, 0)?;
+    let len = byte(sig, 1)?;
+    if (head != 0x88 && head != 0xc2) || (head == 0xc2 && len >= 192) || len.checked_add(2)? != sig.len() {
+        return None;
+    }
+    // Version 4, of a binary document, ECDSA, SHA-512.
+    if !holds(sig, 2, &[4, 0, 19, 10]) {
+        return None;
+    }
+    let hashed_end = be16(sig, 6)?.checked_add(8)?;
+    let mut created: Option<u64> = None;
+    let mut issuer: Option<[u8; 20]> = None;
+    let mut manu = false;
+    let mut at: usize = 8;
+    for _ in 0..4 {
+        if at >= hashed_end {
+            break;
+        }
+        let size = byte(sig, at)?;
+        if size == 0 || size >= 192 {
+            return None;
+        }
+        let kind = byte(sig, at.checked_add(1)?)?;
+        let body = sig.get(at.checked_add(2)?..at.checked_add(1)?.checked_add(size)?)?;
+        if kind == 2 && body.len() == 4 && created.is_none() {
+            let high = be16(body, 0)? as u64;
+            created = Some(high.checked_mul(65536)?.checked_add(be16(body, 2)? as u64)?);
+        } else if kind == 33 && body.len() == 21 && byte(body, 0)? == 4 && issuer.is_none() {
+            let mut f = [0u8; 20];
+            for i in 0..20 {
+                f[i] = *body.get(i + 1)?;
+            }
+            issuer = Some(f);
+        } else if kind == 20 && !manu && holds(body, 0, &[0x80, 0, 0, 0, 0, 4]) && holds(body, 8, b"manu") {
+            manu = true;
+        } else {
+            return None;
+        }
+        at = at.checked_add(1)?.checked_add(size)?;
+    }
+    if at != hashed_end {
+        return None;
+    }
+    let issuer = issuer?;
+    let unhashed = be16(sig, hashed_end)?;
+    let mut at = hashed_end.checked_add(2)?;
+    if unhashed != 0 {
+        if unhashed != 10 || !holds(sig, at, &[9, 16]) || !holds(sig, at.checked_add(2)?, issuer.get(12..)?) {
+            return None;
+        }
+        at = at.checked_add(10)?;
+    }
+    let left = [*sig.get(at)?, *sig.get(at.checked_add(1)?)?];
+    let (r, after_r) = mpi384(sig, at.checked_add(2)?)?;
+    let (s, after_s) = mpi384(sig, after_r)?;
+    if after_s != sig.len() {
+        return None;
+    }
+    Some(Sig { created: created?, issuer, from: 2, to: hashed_end, left, r, s })
+}
+
+/// Checks that `armoured` is a signature of `list` by `key`, at the time `now` in seconds since 1970. Returns when it
+/// was made.
+pub fn check(list: &[u8], armoured: &[u8], key: &Key, now: u64) -> Result<u64, Refusal> {
+    let mut buf = [0u8; SIG_MOST];
+    let Some(n) = dearmour(armoured, &mut buf) else { return Err(Refusal::Armour) };
+    let Some(bytes) = buf.get(..n) else { return Err(Refusal::Armour) };
+    let Some(sig) = packet(bytes) else { return Err(Refusal::Shape) };
+    if sig.issuer != key.fingerprint {
+        return Err(Refusal::Signer);
+    }
+    if sig.created < key.from || sig.created >= key.until || sig.created > now.saturating_add(SKEW) {
+        return Err(Refusal::Time);
+    }
+    let Some(hashed) = bytes.get(sig.from..sig.to) else { return Err(Refusal::Shape) };
+    let mut h = Sha512::new();
+    h.update(list);
+    h.update(hashed);
+    h.update(&[4, 0xff]);
+    h.update(&(hashed.len() as u32).to_be_bytes());
+    let digest = h.finish();
+    if digest[0] != sig.left[0] || digest[1] != sig.left[1] {
+        return Err(Refusal::Invalid);
+    }
+    let mut front = [0u8; 48];
+    for i in 0..48 {
+        front[i] = digest[i];
+    }
+    if p384::verify_digest(&key.point, &front, &sig.r, &sig.s) { Ok(sig.created) } else { Err(Refusal::Invalid) }
+}
+
+/// Where the list's line for `path` starts.
+pub fn line_of(list: &[u8], path: &[u8]) -> Option<usize>
+    ensures { elim result [ Some at ↦ specs.IsLine list.now path.now at | None ↦ ⊤ ] }
+{
+    let mut at: usize = 0;
+    let size = path.len().checked_add(67)?;
+    for i in 0..list.len() {
+        if list[i] == b'\n' {
+            if i.checked_add(1)?.checked_sub(at)? == size && is_line(list, path, at) {
+                return Some(at);
+            }
+            at = i + 1;
+        }
+    }
+    None
+}
+
+/// Whether the line at `at` is `path`'s.
+fn is_line(list: &[u8], path: &[u8], at: usize) -> bool
+    ensures { result ≡ true → specs.IsLine list.now path.now at }
+{
+    if at > 0 && !holds(list, at - 1, b"\n") {
+        return false;
+    }
+    let Some(spaces) = at.checked_add(64) else { return false };
+    let Some(name) = at.checked_add(66) else { return false };
+    let Some(end) = name.checked_add(path.len()) else { return false };
+    holds(list, spaces, b"  ") && holds(list, name, path) && holds(list, end, b"\n")
+}
+
+fn nibble(c: u8) -> Option<u8>
+    ensures { elim result [ Some n ↦ n < 16 | None ↦ ⊤ ] }
+{
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else {
+        None
+    }
+}
+
+/// A SHA-256 written as 64 lowercase hex digits.
+pub fn digest(hex: &[u8]) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = nibble(*hex.get(2 * i)?)? * 16 + nibble(*hex.get(2 * i + 1)?)?;
+    }
+    Some(out)
+}
+
+/// The SHA-256 that the list has for `path`, compared byte for byte.
+pub fn hash_of(list: &[u8], path: &[u8]) -> Option<[u8; 32]> {
+    let at = line_of(list, path)?;
+    digest(list.get(at..at.checked_add(64)?)?)
+}
+
+/// A path that the list has with this SHA-256: the first, if there are several.
+pub fn path_of<'a>(list: &'a [u8], hash: &[u8; 32]) -> Option<&'a [u8]> {
+    let mut start: usize = 0;
+    for i in 0..list.len() {
+        if list[i] != b'\n' {
+            continue;
+        }
+        if let Some(line) = list.get(start..i) {
+            if let (Some(hex), Some(path)) = (line.get(..64), line.get(66..)) {
+                // `hash_of` has the last word: its line is proved to be one of this path.
+                if digest(hex) == Some(*hash) && hash_of(list, path) == Some(*hash) {
+                    return Some(path);
+                }
+            }
+        }
+        start = i + 1;
+    }
+    None
+}
+
+/// Whether the list has a file of this name in any folder.
+pub fn has_name(list: &[u8], name: &[u8]) -> bool {
+    let mut start: usize = 0;
+    for i in 0..list.len() {
+        if list[i] != b'\n' {
+            continue;
+        }
+        if let Some(line) = list.get(start..i) {
+            if let Some(path) = line.get(66..) {
+                if let Some(folder) = path.strip_suffix(name) {
+                    if folder.is_empty() || folder.ends_with(b"/") {
+                        return true;
+                    }
+                }
+            }
+        }
+        start = i + 1;
+    }
+    false
+}
