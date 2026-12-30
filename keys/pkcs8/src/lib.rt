@@ -1,0 +1,586 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Private keys as files hold them. All of today's files have PKCS#8 (RFC 5208 and 5958) inside: `read` takes it apart,
+//! and `Key::read` makes a key of it that can be used. `read_encrypted` and `seal` are for a key with a password.
+//!
+//! ```
+//! let mut left = pbes::ROUNDS;
+//! let der = pkcs8::read_encrypted(file)?.open(Some("password"), &mut left)?;
+//! let key = Key::read(&pkcs8::read(&der)?)?;
+//! ```
+//!
+//! | Key | Kinds |
+//! |---|---|
+//! | RSA | 2,048 to 8,192 bits, two primes |
+//! | EC | P-256, P-384, P-521, Brainpool's r1 curves of 256, 384 and 512 bits, and FRP256v1 |
+//! | Edwards and Montgomery | Ed25519, Ed448, X25519, X448 |
+//! | DSTU 4145 | All of the standard's curves, named or spelled out |
+//!
+//! Older files have a key in its algorithm's own form, `BEGIN RSA PRIVATE KEY` or `BEGIN EC PRIVATE KEY`: `wrap` makes
+//! PKCS#8 of it.
+//!
+//! **A key is checked when it is read.** All of RSA's numbers have to belong together, and a public key next to the private
+//! one has to be its own: signing with a wrong one can give the private key away.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod dstu;
+mod known;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_known;
+
+pub use dstu::{curve, curve_highest_first, Dstu};
+pub use ecdsa::Curve;
+pub use pbes::Way;
+
+use der::Tag;
+use hashes::Hash;
+use known::KNOWN;
+use pbes::Scheme;
+use refusals::{one, only, Id, Refusal};
+
+/// What a private key says about itself, not yet checked.
+#[derive(Clone, Copy, Drop)]
+pub struct Info<'a> {
+    /// The algorithm's object identifier.
+    pub algorithm: &'a [u8],
+    /// The algorithm's parameters, a whole element, or nothing.
+    pub parameters: &'a [u8],
+    /// The key, in the algorithm's own form.
+    pub key: &'a [u8],
+    /// The attributes, one element after another. `attribute` finds one.
+    pub attributes: &'a [u8],
+    /// The public key, if the file has it here.
+    pub public: Option<&'a [u8]>,
+}
+
+/// 1.2.840.10045.1.1, the kind of field that has a prime number of elements.
+const PRIME_FIELD: &[u8] = b"\x2a\x86\x48\xce\x3d\x01\x01";
+const ID_RSA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+const ID_RSA_PSS: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a";
+const ID_EC: &[u8] = b"\x2a\x86\x48\xce\x3d\x02\x01";
+const ID_X25519: &[u8] = b"\x2b\x65\x6e";
+const ID_X448: &[u8] = b"\x2b\x65\x6f";
+const ID_ED25519: &[u8] = b"\x2b\x65\x70";
+const ID_ED448: &[u8] = b"\x2b\x65\x71";
+
+/// More attributes than any key has.
+const ATTRIBUTES: usize = 64;
+
+/// Takes a private key in PKCS#8 apart.
+pub fn read<'a>(der: &'a [u8]) -> Result<Info<'a>, Refusal> {
+    let (version, rest) = one(only(der, der::SEQUENCE)?, der::INTEGER)?;
+    let (algorithm, rest) = one(rest, der::SEQUENCE)?;
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    let (key, rest) = one(rest, der::OCTET_STRING)?;
+    if !parameters.is_empty() {
+        let Some(e) = der::read(parameters) else { return Err(Refusal::Malformed) };
+        if !e.rest.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+    }
+    let mut rest = rest;
+    let mut attributes: &'a [u8] = &[];
+    if let Some((inside, after)) = der::expect(rest, der::context(0, true)) {
+        attributes = inside;
+        rest = after;
+    }
+    let mut public = None;
+    if let Some((inside, after)) = der::expect(rest, der::context(1, false)) {
+        let Some((0, bytes)) = der::bits(inside) else { return Err(Refusal::Malformed) };
+        public = Some(bytes);
+        rest = after;
+    }
+    // The version says whether there may be a public key.
+    let Some(version) = der::small(version) else { return Err(Refusal::Malformed) };
+    if !rest.is_empty() || version > 1 || (version == 0 && public.is_some()) {
+        return Err(Refusal::Malformed);
+    }
+    Ok(Info { algorithm: id, parameters, key, attributes, public })
+}
+
+/// The values of the attribute with this identifier, one element after another. `None` if there is none.
+pub fn attribute<'a>(attributes: &'a [u8], id: &[u8]) -> Option<&'a [u8]> {
+    let mut rest = attributes;
+    for _ in 0..ATTRIBUTES {
+        let (inside, after) = der::expect(rest, der::SEQUENCE)?;
+        let (name, values) = der::expect(inside, der::OBJECT_IDENTIFIER)?;
+        if name == id {
+            return Some(der::expect(values, der::SET)?.0);
+        }
+        rest = after;
+    }
+    None
+}
+
+/// The EC curve with this object identifier.
+pub fn curve_named(id: &[u8]) -> Option<Curve> {
+    if id == b"\x2a\x86\x48\xce\x3d\x03\x01\x07" {
+        Some(Curve::P256)
+    } else if id == b"\x2b\x81\x04\x00\x22" {
+        Some(Curve::P384)
+    } else if id == b"\x2b\x81\x04\x00\x23" {
+        Some(Curve::P521)
+    } else if id == b"\x2b\x24\x03\x03\x02\x08\x01\x01\x07" {
+        Some(Curve::Brainpool256)
+    } else if id == b"\x2b\x24\x03\x03\x02\x08\x01\x01\x0b" {
+        Some(Curve::Brainpool384)
+    } else if id == b"\x2b\x24\x03\x03\x02\x08\x01\x01\x0d" {
+        Some(Curve::Brainpool512)
+    } else if id == b"\x2a\x81\x7a\x01\x81\x5f\x65\x82\x00\x01" {
+        Some(Curve::Frp256)
+    } else {
+        None
+    }
+}
+
+/// The curve that an EC key's parameters say: by its name, or with all of its numbers. **Numbers are only taken if every one of them is
+/// a known curve's,** the base point too: whoever may choose that can make a private key for anybody's public key (CVE-2020-0601).
+pub fn ec_curve(parameters: &[u8]) -> Result<Curve, Refusal> {
+    if let Some((id, rest)) = der::expect(parameters, der::OBJECT_IDENTIFIER) {
+        let Some(curve) = curve_named(id) else { return Err(Refusal::Unsupported(Id::new(id))) };
+        return if rest.is_empty() { Ok(curve) } else { Err(Refusal::Malformed) };
+    }
+    match spelled_out(parameters) {
+        Some(curve) => Ok(curve),
+        None => Err(Refusal::UnknownCurve),
+    }
+}
+
+/// The numbers of an INTEGER at the start of `b`, and what follows it.
+fn natural<'a>(b: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let (inside, rest) = der::expect(b, der::INTEGER)?;
+    Some((der::unsigned(inside)?, rest))
+}
+
+/// The curve whose numbers these are (SEC 1 appendix C.2): its field, a, b, the base point, its order, and 1 as the cofactor.
+fn spelled_out(parameters: &[u8]) -> Option<Curve> {
+    let (inside, after) = der::expect(parameters, der::SEQUENCE)?;
+    let (version, rest) = natural(inside)?;
+    let (field, rest) = der::expect(rest, der::SEQUENCE)?;
+    let (kind, prime) = der::expect(field, der::OBJECT_IDENTIFIER)?;
+    let (p, none) = natural(prime)?;
+    let (curve, rest) = der::expect(rest, der::SEQUENCE)?;
+    let (a, more) = der::expect(curve, der::OCTET_STRING)?;
+    let (b, seed) = der::expect(more, der::OCTET_STRING)?;
+    let (base, rest) = der::expect(rest, der::OCTET_STRING)?;
+    let (order, rest) = natural(rest)?;
+    if !after.is_empty() || version != [1] || kind != PRIME_FIELD || !none.is_empty() {
+        return None;
+    }
+    // What the curve was made from may be there, and changes nothing.
+    if !seed.is_empty() && !der::expect(seed, der::BIT_STRING)?.1.is_empty() {
+        return None;
+    }
+    if !rest.is_empty() {
+        let (cofactor, end) = natural(rest)?;
+        if cofactor != [1] || !end.is_empty() {
+            return None;
+        }
+    }
+    for i in 0..KNOWN.len() {
+        let k = &KNOWN[i];
+        let size = k.curve.size();
+        if base.len() == 2 * size + 1 && base[0] == 4 && p == k.p && order == k.q && der::without_zeros(a) == k.a && der::without_zeros(b) == k.b
+            && der::without_zeros(&base[1..size + 1]) == k.x && der::without_zeros(&base[size + 1..]) == k.y
+        {
+            return Some(k.curve);
+        }
+    }
+    None
+}
+
+/// The longest private key of an EC curve, P-521's.
+const EC_LONGEST: usize = 66;
+
+/// An EC key with its curve.
+#[derive(Clone, Copy, Drop)]
+pub struct Ec {
+    curve: Curve,
+    private: [u8; EC_LONGEST],
+}
+
+impl Ec {
+    pub fn curve(&self) -> Curve {
+        self.curve
+    }
+
+    /// The private key as the functions of `ecdsa::Curve` take it.
+    pub fn private(&self) -> &[u8] {
+        &self.private[..self.curve.size()]
+    }
+
+    /// Reads an ECPrivateKey (RFC 5915). `parameters` is what the algorithm says about the curve.
+    fn read(parameters: &[u8], key: &[u8]) -> Result<Ec, Refusal> {
+        let (version, rest) = one(only(key, der::SEQUENCE)?, der::INTEGER)?;
+        let (private, rest) = one(rest, der::OCTET_STRING)?;
+        if der::small(version) != Some(1) {
+            return Err(Refusal::Malformed);
+        }
+        let mut rest = rest;
+        if let Some((again, after)) = der::expect(rest, der::context(0, true)) {
+            if again != parameters {
+                return Err(Refusal::Mismatch);
+            }
+            rest = after;
+        }
+        let mut public = None;
+        if let Some((inside, after)) = der::expect(rest, der::context(1, true)) {
+            let Some((0, bytes)) = der::bits(only(inside, der::BIT_STRING)?) else { return Err(Refusal::Malformed) };
+            public = Some(bytes);
+            rest = after;
+        }
+        if !rest.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        let curve = ec_curve(parameters)?;
+        let mut ec = Ec { curve, private: [0; EC_LONGEST] };
+        // Some programs leave zeros at the front out, or add some.
+        if !align(private, &mut ec.private[..curve.size()]) {
+            return Err(Refusal::Mismatch);
+        }
+        let mut own = [0u8; 2 * EC_LONGEST + 1];
+        let own = &mut own[..2 * curve.size() + 1];
+        if !curve.public_key(ec.private(), own) {
+            return Err(Refusal::Mismatch);
+        }
+        if let Some(p) = public {
+            if !is_point(p, own) {
+                return Err(Refusal::Mismatch);
+            }
+        }
+        Ok(ec)
+    }
+}
+
+/// Writes a number, its highest byte first, to the end of `out`, whose other bytes are zeros. False if it is too long.
+fn align(number: &[u8], out: &mut [u8]) -> bool {
+    let bytes = der::without_zeros(number);
+    if bytes.len() > out.len() {
+        return false;
+    }
+    let skip = out.len() - bytes.len();
+    for i in 0..bytes.len() {
+        out[skip + i] = bytes[i];
+    }
+    true
+}
+
+/// Whether `given` is the point `own`, whole or with only the last bit of its second half (SEC 1, section 2.3.3).
+fn is_point(given: &[u8], own: &[u8]) -> bool {
+    let len = given.len();
+    if given == own {
+        return true;
+    }
+    if len < 2 || own.len() != 2 * len - 1 {
+        return false;
+    }
+    given[0] == 2 + (own[2 * len - 2] & 1) && given[1..] == own[1..len]
+}
+
+/// Whether `given`, a public key from a certificate, is the one that `write_public` has written to `own`. A point on an EC
+/// curve may be in the shorter form there. No other kind of key writes 65 bytes or more that start with a 4.
+pub fn is_public(given: &[u8], own: &[u8]) -> bool {
+    given == own || (own.len() >= 65 && own[0] == 4 && is_point(given, own))
+}
+
+/// The numbers of an RSAPrivateKey (RFC 8017, appendix A.1.2).
+#[derive(Clone, Copy, Drop)]
+struct Numbers<'a> {
+    modulus: &'a [u8],
+    exponent: &'a [u8],
+    d: &'a [u8],
+    p: &'a [u8],
+    q: &'a [u8],
+    dp: &'a [u8],
+    dq: &'a [u8],
+    inverse: &'a [u8],
+}
+
+/// The number at the start of `b`, and what follows it.
+fn unsigned<'a>(b: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Refusal> {
+    let (contents, rest) = one(b, der::INTEGER)?;
+    match der::unsigned(contents) {
+        Some(n) => Ok((n, rest)),
+        None => Err(Refusal::Malformed),
+    }
+}
+
+fn numbers<'a>(key: &'a [u8]) -> Result<Numbers<'a>, Refusal> {
+    let (version, rest) = one(only(key, der::SEQUENCE)?, der::INTEGER)?;
+    // Version 1 has more than two primes.
+    if der::small(version) != Some(0) {
+        return Err(Refusal::Malformed);
+    }
+    let (modulus, rest) = unsigned(rest)?;
+    let (exponent, rest) = unsigned(rest)?;
+    let (d, rest) = unsigned(rest)?;
+    let (p, rest) = unsigned(rest)?;
+    let (q, rest) = unsigned(rest)?;
+    let (dp, rest) = unsigned(rest)?;
+    let (dq, rest) = unsigned(rest)?;
+    let (inverse, rest) = unsigned(rest)?;
+    if !rest.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    Ok(Numbers { modulus, exponent, d, p, q, dp, dq, inverse })
+}
+
+/// Whether `d` divided by `prime` - 1 leaves `rest`. How long it takes depends on the lengths only.
+fn leaves(d: &[u8], prime: &[u8], rest: &[u8]) -> bool {
+    let n = prime.len();
+    if n == 0 || n > rsa::LONGEST {
+        return false;
+    }
+    let mut by = [0u8; rsa::LONGEST];
+    by[..n].copy_from_slice(prime);
+    by[n - 1] = by[n - 1] & 0xfe;
+    let mut left = [0u8; rsa::LONGEST];
+    for &b in d {
+        for k in 0..8u32 {
+            // The next bit comes in at the end, and what is left stays below `by`.
+            let mut carry = (b >> (7 - k)) & 1;
+            for i in 0..n {
+                let v = left[n - 1 - i];
+                left[n - 1 - i] = v << 1 | carry;
+                carry = v >> 7;
+            }
+            let mut less = [0u8; rsa::LONGEST];
+            let mut borrow = 0u16;
+            for i in 0..n {
+                let v = (left[n - 1 - i] as u16).wrapping_sub(by[n - 1 - i] as u16).wrapping_sub(borrow);
+                less[n - 1 - i] = (v & 0xff) as u8;
+                borrow = v >> 15;
+            }
+            let keep = 0u8.wrapping_sub((borrow & 1) as u8 & (carry ^ 1));
+            for i in 0..n {
+                left[i] = (left[i] & keep) | (less[i] & !keep);
+            }
+        }
+    }
+    let mut expected = [0u8; rsa::LONGEST];
+    align(rest, &mut expected[..n]) && hashes::same(&left[..n], &expected[..n])
+}
+
+/// The key with these numbers. d has to fit the two shorter ones that are used in its place, and they have to fit the public
+/// key: a signature is made, which `sign_pkcs1` checks.
+fn rsa_key(n: &Numbers) -> Option<rsa::PrivateKey> {
+    let key = rsa::PrivateKey::new(n.modulus, n.exponent, n.p, n.q, n.dp, n.dq, n.inverse)?;
+    let mut signature = [0u8; rsa::LONGEST];
+    let size = key.public_key().size();
+    if leaves(n.d, n.p, n.dp) && leaves(n.d, n.q, n.dq) && key.sign_pkcs1(Hash::Sha256, &[0; 32], &mut signature[..size]) { Some(key) } else { None }
+}
+
+/// A private key, ready to use.
+#[derive(Clone, Copy, Drop)]
+pub enum Key {
+    Rsa(rsa::PrivateKey),
+    Ec(Ec),
+    Ed25519(ed25519::PrivateKey),
+    Ed448(ed448::PrivateKey),
+    X25519([u8; 32]),
+    X448([u8; 56]),
+    Dstu(Dstu),
+}
+
+/// The N bytes of the OCTET STRING that all of `key` is, as RFC 8410 has it.
+fn seed<const N: usize>(info: &Info) -> Result<[u8; N], Refusal> {
+    let bytes = only(info.key, der::OCTET_STRING)?;
+    if bytes.len() != N || !info.parameters.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
+impl Key {
+    /// The key itself, checked.
+    pub fn read(info: &Info) -> Result<Key, Refusal> {
+        let id = info.algorithm;
+        let key = if id == ID_RSA || id == ID_RSA_PSS {
+            let n = numbers(info.key)?;
+            if n.modulus.len() < rsa::LEAST || n.modulus.len() > rsa::LONGEST {
+                return Err(Refusal::KeySize);
+            }
+            match rsa_key(&n) {
+                Some(k) => Key::Rsa(k),
+                None => return Err(Refusal::Mismatch),
+            }
+        } else if id == ID_EC {
+            Key::Ec(Ec::read(info.parameters, info.key)?)
+        } else if id == ID_ED25519 {
+            let s: [u8; 32] = seed(info)?;
+            Key::Ed25519(ed25519::PrivateKey::new(&s))
+        } else if id == ID_ED448 {
+            let s: [u8; 57] = seed(info)?;
+            Key::Ed448(ed448::PrivateKey::new(&s))
+        } else if id == ID_X25519 {
+            let s: [u8; 32] = seed(info)?;
+            Key::X25519(s)
+        } else if id == ID_X448 {
+            let s: [u8; 56] = seed(info)?;
+            Key::X448(s)
+        } else if dstu::is_dstu(id) {
+            Key::Dstu(Dstu::read(info.parameters, info.key)?)
+        } else {
+            return Err(Refusal::Unsupported(Id::new(id)));
+        };
+        if let Some(given) = info.public {
+            let mut own = Vec::new();
+            if !key.write_public(info, &mut own) {
+                return Err(Refusal::NoMemory);
+            }
+            if !is_public(given, &own) {
+                return Err(Refusal::Mismatch);
+            }
+        }
+        Ok(key)
+    }
+
+    /// Adds the public key to `out` as the BIT STRING of a certificate has it, so that the two can be compared. `info` is
+    /// what this key was read from. Returns false if memory runs out.
+    pub fn write_public(&self, info: &Info, out: &mut Vec<u8>) -> bool {
+        match self {
+            Key::Rsa(_) => {
+                let Ok(n) = numbers(info.key) else { return false };
+                let start = out.len();
+                der::write_unsigned(out, n.modulus) && der::write_unsigned(out, n.exponent) && der::enclose(out, start, der::SEQUENCE)
+            }
+            Key::Ec(k) => {
+                let mut point = [0u8; 2 * EC_LONGEST + 1];
+                let point = &mut point[..2 * k.curve.size() + 1];
+                k.curve.public_key(k.private(), point) && der::append(out, point)
+            }
+            Key::Ed25519(k) => der::append(out, &k.public_key()),
+            Key::Ed448(k) => der::append(out, &k.public_key()),
+            Key::X25519(k) => der::append(out, &x25519::public_key(k)),
+            Key::X448(k) => der::append(out, &x448::public_key(k)),
+            Key::Dstu(k) => k.write_public(out),
+        }
+    }
+
+    /// What the key is called.
+    pub fn name(&self) -> &'static [u8] {
+        match self {
+            Key::Rsa(_) => b"RSA",
+            Key::Ec(k) => match k.curve {
+                Curve::P256 => b"EC P-256",
+                Curve::P384 => b"EC P-384",
+                Curve::P521 => b"EC P-521",
+                Curve::Brainpool256 => b"EC brainpoolP256r1",
+                Curve::Brainpool384 => b"EC brainpoolP384r1",
+                Curve::Brainpool512 => b"EC brainpoolP512r1",
+                Curve::Frp256 => b"EC FRP256v1",
+            },
+            Key::Ed25519(_) => b"Ed25519",
+            Key::Ed448(_) => b"Ed448",
+            Key::X25519(_) => b"X25519",
+            Key::X448(_) => b"X448",
+            Key::Dstu(_) => b"DSTU 4145",
+        }
+    }
+
+    /// The size of its modulus or its curve in bits.
+    pub fn bits(&self) -> usize {
+        match self {
+            Key::Rsa(k) => k.public_key().bits(),
+            Key::Ec(k) => match k.curve {
+                Curve::P521 => 521,
+                other => other.size() * 8,
+            },
+            Key::Ed25519(_) => 256,
+            Key::Ed448(_) => 456,
+            Key::X25519(_) => 256,
+            Key::X448(_) => 448,
+            Key::Dstu(k) => k.degree(),
+        }
+    }
+
+    /// Whether the key can sign. The others only agree on secrets.
+    pub fn signs(&self) -> bool {
+        match self {
+            Key::X25519(_) => false,
+            Key::X448(_) => false,
+            _ => true,
+        }
+    }
+}
+
+/// Adds the PKCS#8 form of a key in its algorithm's own form to `out`: an RSAPrivateKey or an ECPrivateKey, as in the PEM
+/// blocks `RSA PRIVATE KEY` and `EC PRIVATE KEY`.
+pub fn wrap(key: &[u8], out: &mut Vec<u8>) -> Result<(), Refusal> {
+    let (version, rest) = one(only(key, der::SEQUENCE)?, der::INTEGER)?;
+    let whole = out.len();
+    let done = match der::small(version) {
+        Some(0) => {
+            numbers(key)?;
+            start(ID_RSA, b"\x05\x00", out)
+        }
+        Some(1) => {
+            let (_, rest) = one(rest, der::OCTET_STRING)?;
+            // Without a curve the key is of no use.
+            let (curve, _) = one(rest, der::context(0, true))?;
+            start(ID_EC, curve, out)
+        }
+        _ => return Err(Refusal::Malformed),
+    };
+    if done && der::write(out, der::OCTET_STRING, key) && der::enclose(out, whole, der::SEQUENCE) { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// The version of a key in PKCS#8 and its algorithm.
+pub(crate) fn start(id: &[u8], parameters: &[u8], out: &mut Vec<u8>) -> bool {
+    if !der::write_small(out, 0) {
+        return false;
+    }
+    let algorithm = out.len();
+    der::write(out, der::OBJECT_IDENTIFIER, id) && der::append(out, parameters) && der::enclose(out, algorithm, der::SEQUENCE)
+}
+
+/// Adds a private key in PKCS#8 to `out`, from its parts. `parameters` is a whole element, or nothing.
+pub fn write(algorithm: &[u8], parameters: &[u8], key: &[u8], out: &mut Vec<u8>) -> bool {
+    let whole = out.len();
+    start(algorithm, parameters, out) && der::write(out, der::OCTET_STRING, key) && der::enclose(out, whole, der::SEQUENCE)
+}
+
+/// A private key that is encrypted with a password.
+#[derive(Clone, Copy, Drop)]
+pub struct Encrypted<'a> {
+    pub scheme: Scheme<'a>,
+    data: &'a [u8],
+}
+
+/// Takes an encrypted private key apart (EncryptedPrivateKeyInfo).
+pub fn read_encrypted<'a>(der: &'a [u8]) -> Result<Encrypted<'a>, Refusal> {
+    let (algorithm, rest) = one(only(der, der::SEQUENCE)?, der::SEQUENCE)?;
+    let data = only(rest, der::OCTET_STRING)?;
+    Ok(Encrypted { scheme: pbes::read(algorithm)?, data })
+}
+
+impl<'a> Encrypted<'a> {
+    /// The private key in PKCS#8, for `read`. The rounds come from the budget `left`; see `pbes::Scheme::open`.
+    pub fn open(&self, password: Option<&str>, left: &mut u64) -> Result<Vec<u8>, Refusal> {
+        let mut out = Vec::new();
+        if !der::append(&mut out, self.data) {
+            return Err(Refusal::NoMemory);
+        }
+        let len = self.scheme.open(password, left, &mut out)?;
+        out.truncate(len);
+        // The padding is right by chance now and then, and some ciphers have none. What comes out then isn't a key.
+        if read(&out).is_err() {
+            return Err(Refusal::WrongPassword);
+        }
+        Ok(out)
+    }
+}
+
+/// Adds the encrypted form of a private key in PKCS#8 to `out`. `random` is new random bytes from the system.
+pub fn seal(way: Way, password: &str, rounds: u32, random: &[u8; pbes::RANDOM], key: &[u8], out: &mut Vec<u8>) -> Result<(), Refusal> {
+    let whole = out.len();
+    pbes::seal(way, password, rounds, random, der::OCTET_STRING, key, out)?;
+    if der::enclose(out, whole, der::SEQUENCE) { Ok(()) } else { Err(Refusal::NoMemory) }
+}
