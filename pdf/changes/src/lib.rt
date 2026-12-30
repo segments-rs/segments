@@ -1,0 +1,1021 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What was changed in a PDF file since it was signed.
+//!
+//! A signature covers the file as it was then. Whoever adds to the end of the file later can change anything that a reader sees, and
+//! the signature still fits. So the question is what the later parts do.
+//!
+//! ```
+//! let old = Document::open(&bytes[..end])?;           // the file as it was signed
+//! let new = Document::open(bytes)?;                   // the file as it is
+//! for change in compare(&old, &new)?.iter() {
+//!     if !change.is_allowed { … }                     // `what` it is, on which page, in which field
+//! }
+//! ```
+//!
+//! **Everything counts as a change that isn't on a short list.** All that the old file shows is looked up again in the new one, from
+//! its first dictionary on, through every reference. It has to be the same there, but for these:
+//!
+//! - what the signatures are checked with: certificates, lists and answers;
+//! - a time stamp over the whole file;
+//! - another signature, unless the first signer forbade changes. If that one said what may be done, nothing new may show on a page;
+//! - what goes with a new signature in the structure of a tagged file;
+//! - fields that were filled in, if the author said that they may be;
+//! - the properties, which programs write anew each time: title, dates, the name of the program;
+//! - what no page shows and a new signature brings along: the version, the fonts for fields when the old file needs none, the order in
+//!   which a key goes from field to field.
+//!
+//! That says what the file is for whoever reads it as this crate does. Other programs mend what they find damaged, and then show things
+//! that this crate never saw. So what was added also has to be written to the letter, and whoever mends the file has to find in it just
+//! what its table names: see `Document::unclear`. **Whether the old file itself could be read in two ways isn't looked at.** Whoever signed it saw
+//! one of them. An object that is named, but that nothing in the new file points to, isn't reported.
+//!
+//! **A new signature may show on a page**, and what it shows may lie over what was there. That is so with everybody's signatures, and
+//! is told with the page. A new field that nobody signed may show nothing.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod rules;
+mod same;
+mod tagged;
+#[cfg(test)]
+mod tests;
+
+pub use rules::{rules, Rules};
+
+use document::{Dict, Document, List, Span, Trouble, Value, What as Why};
+use form::{Field, Form, Kind};
+use same::Work;
+
+/// How many changes are told at most. After so many that aren't allowed, nothing more is looked at.
+const TOLD_MOST: usize = 4096;
+const ENOUGH: usize = 64;
+
+/// How many values are compared at most.
+const STEPS_MOST: usize = 1 << 26;
+
+/// What was done to the file.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum What {
+    /// Certificates, lists and answers were added or replaced.
+    Evidence,
+    /// A time stamp over the whole file was added.
+    Stamp,
+    /// A signature was added, and whether it shows on a page.
+    Signature(bool),
+    /// A field for a signature was added, but nobody signed there. And whether it shows anything, which nobody may do.
+    EmptyField(bool),
+    /// A field was filled in, or its value was changed or taken away.
+    Filled,
+    /// The same with a field that the author made read-only. People can't change it, but programs do: they compute a total, or put in who
+    /// signs. So it is as much allowed as the other, and somebody has to look at it.
+    Computed,
+    /// The title, the dates, the name of the program and such.
+    Properties,
+    /// Nobody touched this, but the data of it can't be read, since its length is wrong. It was so when somebody signed. Other programs
+    /// may show something there, and not all of them the same.
+    Unread,
+    /// What was added isn't written so that every program reads it alike: some may show something that this crate can't see.
+    Unclear,
+    /// Something else. This is what a signer doesn't have to expect.
+    Other,
+}
+
+#[derive(Drop)]
+pub struct Change {
+    pub what: What,
+    /// Whether the signer has to expect it: it is on the list, and nothing that the file itself says forbids it.
+    pub is_allowed: bool,
+    /// The number of the object where it is seen.
+    pub object: u32,
+    /// The page, counted from 1.
+    pub page: Option<usize>,
+    /// The name of the field, or of the entry under which the change is, in UTF-8.
+    pub name: Vec<u8>,
+}
+
+/// Where something was found.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Place<'a> {
+    pub object: u32,
+    pub page: Option<usize>,
+    /// The entry of the catalog, of the page or of the field.
+    pub entry: Option<Span<'a>>,
+    /// The number of a field that may be filled in, if this belongs to what it shows.
+    pub filled: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Role {
+    Plain,
+    Catalog,
+    Form,
+    Page(usize),
+    Field(usize),
+    /// The root of the structure.
+    Structure,
+    /// More than one of these, which no honest file has. It has to stay as it was.
+    Mixed,
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Trouble>
+    where T: Drop
+{
+    if list.try_reserve(1).is_ok() && list.push_within_capacity(item).is_ok() { Ok(()) } else { Err(Trouble { what: Why::NoMemory, at: 0 }) }
+}
+
+fn copy(bytes: &[u8]) -> Result<Vec<u8>, Trouble> {
+    let mut out = Vec::new();
+    for b in bytes {
+        push(&mut out, *b)?;
+    }
+    Ok(out)
+}
+
+/// What the value of a field of the new file is.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Signs {
+    /// None.
+    Nothing,
+    /// A signature that the old file doesn't have, or a time stamp.
+    Signature,
+    Stamp,
+    /// Something else, such as the signature of another field.
+    Strange,
+}
+
+/// One comparison.
+#[derive(Drop)]
+struct Comparison<'a> {
+    old: &'a Document<'a>,
+    new: &'a Document<'a>,
+    before: &'a Form<'a>,
+    after: &'a Form<'a>,
+    rules: Rules,
+    /// The full names of the fields that whoever compares has just filled in. With them, those may differ whatever the rules say, and no
+    /// others.
+    intended: Option<&'a [&'a [u8]]>,
+    /// The numbers of the notes that whoever compares has just put on a page, and which of them were met there.
+    notes: &'a [u32],
+    met: Vec<u32>,
+    /// What each object of the old file is.
+    roles: Vec<Role>,
+    /// How each was compared: 1 as a part of a field that may be filled in, 2 as anything else.
+    seen: Vec<u8>,
+    /// The fields of the new file that weren't there, and may be added.
+    fresh: Vec<bool>,
+    /// For each field of the new file: on which page it lies, on which page it or a place of it shows something, and what its own value is.
+    /// The pages count from 1, and 0 is none.
+    lies: Vec<usize>,
+    shows: Vec<usize>,
+    signs: Vec<Signs>,
+    work: Vec<Work<'a>>,
+    changes: Vec<Change>,
+    /// How many of them aren't allowed.
+    wrong: usize,
+    /// How many new elements of the structure were looked at.
+    elements: usize,
+}
+
+/// What was changed from one state of a file to a later one.
+pub fn compare(old: &Document, new: &Document) -> Result<Vec<Change>, Trouble> {
+    run(old, new, None, &[])
+}
+
+/// The same for whoever has just filled in the fields with these full names, and looks whether that is all that they did. These may
+/// have another value, whatever the signatures say about it, and no other field may.
+pub fn compare_filled(old: &Document, new: &Document, names: &[&[u8]]) -> Result<Vec<Change>, Trouble> {
+    run(old, new, Some(names), &[])
+}
+
+/// The same for whoever has just put notes on pages, which are the objects with these numbers. Each is passed over where it lies on a
+/// page, once and only if the old file has no such object. Everything else has to be as it was, and no field may be filled in.
+pub fn compare_noted(old: &Document, new: &Document, notes: &[u32]) -> Result<Vec<Change>, Trouble> {
+    run(old, new, Some(&[]), notes)
+}
+
+fn run(old: &Document, new: &Document, intended: Option<&[&[u8]]>, notes: &[u32]) -> Result<Vec<Change>, Trouble> {
+    let before = Form::read(old)?;
+    let after = Form::read(new)?;
+    let rules = rules(old, &before)?;
+    let mut c = Comparison { old, new, before: &before, after: &after, rules, intended, notes, met: Vec::new(), roles: Vec::new(), seen: Vec::new(), fresh: Vec::new(), lies: Vec::new(), shows: Vec::new(), signs: Vec::new(), work: Vec::new(), changes: Vec::new(), wrong: 0, elements: 0 };
+    match c.run() {
+        Ok(()) => {}
+        Err(why) => {
+            // If something was changed for sure, that is the answer, though there may be more.
+            let mut is_changed = false;
+            for change in &c.changes {
+                is_changed = is_changed || !change.is_allowed && change.what != What::Unread;
+            }
+            if !is_changed || why.what == Why::NoMemory {
+                return Err(why);
+            }
+        }
+    }
+    Ok(c.changes)
+}
+
+const SIGNED: &[&[u8]] = &[b"V", b"AP", b"AS", b"M", b"F"];
+const TYPED: &[&[u8]] = &[b"V", b"AP", b"AS", b"M", b"RV", b"I"];
+
+/// The entries that a new signature field may have. None of them makes a program do anything.
+const NEW_FIELD: &[&[u8]] = &[
+    b"Type", b"Subtype", b"FT", b"T", b"TU", b"TM", b"V", b"Ff", b"F", b"Rect", b"P", b"AP", b"AS", b"MK", b"BS", b"Border", b"DA", b"DR", b"Q", b"Lock", b"SV", b"M",
+    b"NM", b"C", b"H", b"Kids", b"Parent", b"StructParent", b"Contents",
+];
+
+/// Those that a place of a new field doesn't have, or it would be a field by itself.
+const FIELD_ONLY: &[&[u8]] = &[b"T", b"V", b"Kids", b"Lock", b"SV"];
+
+/// How much of an appearance is looked at before it counts as one that shows something.
+const BLANK_MOST: usize = 4096;
+
+/// The comment that programs write where a signature shows nothing. Others could be something to draw for a program that undoes a filter
+/// which this crate didn't see.
+const BLANK: &[u8] = b"% DSBlank";
+
+/// Whether the commands for drawing something draw nothing: there are only blanks, that one comment, and states that are kept and given
+/// back.
+fn draws_nothing(commands: &[u8]) -> bool {
+    let mut at = 0usize;
+    for _ in 0..commands.len() {
+        let rest = commands.get(at..).unwrap_or(b"");
+        match rest {
+            [] => return true,
+            [9 | 10 | 13 | 32 | b'q' | b'Q', ..] => at = at.saturating_add(1),
+            _ if rest.starts_with(BLANK) => match rest.get(BLANK.len()) {
+                None | Some(10 | 13) => at = at.saturating_add(BLANK.len()),
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_one_of(name: &Span, names: &[&[u8]]) -> bool {
+    for own in names {
+        if name.is(*own) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_among(name: &[u8], names: &[&[u8]]) -> bool {
+    for own in names {
+        if name == *own {
+            return true;
+        }
+    }
+    false
+}
+
+impl<'a> Comparison<'a> {
+    fn run(&mut self) -> Result<(), Trouble> {
+        let nowhere = Place { object: 0, page: None, entry: None, filled: None };
+        let (Some(Value::Ref(root, generation)), Some(Value::Ref(own, version))) = (self.old.trailer().get(b"Root")?, self.new.trailer().get(b"Root")?) else {
+            return self.tell(What::Other, false, &nowhere, b"Root");
+        };
+        // Whoever signed an earlier state may have seen it from its front.
+        let turns = self.old.bytes().len() != self.new.bytes().len() && (self.new.has_two_starts() || self.is_signed()? && self.old.has_two_starts());
+        let is_unclear = match self.new.unclear(self.old.bytes().len()) {
+            Ok(place) => place.is_some(),
+            Err(why) if why.what == Why::NoMemory => return Err(why),
+            // What can't be read here, others mend.
+            Err(_) => true,
+        };
+        if turns || is_unclear {
+            self.tell(What::Unclear, false, &nowhere, b"")?;
+        }
+        if self.old.is_encrypted() != self.new.is_encrypted() {
+            self.tell(What::Other, false, &nowhere, b"Encrypt")?;
+        }
+        self.assign(root)?;
+        self.find_places()?;
+        self.find_fresh()?;
+        let mut info = Place { object: 0, page: None, entry: None, filled: None };
+        let (a, b) = (self.old.at(&self.old.trailer(), b"Info")?, self.new.at(&self.new.trailer(), b"Info")?);
+        if let Some(Value::Ref(number, _)) = self.new.trailer().get(b"Info")? {
+            info.object = number;
+        }
+        if !same::is_written_alike(&a, &b) {
+            self.tell(What::Properties, true, &info, b"Info")?;
+        }
+        // The pages first, so that what several things use is told with the page that shows it.
+        for n in 0..self.before.pages.len() {
+            if let Some(page) = self.before.pages.get(n) {
+                self.visit(page.number, page.generation, &Place { object: page.number, page: Some(n.saturating_add(1)), entry: None, filled: None })?;
+            }
+            self.drain()?;
+        }
+        if root == own && generation == version {
+            self.visit(root, generation, &Place { object: root, page: None, entry: None, filled: None })?;
+        } else {
+            // It has another number, which nobody sees.
+            let (x, y) = (self.old.catalog()?, self.new.catalog()?);
+            self.catalogs(&x, &y, &Place { object: own, page: None, entry: None, filled: None })?;
+        }
+        self.drain()?;
+        for n in 0..self.before.pages.len() {
+            if let Some(page) = self.before.pages.get(n) {
+                let Value::Dict(own) = self.new.object(page.number, page.generation)?.value else { continue };
+                let place = Place { object: page.number, page: Some(n.saturating_add(1)), entry: None, filled: None };
+                let (old, new) = (value_of(&page.dict, b"Parent")?, value_of(&own, b"Parent")?);
+                push(&mut self.work, Work { old, new, place })?;
+            }
+            self.drain()?;
+        }
+        Ok(())
+    }
+
+    /// Whether anybody signed the old file.
+    fn is_signed(&self) -> Result<bool, Trouble> {
+        for field in &self.before.fields {
+            if field.kind == Kind::Signature && field.is_filled()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Notes what the objects of the old file are. One that is two things at once is neither.
+    fn assign(&mut self, root: u32) -> Result<(), Trouble> {
+        for _ in 0..self.old.next_number() {
+            push(&mut self.roles, Role::Plain)?;
+            push(&mut self.seen, 0)?;
+        }
+        self.role(root, Role::Catalog);
+        if let Some(Value::Ref(number, _)) = self.old.catalog()?.get(b"AcroForm")? {
+            self.role(number, Role::Form);
+        }
+        if let Some(Value::Ref(number, _)) = self.old.catalog()?.get(b"StructTreeRoot")? {
+            self.role(number, Role::Structure);
+        }
+        for n in 0..self.before.pages.len() {
+            if let Some(page) = self.before.pages.get(n) {
+                self.role(page.number, Role::Page(n));
+            }
+        }
+        for n in 0..self.before.fields.len() {
+            if let Some(field) = self.before.fields.get(n) {
+                self.role(field.number, Role::Field(n));
+            }
+        }
+        Ok(())
+    }
+
+    fn role(&mut self, number: u32, role: Role) {
+        if let Some(own) = self.roles.get_mut(number as usize) {
+            *own = if *own == Role::Plain { role } else { Role::Mixed };
+        }
+    }
+
+    /// Finds out where the fields of the new file lie, and what their values are.
+    fn find_places(&mut self) -> Result<(), Trouble> {
+        let (new, after) = (self.new, self.after);
+        self.lies = after.lies(new)?;
+        for _ in 0..after.fields.len() {
+            push(&mut self.shows, 0)?;
+        }
+        // How many fields have each object as their value.
+        let mut users: Vec<u8> = Vec::new();
+        for _ in 0..new.next_number() {
+            push(&mut users, 0)?;
+        }
+        for field in &after.fields {
+            if let Some(Value::Ref(number, _)) = field.dict.get(b"V")? {
+                if let Some(count) = users.get_mut(number as usize) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        for field in &after.fields {
+            let own = match field.dict.get(b"V")? {
+                None => Signs::Nothing,
+                Some(Value::Ref(number, generation)) if users.get(number as usize) == Some(&1) && !self.old.has(number) => match new.object(number, generation)?.value {
+                    Value::Dict(signature) => match new.at(&signature, b"SubFilter")?.value {
+                        Value::Name(kind) if kind.is(b"ETSI.RFC3161") => Signs::Stamp,
+                        _ => Signs::Signature,
+                    },
+                    _ => Signs::Strange,
+                },
+                _ => Signs::Strange,
+            };
+            push(&mut self.signs, own)?;
+        }
+        for n in 0..after.fields.len() {
+            let Some(field) = after.fields.get(n) else { break };
+            let page = self.lies.get(n).copied().unwrap_or(0);
+            let top = after.whole(n);
+            // An empty box is seen only by who signs there. With a signature, it may stand for that.
+            let is_empty = self.signs.get(top).copied() == Some(Signs::Nothing) && self.is_blank(&field.dict)?;
+            if page > 0 && !is_empty && is_visible(new, &field.dict)? {
+                if let Some(own) = self.shows.get_mut(top) {
+                    if *own == 0 {
+                        *own = page;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a place on a page has no look of its own.
+    fn is_blank(&self, dict: &Dict) -> Result<bool, Trouble> {
+        if let Some(look) = self.new.dict_at(dict, b"MK")? {
+            let mut rest = look.entries();
+            for _ in look.span.from..look.span.to {
+                let Some((name, _, _, _)) = rest.entry()? else { break };
+                // Which way it is turned.
+                if !name.is(b"R") {
+                    return Ok(false);
+                }
+            }
+        }
+        let Some(looks) = self.new.dict_at(dict, b"AP")? else { return Ok(true) };
+        let mut rest = looks.entries();
+        for _ in looks.span.from..looks.span.to {
+            let Some((_, value, _, _)) = rest.entry()? else { break };
+            let own = self.new.follow(value)?;
+            let is_right = match own.value {
+                Value::Null => true,
+                Value::Dict(_) if own.data.is_some() => match self.new.unpacked(&own, BLANK_MOST) {
+                    Ok(commands) => draws_nothing(commands.as_slice()),
+                    Err(why) if why.what == Why::NoMemory => return Err(why),
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !is_right {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Finds the fields that are new. One that may be added is for a signature, has a number that nothing in the old file has, hangs
+    /// in the form itself, and has no entries that make a program do something. It may have places on pages below it, which are no
+    /// fields themselves.
+    fn find_fresh(&mut self) -> Result<(), Trouble> {
+        let after = self.after;
+        for n in 0..after.fields.len() {
+            let mut is_fresh = false;
+            if let Some(field) = after.fields.get(n) {
+                let is_place = field.parent.is_some();
+                let is_below = match field.parent {
+                    None => true,
+                    Some(parent) => match after.fields.get(parent) {
+                        Some(above) => self.fresh.get(parent).copied() == Some(true) && above.parent.is_none(),
+                        None => false,
+                    },
+                };
+                if field.kind == Kind::Signature && is_below && !self.old.has(field.number) && self.signs.get(n).copied() != Some(Signs::Strange) {
+                    is_fresh = self.is_harmless(&field.dict, is_place, self.lies.get(n).copied().unwrap_or(0) > 0)?;
+                }
+                if let (false, Some(parent)) = (is_fresh, field.parent) {
+                    // One bad place spoils the field.
+                    if let Some(above) = self.fresh.get_mut(parent) {
+                        *above = false;
+                    }
+                }
+            }
+            push(&mut self.fresh, is_fresh)?;
+        }
+        Ok(())
+    }
+
+    fn is_harmless(&self, dict: &Dict, is_place: bool, is_on_page: bool) -> Result<bool, Trouble> {
+        let mut rest = dict.entries();
+        for _ in dict.span.from..dict.span.to {
+            let Some((name, _, _, _)) = rest.entry()? else { break };
+            if !is_one_of(&name, NEW_FIELD) || is_place && is_one_of(&name, FIELD_ONLY) {
+                return Ok(false);
+            }
+        }
+        // A note, for one, shows what it says without any look of its own.
+        Ok(match self.new.at(dict, b"Subtype")?.value {
+            Value::Null => !is_on_page,
+            Value::Name(kind) => kind.is(b"Widget"),
+            _ => false,
+        })
+    }
+
+    /// Compares an object with what has its number now, if that wasn't done already.
+    fn visit(&mut self, number: u32, generation: u32, place: &Place<'a>) -> Result<(), Trouble> {
+        let Some(seen) = self.seen.get_mut(number as usize) else {
+            // The old file has nothing there, and the new one mustn't either.
+            if self.new.has(number) {
+                self.other(place)?;
+            }
+            return Ok(());
+        };
+        let how = if place.filled.is_some() { 1 } else { 2 };
+        if *seen >= how {
+            return Ok(());
+        }
+        *seen = how;
+        // If it wasn't written again, it can only differ in what it refers to. So it doesn't matter then that the file was damaged here
+        // already when it was signed.
+        let is_same_place = self.old.is_same_place(self.new, number);
+        let generation = if is_same_place { self.old.generation(number) } else { generation };
+        let mut place = *place;
+        place.object = number;
+        let (a, b) = match (self.old.object(number, generation), self.new.object(number, generation)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(x), Err(y)) if is_same_place && x.what == Why::Stream && y.what == Why::Stream => {
+                self.tell(What::Unread, false, &place, b"")?;
+                (self.old.bare(number)?, self.new.bare(number)?)
+            }
+            // Who writes something again that nobody could read changes it.
+            (Err(why), _) if !is_same_place && why.what != Why::NoMemory => return self.other(&place),
+            (Err(why), _) | (_, Err(why)) => return Err(why),
+        };
+        match (a.data, b.data) {
+            (None, None) => {}
+            (Some(x), Some(y)) if x.len() == y.len() && x == y => {}
+            _ => return self.other(&place),
+        }
+        let role = match self.roles.get(number as usize) {
+            Some(role) => *role,
+            None => Role::Plain,
+        };
+        if let (Value::Dict(x), Value::Dict(y)) = (a.value, b.value) {
+            match role {
+                Role::Catalog => return self.catalogs(&x, &y, &place),
+                Role::Form => return self.forms(Some(x), Some(y), &place),
+                Role::Page(n) => return self.pages(n, &x, &y, &place),
+                Role::Field(n) => return self.field(n, &x, &y, &place),
+                Role::Structure => return self.tree(Some(x), Some(y), &place),
+                Role::Plain if tagged::is_element(&x)? && tagged::is_element(&y)? => return self.element(&x, &y, &place),
+                Role::Plain | Role::Mixed => {}
+            }
+        }
+        push(&mut self.work, Work { old: a.value, new: b.value, place })
+    }
+
+    /// Compares everything that waits for it.
+    fn drain(&mut self) -> Result<(), Trouble> {
+        for _ in 0..STEPS_MOST {
+            let Some(next) = self.work.pop() else { return Ok(()) };
+            match same::step(&next, &mut self.work)? {
+                same::Step::Same => {}
+                same::Step::Differs => self.other(&next.place)?,
+                same::Step::Object(number, generation) => self.visit(number, generation, &next.place)?,
+            }
+            if self.wrong >= ENOUGH {
+                self.work.clear();
+                return Ok(());
+            }
+        }
+        Err(Trouble { what: Why::TooLarge, at: 0 })
+    }
+
+    /// The document's own dictionary.
+    fn catalogs(&mut self, x: &Dict<'a>, y: &Dict<'a>, place: &Place<'a>) -> Result<(), Trouble> {
+        if !self.is_same_ref(x, y, b"DSS")? || self.is_replaced(value_of(x, b"DSS")?, value_of(y, b"DSS")?, place)? {
+            self.tell(What::Evidence, true, place, b"DSS")?;
+        }
+        // Many programs write it again with the length that it had before, and it doesn't show.
+        let is_untouched = match (x.get(b"Metadata")?, y.get(b"Metadata")?) {
+            (Some(Value::Ref(a, g)), Some(Value::Ref(b, h))) => a == b && g == h && self.old.is_same_place(self.new, a),
+            _ => false,
+        };
+        if !is_untouched && !same::is_written_alike(&self.old.at(x, b"Metadata")?, &self.new.at(y, b"Metadata")?) {
+            self.tell(What::Properties, true, place, b"Metadata")?;
+        }
+        let mut form = *place;
+        if let Some(Value::Ref(number, _)) = x.get(b"AcroForm")? {
+            form.object = number;
+        }
+        self.forms(self.old.dict_at(x, b"AcroForm")?, self.new.dict_at(y, b"AcroForm")?, &form)?;
+        let (a, b) = (value_of(x, b"StructTreeRoot")?, value_of(y, b"StructTreeRoot")?);
+        match (a, b) {
+            (Value::Ref(m, _), Value::Ref(n, _)) if m == n => push(&mut self.work, Work { old: a, new: b, place: *place })?,
+            _ => {
+                let mut own = *place;
+                if let Value::Ref(number, _) = b {
+                    own.object = number;
+                }
+                self.tree(self.old.dict_at(x, b"StructTreeRoot")?, self.new.dict_at(y, b"StructTreeRoot")?, &own)?;
+            }
+        }
+        // A signature may need a newer version of the format, and says so here.
+        self.entries(x, y, place, &[b"DSS", b"Metadata", b"AcroForm", b"StructTreeRoot", b"Version", b"Extensions"])
+    }
+
+    /// Whether anything of what signatures are checked with is another now. Nothing in there is ever shown, so it doesn't matter what.
+    fn is_replaced(&self, a: Value<'a>, b: Value<'a>, place: &Place<'a>) -> Result<bool, Trouble> {
+        let mut seen: Vec<bool> = Vec::new();
+        for _ in 0..self.old.next_number() {
+            push(&mut seen, false)?;
+        }
+        let mut work = Vec::new();
+        push(&mut work, Work { old: a, new: b, place: *place })?;
+        for _ in 0..STEPS_MOST {
+            let Some(next) = work.pop() else { return Ok(false) };
+            let number = match same::step(&next, &mut work) {
+                Ok(same::Step::Same) => continue,
+                Ok(same::Step::Object(number, _)) => number,
+                Err(why) if why.what == Why::NoMemory => return Err(why),
+                _ => return Ok(true),
+            };
+            let Some(mark) = seen.get_mut(number as usize) else {
+                if self.new.has(number) {
+                    return Ok(true);
+                }
+                continue;
+            };
+            if *mark {
+                continue;
+            }
+            *mark = true;
+            if !self.old.has(number) && !self.new.has(number) {
+                continue;
+            }
+            if !self.old.is_same_place(self.new, number) {
+                return Ok(true);
+            }
+            match (self.old.bare(number), self.new.bare(number)) {
+                (Ok(x), Ok(y)) => push(&mut work, Work { old: x.value, new: y.value, place: *place })?,
+                _ => return Ok(true),
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_same_ref(&self, x: &Dict, y: &Dict, name: &[u8]) -> Result<bool, Trouble> {
+        Ok(match (x.get(name)?, y.get(name)?) {
+            (Some(Value::Ref(a, b)), Some(Value::Ref(c, d))) => a == c && b == d,
+            (Some(Value::Ref(_, _)), _) | (_, Some(Value::Ref(_, _))) => false,
+            _ => true,
+        })
+    }
+
+    /// The form. A new one may only bring signatures.
+    fn forms(&mut self, x: Option<Dict<'a>>, y: Option<Dict<'a>>, place: &Place<'a>) -> Result<(), Trouble> {
+        let mut place = *place;
+        let (x, y) = match (x, y) {
+            (None, None) => return Ok(()),
+            (Some(_), None) => return self.tell(What::Other, false, &place, b"AcroForm"),
+            (None, Some(y)) => {
+                let but: &[&[u8]] = if self.needs_fonts()? { &[b"Fields", b"SigFlags"] } else { &[b"Fields", b"SigFlags", b"DA", b"DR"] };
+                let mut rest = y.entries();
+                for _ in y.span.from..y.span.to {
+                    let Some((name, _, _, _)) = rest.entry()? else { break };
+                    if !is_one_of(&name, but) {
+                        place.entry = Some(name);
+                        self.other(&place)?;
+                    }
+                }
+                let new = self.new.list_at(&y, b"Fields")?;
+                return self.lists(None, new, &place, b"Fields");
+            }
+            (Some(x), Some(y)) => (x, y),
+        };
+        let (a, b) = (self.old.list_at(&x, b"Fields")?, self.new.list_at(&y, b"Fields")?);
+        self.lists(a, b, &place, b"Fields")?;
+        if self.needs_fonts()? {
+            self.entries(&x, &y, &place, &[b"Fields", b"SigFlags"])
+        } else {
+            self.entries(&x, &y, &place, &[b"Fields", b"SigFlags", b"DA", b"DR"])
+        }
+    }
+
+    /// Whether anything on a page may be drawn with the fonts and by the rules of the form: a field that isn't a signature, or a note
+    /// without a look of its own.
+    fn needs_fonts(&self) -> Result<bool, Trouble> {
+        for field in &self.before.fields {
+            if field.kind != Kind::Signature {
+                return Ok(true);
+            }
+        }
+        for page in &self.before.pages {
+            let Some(list) = self.old.list_at(&page.dict, b"Annots")? else { continue };
+            let mut items = list.items();
+            for _ in list.span.from..list.span.to {
+                let Some(item) = items.next()? else { break };
+                if let Value::Ref(number, _) = item {
+                    if self.before.field(number).is_some() {
+                        continue;
+                    }
+                }
+                let Value::Dict(note) = self.old.follow(item)?.value else { continue };
+                let has_look = match self.old.dict_at(&note, b"AP")? {
+                    Some(looks) => !same::is_null(&self.old.at(&looks, b"N")?.value),
+                    None => false,
+                };
+                let is_plain = match self.old.at(&note, b"Subtype")?.value {
+                    Value::Name(kind) => kind.is(b"Link") || kind.is(b"Popup"),
+                    _ => false,
+                };
+                if !has_look && !is_plain {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// A list of fields, or of what lies on a page: everything old has to be there in the same order. Between it, before it and after it
+    /// may be fields that may be added.
+    fn lists(&mut self, x: Option<List<'a>>, y: Option<List<'a>>, place: &Place<'a>, name: &[u8]) -> Result<(), Trouble> {
+        let mut old = match x {
+            Some(list) => Some(list.items()),
+            None => None,
+        };
+        let Some(list) = y else {
+            if let Some(rest) = &mut old {
+                if rest.next()?.is_some() {
+                    return self.tell(What::Other, false, place, name);
+                }
+            }
+            return Ok(());
+        };
+        let mut new = list.items();
+        let mut a = match &mut old {
+            Some(rest) => rest.next()?,
+            None => None,
+        };
+        for _ in list.span.from..list.span.to.saturating_add(1) {
+            let b = new.next()?;
+            if let Some(Value::Ref(number, _)) = b {
+                let is_expected = match a {
+                    Some(Value::Ref(old, _)) => old == number,
+                    _ => false,
+                };
+                if !is_expected && self.is_fresh(number) {
+                    self.added(number)?;
+                    continue;
+                }
+                if !is_expected && name == b"Annots" && self.notes.contains(&number) && !self.met.as_slice().contains(&number) && !self.old.has(number) {
+                    push(&mut self.met, number)?;
+                    continue;
+                }
+            }
+            match (a, b) {
+                (None, None) => break,
+                (Some(Value::Ref(a, x)), Some(Value::Ref(b, y))) if a != b || x != y => return self.tell(What::Other, false, place, name),
+                (Some(a), Some(b)) => push(&mut self.work, Work { old: a, new: b, place: *place })?,
+                _ => return self.tell(What::Other, false, place, name),
+            }
+            a = match &mut old {
+                Some(rest) => rest.next()?,
+                None => None,
+            };
+        }
+        Ok(())
+    }
+
+    /// Whether this object is a field that may be added.
+    fn is_fresh(&self, number: u32) -> bool {
+        match self.after.field(number) {
+            Some(n) => self.fresh.get(n).copied() == Some(true),
+            None => false,
+        }
+    }
+
+    /// Tells about a field that is new, once.
+    fn added(&mut self, number: u32) -> Result<(), Trouble> {
+        let after = self.after;
+        let Some(n) = after.field(number) else { return Ok(()) };
+        // The field stands for all of its places.
+        let n = after.whole(n);
+        let Some(field) = after.fields.get(n) else { return Ok(()) };
+        for change in &self.changes {
+            // The page comes first, and then the form has it again.
+            if change.object == field.number {
+                return Ok(());
+            }
+        }
+        let page = self.shows.get(n).copied().unwrap_or(0);
+        let shows = page > 0;
+        let what = match self.signs.get(n) {
+            Some(Signs::Stamp) if !shows => What::Stamp,
+            Some(Signs::Stamp | Signs::Signature) => What::Signature(shows),
+            _ => What::EmptyField(shows),
+        };
+        let is_allowed = match what {
+            What::Stamp => true,
+            // Something new on a page of a file whose author said what may be done with it could cover what the author vouched for.
+            What::Signature(shows) => self.rules.allows_signatures() && !(shows && self.rules.permission.is_some()),
+            _ => self.rules.allows_signatures() && !shows,
+        };
+        let place = Place { object: field.number, page: if shows { Some(page) } else { None }, entry: None, filled: None };
+        self.tell(what, is_allowed, &place, field.name.as_slice())
+    }
+
+    fn pages(&mut self, n: usize, x: &Dict<'a>, y: &Dict<'a>, place: &Place<'a>) -> Result<(), Trouble> {
+        let place = Place { object: place.object, page: Some(n.saturating_add(1)), entry: None, filled: None };
+        let (a, b) = (self.old.list_at(x, b"Annots")?, self.new.list_at(y, b"Annots")?);
+        self.lists(a, b, &place, b"Annots")?;
+        // What is above a page isn't part of it, and has its turn after everything else. A page gets the other two with its first field in a
+        // tagged file: that the keyboard goes through its fields in the order of the structure, and a number there.
+        let has_order = match (value_of(x, b"Tabs")?, value_of(y, b"Tabs")?) {
+            (Value::Null, Value::Name(_)) => true,
+            _ => false,
+        };
+        let has_number = match (value_of(x, b"StructParents")?, value_of(y, b"StructParents")?) {
+            (Value::Null, Value::Int(number)) => self.is_new_number(number)?,
+            _ => false,
+        };
+        let but: &[&[u8]] = match (has_order, has_number) {
+            (true, true) => &[b"Annots", b"Parent", b"Tabs", b"StructParents"],
+            (true, false) => &[b"Annots", b"Parent", b"Tabs"],
+            (false, true) => &[b"Annots", b"Parent", b"StructParents"],
+            (false, false) => &[b"Annots", b"Parent"],
+        };
+        self.entries(x, y, &place, but)
+    }
+
+    /// A field that was there already. One that isn't signed may be signed, and others may be filled in if the author allows it.
+    fn field(&mut self, n: usize, x: &Dict<'a>, y: &Dict<'a>, place: &Place<'a>) -> Result<(), Trouble> {
+        let (before, after) = (self.before, self.after);
+        let Some(field) = before.fields.get(n) else { return Ok(()) };
+        let mut place = *place;
+        place.filled = None;
+        let is_there = match after.field(field.number) {
+            Some(m) => match after.fields.get(m) {
+                Some(own) => own.kind == field.kind && own.name.as_slice() == field.name.as_slice(),
+                None => false,
+            },
+            None => false,
+        };
+        if !is_there {
+            return self.tell(What::Other, false, &place, field.name.as_slice());
+        }
+        let own = before.whole(n);
+        let open = match field.kind {
+            Kind::Signature => {
+                let was_signed = x.get(b"V")?.is_some() || self.is_filled(before, n)?;
+                if was_signed { &[] } else { SIGNED }
+            }
+            // A button that is only pushed has no value, and what it shows is part of the page.
+            Kind::Button if self.flags(n)? & 0x10000 != 0 => &[],
+            _ => TYPED,
+        };
+        for name in open {
+            let (a, b) = (value_of(x, *name)?, value_of(y, *name)?);
+            let mut inner = place;
+            inner.filled = Some(own);
+            push(&mut self.work, Work { old: a, new: b, place: inner })?;
+        }
+        if field.kind == Kind::Signature && !open.is_empty() && self.names_page(field.number, x, y)? {
+            return self.entries(x, y, &place, &[b"V", b"AP", b"AS", b"M", b"F", b"P"]);
+        }
+        self.entries(x, y, &place, open)
+    }
+
+    /// Whether a field says now on which page it lies, and is right, and didn't say it before.
+    fn names_page(&self, number: u32, x: &Dict, y: &Dict) -> Result<bool, Trouble> {
+        let (None, Some(Value::Ref(named, _))) = (x.get(b"P")?, y.get(b"P")?) else { return Ok(false) };
+        let Some(field) = self.after.field(number) else { return Ok(false) };
+        let page = self.lies.get(field).copied().unwrap_or(0);
+        Ok(match self.after.pages.get(page.wrapping_sub(1)) {
+            Some(page) => page.number == named,
+            None => false,
+        })
+    }
+
+    /// What may be done with a field that isn't a signature. It may stand at a field above it.
+    fn flags(&self, n: usize) -> Result<i64, Trouble> {
+        let mut own = n;
+        for _ in 0..self.before.fields.len() {
+            let Some(field) = self.before.fields.get(own) else { break };
+            if let Value::Int(flags) = self.old.at(&field.dict, b"Ff")?.value {
+                return Ok(flags);
+            }
+            match field.parent {
+                Some(parent) => own = parent,
+                None => break,
+            }
+        }
+        Ok(0)
+    }
+
+    /// Whether the field that this belongs to has a value.
+    fn is_filled(&self, form: &Form, n: usize) -> Result<bool, Trouble> {
+        match form.fields.get(form.whole(n)) {
+            Some(field) => field.is_filled(),
+            None => Ok(false),
+        }
+    }
+
+    /// All entries of two dictionaries but these.
+    fn entries(&mut self, x: &Dict<'a>, y: &Dict<'a>, place: &Place<'a>, but: &[&[u8]]) -> Result<(), Trouble> {
+        let mut rest = x.entries();
+        for _ in x.span.from..x.span.to {
+            let Some((name, value, _, _)) = rest.entry()? else { break };
+            if !is_one_of(&name, but) {
+                let mut inner = *place;
+                inner.entry = Some(name);
+                let (mut old, mut new) = (value, same::under(y, &name)?);
+                if name.is(b"Resources") {
+                    // What a page is drawn with is only a list of names, whatever number it has.
+                    if let (Value::Dict(a), Value::Dict(b)) = (self.old.follow(old)?.value, self.new.follow(new)?.value) {
+                        old = Value::Dict(a);
+                        new = Value::Dict(b);
+                    }
+                }
+                push(&mut self.work, Work { old, new, place: inner })?;
+            }
+        }
+        let mut rest = y.entries();
+        for _ in y.span.from..y.span.to {
+            let Some((name, value, _, _)) = rest.entry()? else { break };
+            if !is_one_of(&name, but) {
+                if let Value::Null = same::under(x, &name)? {
+                    let mut inner = *place;
+                    inner.entry = Some(name);
+                    push(&mut self.work, Work { old: Value::Null, new: value, place: inner })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells about a difference that nothing special is known about.
+    fn other(&mut self, place: &Place<'a>) -> Result<(), Trouble> {
+        if let Some(n) = place.filled {
+            let before = self.before;
+            let Some(field) = before.fields.get(n) else { return Ok(()) };
+            let own = Place { object: field.number, page: place.page, entry: None, filled: None };
+            for change in &self.changes {
+                if change.object == field.number && change.name.as_slice() == field.name.as_slice() {
+                    return Ok(());
+                }
+            }
+            let is_locked = self.rules.locks(field.name.as_slice());
+            if field.kind != Kind::Signature {
+                let what = if self.flags(n)? & 1 != 0 { What::Computed } else { What::Filled };
+                let is_allowed = match self.intended {
+                    // Nobody fills in one that is read-only.
+                    Some(names) => what == What::Filled && is_among(field.name.as_slice(), names),
+                    None => self.rules.allows_filling() && !is_locked,
+                };
+                return self.tell(what, is_allowed, &own, field.name.as_slice());
+            }
+            // Somebody signed in a field that was there for it. If nobody did, there is no reason for it to look different.
+            let after = self.after;
+            let Some(new) = after.field(field.number) else { return Ok(()) };
+            let lies = self.lies.get(new).copied().unwrap_or(0);
+            let new = after.whole(new);
+            let page = self.shows.get(new).copied().unwrap_or(0);
+            let own = Place { object: own.object, page: if page > 0 { Some(page) } else { None }, entry: None, filled: None };
+            return match self.signs.get(new) {
+                Some(Signs::Stamp) if page == 0 => self.tell(What::Stamp, !is_locked, &own, field.name.as_slice()),
+                Some(Signs::Stamp | Signs::Signature) => self.tell(What::Signature(page > 0), self.rules.allows_signatures() && !is_locked, &own, field.name.as_slice()),
+                _ => self.tell(What::Other, false, &Place { page: if lies > 0 { Some(lies) } else { None }, ..own }, field.name.as_slice()),
+            };
+        }
+        let name = match place.entry {
+            Some(name) => name.name()?,
+            None => Vec::new(),
+        };
+        for change in &self.changes {
+            if change.what == What::Other && change.object == place.object && change.name.as_slice() == name.as_slice() {
+                return Ok(());
+            }
+        }
+        self.tell(What::Other, false, place, name.as_slice())
+    }
+
+    fn tell(&mut self, what: What, is_allowed: bool, place: &Place<'a>, name: &[u8]) -> Result<(), Trouble> {
+        if self.changes.len() >= TOLD_MOST {
+            return Err(Trouble { what: Why::TooLarge, at: 0 });
+        }
+        if !is_allowed {
+            self.wrong = self.wrong.saturating_add(1);
+        }
+        let name = copy(name)?;
+        push(&mut self.changes, Change { what, is_allowed, object: place.object, page: place.page, name })
+    }
+}
+
+fn value_of<'a>(dict: &Dict<'a>, name: &[u8]) -> Result<Value<'a>, Trouble> {
+    Ok(match dict.get(name)? {
+        Some(value) => value,
+        None => Value::Null,
+    })
+}
+
+/// Whether what lies on a page takes any room there and isn't hidden.
+fn is_visible(file: &Document, dict: &Dict) -> Result<bool, Trouble> {
+    let hidden = match file.at(dict, b"F")?.value {
+        // `NoView` hides it only from some programs, and not from paper. A number that is too long becomes another in some programs.
+        Value::Int(flags) => flags & 2 != 0 && flags.unsigned_abs() <= i32::MAX as u64,
+        _ => false,
+    };
+    let Some(list) = file.list_at(dict, b"Rect")? else { return Ok(false) };
+    let mut items = list.items();
+    let mut sides = [Value::Null; 4];
+    for side in sides.iter_mut() {
+        if let Some(value) = items.next()? {
+            *side = value;
+        }
+    }
+    let [a, b, c, d] = sides;
+    Ok(!hidden && !same::is_same_number(&a, &c) && !same::is_same_number(&b, &d))
+}
