@@ -1,0 +1,1056 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A DHCP client for IPv6 (RFC 9915): it gets an address, a prefix for the networks behind a router, or both, keeps them for as
+//! long as the server lets it, and gives them back.
+//!
+//! It does no IO and has no clock: it is told what came and what time it is, and says what to send and when to be called again.
+//!
+//! Proved: `lease` never gives an address or a prefix whose time is over, and only a server's answer gives them time. Only a
+//! message with this client's name and the number of its last question changes anything. Each question has the kind that the RFC
+//! wants for that moment, the client's name, and the name of the server that it is meant for.
+//!
+//! How to use it:
+//!
+//! 1. Call `wake` when `due` says so. If it says `Send`, send `message`, from port 546 to port 547 of `dhcp6_wire::ALL_SERVERS`.
+//! 2. Give each packet that comes to port 546 to `receive`. If it says `AskNow`, send `message`. If it says `Settled`, `lease` has
+//!    the address and the prefix.
+//! 3. Before you use a new address, ask with [ndp](/s/ndp) whether somebody else has it. If so, call `decline`.
+//! 4. Look at `lease` again when `wake` says `Lost`, or `receive` says `Refused`.
+//!
+//! The messages go out from this station's address on the link, which [slaac](/s/slaac) makes.
+//!
+//! The random numbers are the caller's, and have to be hard to guess: they are all that keeps out answers of a stranger who can't
+//! see the questions. One who can see them can answer, too, since DHCP has no signatures.
+//!
+//! [dhcp6_wire](/s/dhcp6_wire) has the messages, and [dhcp_client](/s/dhcp_client) does the same for IPv4. The router comes from
+//! the routers' own messages ([ndp](/s/ndp)), never from DHCP. Not here: more than one address and one prefix, the short exchange
+//! (Rapid Commit), a server that asks its clients to come (Reconfigure), and asking again on another link (Confirm).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod frames;
+#[cfg(test)]
+mod tests;
+
+use dhcp6_wire::{Address, Association, Head, Prefix};
+
+ghost { from Rattle.dhcp6_wire.specs use Names, read as heard };
+ghost { from native.List use take };
+ghost { from native.Bool use eqb };
+
+/// Times are in microseconds.
+const SECOND: u64 = 1_000_000;
+const NEVER: u64 = 0xffff_ffff_ffff_ffff;
+
+/// No message is larger.
+pub const SIZE: usize = 256;
+
+// How long to wait for the first answer, how long at most, and how often to ask (RFC 9915, 7.6). 0 is for ever.
+const SOLICIT_MOST: u32 = 3600;
+const REQUESTS: u8 = 10;
+const LEAVES: u8 = 4;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum State {
+    /// Nothing is asked until `due`.
+    Waiting,
+    /// Asked which servers there are.
+    Soliciting,
+    /// Asked one server for what it offered.
+    Requesting,
+    /// There is a lease, and nothing to do until `due`.
+    Bound,
+    /// Asked the lease's server for more time.
+    Renewing,
+    /// Asked all servers for more time.
+    Rebinding,
+    /// Said that somebody else has the address.
+    Declining,
+    /// Gave everything back.
+    Releasing,
+    /// Everything is given back, and the client does nothing more.
+    Off,
+}
+
+/// What a client asks for.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Wish {
+    pub address: bool,
+    /// A prefix of about this length. 0 leaves it to the server.
+    pub prefix: Option<u8>,
+}
+
+/// An address, whose `length` is 128, or a prefix.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Part {
+    pub bits: [u8; 16],
+    pub length: u8,
+    /// Until when to begin new connections with it, and until when to use it at all. All ones: for ever.
+    pub preferred: u64,
+    pub end: u64,
+}
+
+/// What a client has now.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Lease {
+    pub address: Option<Part>,
+    pub prefix: Option<Part>,
+    /// Name servers.
+    pub names: [Option<[u8; 16]>; 3],
+}
+
+/// What to do now.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Act {
+    Nothing,
+    /// Send `message`.
+    Send,
+    /// The address or the prefix is over. See what `lease` still has, and call `wake` again.
+    Lost,
+}
+
+/// What a message meant.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum News {
+    /// It wasn't for this client, or not an answer to its question.
+    Unrelated,
+    /// It was, and there is nothing to do.
+    Noted,
+    /// Send `message`.
+    AskNow,
+    /// There is a lease, or it has more time.
+    Settled,
+    /// The server gives nothing. `lease` may have less than before.
+    Refused,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Client {
+    name: [u8; 10],
+    /// The number of this client's groups.
+    id: u32,
+    wish: Wish,
+    state: State,
+    transaction: u32,
+    /// When this exchange began, and how long ago that was at the last question, in hundredths of a second.
+    began: u64,
+    elapsed: u16,
+    /// When the last question was sent. Times count from here.
+    asked: u64,
+    /// How long that question waits for its answer.
+    wait: u64,
+    until: u64,
+    tries: u8,
+    /// The longest wait between two searches, in seconds, and whether a server gave it in this search.
+    most: u32,
+    told: bool,
+    server: [u8; 130],
+    server_size: u8,
+    /// How much the server wants to be chosen, if there is an offer.
+    offer: Option<u8>,
+    /// A part whose `end` is 0 is only offered, or given back.
+    address: Option<Part>,
+    prefix: Option<Part>,
+    names: [Option<[u8; 16]>; 3],
+    renew: u64,
+    rebind: u64,
+}
+
+/// The wait for an answer (RFC 9915, 15): `first`, then twice as long each time up to `most`, and up to a tenth more or less.
+fn pause(last: u64, first: u64, most: u64, random: u32) -> u64
+    requires { (last ≤ 100000000000) × (first ≤ 100000000) × (most ≤ 86400000000) }
+    ensures first {
+        last ≡ 0 → 0 < most → first * 11 ≤ most * 10 → (first * 9 ≤ result * 10 + 10) × (result * 10 ≤ first * 11)
+    }
+    ensures next { 0 < last → last * 21 ≤ most * 10 → (last * 19 ≤ result * 10 + 10) × (result * 10 ≤ last * 21) }
+    ensures most { 0 < most → result * 10 ≤ most * 11 }
+{
+    let near = 900_000 + random as u64 % 200_001;
+    let next = if last == 0 { first * near / SECOND } else { last + last * near / SECOND };
+    if most > 0 && next > most { most * near / SECOND } else { next }
+}
+
+/// This many seconds after `from`.
+fn after(from: u64, seconds: u32) -> u64
+    ensures { from ≤ result ⊎ (result ≡ 18446744073709551615) }
+{
+    if seconds == dhcp6_wire::FOR_EVER { NEVER } else { from.saturating_add(seconds as u64 * SECOND) }
+}
+
+/// The part, if its time isn't over.
+fn alive(part: &Option<Part>, now: u64) -> Option<Part>
+    ensures { elim result [ Some it ↦ (part.now ≡ Some it) × (now < it.end) | None ↦ ⊤ ] }
+{
+    match part {
+        Some(it) if now < it.end => Some(*it),
+        _ => None,
+    }
+}
+
+/// `at`, but not later than the part's end.
+fn within(at: u64, part: &Option<Part>) -> u64
+    ensures { (result ≤ at) × specs.Within result part.now }
+{
+    match part {
+        Some(it) if it.end != 0 && it.end < at => it.end,
+        _ => at,
+    }
+}
+
+/// The part without its time.
+fn idle(part: &Option<Part>) -> Option<Part>
+    ensures { specs.end_of result ≡ 0 }
+{
+    match part {
+        Some(it) => Some(Part { preferred: 0, end: 0, ..*it }),
+        None => None,
+    }
+}
+
+impl Client {
+    /// A client that asks at once. If many stations start together, wait for up to a second before. `card` gives the client its name
+    /// (`dhcp6_wire::name_of`).
+    pub fn new(card: &[u8; 6], wish: Wish, now: u64) -> Client
+        ensures { (result.state ≡ types.Waiting) × (result.address ≡ None) × (result.prefix ≡ None) }
+    {
+        Client {
+            name: dhcp6_wire::name_of(card),
+            id: card[2] as u32 * 0x100_0000 + card[3] as u32 * 0x1_0000 + card[4] as u32 * 0x100 + card[5] as u32,
+            wish,
+            state: State::Waiting,
+            transaction: 0,
+            began: now,
+            elapsed: 0,
+            asked: now,
+            wait: 0,
+            until: now,
+            tries: 0,
+            most: SOLICIT_MOST,
+            told: false,
+            server: [0; 130],
+            server_size: 0,
+            offer: None,
+            address: None,
+            prefix: None,
+            names: [None; 3],
+            renew: 0,
+            rebind: 0,
+        }
+    }
+
+    pub fn state(&self) -> State
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+
+    /// What the client has now.
+    pub fn lease(&self, now: u64) -> Lease
+        ensures address { elim result.address [ Some it ↦ (self.now.address ≡ Some it) × (now < it.end) | None ↦ ⊤ ] }
+        ensures prefix { elim result.prefix [ Some it ↦ (self.now.prefix ≡ Some it) × (now < it.end) | None ↦ ⊤ ] }
+    {
+        Lease { address: alive(&self.address, now), prefix: alive(&self.prefix, now), names: self.names }
+    }
+
+    /// When to call `wake`. `None` if never, for a lease without an end, or when everything is given back.
+    pub fn due(&self) -> Option<u64>
+        ensures { result ≡ cond (eqb self.now.until 18446744073709551615) None (Some self.now.until) }
+    {
+        if self.until == NEVER { None } else { Some(self.until) }
+    }
+
+    /// Looks at the clock. `random` is a fresh random number.
+    pub fn wake(&mut self, now: u64, random: u32) -> Act
+        ensures early { now < self.old.until → (self.new ≡ self.old) × (result ≡ types.Nothing) }
+        ensures never_more { specs.Kept self.old self.new }
+        ensures later {
+            self.old.until ≤ now
+            → specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix
+        }
+    {
+        if now < self.until {
+            return Act::Nothing;
+        }
+        if self.expire(now) {
+            return Act::Lost;
+        }
+        match self.state {
+            State::Waiting => self.begin(now, random),
+            State::Soliciting => {
+                if self.offer.is_some() {
+                    return self.request(now, random);
+                }
+                let most = if self.most > 86400 { 86400 } else { self.most as u64 } * SECOND;
+                self.again(now, SECOND, most, random)
+            }
+            State::Requesting => {
+                if self.tries >= REQUESTS {
+                    let had = self.holds();
+                    self.address = None;
+                    self.prefix = None;
+                    if had {
+                        self.state = State::Waiting;
+                        self.until = now;
+                        return Act::Lost;
+                    }
+                    return self.begin(now, random);
+                }
+                self.again(now, SECOND, 30 * SECOND, random)
+            }
+            State::Bound | State::Renewing | State::Rebinding => self.refresh(now, random),
+            State::Declining => {
+                if self.tries >= LEAVES {
+                    self.declined(now);
+                    return Act::Nothing;
+                }
+                self.again(now, SECOND, 0, random)
+            }
+            State::Releasing => {
+                if self.tries >= LEAVES {
+                    self.stop();
+                    return Act::Nothing;
+                }
+                self.again(now, SECOND, 0, random)
+            }
+            State::Off => {
+                self.stop();
+                Act::Nothing
+            }
+        }
+    }
+
+    /// Whether any part has time.
+    fn holds(&self) -> bool {
+        end_of(&self.address) != 0 || end_of(&self.prefix) != 0
+    }
+
+    /// Takes away what is over. Whether there was something.
+    fn expire(&mut self, now: u64) -> bool
+        ensures kept { specs.Kept self.old self.new }
+        ensures nothing { result ≡ false → self.new ≡ self.old }
+        ensures later {
+            result ≡ true → specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix
+        }
+    {
+        let first = end_of(&self.address);
+        let second = end_of(&self.prefix);
+        let one = first != 0 && first <= now;
+        let two = second != 0 && second <= now;
+        if !one && !two {
+            return false;
+        }
+        if one {
+            self.address = None;
+        }
+        if two {
+            self.prefix = None;
+        }
+        if !self.holds() {
+            self.address = None;
+            self.prefix = None;
+            self.state = State::Waiting;
+        }
+        self.until = within(within(now, &self.address), &self.prefix);
+        true
+    }
+
+    /// Begins an exchange with a new number.
+    fn open(&mut self, state: State, now: u64, random: u32)
+        ensures {
+            (self.new.state ≡ state) × (self.new.address ≡ self.old.address) × (self.new.prefix ≡ self.old.prefix)
+                × (self.new.name ≡ self.old.name) × (self.new.wait ≡ 0)
+        }
+    {
+        self.state = state;
+        self.transaction = random % 0x100_0000;
+        self.began = now;
+        self.tries = 0;
+        self.wait = 0;
+    }
+
+    /// Asks, for the first time or again.
+    fn again(&mut self, now: u64, first: u64, most: u64, random: u32) -> Act
+        requires { (first ≤ 100000000) × (most ≤ 86400000000) }
+        ensures {
+            (result ≡ types.Send) × (self.new.state ≡ self.old.state) × (self.new.address ≡ self.old.address)
+                × (self.new.prefix ≡ self.old.prefix) × (self.new.name ≡ self.old.name)
+        }
+        ensures later { specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix }
+    {
+        let last = if self.wait > 100_000_000_000 { 100_000_000_000 } else { self.wait };
+        self.wait = pause(last, first, most, random);
+        let ago = now.saturating_sub(self.began) / 10_000;
+        self.elapsed = if ago > 65535 { 65535 } else { ago as u16 };
+        self.asked = now;
+        self.tries = self.tries.saturating_add(1);
+        self.until = within(within(now.saturating_add(self.wait), &self.address), &self.prefix);
+        Act::Send
+    }
+
+    /// Looks for servers.
+    fn begin(&mut self, now: u64, random: u32) -> Act
+        ensures {
+            (self.new.state ≡ types.Soliciting) × (self.new.address ≡ None) × (self.new.prefix ≡ None)
+                × (self.new.name ≡ self.old.name)
+        }
+    {
+        self.address = None;
+        self.prefix = None;
+        self.offer = None;
+        self.told = false;
+        self.open(State::Soliciting, now, random);
+        let act = self.again(now, SECOND, 0, random);
+        // The first wait is for all offers, so it is never shorter than a second.
+        self.wait = SECOND + 1 + random as u64 % 100_000;
+        self.until = now.saturating_add(self.wait);
+        act
+    }
+
+    /// Asks the server whose offer was chosen.
+    fn request(&mut self, now: u64, random: u32) -> Act
+        ensures {
+            (self.new.state ≡ types.Requesting) × (self.new.address ≡ self.old.address) × (self.new.prefix ≡ self.old.prefix)
+                × (self.new.name ≡ self.old.name)
+        }
+        ensures later { specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix }
+    {
+        self.open(State::Requesting, now, random);
+        self.again(now, SECOND, 30 * SECOND, random)
+    }
+
+    /// Asks for more time: first the lease's server, and from `rebind` on all of them.
+    fn refresh(&mut self, now: u64, random: u32) -> Act
+        ensures {
+            (result ≡ types.Send) × (self.new.address ≡ self.old.address) × (self.new.prefix ≡ self.old.prefix)
+                × (self.new.name ≡ self.old.name)
+        }
+        ensures all { (self.old.rebind ≤ now) ↔ (self.new.state ≡ types.Rebinding) }
+        ensures later { specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix }
+    {
+        let all = now >= self.rebind;
+        let state = if all { State::Rebinding } else { State::Renewing };
+        if self.state != state {
+            self.open(state, now, random);
+        }
+        let act = self.again(now, 10 * SECOND, 600 * SECOND, random);
+        if !all && self.rebind < self.until {
+            self.until = self.rebind;
+        }
+        act
+    }
+
+    /// Somebody else has the address: it is over at once, and all servers are told. Send `message` now, and call `wake` when `due`
+    /// says so. A prefix stays.
+    pub fn decline(&mut self, now: u64, random: u32)
+        ensures {
+            (self.new.state ≡ types.Declining) × (specs.end_of self.new.address ≡ 0) × (self.new.prefix ≡ self.old.prefix)
+                × (self.new.name ≡ self.old.name)
+        }
+    {
+        self.address = idle(&self.address);
+        self.open(State::Declining, now, random);
+        self.again(now, SECOND, 0, random);
+    }
+
+    /// The server knows, or doesn't answer.
+    fn declined(&mut self, now: u64)
+        ensures {
+            (self.new.address ≡ None) × specs.Same self.old.prefix self.new.prefix × (self.new.name ≡ self.old.name)
+        }
+        ensures later { specs.Within self.new.until self.new.prefix }
+    {
+        self.address = None;
+        if end_of(&self.prefix) != 0 {
+            // The next question for more time asks for an address, too.
+            self.state = State::Bound;
+            self.until = within(self.renew, &self.prefix);
+        } else {
+            self.prefix = None;
+            self.state = State::Waiting;
+            self.until = now.saturating_add(10 * SECOND);
+        }
+    }
+
+    /// Gives everything back. Stop using it before, send `message` now, and call `wake` when `due` says so.
+    pub fn release(&mut self, now: u64, random: u32)
+        ensures {
+            (self.new.state ≡ types.Releasing) × (specs.end_of self.new.address ≡ 0) × (specs.end_of self.new.prefix ≡ 0)
+                × (self.new.name ≡ self.old.name)
+        }
+    {
+        self.address = idle(&self.address);
+        self.prefix = idle(&self.prefix);
+        self.open(State::Releasing, now, random);
+        self.again(now, SECOND, 0, random);
+    }
+
+    fn stop(&mut self)
+        ensures {
+            (self.new.state ≡ types.Off) × (self.new.address ≡ None) × (self.new.prefix ≡ None)
+                × (self.new.name ≡ self.old.name)
+        }
+    {
+        self.address = None;
+        self.prefix = None;
+        self.state = State::Off;
+        self.until = NEVER;
+    }
+
+    /// Reads what came to port 546. `random` is a fresh random number.
+    pub fn receive(&mut self, message: &[u8], now: u64, random: u32) -> News
+        ensures unrelated { result ≡ types.Unrelated → self.new ≡ self.old }
+        ensures mine { result ≢ types.Unrelated → specs.Answers self.old message.now (heard message.now) }
+        ensures settled { result ≡ types.Settled → self.new.state ≡ types.Bound }
+        ensures surer { result ≢ types.Settled → specs.Kept self.old self.new }
+        ensures later {
+            result ≡ types.Settled → specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix
+        }
+        ensures name { self.new.name ≡ self.old.name }
+    {
+        let Some(head) = Head::read(message) else {
+            return News::Unrelated;
+        };
+        let answer = match self.state {
+            State::Waiting | State::Bound | State::Off => return News::Unrelated,
+            State::Soliciting => dhcp6_wire::ADVERTISE,
+            _ => dhcp6_wire::REPLY,
+        };
+        if head.kind != answer || head.transaction != self.transaction {
+            return News::Unrelated;
+        }
+        if !dhcp6_wire::named(message, dhcp6_wire::CLIENT, &self.name) {
+            return News::Unrelated;
+        }
+        let Some(it) = dhcp6_wire::find(message, dhcp6_wire::OPTIONS, message.len(), dhcp6_wire::SERVER) else {
+            return News::Unrelated;
+        };
+        let server = &message[it.start..it.end];
+        if server.len() == 0 || server.len() > dhcp6_wire::LONGEST_NAME {
+            return News::Unrelated;
+        }
+        // Only the server that was chosen may answer.
+        if self.state == State::Requesting && *server != self.server[..self.server_len()] {
+            return News::Unrelated;
+        }
+        self.limit(message);
+        match self.state {
+            State::Soliciting => self.offered(message, server, now, random),
+            State::Declining => {
+                self.declined(now);
+                News::Noted
+            }
+            State::Releasing => {
+                self.stop();
+                News::Noted
+            }
+            _ => self.answered(message, server, now, random),
+        }
+    }
+
+    fn server_len(&self) -> usize
+        ensures { result ≡ specs.server_length self.now }
+    {
+        if self.server_size > 130 { 130 } else { self.server_size as usize }
+    }
+
+    fn choose(&mut self, server: &[u8])
+        requires { length server.now ≤ 130 }
+        ensures {
+            (self.new.address ≡ self.old.address) × (self.new.prefix ≡ self.old.prefix) × (self.new.name ≡ self.old.name)
+                × (self.new.state ≡ self.old.state)
+        }
+        ensures server { take (specs.server_length self.new) self.new.server ≡ server.now }
+    {
+        let size = server.len();
+        self.server[..size].copy_from_slice(server);
+        self.server_size = size as u8;
+    }
+
+    /// Reads how long to wait between two searches. If two servers don't agree, it is as if none had said it.
+    fn limit(&mut self, message: &[u8])
+        ensures {
+            (self.new.address ≡ self.old.address) × (self.new.prefix ≡ self.old.prefix) × (self.new.name ≡ self.old.name)
+                × (self.new.state ≡ self.old.state)
+        }
+    {
+        let Some(it) = dhcp6_wire::find(message, dhcp6_wire::OPTIONS, message.len(), dhcp6_wire::SOLICIT_MOST) else {
+            return;
+        };
+        if it.end - it.start != 4 {
+            return;
+        }
+        let b = &message[it.start..it.end];
+        let most = b[0] as u32 * 0x100_0000 + b[1] as u32 * 0x1_0000 + b[2] as u32 * 0x100 + b[3] as u32;
+        if most < 60 || most > 86400 {
+            return;
+        }
+        self.most = if self.told && self.most != most { SOLICIT_MOST } else { most };
+        self.told = true;
+    }
+
+    /// The groups in a message that are for this client.
+    fn groups(&self, message: &[u8]) -> (Option<Group>, Option<Group>)
+        ensures { specs.Fair result.0 × specs.Fair result.1 }
+    {
+        let address = if self.wish.address {
+            group(message, dhcp6_wire::ADDRESSES, self.id, &self.address)
+        } else {
+            None
+        };
+        let prefix = if self.wish.prefix.is_some() {
+            group(message, dhcp6_wire::PREFIXES, self.id, &self.prefix)
+        } else {
+            None
+        };
+        (address, prefix)
+    }
+
+    /// A server's offer. The best one is kept until the first wait is over.
+    fn offered(&mut self, message: &[u8], server: &[u8], now: u64, random: u32) -> News
+        requires { length server.now ≤ 130 }
+        ensures { ((result ≡ types.Noted) ⊎ (result ≡ types.AskNow)) × specs.Kept self.old self.new }
+    {
+        let (address, prefix) = self.groups(message);
+        let address = found(&address);
+        let prefix = found(&prefix);
+        if address.is_none() && prefix.is_none() {
+            return News::Noted;
+        }
+        let size = message.len();
+        let preference = match dhcp6_wire::find(message, dhcp6_wire::OPTIONS, size, dhcp6_wire::PREFERENCE) {
+            Some(it) => if it.end - it.start == 1 { message[it.start] } else { 0 },
+            None => 0,
+        };
+        if let Some(best) = self.offer {
+            if preference <= best {
+                return News::Noted;
+            }
+        }
+        self.choose(server);
+        self.offer = Some(preference);
+        self.address = offer(&address);
+        self.prefix = offer(&prefix);
+        // A server that wants it most is taken at once, and so is anyone after the first wait.
+        if preference == 255 || self.tries > 1 {
+            self.request(now, random);
+            News::AskNow
+        } else {
+            News::Noted
+        }
+    }
+
+    /// A server's answer to a question for addresses or for more time.
+    fn answered(&mut self, message: &[u8], server: &[u8], now: u64, random: u32) -> News
+        requires { length server.now ≤ 130 }
+        ensures related { result ≢ types.Unrelated }
+        ensures settled { result ≡ types.Settled → self.new.state ≡ types.Bound }
+        ensures surer { result ≢ types.Settled → specs.Kept self.old self.new }
+        ensures later {
+            result ≡ types.Settled → specs.Within self.new.until self.new.address × specs.Within self.new.until self.new.prefix
+        }
+        ensures name { self.new.name ≡ self.old.name }
+    {
+        let (address, prefix) = self.groups(message);
+        let first = self.state == State::Requesting;
+        if !first && (unbound(&address) || unbound(&prefix)) {
+            // The server lost what it knew of this client: ask it for the same again. Until then the time that is left counts.
+            self.choose(server);
+            self.request(now, random);
+            return News::AskNow;
+        }
+        let one = found(&address);
+        let two = found(&prefix);
+        if one.is_none() && two.is_none() {
+            return self.denied(gone(&address), gone(&prefix), now);
+        }
+        let (renew, rebind) = sooner(times(&address), times(&prefix));
+        self.address = merged(&self.address, &one, gone(&address), self.asked);
+        self.prefix = merged(&self.prefix, &two, gone(&prefix), self.asked);
+        self.choose(server);
+        self.renew = after(self.asked, renew);
+        self.rebind = after(self.asked, rebind);
+        if let Some(names) = names_in(message) {
+            self.names = names;
+        }
+        self.state = State::Bound;
+        self.until = within(within(self.renew, &self.address), &self.prefix);
+        News::Settled
+    }
+
+    /// The server gives no time.
+    fn denied(&mut self, address: bool, prefix: bool, now: u64) -> News
+        ensures { ((result ≡ types.Noted) ⊎ (result ≡ types.Refused)) × specs.Kept self.old self.new }
+    {
+        let first = self.state == State::Requesting;
+        if !first && !address && !prefix {
+            // It said nothing of use: the next question comes when this one's wait is over.
+            return News::Noted;
+        }
+        if first || address {
+            self.address = None;
+        }
+        if first || prefix {
+            self.prefix = None;
+        }
+        if !self.holds() {
+            self.address = None;
+            self.prefix = None;
+            self.state = State::Waiting;
+            self.until = now.saturating_add(10 * SECOND);
+        }
+        News::Refused
+    }
+
+    /// Writes the question for now, see `Act::Send` and `News::AskNow`, and gives its size.
+    pub fn message(&self, out: &mut [u8; 256]) -> usize
+        ensures size { (18 ≤ result) × (result ≤ 256) }
+        ensures kind {
+            self.now.transaction < 16777216
+            → heard out.new ≡ Some (record { kind = specs.kind_of self.now.state; transaction = self.now.transaction })
+        }
+        ensures name { specs.There out.new 4 1 self.now.name }
+        ensures server {
+            specs.Directed self.now.state
+            → specs.There out.new 18 2 (take (specs.server_length self.now) self.now.server)
+        }
+    {
+        let at = self.start(out);
+        self.rest(out, at)
+    }
+
+    /// The start, the client's name, and the server's if the question is for one.
+    fn start(&self, out: &mut [u8; 256]) -> usize
+        ensures size { (18 ≤ result) × (result ≤ 152) }
+        ensures kind {
+            self.now.transaction < 16777216
+            → heard out.new ≡ Some (record { kind = specs.kind_of self.now.state; transaction = self.now.transaction })
+        }
+        ensures name { specs.There out.new 4 1 self.now.name }
+        ensures server {
+            specs.Directed self.now.state
+            → specs.There out.new 18 2 (take (specs.server_length self.now) self.now.server)
+                × (result ≡ 22 + specs.server_length self.now)
+        }
+    {
+        let (kind, directed) = match self.state {
+            State::Waiting | State::Soliciting => (dhcp6_wire::SOLICIT, false),
+            State::Requesting => (dhcp6_wire::REQUEST, true),
+            State::Bound | State::Renewing => (dhcp6_wire::RENEW, true),
+            State::Rebinding => (dhcp6_wire::REBIND, false),
+            State::Declining => (dhcp6_wire::DECLINE, true),
+            State::Releasing | State::Off => (dhcp6_wire::RELEASE, true),
+        };
+        begin(out, &Head { kind, transaction: self.transaction });
+        let at = add(out, dhcp6_wire::OPTIONS, dhcp6_wire::CLIENT, &self.name);
+        if directed { add(out, at, dhcp6_wire::SERVER, &self.server[..self.server_len()]) } else { at }
+    }
+
+    /// The rest of the options: how long it takes, what the client would like to know, and its groups.
+    fn rest(&self, out: &mut [u8; 256], at: usize) -> usize
+        requires { at ≤ 152 }
+        ensures size { (at ≤ result) × (result ≤ 256) }
+        ensures before { (n : ℕ) → n ≤ at → take n out.new ≡ take n out.old }
+    {
+        let e = self.elapsed;
+        let one = add(out, at, dhcp6_wire::ELAPSED, &[(e / 256) as u8, (e % 256) as u8]);
+        let two = self.wanted(out, one);
+        let three = self.addresses(out, two);
+        self.prefixes(out, three)
+    }
+
+    /// Whether this is a message that gives something back.
+    fn leaving(&self) -> bool {
+        match self.state {
+            State::Declining | State::Releasing | State::Off => true,
+            _ => false,
+        }
+    }
+
+    fn wanted(&self, out: &mut [u8; 256], at: usize) -> usize
+        requires { at ≤ 158 }
+        ensures size { (at ≤ result) × (result ≤ at + 8) }
+        ensures before { (n : ℕ) → n ≤ at → take n out.new ≡ take n out.old }
+    {
+        if self.leaving() { at } else { add(out, at, dhcp6_wire::WANTED, &[0, 82, 0, 23]) }
+    }
+
+    fn addresses(&self, out: &mut [u8; 256], at: usize) -> usize
+        requires { at ≤ 166 }
+        ensures size { (at ≤ result) × (result ≤ at + 45) }
+        ensures before { (n : ℕ) → n ≤ at → take n out.new ≡ take n out.old }
+    {
+        if !self.wish.address || self.leaving() && self.address.is_none() {
+            return at;
+        }
+        let (data, size) = asked_for(self.id, &self.address, dhcp6_wire::ADDRESS, 0);
+        add(out, at, dhcp6_wire::ADDRESSES, &data[..size])
+    }
+
+    fn prefixes(&self, out: &mut [u8; 256], at: usize) -> usize
+        requires { at ≤ 211 }
+        ensures size { (at ≤ result) × (result ≤ at + 45) }
+        ensures before { (n : ℕ) → n ≤ at → take n out.new ≡ take n out.old }
+    {
+        let Some(length) = self.wish.prefix else {
+            return at;
+        };
+        // Only an address can be declined.
+        if self.state == State::Declining || self.leaving() && self.prefix.is_none() {
+            return at;
+        }
+        let (data, size) = asked_for(self.id, &self.prefix, dhcp6_wire::PREFIX, length);
+        add(out, at, dhcp6_wire::PREFIXES, &data[..size])
+    }
+}
+
+fn begin(out: &mut [u8; 256], head: &Head)
+    ensures { head.now.transaction < 16777216 → heard out.new ≡ Some head.now }
+{
+    let head = head.bytes();
+    out[0] = head[0];
+    out[1] = head[1];
+    out[2] = head[2];
+    out[3] = head[3];
+}
+
+/// Writes an option at `at`, and gives the place for the next one.
+fn add(out: &mut [u8], at: usize, kind: u16, data: &[u8]) -> usize
+    requires { (at + 4 + length data.now ≤ length out.old) × (length data.now < 65536) }
+    ensures end { result ≡ at + 4 + length data.now }
+    ensures there { specs.There out.new at kind data.now }
+    ensures before { (n : ℕ) → n ≤ at → take n out.new ≡ take n out.old }
+{
+    match dhcp6_wire::put(out, at, kind, data) {
+        Some(end) => end,
+        None => at + 4 + data.len(),
+    }
+}
+
+/// A group with one address or prefix, or with none. A length other than 0 asks for a prefix of that length.
+fn asked_for(id: u32, part: &Option<Part>, kind: u16, length: u8) -> ([u8; 41], usize)
+    ensures { result.1 ≤ 41 }
+{
+    let mut data = [0; 41];
+    data[..12].copy_from_slice(&Association { id, renew: 0, rebind: 0 }.bytes());
+    let (bits, length) = match part {
+        Some(it) => (it.bits, it.length),
+        None => if length == 0 { return (data, 12); } else { ([0; 16], length) },
+    };
+    let written = if kind == dhcp6_wire::ADDRESS {
+        dhcp6_wire::put(&mut data, 12, kind, &Address { address: bits, preferred: 0, valid: 0 }.bytes())
+    } else {
+        dhcp6_wire::put(&mut data, 12, kind, &Prefix { preferred: 0, valid: 0, length, prefix: bits }.bytes())
+    };
+    match written {
+        Some(size) => (data, size),
+        None => (data, 12),
+    }
+}
+
+/// An address or a prefix as a server gives it. Times are in seconds.
+#[derive(Clone, Copy, Drop, PartialEq)]
+struct Lent {
+    bits: [u8; 16],
+    length: u8,
+    preferred: u32,
+    valid: u32,
+}
+
+/// What a server says about one of the client's groups.
+#[derive(Clone, Copy, Drop, PartialEq)]
+struct Group {
+    found: Option<Lent>,
+    /// The client can't use what it had any more.
+    gone: bool,
+    /// The server knows nothing of this group.
+    unbound: bool,
+    renew: u32,
+    rebind: u32,
+}
+
+/// The address or prefix in an option, if a station can use it.
+fn lent(message: &[u8], start: usize, end: usize, kind: u16) -> Option<Lent> {
+    if start > end {
+        return None;
+    }
+    let it = if kind == dhcp6_wire::ADDRESS {
+        if end - start < Address::SIZE {
+            return None;
+        }
+        let it = Address::read(message, start)?;
+        Lent { bits: it.address, length: 128, preferred: it.preferred, valid: it.valid }
+    } else {
+        if end - start < Prefix::SIZE {
+            return None;
+        }
+        let it = Prefix::read(message, start)?;
+        Lent { bits: it.prefix, length: it.length, preferred: it.preferred, valid: it.valid }
+    };
+    // No group of stations, no address of all zeros, no whole internet.
+    if it.bits[0] == 0xff || it.bits == [0; 16] || it.length == 0 || it.length > 128 { None } else { Some(it) }
+}
+
+/// The group with this number. Of what it holds, `old` is taken if it is there, or else the first that has time.
+fn group(message: &[u8], kind: u16, id: u32, old: &Option<Part>) -> Option<Group>
+    ensures { specs.Fair result }
+{
+    let inner = if kind == dhcp6_wire::ADDRESSES { dhcp6_wire::ADDRESS } else { dhcp6_wire::PREFIX };
+    let size = message.len();
+    let mut from = dhcp6_wire::OPTIONS;
+    let (it, times) = 'groups: loop {
+        let it = dhcp6_wire::find(message, from, size, kind)?;
+        if it.end - it.start >= Association::SIZE {
+            if let Some(times) = Association::read(message, it.start) {
+                // A group whose times make no sense counts as if it weren't there.
+                if times.id == id && (times.rebind == 0 || times.renew <= times.rebind) {
+                    break (it, times);
+                }
+            }
+        }
+        from = it.end;
+    };
+    let mut at = it.start + Association::SIZE;
+    let mut found: Option<Lent> = None;
+    let mut gone = false;
+    'parts: loop {
+        let Some(part) = dhcp6_wire::find(message, at, it.end, inner) else {
+            break;
+        };
+        at = part.end;
+        let Some(new) = lent(message, part.start, part.end, inner) else {
+            continue;
+        };
+        let same = match old {
+            Some(old) => old.bits == new.bits && old.length == new.length,
+            None => false,
+        };
+        if new.valid == 0 {
+            gone = gone || same;
+        } else if new.preferred <= new.valid && (same || found.is_none()) {
+            found = Some(new);
+            if same {
+                break;
+            }
+        }
+    }
+    let unbound = dhcp6_wire::status(message, it.start + Association::SIZE, it.end) == dhcp6_wire::NO_BINDING;
+    Some(Group { found, gone, unbound, renew: times.renew, rebind: times.rebind })
+}
+
+fn found(group: &Option<Group>) -> Option<Lent>
+    ensures { result ≡ specs.found group.now }
+{
+    match group {
+        Some(it) => it.found,
+        None => None,
+    }
+}
+
+fn gone(group: &Option<Group>) -> bool {
+    match group {
+        Some(it) => it.gone,
+        None => false,
+    }
+}
+
+fn unbound(group: &Option<Group>) -> bool {
+    match group {
+        Some(it) => it.unbound,
+        None => false,
+    }
+}
+
+/// What is only offered has no time yet.
+fn offer(it: &Option<Lent>) -> Option<Part>
+    ensures { specs.end_of result ≡ 0 }
+{
+    match it {
+        Some(it) => Some(Part { bits: it.bits, length: it.length, preferred: 0, end: 0 }),
+        None => None,
+    }
+}
+
+/// What the client has after an answer: what the server gave, or else what it had, if that still has time.
+fn merged(old: &Option<Part>, new: &Option<Lent>, gone: bool, asked: u64) -> Option<Part>
+    ensures given {
+        elim new.now [ Some it ↦ elim result [ Some part ↦ (part.bits ≡ it.bits) × (part.length ≡ it.length) | None ↦ ⊥ ]
+            | None ↦ (result ≡ old.now) ⊎ (result ≡ None) ]
+    }
+{
+    match new {
+        Some(it) => {
+            let (preferred, end) = (after(asked, it.preferred), after(asked, it.valid));
+            Some(Part { bits: it.bits, length: it.length, preferred, end })
+        }
+        None => if gone || end_of(old) == 0 { None } else { *old },
+    }
+}
+
+/// After how many seconds to ask the lease's server for more time, and after how many all servers: as the server says, or after a
+/// half and four fifths of the time for which the part is preferred. Never sooner than after 10 seconds, unless the time is over
+/// before.
+fn times(group: &Option<Group>) -> (u32, u32)
+    ensures order { result.0 ≤ result.1 }
+    ensures valid { elim (specs.found group.now) [ Some it ↦ result.1 ≤ it.valid | None ↦ ⊤ ] }
+{
+    let Some(it) = group else {
+        return (dhcp6_wire::FOR_EVER, dhcp6_wire::FOR_EVER);
+    };
+    let Some(part) = &it.found else {
+        return (dhcp6_wire::FOR_EVER, dhcp6_wire::FOR_EVER);
+    };
+    let ever = part.preferred == dhcp6_wire::FOR_EVER;
+    let rebind = if it.rebind != 0 {
+        it.rebind
+    } else if ever {
+        dhcp6_wire::FOR_EVER
+    } else {
+        (part.preferred as u64 * 4 / 5) as u32
+    };
+    let renew = if it.renew != 0 {
+        it.renew
+    } else if ever {
+        dhcp6_wire::FOR_EVER
+    } else {
+        part.preferred / 2
+    };
+    let rebind = if rebind < 10 { 10 } else { rebind };
+    let rebind = if rebind > part.valid { part.valid } else { rebind };
+    let renew = if renew < 10 { 10 } else { renew };
+    (if renew > rebind { rebind } else { renew }, rebind)
+}
+
+fn sooner(a: (u32, u32), b: (u32, u32)) -> (u32, u32)
+    ensures { (result.0 ≤ a.0) × (result.0 ≤ b.0) × (result.1 ≤ a.1) × (result.1 ≤ b.1) }
+{
+    (if a.0 < b.0 { a.0 } else { b.0 }, if a.1 < b.1 { a.1 } else { b.1 })
+}
+
+/// The first three name servers.
+fn names_in(message: &[u8]) -> Option<[Option<[u8; 16]>; 3]> {
+    let it = dhcp6_wire::find(message, dhcp6_wire::OPTIONS, message.len(), dhcp6_wire::NAME_SERVERS)?;
+    let all = &message[it.start..it.end];
+    Some([name_at(all, 0), name_at(all, 16), name_at(all, 32)])
+}
+
+fn name_at(all: &[u8], at: usize) -> Option<[u8; 16]> {
+    if at > all.len() || all.len() - at < 16 {
+        return None;
+    }
+    let mut out = [0; 16];
+    out.copy_from_slice(&all[at..at + 16]);
+    Some(out)
+}
+
+/// When a part is over: 0 if there is none, or if it never had time.
+fn end_of(part: &Option<Part>) -> u64
+    ensures { result ≡ specs.end_of part.now }
+{
+    match part {
+        Some(it) => it.end,
+        None => 0,
+    }
+}
