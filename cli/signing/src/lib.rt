@@ -1,0 +1,754 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What `sign` and `tokens` have in common: which certificate signs, what of a document is signed, and the new file. The two differ
+//! only in where the key is. `sign` has it from a file and can open no socket. `tokens` asks a token over a socket.
+//!
+//! ```
+//! let start = wish.start(b"sign")?;                    // looks at the files, before any key or PIN is used
+//! let job = prepare(b"sign", start, &way)?;            // reads the document
+//! signature::sign(&way.scheme, &key, job.to_sign(), &random, &mut own)?;
+//! finish(b"sign", &way, &job, &own, note)              // checks the signature, and only then writes the file
+//! ```
+//!
+//! Every function here that has the program's name says itself, on standard error, why it failed. An error is then the program's
+//! exit code.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Matches, Slot};
+use certificate::Certificate;
+use cms::{Attributes, Draft};
+use files::{read_input, write_all, NotWritten};
+use refusals::Refusal;
+use signature::{AnyHash, Digest, Hasher, National, PublicKey, Scheme};
+use std::os::linux as sys;
+use text::Text;
+use validate::{Check as Checked, Held, Integrity, Over, Report, Validity};
+
+mod forms;
+mod pdf;
+mod stamp;
+
+pub use forms::Form;
+pub use stamp::{show, Show, LANGUAGES};
+
+/// A line on standard error. `detail` is something that somebody else chose.
+pub fn complain(program: &[u8], what: &[u8], detail: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Text::new();
+    text.add(program);
+    text.add(b": ");
+    text.add(what);
+    text.visible(detail);
+    text.add(b"\n");
+    let _ = write_all(2, &text.bytes);
+}
+
+pub fn refuse(program: &[u8], path: &[u8], why: &Refusal)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Text::new();
+    text.visible(path);
+    text.add(b": ");
+    text.reason(why);
+    complain(program, b"", &text.bytes);
+}
+
+/// The number that these digits are, which the command line has checked already.
+pub fn number(digits: &[u8]) -> u32 {
+    let mut n = 0u32;
+    for &c in digits {
+        n = n.wrapping_mul(10).wrapping_add(c.wrapping_sub(b'0') as u32);
+    }
+    n
+}
+
+/// The first line, without its end.
+pub fn first_line(text: &[u8]) -> &[u8] {
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            let end = if i > 0 && text[i - 1] == b'\r' { i - 1 } else { i };
+            return &text[..end];
+        }
+    }
+    text
+}
+
+/// Whether at most one of the command line's files comes from standard input: the second one would be empty. These options name
+/// files, and so does every positional argument. `descriptor` is an option with the number of an open file. False after a
+/// complaint.
+pub fn shares_no_input(program: &[u8], m: &Matches, options: &[usize], descriptor: usize) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut count = 0u32;
+    for i in 0..m.len() {
+        let Some(found) = m.get(i) else { break };
+        let is_input = match found.slot {
+            Slot::Positional(_) => found.value == b"-",
+            Slot::Option(option) => if option == descriptor { number(found.value) == 0 } else { found.value == b"-" && options.contains(&option) },
+        };
+        if is_input {
+            count = count.saturating_add(1);
+        }
+    }
+    if count > 1 {
+        complain(program, b"only one thing can come from standard input, and here it is wanted for several", b"");
+    }
+    count <= 1
+}
+
+/// Seconds since 1970 by the real-time clock.
+pub fn now() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+/// The certificate to sign with: of this public key, for signatures, and valid now. One for signatures that bind their maker
+/// comes before others. The second value says what is wrong with the last one that isn't it.
+pub fn choose<'a>(files: &[&'a [u8]], public: &[u8], now: u64) -> (Option<Certificate<'a>>, &'static [u8]) {
+    let mut best = None;
+    let mut binds = false;
+    let mut why: &'static [u8] = b"there is no certificate for this key. Give one with --certificate; certinfo --ask-certificate writes the question to the provider";
+    for der in files {
+        let (Ok(short), Ok(c)) = (keyfile::certificate::read(der), certificate::read(der)) else { continue };
+        if !pkcs8::is_public(short.public, public) {
+            continue;
+        }
+        if !short.may_sign() {
+            why = b"the key's certificate isn't for signatures";
+            continue;
+        }
+        if now < c.from {
+            why = b"the key's certificate isn't valid yet";
+            continue;
+        }
+        if now > c.until {
+            why = b"the key's certificate has ended";
+            continue;
+        }
+        if best.is_none() || (short.may_bind() && !binds) {
+            best = Some(c);
+            binds = short.may_bind();
+        }
+    }
+    (best, why)
+}
+
+/// Reads a file and splits it into its elements, in DER. False after a complaint.
+pub fn take(program: &[u8], path: &[u8], out: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Ok(file) = read_input(path) else {
+        complain(program, b"can't read ", path);
+        return false;
+    };
+    match parts::split(&file, out) {
+        Ok(()) => true,
+        Err(why) => {
+            refuse(program, path, &why);
+            false
+        }
+    }
+}
+
+/// The certificates in one element, which may be a message that has several, one after another as `out` has them.
+pub fn unpack<'a>(der: &'a [u8], out: &mut Vec<&'a [u8]>) -> Result<(), Refusal> {
+    let mut list = der;
+    if let Ok(message) = cms::read(der) {
+        list = message.certificates;
+    }
+    for _ in 0..certificate::MOST {
+        let Some(e) = der::read(list) else { break };
+        if e.rest.len() > list.len() {
+            return Err(Refusal::Malformed);
+        }
+        if out.try_reserve(1).is_err() || out.push_within_capacity(&list[..list.len() - e.rest.len()]).is_err() {
+            return Err(Refusal::NoMemory);
+        }
+        list = e.rest;
+    }
+    Ok(())
+}
+
+/// Whether the content that a check has is what each signature is over. No document would fit a message
+/// whose signatures are over two. False after a complaint.
+fn fits(program: &[u8], check: &Checked, path: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // The certificates and their times don't matter for this.
+    let reports: Vec<Report> = match check.finish(0) {
+        Ok(reports) => reports,
+        Err(why) => {
+            refuse(program, path, &why);
+            return false;
+        }
+    };
+    let list = reports.as_slice();
+    for n in 0..list.len() {
+        let r = &list[n];
+        if let Over::Signature(_) = r.over {
+            continue;
+        }
+        let mut text = Text::new();
+        match r.integrity {
+            Integrity::Intact => continue,
+            Integrity::Changed => {
+                text.add(b"signature ");
+                text.place(n);
+                text.add(b" is over something else than this document");
+            }
+            Integrity::CannotTell => {
+                text.add(b"note: nothing says whether signature ");
+                text.place(n);
+                text.add(b" is over this document");
+            }
+        }
+        match r.validity {
+            Validity::Failed(why) | Validity::Indeterminate(why) => {
+                text.add(b": ");
+                text.add(why.text());
+            }
+            Validity::Passed => {}
+        }
+        complain(program, &text.bytes, b"");
+        if r.integrity == Integrity::Changed {
+            return false;
+        }
+    }
+    true
+}
+
+/// Hashes an open file in parts, however long it is, or reads it whole if it goes `inside`, and closes it. `None` after a
+/// complaint. `check` has the signatures that are over the file already, if there are any.
+fn read_document(program: &[u8], path: &[u8], fd: u32, hash: &AnyHash, inside: bool, check: &mut Option<Checked>) -> Option<(Hasher, Option<Vec<u8>>)>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut hasher = Hasher::new(hash);
+    if inside {
+        let read = files::read_all(fd);
+        files::close(fd);
+        return match read {
+            Ok(own) => {
+                hasher.update(own.as_slice());
+                Some((hasher, Some(own)))
+            }
+            Err(_) => {
+                complain(program, b"can't read ", path);
+                None
+            }
+        };
+    }
+    let mut part = [0u8; files::PART];
+    let mut done = false;
+    // A pipe may give a few bytes at a time.
+    for _ in 0..1u64 << 40 {
+        match files::read_part(fd, &mut part) {
+            Ok(n) => {
+                if n == 0 {
+                    done = true;
+                    break;
+                }
+                let now = part.get(..n).unwrap_or(&[]);
+                hasher.update(now);
+                if let Some(check) = &mut *check {
+                    if let Err(why) = check.update(now) {
+                        refuse(program, path, &why);
+                        files::close(fd);
+                        return None;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    files::close(fd);
+    if !done {
+        complain(program, b"can't read ", path);
+        return None;
+    }
+    if let Some(check) = &mut *check {
+        // An empty file is a file too.
+        if let Err(why) = check.update(&[]) {
+            refuse(program, path, &why);
+            return None;
+        }
+    }
+    Some((hasher, None))
+}
+
+/// The documents after the first one.
+pub fn more<'a>(m: &Matches<'a>, slot: usize) -> Option<Vec<&'a [u8]>> {
+    let mut out = Vec::new();
+    let mut is_first = true;
+    for i in 0..m.len() {
+        let Some(found) = m.get(i) else { break };
+        let Slot::Positional(n) = found.slot else { continue };
+        if n != slot {
+            continue;
+        }
+        if !is_first && (out.try_reserve(1).is_err() || out.push_within_capacity(found.value).is_err()) {
+            return None;
+        }
+        is_first = false;
+    }
+    Some(out)
+}
+
+/// The names that `--as` takes.
+pub const FORMS: &[&[u8]] = &[b"xml", b"json", b"asice"];
+
+/// How the signature is written, by `--as` and `--beside`. An error is an exit code, after a complaint.
+pub fn form(program: &[u8], name: Option<&[u8]>, beside: bool) -> Result<Form, u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    match name {
+        Some(_) if beside => {
+            complain(program, b"--beside makes a .p7s and --as something else, so leave one of them out", b"");
+            Err(2)
+        }
+        // `parse` takes the names in any case, and no others.
+        Some(name) if name.eq_ignore_ascii_case(b"xml") => Ok(Form::Xml),
+        Some(name) if name.eq_ignore_ascii_case(b"json") => Ok(Form::Json),
+        Some(_) => Ok(Form::Container),
+        None if beside => Ok(Form::Message),
+        None => Ok(Form::Usual),
+    }
+}
+
+/// What somebody asked for: which document, and where the signature goes.
+#[derive(Clone, Copy, Drop)]
+pub struct Wish<'a> {
+    pub document: Option<&'a [u8]>,
+    /// More documents for the same signature. Only a container and a JSON file can have them.
+    pub more: &'a [&'a [u8]],
+    /// A signature to add another to.
+    pub to: Option<&'a [u8]>,
+    /// Whether the document goes into the signed message.
+    pub inside: bool,
+    pub form: Form,
+    /// Whether the signature says when it was made.
+    pub has_time: bool,
+    /// Why and where, for a PDF, in UTF-8.
+    pub reason: Option<&'a [u8]>,
+    pub place: Option<&'a [u8]>,
+    /// Where the signature shows on a page of a PDF. `None` if it doesn't.
+    pub show: Option<Show<'a>>,
+    /// The new file.
+    pub out: Option<&'a [u8]>,
+}
+
+/// The files that a signature needs, looked at before any key is used.
+#[derive(Drop)]
+pub struct Start<'a> {
+    /// The name of the new file.
+    path: Vec<u8>,
+    /// The name of the message that gets another signature, and the message.
+    to: &'a [u8],
+    old: Option<Vec<u8>>,
+    /// The document, open to be read, unless the message has it inside.
+    document: Option<(&'a [u8], u32)>,
+    /// Whether the document goes into the signed message.
+    inside: bool,
+    /// A PDF that gets the signature inside.
+    pdf: Option<pdf::Start<'a>>,
+    /// What gets a signature in XML or JSON, or goes into a container.
+    form: Option<forms::Start>,
+}
+
+impl<'a> Wish<'a> {
+    /// Whether the signature goes into the document, as PDF has it. **The name decides,** so that the same command always makes the
+    /// same kind of file: it has to end in `.pdf`.
+    pub fn is_pdf(&self) -> bool {
+        let Some(document) = self.document else { return false };
+        !self.inside && self.form == Form::Usual && self.to.is_none() && pdf::is_named(document)
+    }
+
+    /// Whether there is something that only a PDF can take.
+    fn is_for_pdf(&self) -> bool {
+        self.reason.is_some() || self.place.is_some() || self.show.is_some()
+    }
+
+    /// The name of the new file.
+    fn path(&self, program: &[u8]) -> Result<Vec<u8>, u8>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut path = Vec::new();
+        let done = match (self.out, self.document, self.to) {
+            (Some(out), _, _) => der::append(&mut path, out),
+            (None, _, _) if self.form.is_other() => match forms::new_name(self, &mut path) {
+                Some(done) => done,
+                None => {
+                    complain(program, b"name the new file with --out", b"");
+                    return Err(2);
+                }
+            },
+            (None, Some(document), None) if self.is_pdf() => pdf::new_name(document, &mut path),
+            (None, Some(document), None) if document != b"-" => der::append(&mut path, document) && der::append(&mut path, b".p7s"),
+            _ => {
+                complain(program, b"name the new file with --out", b"");
+                return Err(2);
+            }
+        };
+        if !done {
+            complain(program, b"out of memory", b"");
+            return Err(1);
+        }
+        // This opens a file only to see whether it is there. `finish` can't replace one either, should it come later.
+        if path.as_slice() == b"-" {
+            complain(program, b"the new file can't go to standard output: name it with --out", b"");
+            return Err(2);
+        }
+        if let Ok(fd) = files::open(path.as_slice()) {
+            files::close(fd);
+            complain(program, IS_THERE, path.as_slice());
+            return Err(1);
+        }
+        Ok(path)
+    }
+
+    /// Opens the document, reads the message that gets another signature and checks that it can, and checks that the new file isn't
+    /// there yet. So most of what can go wrong does so before a key is used, or a token gets its PIN. An error is an exit code,
+    /// after a complaint.
+    pub fn start(&self, program: &[u8]) -> Result<Start<'a>, u8>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        if self.document.is_none() && self.to.is_none() {
+            complain(program, b"which document? --help shows how to name it", b"");
+            return Err(2);
+        }
+        if self.form.is_other() {
+            if self.is_for_pdf() {
+                complain(program, NOT_A_PDF, b"");
+                return Err(2);
+            }
+            let path = self.path(program)?;
+            let form = forms::start(program, self)?;
+            return Ok(Start { path, to: b"", old: None, document: None, inside: false, pdf: None, form: Some(form) });
+        }
+        if !self.more.is_empty() {
+            complain(program, b"this kind of signature is over one document. --as asice puts several into one file with it", b"");
+            return Err(2);
+        }
+        if self.inside && self.to.is_some() {
+            complain(program, b"--inside doesn't go with --add-to: the document stays where it is", b"");
+            return Err(2);
+        }
+        if self.is_for_pdf() && !self.is_pdf() {
+            complain(program, NOT_A_PDF, b"");
+            return Err(2);
+        }
+        let path = self.path(program)?;
+        if let (true, Some(document)) = (self.is_pdf(), self.document) {
+            let pdf = pdf::start(program, document, self.has_time, self.reason, self.place, &self.show)?;
+            return Ok(Start { path, to: b"", old: None, document: None, inside: false, pdf: Some(pdf), form: None });
+        }
+        let mut old = None;
+        let mut has_own = false;
+        if let Some(to) = self.to {
+            let mut list = Vec::new();
+            if !take(program, to, &mut list) {
+                return Err(1);
+            }
+            if list.len() != 1 {
+                complain(program, b"there is more than one message in ", to);
+                return Err(1);
+            }
+            old = list.pop();
+            if let Some(own) = &old {
+                has_own = match may_grow(own.as_slice()) {
+                    Ok(Ok(has_own)) => has_own,
+                    Ok(Err(why)) => {
+                        complain(program, why, b"");
+                        return Err(1);
+                    }
+                    Err(why) => {
+                        refuse(program, to, &why);
+                        return Err(1);
+                    }
+                };
+            }
+        }
+        let document = match (has_own, self.document) {
+            (true, None) => None,
+            (true, Some(document)) => {
+                complain(program, b"the document is inside the signed message already, so leave this out: ", document);
+                return Err(2);
+            }
+            (false, Some(document)) => match files::open(document) {
+                Ok(fd) => Some((document, fd)),
+                Err(_) => {
+                    complain(program, b"can't read ", document);
+                    return Err(1);
+                }
+            },
+            (false, None) => {
+                complain(program, b"the document isn't inside the signature, so name it too", b"");
+                return Err(2);
+            }
+        };
+        Ok(Start { path, to: self.to.unwrap_or(b""), old, document, inside: self.inside, pdf: None, form: None })
+    }
+}
+
+const NOT_A_PDF: &[u8] = b"--reason, --place and --show go into a PDF with its signature, and this makes another kind of file";
+
+const IS_THERE: &[u8] = b"there is such a file already. Name another with --out: ";
+
+/// Whether a message can get another signature: it has its document inside, or not, or it can't for this reason.
+fn may_grow(der: &[u8]) -> Result<Result<bool, &'static [u8]>, Refusal> {
+    let message = cms::read(der)?;
+    if message.form != cms::SIGNED_DATA {
+        return Ok(Err(b"this message is in China's own form, and nothing here signs in that"));
+    }
+    if message.kind != cms::DATA {
+        return Ok(Err(b"what this message has inside isn't a document"));
+    }
+    if !cades::may_grow(&message)? {
+        return Ok(Err(b"an archive time stamp by the old rules covers all of this message, and would no longer hold if anything were added"));
+    }
+    // The new message is made from its parts at the end, after the key was used.
+    let _ = Draft::of(&message)?;
+    Ok(Ok(message.content.is_some()))
+}
+
+/// How to sign.
+#[derive(Drop)]
+pub struct Way<'a> {
+    pub certificate: Certificate<'a>,
+    pub scheme: Scheme,
+    pub hash: AnyHash,
+    pub time: Option<u64>,
+}
+
+/// GOST 34.311 instead of Kupyna, for somebody who gives a reason. False after a complaint.
+pub fn use_gost(program: &[u8], scheme: &mut Scheme, reason: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    match *scheme {
+        Scheme::Dstu4145(_) => {}
+        _ => {
+            complain(program, b"--gost is for Ukrainian keys", b"");
+            return false;
+        }
+    }
+    if reason.is_empty() {
+        complain(program, b"--gost needs a reason, such as the program that can't read Kupyna", b"");
+        return false;
+    }
+    *scheme = Scheme::Dstu4145(National::Gost34311);
+    complain(program, b"note: signing over the older hash, GOST 34.311, because of: ", reason);
+    true
+}
+
+/// A signature that is still to be made.
+#[derive(Drop)]
+pub struct Job {
+    /// The name of the new file.
+    path: Vec<u8>,
+    what: What,
+}
+
+#[derive(Drop)]
+enum What {
+    Message(Message),
+    Other(forms::Job),
+}
+
+/// A signature in a signed message, which may go into a PDF.
+#[derive(Drop)]
+struct Message {
+    /// The message that gets another signature, if there is one.
+    old: Option<Vec<u8>>,
+    /// The document, if it goes into the message.
+    inside: Option<Vec<u8>>,
+    /// The PDF that it goes into, and what comes after that.
+    pdf: Option<pdf::Job>,
+    digest: Digest,
+    attributes: Attributes,
+    to_sign: Vec<u8>,
+}
+
+impl Job {
+    /// What the key signs: something that names the document's hash and the certificate.
+    pub fn to_sign(&self) -> &[u8] {
+        match &self.what {
+            What::Message(message) => message.to_sign.as_slice(),
+            What::Other(other) => other.to_sign(),
+        }
+    }
+}
+
+/// Reads the document, and checks that the signatures that are there already are over it too. An error is an exit code, after a
+/// complaint.
+pub fn prepare(program: &[u8], start: Start, way: &Way) -> Result<Job, u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Start { path, to, old, document, inside, pdf, form } = start;
+    if let Some(form) = form {
+        return match forms::prepare(form, way) {
+            Ok(other) => Ok(Job { path, what: What::Other(other) }),
+            Err(why) => {
+                refuse(program, b"the signature", &why);
+                Err(1)
+            }
+        };
+    }
+    if let Some(pdf) = pdf {
+        let (pdf, digest) = pdf::prepare(program, pdf, way)?;
+        // A PDF says beside the signature when it was made, and its rules want that only there.
+        return match attributes(way, &digest, None) {
+            Ok((attributes, to_sign)) => Ok(Job { path, what: What::Message(Message { old: None, inside: None, pdf: Some(pdf), digest, attributes, to_sign }) }),
+            Err(why) => {
+                refuse(program, b"the signature", &why);
+                Err(1)
+            }
+        };
+    }
+    let mut own = None;
+    let mut check = None;
+    if let Some(der) = &old {
+        let checked = match cms::read(der.as_slice()) {
+            Ok(message) => {
+                own = message.content;
+                Checked::new(message, Held::new(), Vec::new())
+            }
+            Err(why) => Err(why),
+        };
+        check = match checked {
+            Ok(check) => Some(check),
+            Err(why) => {
+                refuse(program, to, &why);
+                return Err(1);
+            }
+        };
+    }
+    let (hasher, inside) = match (own, document) {
+        (Some(own), _) => {
+            let mut hasher = Hasher::new(&way.hash);
+            hasher.update(own);
+            (hasher, None)
+        }
+        (None, Some((name, fd))) => match read_document(program, name, fd, &way.hash, inside, &mut check) {
+            Some(both) => both,
+            None => return Err(1),
+        },
+        // `start` doesn't leave it at that.
+        (None, None) => return Err(2),
+    };
+    if let Some(check) = &check {
+        if !fits(program, check, to) {
+            return Err(1);
+        }
+    }
+    let digest = hasher.finish();
+    match attributes(way, &digest, way.time) {
+        Ok((attributes, to_sign)) => Ok(Job { path, what: What::Message(Message { old, inside, pdf: None, digest, attributes, to_sign }) }),
+        Err(why) => {
+            refuse(program, b"the signature", &why);
+            Err(1)
+        }
+    }
+}
+
+fn attributes(way: &Way, digest: &Digest, time: Option<u64>) -> Result<(Attributes, Vec<u8>), Refusal> {
+    let attributes = cades::signed_attributes(&way.certificate, &way.hash, digest.bytes(), time)?;
+    let to_sign = attributes.to_sign()?;
+    Ok((attributes, to_sign))
+}
+
+/// Puts the signature and its certificate into a message. The signature is checked with the certificate's key before anything
+/// comes out: a key and a certificate may not belong together, a token may answer with something else than a signature, and a
+/// computer can make a mistake that gives the key away.
+fn put(way: &Way, job: &Message, own: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let public = PublicKey::read(way.certificate.key)?;
+    let signed = job.attributes.signed(&way.certificate, &way.hash, &way.scheme, &public, own)?;
+    let (signer, _) = cms::signer(signed.as_slice())?;
+    signer.verify_attributes(&public)?;
+    if !signer.is_over(Some(cms::DATA), job.digest.bytes())? || signer.is_bound_to(&way.certificate)? != Some(true) {
+        return Err(Refusal::Mismatch);
+    }
+    let message = match &job.old {
+        Some(own) => Some(cms::read(own.as_slice())?),
+        None => None,
+    };
+    let mut draft = match &message {
+        Some(message) => Draft::of(message)?,
+        None => Draft::new(cms::DATA, job.inside.as_ref().map(|own| own.as_slice())),
+    };
+    draft.add_certificate(way.certificate.der)?;
+    draft.add_signer(signed.as_slice())?;
+    draft.write()
+}
+
+/// Checks a signature, writes the new file, and says whose it is. `note` comes after that if the certificate is a qualified one.
+/// The answer is the exit code.
+pub fn finish(program: &[u8], way: &Way, job: &Job, own: &[u8], note: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let path = job.path.as_slice();
+    let made = match &job.what {
+        What::Message(message) => put(way, message, own),
+        What::Other(other) => forms::finish(other, way, own),
+    };
+    let made = match made {
+        Ok(made) => made,
+        Err(why) => {
+            refuse(program, b"the signature", &why);
+            return 1;
+        }
+    };
+    let pdf = match &job.what {
+        What::Message(message) => message.pdf.as_ref(),
+        What::Other(_) => None,
+    };
+    let made = match pdf {
+        Some(pdf) => match pdf::finish(program, pdf, made.as_slice()) {
+            Some(whole) => whole,
+            None => return 1,
+        },
+        None => made,
+    };
+    match files::write_new(path, made.as_slice()) {
+        Ok(()) => {}
+        Err(why) => {
+            complain(program, match why {
+                NotWritten::IsThere => IS_THERE,
+                NotWritten::CantMake => b"can't make the file ",
+                NotWritten::CantWrite => b"can't write all of ",
+            }, path);
+            return 1;
+        }
+    }
+    let mut text = Text::new();
+    text.visible(path);
+    text.add(b": signed by ");
+    text.called(way.certificate.subject);
+    text.add(b", ");
+    text.signed_with(&way.scheme);
+    text.add(b"\n");
+    if way.certificate.extensions.statements.is_some() {
+        text.add(note);
+    }
+    if write_all(1, &text.bytes) { 0 } else { 1 }
+}
