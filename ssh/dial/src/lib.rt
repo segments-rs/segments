@@ -1,0 +1,1060 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What SSH clients share that needs IO: it finds the way to a host as the user and `~/.ssh/config` say (`route`), connects, also over
+//! other hosts (`ProxyJump`), checks the key of each host on the way, signs in at each with the user's keys, and runs one command, one
+//! service such as `sftp`, or one connection to a further host there. Then it says, one thing at a time, what comes of it
+//! (`Connection::next`).
+//!
+//! Over a jump host, the connection to the next host runs inside the first one, encrypted from end to end: the jump host sees neither
+//! what is sent nor any key, and can't pretend to be the next host, whose key is checked here too.
+//!
+//! A line that dies is noticed: a silent server is asked whether it is still there. What goes wrong is said on standard error, after the
+//! program's name, so a program needs no text of its own for it.
+//!
+//! Each function that does IO stays within `specs.allowed`, and a program that calls it needs at least these system calls.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod login;
+mod names;
+pub mod options;
+pub mod route;
+pub mod system;
+
+use client_output::Screen;
+use dnsclient::{address_of, connected, now_seconds, say, Address};
+use dnssec::Name;
+pub use login::Agent;
+use names::Addresses;
+pub use names::Resolver;
+use route::Stop;
+use ssh_client::{Client, Event, Kind, OUT_MOST, TO_SIGN_MOST};
+use ssh_keys::known_hosts::{has, offer, Host};
+use ssh_keys::{decide, fingerprint, known, words, Dns, DnsUse, Known, Pin, Shown, Unknown, Verdict};
+use ssh_transport::{Fault, Offer, UNIT_MOST};
+use system::{add, Got};
+
+/// So many questions without an answer mean that the server is gone.
+const QUESTIONS: u32 = 3;
+/// The most input that one call takes.
+pub const INPUT_MOST: usize = 32768;
+
+/// Says pieces of our own text on standard error, after the program's name.
+pub fn tell(program: &[u8], pieces: &[&[u8]])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(program);
+    say(b": ");
+    for piece in pieces {
+        say(piece);
+    }
+    say(b"\n");
+}
+
+/// Shows the server's text on standard error. What a terminal would obey is made visible.
+pub fn show(text: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut screen = Screen::new();
+    let mut out: Vec<u8> = Vec::new();
+    if screen.show(text, &mut out) && screen.end(&mut out) {
+        say(&out);
+    }
+}
+
+fn fault(why: Fault) -> &'static [u8] {
+    match why {
+        Fault::Protocol => b"the server doesn't keep to SSH's rules",
+        Fault::Version => b"the server only speaks an old version of SSH",
+        Fault::NoExchange => b"the server and this program have no key exchange in common",
+        Fault::NoKey => b"the server has no kind of key that this program can check",
+        Fault::NoCipher => b"the server and this program have no cipher in common",
+        Fault::NoMac => b"the server and this program have no MAC in common",
+        Fault::Signature => b"the server can't sign with the key that it shows",
+        Fault::Packet => b"a packet was changed on its way",
+        Fault::OtherKey => b"the server showed another key when the keys were changed",
+        Fault::NotJudged | Fault::Room => b"this program has a mistake",
+    }
+}
+
+/// How the hosts' keys are judged, and what else holds for each host on the way.
+#[derive(Drop)]
+pub struct Rules<'a> {
+    /// The program's name, for its messages.
+    pub program: &'a [u8],
+    /// All of the files' lines.
+    pub known: Vec<u8>,
+    /// The file that new keys are saved in.
+    pub file: Vec<u8>,
+    /// Whether the file is there and doesn't end with a line feed.
+    pub open_line: bool,
+    pub unknown: Unknown,
+    /// The fingerprint that the last host's key has to have.
+    pub pin: Option<&'a [u8]>,
+    pub dns: DnsUse,
+    pub resolver: Option<Resolver>,
+    pub anchors: Vec<u8>,
+    pub verbose: bool,
+    pub exchanges: &'a [u8],
+    pub ciphers: &'a [u8],
+    pub macs: &'a [u8],
+    /// Only IPv4, or only IPv6, for the first host.
+    pub four: bool,
+    pub six: bool,
+    pub limits: Limits,
+}
+
+/// Whether the server's key is the right one. Says why not.
+fn judge(rules: &mut Rules<'_>, stop: &Stop, host: &Host, last: bool, blob: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = now_seconds();
+    let Some((known, shown)) = known(&rules.known, host, &stop.name, now, blob) else {
+        tell(rules.program, &[b"the server shows no key that this program knows"]);
+        return false;
+    };
+    let print = fingerprint(shown.blob());
+    let pin = match if last { rules.pin } else { None } {
+        None => Pin::NoneGiven,
+        Some(given) => if given == print.as_slice() { Pin::Match } else { Pin::Mismatch },
+    };
+    let mut dns = Dns::Nothing;
+    let mut asked = false;
+    // Only when it can change something: the names of the hosts that one connects to are nobody's business.
+    if rules.dns != DnsUse::Off && pin == Pin::NoneGiven && (known == Known::Nothing || known == Known::OtherKind) {
+        if let (Some(resolver), Some(name)) = (&rules.resolver, Name::from_text(&stop.name)) {
+            if address_of(&stop.name).is_none() {
+                asked = true;
+                dns = names::fingerprints(resolver, &name, &rules.anchors, (now % 4294967296) as u32, shown.kind, shown.blob());
+            }
+        }
+    }
+    let verdict = decide(known, pin, dns, rules.dns, rules.unknown);
+    let about_dns: &[u8] = match dns {
+        _ if !asked => b"",
+        Dns::Nothing => b", and DNS has no record of it",
+        Dns::Unproved => b", and what DNS says can't be proved",
+        Dns::Match => b", and an SSHFP record that DNSSEC proves has it",
+        Dns::Mismatch => b", and DNS has another",
+    };
+    match verdict {
+        Verdict::Accept => {
+            if rules.verbose {
+                let by: &[u8] = match (pin, known) {
+                    (Pin::Match, _) => b"the fingerprint given",
+                    (_, Known::Certified) => b"a certificate of an authority in known_hosts",
+                    (_, Known::Right) => b"known_hosts",
+                    _ => b"an SSHFP record that DNSSEC proves",
+                };
+                tell(rules.program, &[b"the host's key, ", shown.kind.name(), b" ", &print, b", is right by ", by]);
+            }
+            true
+        }
+        Verdict::AcceptAndSave => {
+            tell(rules.program, &[b"nothing was known of this host. Its key is saved: ", shown.kind.name(), b" ", &print, about_dns]);
+            save(rules, host, &shown);
+            true
+        }
+        Verdict::Ask => {
+            tell(rules.program, &[b"nothing says whether this is the host's key: ", shown.kind.name(), b" ", &print, about_dns]);
+            if !system::confirm(b"Compare it with what the host's owner says. Type yes if it is the same, and it is saved: ") {
+                tell(rules.program, &[b"the key wasn't accepted"]);
+                return false;
+            }
+            save(rules, host, &shown);
+            true
+        }
+        Verdict::Refuse(why) => {
+            tell(rules.program, &[words(why)]);
+            tell(rules.program, &[b"the server showed ", shown.kind.name(), b" ", &print, about_dns]);
+            false
+        }
+    }
+}
+
+/// Adds the key to known_hosts.
+fn save(rules: &mut Rules<'_>, host: &Host, shown: &Shown)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; 12000];
+    let mut whole: Vec<u8> = Vec::new();
+    let mut done = false;
+    if let Some(len) = ssh_keys::known_hosts::write(host, shown.kind, shown.blob(), &mut line) {
+        if let Some(line) = line.get(..len) {
+            done = (!rules.open_line || add(&mut whole, b"\n")) && add(&mut whole, line) && system::append(&rules.file, &whole);
+            // For another try to connect, which shouldn't ask again.
+            if done && add(&mut rules.known, b"\n") && add(&mut rules.known, line) {
+                rules.open_line = false;
+            }
+        }
+    }
+    if !done {
+        tell(rules.program, &[b"the key can't be saved in ", &rules.file]);
+    }
+}
+
+/// How long to wait for what, in milliseconds.
+#[derive(Clone, Copy, Drop)]
+pub struct Limits {
+    /// For the server, until the command starts.
+    pub patience: u64,
+    /// For any word of the server, before it is asked whether it is there. 0 never asks.
+    pub alive: u64,
+    /// Until the keys change.
+    pub keys: u64,
+}
+
+impl Limits {
+    /// How many timeouts of a send in a row mean that the server is gone: as long as the questions would take.
+    fn stuck(&self) -> u32 {
+        if self.alive == 0 {
+            return 0;
+        }
+        let whole = self.alive.saturating_mul(QUESTIONS as u64 + 1) / self.patience.max(1);
+        (whole.min(1_000_000) as u32).saturating_add(1)
+    }
+}
+
+/// What to start at the last host.
+#[derive(Clone, Copy, Drop)]
+pub enum Start<'a> {
+    Command(&'a [u8]),
+    /// One of the server's own services, such as `sftp`.
+    Service(&'a [u8]),
+    /// A connection from there to a host and a port.
+    Tcp(&'a [u8], u16),
+}
+
+/// What the caller has for the last host.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Want {
+    Nothing,
+    /// What comes on standard input.
+    Stdin,
+    /// Something that is there already.
+    Room,
+}
+
+/// What came of it. Ranges are for `Connection::bytes`, until the next call.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Happening {
+    /// It runs, or the connection stands.
+    Started,
+    Output(usize, usize),
+    Errors(usize, usize),
+    /// The command ended with this status, or by a signal, which is said.
+    Status(u32),
+    Signal,
+    /// There is no more output.
+    NoMore,
+    /// It is over, and so is the connection.
+    Ended,
+    /// There is room for input, and with `Want::Stdin`, standard input can be read.
+    Input,
+    /// The connection is lost, which is said. `Connection::sent` tells whether the command may have run.
+    Lost,
+    /// It can't be done, and another try wouldn't help, which is said.
+    Failed,
+}
+
+/// What to do as soon as messages can be sent.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Todo {
+    Nothing,
+    AskNext,
+    SignIn,
+    Open,
+    Run,
+}
+
+/// The connection to one host on the way, which runs through the one before it.
+#[derive(Drop)]
+struct Hop {
+    client: Client,
+    host: Host,
+    /// The next key to ask about.
+    next: usize,
+    todo: Todo,
+    /// The channel to the next host, or of what runs at the last one, and whether it stands.
+    channel: usize,
+    stands: bool,
+    /// What came and isn't taken yet is `buffer[from..to]`.
+    buffer: Vec<u8>,
+    from: usize,
+    to: usize,
+    /// What has to go out through the host before, from `gone` on.
+    pending: Vec<u8>,
+    gone: usize,
+}
+
+/// A connection, from the first byte to the last.
+#[derive(Drop)]
+pub struct Connection<'a> {
+    fd: u32,
+    stops: &'a [Stop],
+    agent: Agent,
+    start: Start<'a>,
+    hops: Vec<Hop>,
+    limits: Limits,
+    /// Whether the command was sent, so that it may have run, and whether the server said that it runs.
+    pub sent: bool,
+    started: bool,
+    /// Whether the input has ended.
+    over: bool,
+    /// The last thing that happened was that input can be read.
+    fed: bool,
+    // Questions since the last host's last word, and when the next one and the next keys are due.
+    heard: bool,
+    asked: u32,
+    question: u64,
+    change: u64,
+}
+
+/// What one step means.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Go {
+    On,
+    Say(Happening),
+}
+
+impl<'a> Connection<'a> {
+    /// Connects to the first host. `Err` is `Lost` if another try may help.
+    pub fn open(rules: &Rules<'_>, stops: &'a [Stop], agent: Agent, start: Start<'a>) -> Result<Connection<'a>, Happening>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(first) = stops.first() else { return Err(Happening::Failed) };
+        let found = find(&first.name, rules.resolver.as_ref(), rules.four, rules.six);
+        let mut fd = None;
+        let mut any = false;
+        for k in 0..found.count.min(8) {
+            let address: Address = found.list[k];
+            if rules.four && address.v6 || rules.six && !address.v6 {
+                continue;
+            }
+            any = true;
+            if let Ok(socket) = connected(true, &address, first.port, rules.limits.patience / 1000) {
+                fd = Some(socket);
+                break;
+            }
+        }
+        let Some(fd) = fd else {
+            tell(rules.program, &[if any { b"the host can't be reached".as_slice() } else { b"the host's address can't be found" }]);
+            return Err(Happening::Lost);
+        };
+        system::hurry(fd);
+        let mut out = Connection {
+            fd,
+            stops,
+            agent,
+            start,
+            hops: Vec::new(),
+            limits: rules.limits,
+            sent: false,
+            started: false,
+            over: false,
+            fed: false,
+            heard: true,
+            asked: 0,
+            question: 0,
+            change: system::monotonic().saturating_add(rules.limits.keys),
+        };
+        match out.hop(rules) {
+            Go::On => Ok(out),
+            Go::Say(what) => {
+                out.close();
+                Err(what)
+            }
+        }
+    }
+
+    /// Bytes of `Happening::Output` or `Errors`.
+    pub fn bytes(&self, a: usize, b: usize) -> &[u8] {
+        match self.hops.last() {
+            Some(hop) => hop.buffer.get(a..b).unwrap_or(b""),
+            None => b"",
+        }
+    }
+
+    /// Whether it is for a command, and not for a further connection.
+    pub fn is_command(&self) -> bool {
+        match self.start {
+            Start::Command(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Ends the connection. Nothing may be called after that.
+    pub fn close(&self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        system::close(self.fd);
+    }
+
+    /// Says goodbye to all hosts, the last one first, with a reason of RFC 4253 section 11.1.
+    fn leave(&mut self, why: u32)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut out = [0u8; OUT_MOST];
+        for k in (0..self.hops.len()).rev() {
+            let Some(hop) = self.hops.get_mut(k) else { return };
+            let written = hop.client.close(why, &mut out);
+            if !self.send(k, written, &out) {
+                return;
+            }
+        }
+    }
+
+    /// Adds the connection to the next host, through the last one.
+    fn hop(&mut self, rules: &Rules<'_>) -> Go
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let k = self.hops.len();
+        let Some(stop) = self.stops.get(k) else { return Go::Say(Happening::Failed) };
+        let Some(host) = Host::new(&stop.name, stop.port) else {
+            tell(rules.program, &[b"that is no name or address of a host: ", &stop.name]);
+            return Go::Say(Happening::Failed);
+        };
+        if stop.keys.is_empty() {
+            tell(rules.program, &[b"there is no key to sign in with at ", &stop.name, b", in ssh-agent or a file"]);
+            return Go::Say(Happening::Failed);
+        }
+        let mut names = [0u8; 1024];
+        let Some(len) = offer(&has(&rules.known, &host), &mut names) else { return Go::Say(Happening::Failed) };
+        let offer = Offer { exchanges: rules.exchanges, keys: names.get(..len).unwrap_or(b""), ciphers: rules.ciphers, macs: rules.macs };
+        let Some(seed) = system::random() else { return Go::Say(Happening::Failed) };
+        let mut out = [0u8; OUT_MOST];
+        let Some((client, len)) = Client::start(&offer, &stop.user, &seed, &mut out) else {
+            tell(rules.program, &[b"the user's name, or a list of algorithms, is too long"]);
+            return Go::Say(Happening::Failed);
+        };
+        let Some(buffer) = zeros(2 * UNIT_MOST) else { return Go::Say(Happening::Failed) };
+        let hop = Hop { client, host, next: 0, todo: Todo::Nothing, channel: 0, stands: false, buffer, from: 0, to: 0, pending: Vec::new(), gone: 0 };
+        if self.hops.try_reserve(1).is_err() || self.hops.push_within_capacity(hop).is_err() {
+            return Go::Say(Happening::Failed);
+        }
+        if self.send(k, Some(len), &out) { Go::On } else { self.lost(rules) }
+    }
+
+    fn lost(&self, rules: &Rules<'_>) -> Go
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        tell(rules.program, &[b"the connection is lost"]);
+        Go::Say(Happening::Lost)
+    }
+
+    /// Sends what a call for host `k` wrote. A call that couldn't write is a mistake of ours, or a message that is too long.
+    fn send(&mut self, k: usize, written: Option<usize>, out: &[u8]) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(len) = written else { return false };
+        let Some(bytes) = out.get(..len) else { return false };
+        if k == 0 {
+            return system::send(self.fd, bytes, self.limits.stuck());
+        }
+        let Some(hop) = self.hops.get_mut(k) else { return false };
+        if hop.gone >= hop.pending.len() {
+            hop.pending.clear();
+            hop.gone = 0;
+        }
+        add(&mut hop.pending, bytes) && self.flush(k)
+    }
+
+    /// Sends what waits for the hosts from `k` down, as far as the ones before them take it now.
+    fn flush(&mut self, k: usize) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut wrapped = [0u8; OUT_MOST];
+        for j in (1..k.saturating_add(1)).rev() {
+            'parts: loop {
+                let (before, after) = match self.hops.split_at_mut_checked(j) {
+                    Some(both) => both,
+                    None => return true,
+                };
+                let (Some(outer), Some(hop)) = (before.last_mut(), after.first_mut()) else { return true };
+                let left = hop.pending.len() - hop.gone.min(hop.pending.len());
+                let n = left.min(if outer.stands { outer.client.room(outer.channel) } else { 0 });
+                if n == 0 {
+                    break 'parts;
+                }
+                let Some(part) = hop.pending.get(hop.gone..hop.gone.saturating_add(n)) else { return false };
+                let Some(len) = outer.client.input(outer.channel, part, &mut wrapped) else { return false };
+                hop.gone = hop.gone.saturating_add(n);
+                let Some(bytes) = wrapped.get(..len) else { return false };
+                if j == 1 {
+                    if !system::send(self.fd, bytes, self.limits.stuck()) {
+                        return false;
+                    }
+                } else {
+                    if outer.gone >= outer.pending.len() {
+                        outer.pending.clear();
+                        outer.gone = 0;
+                    }
+                    if !add(&mut outer.pending, bytes) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// How much input can be sent now: at most `INPUT_MOST` bytes, and nothing while older bytes still wait.
+    pub fn room(&self) -> usize {
+        let Some(hop) = self.hops.last() else { return 0 };
+        if !self.started || self.over || hop.gone < hop.pending.len() {
+            return 0;
+        }
+        hop.client.room(hop.channel).min(INPUT_MOST)
+    }
+
+    /// Sends input, at most as much as `room` says. False if the connection is lost, or there was no room.
+    pub fn input(&mut self, bytes: &[u8]) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut out = [0u8; OUT_MOST];
+        let k = self.hops.len().saturating_sub(1);
+        let Some(hop) = self.hops.get_mut(k) else { return false };
+        let written = hop.client.input(hop.channel, bytes, &mut out);
+        self.send(k, written, &out)
+    }
+
+    /// Says that there is no more input, as soon as that can be sent.
+    pub fn end_input(&mut self) {
+        self.over = true;
+    }
+
+    /// Does what is to be done at host `k`, if messages can be sent now.
+    fn act(&mut self, k: usize, rules: &Rules<'_>, out: &mut [u8]) -> Go
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let last = k.saturating_add(1) >= self.stops.len();
+        let stops = self.stops;
+        let (Some(hop), Some(stop)) = (self.hops.get_mut(k), stops.get(k)) else { return Go::On };
+        if hop.todo == Todo::Nothing || !hop.client.is_open() {
+            return Go::On;
+        }
+        let todo = hop.todo;
+        hop.todo = Todo::Nothing;
+        let rsa = hop.client.rsa();
+        let failed = Go::Say(Happening::Failed);
+        let written = match todo {
+            Todo::Nothing => return Go::On,
+            Todo::Open => {
+                let kind = match (stops.get(k.saturating_add(1)), self.start) {
+                    (Some(next), _) => Kind::Tcp(&next.name, next.port),
+                    (None, Start::Tcp(host, port)) => Kind::Tcp(host, port),
+                    (None, Start::Command(_) | Start::Service(_)) => Kind::Session,
+                };
+                match hop.client.open(kind, out) {
+                    Some((channel, len)) => {
+                        hop.channel = channel;
+                        Some(len)
+                    }
+                    None => {
+                        tell(rules.program, &[b"the name of the next host is too long"]);
+                        return failed;
+                    }
+                }
+            }
+            Todo::Run => {
+                let written = match self.start {
+                    Start::Command(command) => hop.client.exec(hop.channel, command, out),
+                    Start::Service(name) => hop.client.subsystem(hop.channel, name, out),
+                    Start::Tcp(..) => return failed,
+                };
+                if written.is_none() {
+                    tell(rules.program, &[b"the command is too long"]);
+                    return failed;
+                }
+                self.sent = true;
+                written
+            }
+            Todo::AskNext => {
+                hop.next = hop.next.saturating_add(1);
+                let Some(key) = stop.keys.get(hop.next - 1) else {
+                    tell(rules.program, &[&stop.name, b" takes none of the keys that there are for ", &stop.user]);
+                    return failed;
+                };
+                let Some(algorithm) = key.algorithm(rsa) else {
+                    hop.todo = Todo::AskNext;
+                    return Go::On;
+                };
+                hop.client.ask(algorithm, &key.public, out)
+            }
+            Todo::SignIn => {
+                let Some(key) = stop.keys.get(hop.next.saturating_sub(1)) else { return failed };
+                let mut message = [0u8; TO_SIGN_MOST];
+                let Some(algorithm) = key.algorithm(rsa) else { return failed };
+                let Some(len) = hop.client.to_sign(algorithm, &key.public, &mut message) else { return failed };
+                let Some(message) = message.get(..len) else { return failed };
+                match key.sign(&self.agent, algorithm, message) {
+                    Some(signature) => hop.client.sign_in(algorithm, &key.public, &signature, out),
+                    None => {
+                        // The agent asked its user, perhaps, who said no.
+                        tell(rules.program, &[b"a key that the server takes couldn't sign"]);
+                        hop.client.skip();
+                        hop.todo = Todo::AskNext;
+                        return Go::On;
+                    }
+                }
+            }
+        };
+        if last && todo == Todo::Open {
+            // Another host hears of a connection as soon as this is sent.
+            if let Start::Tcp(..) = self.start {
+                self.sent = true;
+            }
+        }
+        if self.send(k, written, out) { Go::On } else { self.lost(rules) }
+    }
+
+    /// Takes one whole unit of host `k`, which is `from..end` in its buffer.
+    fn take(&mut self, k: usize, end: usize, rules: &mut Rules<'_>, out: &mut [u8]) -> Go
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let last = k.saturating_add(1) >= self.stops.len();
+        let stops = self.stops;
+        let failed = Go::Say(Happening::Failed);
+        let (Some(hop), Some(stop)) = (self.hops.get_mut(k), stops.get(k)) else { return failed };
+        let start = hop.from;
+        let Some(unit) = hop.buffer.get_mut(start..end) else { return failed };
+        let (event, wrote) = hop.client.receive(unit, out);
+        hop.from = end;
+        if hop.from >= hop.to {
+            hop.from = 0;
+            hop.to = 0;
+        }
+        let host = hop.host;
+        if wrote > 0 && !self.send(k, Some(wrote), out) {
+            return self.lost(rules);
+        }
+        let Some(hop) = self.hops.get_mut(k) else { return failed };
+        match event {
+            Event::Going => Go::On,
+            Event::Judge(a, b) => {
+                let Some(blob) = hop.buffer.get(start.saturating_add(a)..start.saturating_add(b)) else { return failed };
+                if !judge(rules, stop, &host, last, blob) {
+                    // 9: the host key isn't verifiable.
+                    self.leave(9);
+                    return failed;
+                }
+                let written = hop.client.accept(out);
+                if self.send(k, written, out) { Go::On } else { self.lost(rules) }
+            }
+            Event::Banner(a, b) => {
+                show(hop.buffer.get(start.saturating_add(a)..start.saturating_add(b)).unwrap_or(b""));
+                Go::On
+            }
+            Event::Next(true) => {
+                hop.todo = Todo::AskNext;
+                Go::On
+            }
+            Event::Next(false) => {
+                tell(rules.program, &[&stop.name, b" doesn't let ", &stop.user, b" in with a key alone"]);
+                failed
+            }
+            Event::Sign => {
+                hop.todo = Todo::SignIn;
+                Go::On
+            }
+            Event::SignedIn => {
+                hop.todo = Todo::Open;
+                Go::On
+            }
+            Event::Opened(_) => {
+                hop.stands = true;
+                if !last {
+                    return self.hop(rules);
+                }
+                if let Start::Tcp(..) = self.start {
+                    self.started = true;
+                    return Go::Say(Happening::Started);
+                }
+                hop.todo = Todo::Run;
+                Go::On
+            }
+            Event::Started(_) => {
+                self.started = true;
+                Go::Say(Happening::Started)
+            }
+            Event::Refused(_) => {
+                match stops.get(k.saturating_add(1)) {
+                    Some(next) => {
+                        tell(rules.program, &[&stop.name, b" can't or won't connect to ", &next.name]);
+                        // The next host may be there a moment later.
+                        Go::Say(Happening::Lost)
+                    }
+                    None => {
+                        let why: &[u8] = match self.start {
+                            Start::Tcp(..) => b"the server can't or won't connect to that host",
+                            Start::Service(_) => b"the server doesn't have this service",
+                            Start::Command(_) => b"the server refused to run the command",
+                        };
+                        tell(rules.program, &[why]);
+                        failed
+                    }
+                }
+            }
+            Event::Output(_, a, b) => {
+                if last {
+                    return Go::Say(Happening::Output(start.saturating_add(a), start.saturating_add(b)));
+                }
+                // For the next host's connection, all of whose whole units are taken by now.
+                let Some((before, after)) = self.hops.split_at_mut_checked(k.saturating_add(1)) else { return failed };
+                let (Some(hop), Some(next)) = (before.last(), after.first_mut()) else { return failed };
+                let Some(bytes) = hop.buffer.get(start.saturating_add(a)..start.saturating_add(b)) else { return failed };
+                settle(next);
+                let end = next.to.saturating_add(bytes.len());
+                let Some(room) = next.buffer.get_mut(next.to..end) else { return failed };
+                if room.len() != bytes.len() {
+                    return failed;
+                }
+                room.copy_from_slice(bytes);
+                next.to = end;
+                self.heard = self.heard || k.saturating_add(2) >= stops.len();
+                Go::On
+            }
+            Event::Errors(_, a, b) => if last { Go::Say(Happening::Errors(start.saturating_add(a), start.saturating_add(b))) } else { Go::On },
+            Event::Status(_, status) => if last { Go::Say(Happening::Status(status)) } else { Go::On },
+            Event::Signal(_, a, b) => {
+                if !last {
+                    return Go::On;
+                }
+                say(rules.program);
+                say(b": the command was ended by the signal ");
+                show(hop.buffer.get(start.saturating_add(a)..start.saturating_add(b)).unwrap_or(b""));
+                say(b"\n");
+                Go::Say(Happening::Signal)
+            }
+            Event::NoMore(_) => {
+                if last {
+                    return Go::Say(Happening::NoMore);
+                }
+                self.hung_up(k.saturating_add(1), rules)
+            }
+            Event::Ended(_) => {
+                if !last {
+                    return self.hung_up(k.saturating_add(1), rules);
+                }
+                // 11: by application.
+                self.leave(11);
+                Go::Say(Happening::Ended)
+            }
+            Event::Closed(_, a, b) => {
+                say(rules.program);
+                say(b": ");
+                say(&stop.name);
+                say(b" closed the connection");
+                let text = hop.buffer.get(start.saturating_add(a)..start.saturating_add(b)).unwrap_or(b"");
+                if !text.is_empty() {
+                    say(b": ");
+                    show(text);
+                }
+                say(b"\n");
+                failed
+            }
+            Event::Failed(why) => {
+                tell(rules.program, &[fault(why)]);
+                // 2: protocol error.
+                self.leave(2);
+                failed
+            }
+        }
+    }
+
+    /// Host `k` has hung up.
+    fn hung_up(&self, k: usize, rules: &Rules<'_>) -> Go
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        match self.stops.get(k) {
+            Some(stop) if self.stops.len() > 1 => tell(rules.program, &[&stop.name, b" hung up"]),
+            _ => tell(rules.program, &[b"the server hung up"]),
+        }
+        Go::Say(Happening::Lost)
+    }
+
+    /// Waits for the next thing to happen, and does all that needs no word of the caller. That may be `Input`, if the caller wants to send.
+    pub fn next(&mut self, rules: &mut Rules<'_>, want: Want) -> Happening
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut out = [0u8; OUT_MOST];
+        'steps: loop {
+            let count = self.hops.len();
+            for k in (0..count).rev() {
+                if let Go::Say(what) = self.act(k, rules, &mut out) {
+                    return what;
+                }
+            }
+            if count > 1 && !self.flush(count - 1) {
+                self.lost(rules);
+                return Happening::Lost;
+            }
+            // The last host's units first: what is in them is out of the way when the next ones come.
+            for k in (0..count).rev() {
+                let Some(hop) = self.hops.get(k) else { return Happening::Failed };
+                match unit(hop) {
+                    Whole::Until(end) => {
+                        match self.take(k, end, rules, &mut out) {
+                            Go::On => continue 'steps,
+                            Go::Say(what) => return what,
+                        }
+                    }
+                    Whole::NoSsh => {
+                        tell(rules.program, &[b"what the server sends isn't SSH"]);
+                        return Happening::Failed;
+                    }
+                    Whole::Not => {}
+                }
+            }
+            // Something may be left to do that needs no word of a server.
+            let mut left = false;
+            for hop in self.hops.iter() {
+                left = left || hop.todo != Todo::Nothing && hop.client.is_open();
+            }
+            if left {
+                continue;
+            }
+            let most = match self.timers(rules, &mut out) {
+                Some(most) => most,
+                None => return Happening::Lost,
+            };
+            let feeds = want == Want::Stdin && self.room() > 0;
+            if want == Want::Room && self.room() > 0 {
+                return Happening::Input;
+            }
+            let ready = system::wait(self.fd, feeds, most.min(86_400_000) as u32);
+            if ready.late && !self.started {
+                tell(rules.program, &[b"the server didn't answer in time"]);
+                return Happening::Lost;
+            }
+            if ready.server && !self.fed || ready.server && !ready.input {
+                self.fed = ready.input;
+                let Some(hop) = self.hops.first_mut() else { return Happening::Failed };
+                settle(hop);
+                let to = hop.to;
+                let Some(room) = hop.buffer.get_mut(to..) else { return Happening::Failed };
+                match system::read(self.fd, room) {
+                    Got::Bytes(n) => {
+                        hop.to = to.saturating_add(n);
+                        self.heard = self.heard || self.stops.len() == 1;
+                    }
+                    Got::Later => {}
+                    _ => {
+                        self.hung_up(0, rules);
+                        return Happening::Lost;
+                    }
+                }
+                continue;
+            }
+            self.fed = false;
+            if ready.input {
+                return Happening::Input;
+            }
+        }
+    }
+
+    /// Sends what is due by time, and says for how long to wait then. `None` if the connection is lost.
+    fn timers(&mut self, rules: &Rules<'_>, out: &mut [u8]) -> Option<u64>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        if !self.started {
+            return Some(self.limits.patience);
+        }
+        let last = self.hops.len().saturating_sub(1);
+        if self.over {
+            // Refused while keys are exchanged, and once it has been said.
+            let hop = self.hops.get_mut(last)?;
+            let written = hop.client.end_input(hop.channel, out);
+            if written.is_some() && !self.send(last, written, out) {
+                self.lost(rules);
+                return None;
+            }
+        }
+        let now = system::monotonic();
+        if self.heard {
+            self.heard = false;
+            self.asked = 0;
+            self.question = now.saturating_add(self.limits.alive);
+        }
+        if now >= self.change {
+            self.change = now.saturating_add(self.limits.keys);
+            for k in (0..self.hops.len()).rev() {
+                let hop = self.hops.get_mut(k)?;
+                // It is being done already, if this is `None`.
+                let written = hop.client.renew(out);
+                if written.is_some() && !self.send(k, written, out) {
+                    self.lost(rules);
+                    return None;
+                }
+            }
+        }
+        let mut most = self.change.saturating_sub(now).max(1);
+        if self.limits.alive > 0 {
+            if now >= self.question {
+                if self.asked >= QUESTIONS {
+                    tell(rules.program, &[b"the server doesn't answer any more, so the connection is lost"]);
+                    return None;
+                }
+                self.asked += 1;
+                self.question = now.saturating_add(self.limits.alive);
+                // While keys are exchanged it can't be asked, but it owes us an answer then too.
+                let hop = self.hops.get_mut(last)?;
+                let written = hop.client.knock(out);
+                if written.is_some() && !self.send(last, written, out) {
+                    self.lost(rules);
+                    return None;
+                }
+            }
+            most = most.min(self.question.saturating_sub(now).max(1));
+        }
+        Some(most)
+    }
+}
+
+/// Whether a whole unit is there.
+#[derive(Clone, Copy, Drop)]
+enum Whole {
+    Not,
+    /// It ends here in the buffer.
+    Until(usize),
+    NoSsh,
+}
+
+fn unit(hop: &Hop) -> Whole {
+    let Some(have) = hop.buffer.get(hop.from..hop.to) else { return Whole::Not };
+    let mut need = 0;
+    for _ in 0..UNIT_MOST + 2 {
+        let Some(part) = have.get(..need) else { return Whole::Not };
+        let Some(more) = hop.client.want(part) else { return Whole::NoSsh };
+        if more == need {
+            return Whole::Until(hop.from.saturating_add(need));
+        }
+        need = more;
+    }
+    Whole::Not
+}
+
+/// Moves what isn't taken yet to the buffer's start.
+fn settle(hop: &mut Hop) {
+    let (from, to) = (hop.from, hop.to);
+    if from > 0 && from <= to && to <= hop.buffer.len() {
+        hop.buffer.copy_within(from..to, 0);
+        hop.to = to - from;
+        hop.from = 0;
+    }
+}
+
+fn zeros(len: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let part = [0u8; 1024];
+    for _ in 0..len / 1024 + 1 {
+        if !add(&mut out, &part) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `$HOME`, and a path below it.
+pub fn in_home(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let home = std::env::var_bytes(b"HOME")?;
+    let mut out: Vec<u8> = Vec::new();
+    if !home.is_empty() && add(&mut out, home) && add(&mut out, path) { Some(out) } else { None }
+}
+
+/// DS records of a private root from text, as an answer.
+pub fn anchor_of(text: &[u8]) -> Option<Vec<u8>> {
+    let mut data = [0u8; 64];
+    let Ok(len) = dnswire::rdata_from_text(43, text, &[0], &mut data) else { return None };
+    if len > 64 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    // A header with one answer; then the root's name, DS, IN, a TTL of 0, and the length.
+    let head = [0u8, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 43, 0, 1, 0, 0, 0, 0, 0, len as u8];
+    if add(&mut out, &head) && add(&mut out, data.get(..len)?) { Some(out) } else { None }
+}
+
+/// The addresses of a host, that is given by name or address.
+fn find(name: &[u8], resolver: Option<&Resolver>, four: bool, six: bool) -> Addresses
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = Addresses::none();
+    if let Some(address) = address_of(name) {
+        out.add(address);
+        return out;
+    }
+    if let Ok(text) = files::read_input(b"/etc/hosts") {
+        names::in_hosts(&text, name, &mut out);
+        if out.count > 0 {
+            return out;
+        }
+    }
+    let (Some(resolver), Some(name)) = (resolver, Name::from_text(name)) else { return out };
+    if !four {
+        if let Some(address) = names::address(resolver, &name, true) {
+            out.add(address);
+        }
+    }
+    if !six {
+        if let Some(address) = names::address(resolver, &name, false) {
+            out.add(address);
+        }
+    }
+    out
+}
+
+/// The files of known hosts, one after the other, and whether the first one's last line is open.
+pub fn read_known(file: &[u8], also: Option<&[u8]>) -> Option<(Vec<u8>, bool)>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut open = false;
+    match files::read_input(file) {
+        Ok(text) => {
+            open = !text.is_empty() && !text.ends_with(b"\n");
+            if !add(&mut out, &text) || !add(&mut out, b"\n") {
+                return None;
+            }
+        }
+        // ENOENT: there is none yet. One that can't be read may say that the key is revoked.
+        Err(files::Trouble::CantOpen(-2)) => {}
+        Err(_) => return None,
+    }
+    if let Some(also) = also {
+        match files::read_input(also) {
+            Ok(text) => {
+                if !add(&mut out, &text) {
+                    return None;
+                }
+            }
+            Err(files::Trouble::CantOpen(-2)) => {}
+            Err(_) => return None,
+        }
+    }
+    Some((out, open))
+}
