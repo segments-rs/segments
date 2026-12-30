@@ -1,0 +1,276 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! sshcopy: copies a file to or from another computer over SSH, and lists folders there.
+//!
+//! `sshcopy build:logs/today .` gets a file, `sshcopy page.html me@build:site/` puts one, and `sshcopy --list build:logs` shows what is in a
+//! folder. A path at a host that doesn't start with `/` is in the user's home folder. The host's key is checked, and `~/.ssh/config` and other
+//! hosts on the way are used, all as in `sshexec`. The server has to have SFTP, as nearly all do.
+//!
+//! A copy goes to a new file beside the one that it is to be, `NAME.SIZE-TIME.part`, and gets its name once all of it is there. So
+//! nobody sees half a file, and no file is lost to a copy that fails. A file that has the name already is only replaced with `--replace`, in one step.
+//!
+//! If the connection breaks, the `.part` file stays. `--continue` goes on with it, and `--tries` does so by itself. The name holds the
+//! size and the time of the file that is copied, so another version of it starts anew. Whoever else can write in the folder could have made such a
+//! file, which is why `--continue` has to be said.
+//!
+//! A file that is changed while it is copied is noticed by its size and time. SFTP says the time in whole seconds, so a change in the same second as
+//! the one before it can be missed.
+//!
+//! It copies one file at a time, with who may do what, but not the time when it was changed. It removes nothing, on either side.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod copy;
+mod disk;
+mod list;
+mod session;
+
+use args::{Check, Command, Matches, NoCustom, Opt, Positional, Problem, Takes};
+use copy::Way;
+use dnsclient::{say, write_all, STDOUT};
+use session::{Session, Stop as End};
+use ssh_config::{place, Place};
+use ssh_dial::options::{self, identities, number_of, rules_of};
+use ssh_dial::route::{add_stop, Stop, Wish};
+use ssh_dial::{system, tell, Agent, Connection, Happening, Rules, Start};
+
+const PROGRAM: &[u8] = b"sshcopy";
+
+const HELP: usize = 0;
+const LIST: usize = 1;
+const REPLACE: usize = 2;
+const CONTINUE: usize = 3;
+const PORT: usize = 4;
+const USER: usize = 5;
+const JUMP: usize = 6;
+const CONFIG: usize = 7;
+const TRIES: usize = 8;
+
+const OPTIONS: &[Opt] = &[
+    options::HELP,
+    Opt { names: &[b"--list"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"show what is in the folder HOST:PATH, or what is known of a file" },
+    Opt { names: &[b"--replace"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"replace a file that is there already, in one step once the copy is whole" },
+    Opt { names: &[b"--continue"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"go on with the .part file that a copy of the same file left behind" },
+    options::PORT,
+    options::USER,
+    options::JUMP,
+    options::CONFIG,
+    Opt { names: &[b"--tries"], takes: Takes::Value(b"N"), check: Check::Any, required: false, repeats: false, stops: false, help: b"how often to try, a second apart, each time going on where the last one stopped (default 1)" },
+    options::IDENTITY,
+    options::KNOWN,
+    options::UNKNOWN,
+    options::PRINT,
+    options::DNS,
+    options::SERVER,
+    options::FOUR,
+    options::SIX,
+    options::TIMEOUT,
+    options::VERBOSE,
+    options::KEX,
+    options::CIPHER,
+    options::MAC,
+    options::DNS_PORT,
+    options::ANCHOR,
+    options::ALIVE,
+    options::NEW_KEYS,
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"FROM", check: Check::Any, required: true, repeats: false, help: b"the file: here, or [USER@]HOST:PATH there" },
+    Positional { name: b"TO", check: Check::Any, required: false, repeats: false, help: b"its new name, or the folder that it goes to: there, or here" },
+];
+
+const COMMAND: Command = Command {
+    program: b"sshcopy",
+    summary: b"Copies a file to or from another computer over SSH, once the host's key is checked, or lists a folder there: sshcopy HOST:PATH FILE, sshcopy FILE HOST:PATH, sshcopy --list HOST:PATH.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"sshcopy --help",
+};
+
+const FAILED: u8 = 1;
+
+/// A path at a host.
+#[derive(Clone, Copy, Drop)]
+struct Far<'a> {
+    user: Option<&'a [u8]>,
+    host: &'a [u8],
+    path: &'a [u8],
+}
+
+/// Reads [USER@]HOST:PATH. As in `scp`, it is a path here if a `/` comes before the first `:`, or there is no `:`. An IPv6 address is in brackets.
+fn far(text: &[u8]) -> Option<Far<'_>> {
+    let mut colon = None;
+    let mut at = None;
+    let mut inside = false;
+    for i in 0..text.len() {
+        let c = text[i];
+        if colon.is_some() || (c == b'/' && !inside) {
+            break;
+        }
+        match c {
+            b'[' => inside = true,
+            b']' => inside = false,
+            b'@' => at = Some(i),
+            b':' if !inside => colon = Some(i),
+            _ => {}
+        }
+    }
+    let colon = colon?;
+    let path = text.get(colon.saturating_add(1)..)?;
+    let whole = text.get(..colon)?;
+    let (user, host) = match at {
+        Some(at) => (whole.get(..at), whole.get(at.saturating_add(1)..)?),
+        None => (None, whole),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    // The server knows no `~`, but its paths start in the home folder.
+    let path = match path {
+        b"" | b"~" | b"~/" => b".",
+        [b'~', b'/', rest @ ..] => rest,
+        _ => path,
+    };
+    Some(Far { user, host, path })
+}
+
+/// What is to be done at the host.
+#[derive(Clone, Copy, Drop)]
+enum Job<'a> {
+    List,
+    /// To a path here.
+    Get(&'a [u8]),
+    /// From a path here.
+    Put(&'a [u8]),
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return FAILED;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return FAILED };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            say(&text[..n]);
+            return FAILED;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let Some(from) = m.positional(0) else { return FAILED };
+    let (there, job) = match (far(from), m.positional(1)) {
+        (Some(there), None) if m.has(LIST) => (there, Job::List),
+        (_, _) if m.has(LIST) => {
+            tell(PROGRAM, &[b"--list takes one HOST:PATH"]);
+            return FAILED;
+        }
+        (_, None) => {
+            tell(PROGRAM, &[b"say where the file goes: . is this folder, and HOST: the home folder there"]);
+            return FAILED;
+        }
+        (Some(there), Some(to)) => {
+            if far(to).is_some() {
+                tell(PROGRAM, &[b"one of the two has to be here: write ./NAME for a file here with a : in its name"]);
+                return FAILED;
+            }
+            (there, Job::Get(to))
+        }
+        (None, Some(to)) => match far(to) {
+            Some(there) => (there, Job::Put(from)),
+            None => {
+                tell(PROGRAM, &[b"one of the two has to be HOST:PATH"]);
+                return FAILED;
+            }
+        },
+    };
+    connect(&m, &there, job)
+}
+
+fn connect(m: &Matches<'_>, there: &Far<'_>, job: Job<'_>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // The brackets of an IPv6 address go.
+    let Some(Place { user: _, host, port: _ }) = place(there.host) else {
+        tell(PROGRAM, &[b"that is no host: ", there.host]);
+        return FAILED;
+    };
+    let user = match m.value(USER) {
+        Some(user) => Some(user),
+        None => there.user,
+    };
+    let port = if m.has(PORT) { Some((number_of(m, PORT, 22, 65535) % 65536) as u16) } else { None };
+    let Some(mut rules) = rules_of(PROGRAM, OPTIONS, m) else { return FAILED };
+    let agent = Agent::connect();
+    let mut keys: [&[u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let count = identities(OPTIONS, m, &mut keys);
+    let wish = Wish {
+        place: Place { user, host, port },
+        keys: keys.get(..count).unwrap_or(&[]),
+        jump: m.value(JUMP),
+        config: m.value(CONFIG),
+    };
+    let mut stops: Vec<Stop> = Vec::new();
+    if !add_stop(PROGRAM, &wish, &agent, 0, &mut stops) {
+        return FAILED;
+    }
+
+    let mut way = Way { replace: m.has(REPLACE), again: m.has(CONTINUE) };
+    let tries = number_of(m, TRIES, 1, 1000);
+    for k in 0..tries {
+        if k > 0 {
+            system::wait(u32::MAX, false, 1000);
+            tell(PROGRAM, &[b"trying again"]);
+        }
+        match Connection::open(&rules, &stops, agent, Start::Service(b"sftp")) {
+            Ok(connection) => match work(connection, &mut rules, there.path, job, &mut way) {
+                Ok(()) => return 0,
+                Err(End::Lost) => {}
+                Err(End::Failed) => return FAILED,
+            },
+            Err(Happening::Lost) => {}
+            Err(_) => return FAILED,
+        }
+    }
+    if way.again {
+        tell(PROGRAM, &[b"what was copied so far is kept: --continue goes on from there"]);
+    }
+    FAILED
+}
+
+fn work(connection: Connection<'_>, rules: &mut Rules<'_>, path: &[u8], job: Job<'_>, way: &mut Way) -> Result<(), End>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut session = Session::start(connection, rules)?;
+    let done = match job {
+        Job::List => list::list(&mut session, rules, path),
+        Job::Get(to) => copy::get(&mut session, rules, path, to, way),
+        Job::Put(from) => copy::put(&mut session, rules, from, path, way),
+    };
+    session.close();
+    done
+}
