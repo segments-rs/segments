@@ -1,0 +1,1329 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! rattle_web_acme: renews Rattle Web's certificate by ACME (RFC 8555), all in Rattle. A systemd timer runs it;
+//! each run checks the certificate in `tls/chain.der` and, when it has fewer than `renew_days` left or lacks one of
+//! the configured names, orders a new one for a new P-256 key and every name, answering each name's HTTP-01
+//! challenge with a file under the webroot that the port-80 server serves. The new key and chain replace the old by rename, and the HTTPS server reads them from the next
+//! connection on.
+//!
+//! Its working directory is its state directory, holding `acme.json` (the configuration), `account.key` (made on
+//! the first run) and `tls/`. Every URL the ACME server hands back must be on the configured server, so the
+//! program talks to no other.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it may not panic, spawn, map pages, or make a call
+//! the list leaves out.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+ghost { use Rattle.std.specs.System.Linux as linux };
+use acme_protocol::{authorization, csr, directory, finalize, is_bad_nonce, jws, key_authorization, new_account, new_order, order, problem_text, Status, Text, NAMES_MOST, TEXT_MOST};
+use base64::{decode_url, pem_chain};
+use dns::{answers, query, A};
+use http_client::{dechunk, header, request, response, Body, Chunks, Read};
+use p256::public_key;
+use tls_client::{Client, Step, ANCHOR_MOST, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+const AT_FDCWD: u32 = 4294967196;
+const ENOENT: isize = 2;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// The most of a reply kept, and of its body.
+const REPLY_MOST: usize = 65536;
+const BODY_MOST: usize = 32768;
+/// The most certificate chain written.
+const CHAIN_MOST: usize = 12288;
+/// How often to poll an authorization or order, and the gap between polls.
+const POLLS: usize = 60;
+const POLL_SECONDS: u8 = 2;
+
+fn say(message: &[u8])
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(2, message);
+}
+
+/// The CA's reason for a refusal: the type and detail of its problem document, where they are plain text.
+fn reason(doc: &[u8])
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(t) = problem_text(doc, b"type") {
+        say(b"rattle_web_acme:   ");
+        say(t.as_bytes());
+        say(b"\n");
+    }
+    if let Some(t) = problem_text(doc, b"detail") {
+        say(b"rattle_web_acme:   ");
+        say(t.as_bytes());
+        say(b"\n");
+    }
+}
+
+fn empty_text() -> Text
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    Text { bytes: [0u8; TEXT_MOST], len: 0 }
+}
+
+/// A Text of `bytes`, if they fit.
+fn text_of(bytes: &[u8]) -> Option<Text>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() > TEXT_MOST {
+        return None;
+    }
+    let mut t = empty_text();
+    for i in 0..bytes.len() {
+        t.bytes[i] = bytes[i];
+    }
+    t.len = bytes.len();
+    Some(t)
+}
+
+/// Whether `bytes` ends at its first NUL, which a path for Linux must.
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → linux.is_string bytes.now ≡ true }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a byte may be in a plain name: a letter, a digit, '-', '_' or '.'.
+fn name_char(c: u8) -> bool
+    ensures { result ≡ specs.name_char c }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || c == b'-' || c == b'_' || c == b'.'
+}
+
+/// Whether `bytes` is a plain name (`specs.plain`): name bytes up to a final NUL, not starting with '.'. Every
+/// file the program creates, replaces or deletes must have one, which the trace claim proves.
+fn is_plain(bytes: &[u8]) -> bool
+    ensures { result ≡ true → specs.plain bytes.now ≡ true }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() < 2 || bytes.len() > 256 || bytes[0] == b'.' || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if !name_char(bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ---- Configuration.
+
+#[derive(Drop)]
+struct Config {
+    directory: Text,
+    /// The certificate's names, the first `names_len`: the first is its subject.
+    names: [Text; NAMES_MOST],
+    names_len: usize,
+    /// The account's contact, a mailto: URL, or empty. GTS needs one.
+    contact: Text,
+    eab_kid: Text,
+    eab_key: [u8; 128],
+    eab_key_len: usize,
+    webroot: Text,
+    resolver: [u8; 4],
+    has_resolver: bool,
+    anchor: [u8; ANCHOR_MOST],
+    anchor_len: usize,
+    renew_days: u64,
+    force: bool,
+}
+
+/// The configured names.
+fn names(c: &Config) -> &[Text]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let n = if c.names_len > NAMES_MOST { NAMES_MOST } else { c.names_len };
+    &c.names[..n]
+}
+
+/// A whole small file by `pread64`: its bytes and length.
+fn read_file(dir: u32, path: &[u8], buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !is_c_string(path) {
+        return None;
+    }
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC; RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(dir, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut got: usize = 0;
+    let mut ok = true;
+    'reading: while got < buf.len() {
+        let n = sys::pread64(fd, &mut buf[got..], got);
+        if n < 0 || n as usize > buf.len() - got {
+            ok = false;
+            break 'reading;
+        }
+        if n == 0 {
+            break 'reading;
+        }
+        got += n as usize;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    if !ok || got >= buf.len() {
+        return None;
+    }
+    Some(got)
+}
+
+/// Whether there is no such file: a file that is there and can't be opened or read is not missing.
+fn missing(dir: u32, path: &[u8]) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !is_c_string(path) {
+        return false;
+    }
+    // As `read_file` opens it.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(dir, path, &how, 24);
+    if fd >= 0 && fd <= 0x7fff_ffff {
+        unsafe {
+            sys::close(fd as u32);
+        }
+    }
+    fd == -ENOENT
+}
+
+/// "a.b.c.d:port".
+fn address_and_port(text: &[u8]) -> Option<([u8; 4], u16)>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut out = [0u8; 4];
+    let mut part: usize = 0;
+    let mut value: usize = 0;
+    let mut digits: usize = 0;
+    let mut port: usize = 0;
+    let mut in_port = false;
+    for i in 0..text.len() {
+        let c = text[i];
+        if c >= b'0' && c <= b'9' {
+            if digits >= 5 || value > 65535 {
+                return None;
+            }
+            value = value * 10 + (c - b'0') as usize;
+            digits += 1;
+        } else if c == b'.' && !in_port && part < 3 && digits > 0 && value <= 255 {
+            out[part] = value as u8;
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else if c == b':' && !in_port && part == 3 && digits > 0 && value <= 255 {
+            out[3] = value as u8;
+            in_port = true;
+            value = 0;
+            digits = 0;
+        } else {
+            return None;
+        }
+    }
+    if !in_port || digits == 0 || value > 65535 || value == 0 {
+        return None;
+    }
+    port = value;
+    Some((out, port as u16))
+}
+
+fn config(state: u32, c: &mut Config) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut doc = [0u8; 8192];
+    let Some(n) = read_file(state, b"acme.json\0".as_slice(), &mut doc) else {
+        say(b"rattle_web_acme: cannot read acme.json\n");
+        return false;
+    };
+    if n > doc.len() {
+        return false;
+    }
+    let doc = &doc[..n];
+    if !json::valid(doc) {
+        say(b"rattle_web_acme: acme.json is not JSON\n");
+        return false;
+    }
+    let mut start = 0;
+    'ws: while start < doc.len() && (doc[start] == b' ' || doc[start] == b'\n' || doc[start] == b'\r' || doc[start] == b'\t') {
+        start += 1;
+    }
+    let (Some(d), Some(kid), Some(key), Some(web)) = (
+        acme_protocol::text(doc, start, b"directory"),
+        acme_protocol::text(doc, start, b"eab_kid"),
+        acme_protocol::text(doc, start, b"eab_key"),
+        acme_protocol::text(doc, start, b"webroot"),
+    ) else {
+        say(b"rattle_web_acme: acme.json needs directory, name or names, eab_kid, eab_key and webroot\n");
+        return false;
+    };
+    // The names: `names`, a list of one to NAMES_MOST, or `name`, one.
+    if json::member(doc, start, b"names").is_some() {
+        match acme_protocol::texts(doc, start, b"names", &mut c.names) {
+            Some(k) => c.names_len = k,
+            None => {
+                say(b"rattle_web_acme: names must be a list of one to eight names\n");
+                return false;
+            }
+        }
+    } else {
+        match acme_protocol::text(doc, start, b"name") {
+            Some(t) => {
+                c.names[0] = t;
+                c.names_len = 1;
+            }
+            None => {
+                say(b"rattle_web_acme: acme.json needs directory, name or names, eab_kid, eab_key and webroot\n");
+                return false;
+            }
+        }
+    }
+    if json::member(doc, start, b"contact").is_some() {
+        match acme_protocol::text(doc, start, b"contact") {
+            Some(t) => c.contact = t,
+            None => {
+                say(b"rattle_web_acme: contact must be one mailto: URL, as a string\n");
+                return false;
+            }
+        }
+    }
+    c.directory = d;
+    c.eab_kid = kid;
+    c.webroot = web;
+    match decode_url(key.as_bytes(), &mut c.eab_key) {
+        Some(k) => c.eab_key_len = k,
+        None => {
+            say(b"rattle_web_acme: eab_key is not base64url\n");
+            return false;
+        }
+    }
+    if let Some(r) = acme_protocol::text(doc, start, b"resolver") {
+        // An IPv4 address; DNS goes to its port 53.
+        let a = r.as_bytes();
+        let mut field = [0u8; 24];
+        let n = if a.len() > 20 { 0 } else { a.len() };
+        for i in 0..n {
+            field[i] = a[i];
+        }
+        field[n] = b':';
+        field[n + 1] = b'5';
+        field[n + 2] = b'3';
+        match address_and_port(&field[..n + 3]) {
+            Some((address, _)) if n > 0 => {
+                c.resolver = address;
+                c.has_resolver = true;
+            }
+            _ => {
+                say(b"rattle_web_acme: resolver must be an IPv4 address, a.b.c.d\n");
+                return false;
+            }
+        }
+    }
+    if let Some(a) = acme_protocol::text(doc, start, b"anchor") {
+        // A test CA's root, by a file name in the state directory.
+        let mut path = [0u8; TEXT_MOST + 1];
+        let p = a.as_bytes();
+        for i in 0..p.len() {
+            if i < TEXT_MOST {
+                path[i] = p[i];
+            }
+        }
+        let plen = if p.len() > TEXT_MOST { TEXT_MOST } else { p.len() };
+        path[plen] = 0;
+        match read_file(state, &path[..plen + 1], &mut c.anchor) {
+            Some(n) => c.anchor_len = n,
+            None => {
+                say(b"rattle_web_acme: cannot read the anchor\n");
+                return false;
+            }
+        }
+        say(b"rattle_web_acme: trusting a test anchor instead of the GTS roots\n");
+    }
+    if let Some(v) = json::member(doc, start, b"renew_days") {
+        let mut days: u64 = 0;
+        for i in 0..4 {
+            if i < v.1 - v.0 && v.0 < doc.len() && i < doc.len() - v.0 {
+                let ch = doc[v.0 + i];
+                if ch < b'0' || ch > b'9' {
+                    return false;
+                }
+                days = days.wrapping_mul(10).wrapping_add((ch - b'0') as u64);
+            }
+        }
+        if v.1 - v.0 > 4 || days == 0 {
+            return false;
+        }
+        c.renew_days = days;
+    }
+    if let Some(v) = json::member(doc, start, b"force") {
+        c.force = v.1 <= doc.len() && v.1 - v.0 == 4 && doc[v.0] == b't';
+    }
+    true
+}
+
+// ---- Network.
+
+/// An https URL's parts: host, port, and where the path starts.
+fn url_parts(url: &[u8]) -> Option<(usize, usize, u16, usize)>
+    ensures { elim result [ Some v ↦ (v.0 ≤ v.1) × (v.1 ≤ length url.now) × (v.3 < length url.now) | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let prefix = b"https://";
+    if url.len() <= prefix.len() {
+        return None;
+    }
+    for i in 0..prefix.len() {
+        if url[i] != prefix[i] {
+            return None;
+        }
+    }
+    let host = prefix.len();
+    let mut i = host;
+    'host: while i < url.len() && url[i] != b':' && url[i] != b'/' {
+        let ch = url[i];
+        let ok = (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || (ch >= b'0' && ch <= b'9') || ch == b'.' || ch == b'-';
+        if !ok {
+            return None;
+        }
+        i += 1;
+    }
+    let host_end = i;
+    if host_end == host {
+        return None;
+    }
+    let mut port: usize = 443;
+    if i < url.len() && url[i] == b':' {
+        i += 1;
+        port = 0;
+        let mut digits = 0;
+        'port: while i < url.len() && url[i] >= b'0' && url[i] <= b'9' {
+            if digits >= 5 {
+                return None;
+            }
+            port = port.wrapping_mul(10).wrapping_add((url[i] - b'0') as usize);
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 || port == 0 || port > 65535 {
+            return None;
+        }
+    }
+    if i >= url.len() || url[i] != b'/' || host > host_end || host_end > url.len() || port > 65535 {
+        return None;
+    }
+    Some((host, host_end, port as u16, i))
+}
+
+#[derive(Drop)]
+struct Server {
+    host: Text,
+    address: [u8; 4],
+    port: u16,
+}
+
+/// A TCP socket to port 443 (`stream`) or a UDP socket to port 53, connected to an IPv4 address, with 10-second
+/// timeouts. The ports are fixed here, and the trace claim proves no other is ever used.
+fn connected(stream: bool, address: &[u8; 4]) -> Option<u32>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = if stream { sys::socket(2, 0x80001, 6) } else { sys::socket(2, 0x80002, 17) };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    // struct sockaddr_in: AF_INET, the port big-endian (443 = 0x01bb, 53 = 0x0035), the address.
+    let done = if stream {
+        let sockaddr = [2u8, 0, 0x01, 0xbb, address[0], address[1], address[2], address[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        sys::connect(fd, Some(&sockaddr), 16)
+    } else {
+        let sockaddr = [2u8, 0, 0x00, 0x35, address[0], address[1], address[2], address[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        sys::connect(fd, Some(&sockaddr), 16)
+    };
+    if done != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+/// The first IPv4 nameserver in /etc/resolv.conf, port 53.
+fn system_resolver() -> Option<[u8; 4]>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, b"/etc/resolv.conf\0".as_slice(), &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut text = [0u8; 4096];
+    let n = sys::pread64(fd, &mut text, 0);
+    unsafe {
+        sys::close(fd);
+    }
+    if n <= 0 || n as usize > text.len() {
+        return None;
+    }
+    let text = &text[..n as usize];
+    let key = b"nameserver";
+    let mut line_start = 0;
+    for i in 0..text.len() + 1 {
+        if i == text.len() || text[i] == b'\n' {
+            if line_start <= i && i - line_start > key.len() + 1 {
+                let mut ok = true;
+                for k in 0..key.len() {
+                    if text[line_start + k] != key[k] {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    // "nameserver a.b.c.d": reuse the address parser with a port appended.
+                    let mut field = [0u8; 40];
+                    let mut f = 0;
+                    for k in line_start + key.len()..i {
+                        let ch = text[k];
+                        if ch != b' ' && ch != b'\t' && f < 30 {
+                            field[f] = ch;
+                            f += 1;
+                        }
+                    }
+                    if f < 30 {
+                        field[f] = b':';
+                        field[f + 1] = b'5';
+                        field[f + 2] = b'3';
+                        if let Some((a, _)) = address_and_port(&field[..f + 3]) {
+                            return Some(a);
+                        }
+                    }
+                }
+            }
+            line_start = i + 1;
+        }
+    }
+    None
+}
+
+/// The host's first IPv4 address.
+fn lookup(c: &Config, host: &[u8], id: u16) -> Option<[u8; 4]>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let server = if c.has_resolver { c.resolver } else { system_resolver()? };
+    let fd = connected(false, &server)?;
+    let mut q = [0u8; 300];
+    let mut found = None;
+    if let Some(n) = query(&mut q, id, host, A) {
+        if sys::write(fd, &q[..n]) == n as isize {
+            let mut a = [0u8; 1232];
+            let got = sys::read(fd, &mut a);
+            if got > 0 && got as usize <= a.len() {
+                if let Ok(addresses) = answers(&a[..got as usize], id, host, A) {
+                    let b = addresses.bytes[0];
+                    found = Some([b[0], b[1], b[2], b[3]]);
+                }
+            }
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    found
+}
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(fd, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(fd, &mut buf[got..]);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+fn read_record(fd: u32, record: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST || !read_exact(fd, &mut record[..5]) {
+        return None;
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 || !read_exact(fd, &mut record[5..5 + len]) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+fn now() -> u64
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+fn pause(seconds: u8)
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let t = [seconds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::nanosleep(Some(&t), None);
+}
+
+/// A reply: its status, Replay-Nonce and Location, and its body in the caller's buffer.
+#[derive(Drop)]
+struct Reply {
+    status: u16,
+    nonce: Text,
+    location: Text,
+    body_len: usize,
+}
+
+/// One HTTPS request to the configured server, on a new connection: `url` must be on it.
+fn exchange(c: &Config, s: &Server, method: &[u8], url: &[u8], body: &[u8], body_out: &mut [u8; BODY_MOST]) -> Option<Reply>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (h, he, port, path) = url_parts(url)?;
+    let host = s.host.as_bytes();
+    if he < h || he - h != host.len() || port != s.port {
+        say(b"rattle_web_acme: a URL is not on the configured server\n");
+        return None;
+    }
+    for i in 0..host.len() {
+        if url[h + i] != host[i] {
+            say(b"rattle_web_acme: a URL is not on the configured server\n");
+            return None;
+        }
+    }
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 128 {
+        return None;
+    }
+    let mut tls = if c.anchor_len > 0 && c.anchor_len <= ANCHOR_MOST {
+        Client::with_anchor(&random, now(), &c.anchor[..c.anchor_len])?
+    } else {
+        Client::new(&random, now())
+    };
+    let fd = connected(true, &s.address)?;
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let mut reply = None;
+    'talk: loop {
+        let Some(n) = tls.start(host, &mut out) else { break 'talk; };
+        if !write_all(fd, &out[..n]) {
+            break 'talk;
+        }
+        'handshake: while !tls.is_open() {
+            let Some(r) = read_record(fd, &mut record) else { break 'talk; };
+            if r > record.len() {
+                break 'talk;
+            }
+            match tls.receive(&record[..r], &mut out, &mut data) {
+                Step::Write(w) => {
+                    if w > out.len() || !write_all(fd, &out[..w]) {
+                        break 'talk;
+                    }
+                }
+                Step::Nothing => {}
+                _ => {
+                    say(b"rattle_web_acme: the TLS handshake was refused\n");
+                    break 'talk;
+                }
+            }
+        }
+        let content_type: &[u8] = if method == b"POST" { b"application/jose+json" } else { b"" };
+        // Host carries the port when it isn't 443 (RFC 9110 section 7.2), as the server builds its URLs from it.
+        let mut host_field = [0u8; TEXT_MOST + 8];
+        let hl = if host.len() > TEXT_MOST { TEXT_MOST } else { host.len() };
+        for i in 0..hl {
+            host_field[i] = host[i];
+        }
+        let mut hf = hl;
+        if s.port != 443 {
+            let mut digits = [b'0'; 5];
+            let mut p = s.port as usize;
+            for k in 0..5 {
+                digits[4 - k] = b'0' + (p % 10) as u8;
+                p /= 10;
+            }
+            let mut first: usize = 4;
+            for k in 0..4 {
+                let j = 3 - k;
+                if digits[j] != b'0' {
+                    first = j;
+                }
+            }
+            let first = if first > 4 { 4 } else { first };
+            host_field[hl] = b':';
+            for k in 0..5 {
+                if k >= first {
+                    host_field[hl + 1 + k - first] = digits[k];
+                }
+            }
+            hf = hl + 1 + (5 - first);
+        }
+        let mut req = [0u8; 16384];
+        let Some(q) = request(&mut req, method, &host_field[..hf], &url[path..], content_type, body) else { break 'talk; };
+        let mut sent = 0;
+        'sending: while sent < q {
+            let end = if q - sent > PLAIN { sent + PLAIN } else { q };
+            let Some(w) = tls.send(&req[sent..end], &mut out) else { break 'talk; };
+            if !write_all(fd, &out[..w]) {
+                break 'talk;
+            }
+            sent = end;
+        }
+        let mut buf = [0u8; REPLY_MOST];
+        let mut got: usize = 0;
+        let mut closed = false;
+        'reading: for _ in 0..1024 {
+            if got > REPLY_MOST {
+                break 'reading;
+            }
+            match response(&buf[..got], closed) {
+                Read::Done(r) => {
+                    let mut nonce = empty_text();
+                    let mut location = empty_text();
+                    if let Some((a, b)) = header(&buf[..got], &r, b"replay-nonce") {
+                        if a <= b && b <= got {
+                            nonce = text_of(&buf[a..b]).unwrap_or(empty_text());
+                        }
+                    }
+                    if let Some((a, b)) = header(&buf[..got], &r, b"location") {
+                        if a <= b && b <= got {
+                            location = text_of(&buf[a..b]).unwrap_or(empty_text());
+                        }
+                    }
+                    let body_len = match r.body {
+                        Body::Range(a, b) => {
+                            if a <= b && b <= got && b - a <= BODY_MOST {
+                                for i in 0..b - a {
+                                    body_out[i] = buf[a + i];
+                                }
+                                Some(b - a)
+                            } else {
+                                None
+                            }
+                        }
+                        Body::Chunked(a) => match dechunk(&buf[..got], a, body_out) {
+                            Chunks::Done(n) => Some(n),
+                            Chunks::More => {
+                                if closed {
+                                    None
+                                } else {
+                                    // Keep reading for the rest of the chunks.
+                                    Some(usize::MAX)
+                                }
+                            }
+                            Chunks::Bad => None,
+                        },
+                    };
+                    match body_len {
+                        Some(n) if n != usize::MAX => {
+                            reply = Some(Reply { status: r.status, nonce, location, body_len: n });
+                            break 'reading;
+                        }
+                        Some(_) => {}
+                        None => break 'reading,
+                    }
+                }
+                Read::Bad => break 'reading,
+                Read::More => {}
+            }
+            if closed {
+                break 'reading;
+            }
+            match read_record(fd, &mut record) {
+                Some(r) if r <= record.len() => match tls.receive(&record[..r], &mut out, &mut data) {
+                    Step::Data(n) => {
+                        if n > data.len() || n > REPLY_MOST - got {
+                            break 'reading;
+                        }
+                        for i in 0..n {
+                            buf[got + i] = data[i];
+                        }
+                        got += n;
+                    }
+                    Step::Write(w) => {
+                        if w > out.len() || !write_all(fd, &out[..w]) {
+                            break 'reading;
+                        }
+                    }
+                    Step::Nothing => {}
+                    Step::Closed => closed = true,
+                    Step::Fatal(_) => break 'reading,
+                },
+                _ => closed = true,
+            }
+        }
+        break 'talk;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    reply
+}
+
+// ---- Signed requests.
+
+#[derive(Drop)]
+struct Account {
+    private: [u8; 32],
+    public: [u8; 65],
+    kid: Text,
+    nonce: Text,
+}
+
+/// A signed POST, sent again with the new nonce when the server says the nonce was bad.
+fn signed(c: &Config, s: &Server, a: &mut Account, url: &[u8], payload: &[u8], body_out: &mut [u8; BODY_MOST]) -> Option<Reply>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..3 {
+        let mut message = [0u8; 8192];
+        let n = jws(&mut message, &a.private, &a.public, a.kid.as_bytes(), a.nonce.as_bytes(), url, payload)?;
+        if n > message.len() {
+            return None;
+        }
+        let reply = exchange(c, s, b"POST", url, &message[..n], body_out)?;
+        if reply.nonce.len > 0 {
+            a.nonce = reply.nonce;
+        }
+        let blen = if reply.body_len > BODY_MOST { BODY_MOST } else { reply.body_len };
+        if reply.status == 400 && is_bad_nonce(&body_out[..blen]) {
+            continue;
+        }
+        return Some(reply);
+    }
+    None
+}
+
+// ---- Files.
+
+/// Writes `data` to the file `name` in `dir`, mode `mode`. When it returns true, all of it is on disk.
+fn store(dir: u32, name: &[u8], data: &[u8], mode: u16) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !is_c_string(name) || !is_plain(name) {
+        return false;
+    }
+    let m = mode.to_le_bytes();
+    // struct open_how: O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC, the mode, and RESOLVE_BENEATH |
+    // RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS.
+    let how = [0x41u8, 0x03, 0x08, 0, 0, 0, 0, 0, m[0], m[1], 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(dir, name, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return false;
+    }
+    let fd = fd as u32;
+    let ok = write_all(fd, data) && sys::fsync(fd) == 0;
+    unsafe {
+        sys::close(fd);
+    }
+    ok
+}
+
+/// Renames `temporary` in `dir` to `name`, over the old file.
+fn rename(dir: u32, temporary: &[u8], name: &[u8]) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !is_c_string(temporary) || !is_c_string(name) || !is_plain(temporary) || !is_plain(name) {
+        return false;
+    }
+    sys::renameat2(dir, temporary, dir, name, 0) == 0
+}
+
+/// Writes `data` to `name` in `dir` by way of `temporary`: written, synced, then renamed over the old file, so
+/// a reader sees the old file or the new one, never part of one. Mode `mode`.
+fn replace(dir: u32, temporary: &[u8], name: &[u8], data: &[u8], mode: u16) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    store(dir, temporary, data, mode) && rename(dir, temporary, name)
+}
+
+/// A directory, by path, as a descriptor to work beneath.
+fn directory_fd(dir: u32, path: &[u8]) -> Option<u32>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !is_c_string(path) {
+        return None;
+    }
+    // O_PATH | O_DIRECTORY | O_CLOEXEC.
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(dir, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    Some(fd as u32)
+}
+
+/// The length of the first DER element in `der`.
+fn first_length(der: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length der.now | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() < 4 || der[0] != 0x30 {
+        return None;
+    }
+    let len = if der[1] == 0x82 {
+        ((der[2] as usize) << 8) | (der[3] as usize)
+    } else if der[1] == 0x81 {
+        der[2] as usize
+    } else {
+        return None;
+    };
+    let head = if der[1] == 0x82 { 4 } else { 3 };
+    let total = len.checked_add(head)?;
+    if total > der.len() { None } else { Some(total) }
+}
+
+/// Whether the certificate now in tls/chain.der names every configured name and still has more than `days` days
+/// to run.
+fn still_good(c: &Config, tls: u32, days: u64) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut chain = [0u8; CHAIN_MOST];
+    let Some(n) = read_file(tls, b"chain.der\0".as_slice(), &mut chain) else { return false; };
+    if n > chain.len() {
+        return false;
+    }
+    let Some(first) = first_length(&chain[..n]) else { return false; };
+    if first > n {
+        return false;
+    }
+    match x509::parse(&chain[..first]) {
+        Some(cert) => has_names(c, &chain[..first], &cert) && match days.checked_mul(86400) {
+            Some(span) => match now().checked_add(span) {
+                Some(limit) => cert.not_after > limit,
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether the certificate `der`, parsed as `cert`, names every configured name.
+fn has_names(c: &Config, der: &[u8], cert: &x509::Cert) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let all = names(c);
+    for i in 0..all.len() {
+        if !x509::names(der, cert, all[i].as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A private key that is a scalar: 32 random bytes until one is (any but about 1 in 2^32 is).
+fn new_key() -> Option<([u8; 32], [u8; 65])>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..4 {
+        let mut d = [0u8; 32];
+        if sys::getrandom(&mut d, 0) != 32 {
+            return None;
+        }
+        if let Some(p) = public_key(&d) {
+            return Some((d, p));
+        }
+    }
+    None
+}
+
+/// The private key in SEC1 DER (RFC 5915), as the HTTPS server reads it.
+fn sec1(private: &[u8; 32], public: &[u8; 65]) -> [u8; 121]
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let mut out = [0u8; 121];
+    let head = [0x30u8, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20];
+    for i in 0..7 {
+        out[i] = head[i];
+    }
+    for i in 0..32 {
+        out[7 + i] = private[i];
+    }
+    let curve = [0xa0u8, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0xa1, 0x44, 0x03, 0x42, 0x00];
+    for i in 0..17 {
+        out[39 + i] = curve[i];
+    }
+    for i in 0..65 {
+        out[56 + i] = public[i];
+    }
+    out
+}
+
+// ---- The order.
+
+/// Polls `url` by POST-as-GET until the document's status settles, returning the last reply.
+fn poll(c: &Config, s: &Server, a: &mut Account, url: &[u8], body: &mut [u8; BODY_MOST], authz: bool) -> Option<usize>
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..POLLS {
+        let r = signed(c, s, a, url, b"", body)?;
+        if r.status != 200 || r.body_len > BODY_MOST {
+            return None;
+        }
+        let doc = &body[..r.body_len];
+        let status = if authz {
+            match authorization(doc) {
+                Some(z) => z.status,
+                None => match acme_protocol::text(doc, 0, b"status") {
+                    Some(t) => if t.as_bytes() == b"valid" { Status::Valid } else if t.as_bytes() == b"invalid" { Status::Invalid } else { Status::Pending },
+                    None => return None,
+                },
+            }
+        } else {
+            match order(doc) {
+                Some(o) => o.status,
+                None => return None,
+            }
+        };
+        match status {
+            Status::Valid => return Some(r.body_len),
+            Status::Invalid => return None,
+            // An order that is ready is waiting for finalize: done polling.
+            Status::Ready => {
+                if !authz {
+                    return Some(r.body_len);
+                }
+            }
+            _ => {}
+        }
+        pause(POLL_SECONDS);
+    }
+    None
+}
+
+/// Answers the http-01 challenge of the authorization at `url`, unless it is valid already: the key authorization
+/// goes in a file under the webroot named by the token, for as long as the CA takes to check it.
+fn answer(c: &Config, s: &Server, a: &mut Account, url: &Text, body: &mut [u8; BODY_MOST]) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(r) = signed(c, s, a, url.as_bytes(), b"", body) else { return false; };
+    if r.status != 200 || r.body_len > BODY_MOST {
+        return false;
+    }
+    let Some(z) = authorization(&body[..r.body_len]) else {
+        say(b"rattle_web_acme: the authorization has no http-01 challenge\n");
+        return false;
+    };
+    if matches!(z.status, Status::Valid) {
+        return true;
+    }
+    let mut ka = [0u8; 512];
+    let Some(k) = key_authorization(z.token.as_bytes(), &a.public, &mut ka) else { return false; };
+    let mut web_path = [0u8; TEXT_MOST + 1];
+    let w = c.webroot.as_bytes();
+    for i in 0..w.len() {
+        if i < TEXT_MOST {
+            web_path[i] = w[i];
+        }
+    }
+    let wl = if w.len() > TEXT_MOST { TEXT_MOST } else { w.len() };
+    web_path[wl] = 0;
+    let Some(root) = directory_fd(AT_FDCWD, &web_path[..wl + 1]) else {
+        say(b"rattle_web_acme: cannot open the webroot\n");
+        return false;
+    };
+    let Some(challenges) = directory_fd(root, b".well-known/acme-challenge\0".as_slice()) else {
+        say(b"rattle_web_acme: no .well-known/acme-challenge in the webroot\n");
+        return false;
+    };
+    // The file is named by the token, which key_authorization checked is base64url.
+    let token = z.token.as_bytes();
+    let mut name = [0u8; 300];
+    let mut temporary = [0u8; 300];
+    if token.len() > 280 {
+        return false;
+    }
+    for i in 0..token.len() {
+        name[i] = token[i];
+        temporary[i] = token[i];
+    }
+    name[token.len()] = 0;
+    let suffix = b".new\0";
+    for i in 0..suffix.len() {
+        temporary[token.len() + i] = suffix[i];
+    }
+    if !replace(challenges, &temporary[..token.len() + suffix.len()], &name[..token.len() + 1], &ka[..k], 0o644) {
+        say(b"rattle_web_acme: cannot write the challenge file\n");
+        return false;
+    }
+    let answered = signed(c, s, a, z.challenge.as_bytes(), b"{}", body).is_some()
+        && poll(c, s, a, url.as_bytes(), body, true).is_some();
+    let path = &name[..token.len() + 1];
+    if is_c_string(path) && is_plain(path) {
+        sys::unlinkat(challenges, path, 0);
+    }
+    unsafe {
+        sys::close(challenges);
+        sys::close(root);
+    }
+    if !answered {
+        say(b"rattle_web_acme: the http-01 challenge failed\n");
+        return false;
+    }
+    true
+}
+
+fn renew(c: &Config, state: u32, tls_dir: u32) -> bool
+    always io { specs.Own specs.WritesPlain io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // The server, from the directory URL.
+    let dir_url = c.directory.as_bytes();
+    let Some((h, he, port, _)) = url_parts(dir_url) else {
+        say(b"rattle_web_acme: directory must be an https URL\n");
+        return false;
+    };
+    if port != 443 {
+        say(b"rattle_web_acme: the ACME server must be on port 443\n");
+        return false;
+    }
+    if he < h || he > dir_url.len() {
+        return false;
+    }
+    let Some(host) = text_of(&dir_url[h..he]) else { return false; };
+    // The account key, made on the first run. One that is there and can't be used is left alone: with a new one in its
+    // place the account would be lost, and with it whatever the CA ties to it, such as CAA's accounturi.
+    let mut key = [0u8; 64];
+    let (private, public) = match read_file(state, b"account.key\0".as_slice(), &mut key) {
+        Some(32) => {
+            let mut d = [0u8; 32];
+            for i in 0..32 {
+                d[i] = key[i];
+            }
+            match public_key(&d) {
+                Some(p) => (d, p),
+                None => return false,
+            }
+        }
+        _ => {
+            if !missing(state, b"account.key\0".as_slice()) {
+                say(b"rattle_web_acme: account.key is there and isn't a key of 32 bytes that can be read; it was left as it is\n");
+                return false;
+            }
+            let Some((d, p)) = new_key() else { return false; };
+            if !replace(state, b"account.key.new\0".as_slice(), b"account.key\0".as_slice(), &d, 0o600) {
+                say(b"rattle_web_acme: cannot write account.key\n");
+                return false;
+            }
+            (d, p)
+        }
+    };
+    let mut id_bytes = [0u8; 2];
+    sys::getrandom(&mut id_bytes, 0);
+    let Some(address) = lookup(c, host.as_bytes(), u16::from_le_bytes(id_bytes)) else {
+        say(b"rattle_web_acme: cannot resolve the ACME server\n");
+        return false;
+    };
+    let s = Server { host, address, port };
+    let mut body = [0u8; BODY_MOST];
+    // The directory, and a first nonce.
+    let Some(d) = exchange(c, &s, b"GET", dir_url, b"", &mut body) else { return false; };
+    if d.status != 200 || d.body_len > BODY_MOST {
+        say(b"rattle_web_acme: no directory\n");
+        return false;
+    }
+    let Some(urls) = directory(&body[..d.body_len]) else {
+        say(b"rattle_web_acme: the directory is malformed\n");
+        return false;
+    };
+    let Some(n) = exchange(c, &s, b"HEAD", urls.new_nonce.as_bytes(), b"", &mut body) else { return false; };
+    let mut a = Account { private, public, kid: empty_text(), nonce: n.nonce };
+    // newAccount, with the external account binding; it finds the account if it exists.
+    let mut payload = [0u8; 4096];
+    let ek = if c.eab_key_len > 128 { 128 } else { c.eab_key_len };
+    let Some(p) = new_account(&mut payload, c.contact.as_bytes(), c.eab_kid.as_bytes(), &c.eab_key[..ek], urls.new_account.as_bytes(), &public) else { return false; };
+    let Some(r) = signed(c, &s, &mut a, urls.new_account.as_bytes(), &payload[..p], &mut body) else { return false; };
+    if (r.status != 200 && r.status != 201) || r.location.len == 0 {
+        say(b"rattle_web_acme: newAccount was refused\n");
+        if r.body_len <= BODY_MOST {
+            reason(&body[..r.body_len]);
+        }
+        return false;
+    }
+    a.kid = r.location;
+    // newOrder for the names.
+    let Some(p) = new_order(&mut payload, names(c)) else { return false; };
+    let Some(r) = signed(c, &s, &mut a, urls.new_order.as_bytes(), &payload[..p], &mut body) else { return false; };
+    if r.status != 201 || r.body_len > BODY_MOST || r.location.len == 0 {
+        say(b"rattle_web_acme: newOrder was refused\n");
+        return false;
+    }
+    let order_url = r.location;
+    let Some(o) = order(&body[..r.body_len]) else { return false; };
+    // Each name's authorization.
+    for i in 0..NAMES_MOST {
+        if i < o.count && !answer(c, &s, &mut a, &o.authorizations[i], &mut body) {
+            return false;
+        }
+    }
+    // Finalize with a CSR for a new key, then wait for the certificate.
+    let Some((cert_private, cert_public)) = new_key() else { return false; };
+    let mut der = [0u8; 2048];
+    let Some(cl) = csr(&mut der, &cert_private, &cert_public, names(c)) else { return false; };
+    let mut fin = [0u8; 4096];
+    let Some(f) = finalize(&mut fin, &der[..cl]) else { return false; };
+    if signed(c, &s, &mut a, o.finalize.as_bytes(), &fin[..f], &mut body).is_none() {
+        return false;
+    }
+    let Some(len) = poll(c, &s, &mut a, order_url.as_bytes(), &mut body, false) else {
+        say(b"rattle_web_acme: the order did not become valid\n");
+        return false;
+    };
+    if len > BODY_MOST {
+        return false;
+    }
+    let Some(done) = order(&body[..len]) else { return false; };
+    let Some(cert_url) = done.certificate else { return false; };
+    let Some(r) = signed(c, &s, &mut a, cert_url.as_bytes(), b"", &mut body) else { return false; };
+    if r.status != 200 || r.body_len > BODY_MOST {
+        return false;
+    }
+    let mut chain = [0u8; CHAIN_MOST];
+    let Some((chain_len, _)) = pem_chain(&body[..r.body_len], &mut chain) else {
+        say(b"rattle_web_acme: the certificate is not a PEM chain\n");
+        return false;
+    };
+    // The leaf must carry the new key and every name.
+    if chain_len > chain.len() {
+        return false;
+    }
+    let Some(first) = first_length(&chain[..chain_len]) else { return false; };
+    let Some(leaf) = x509::parse(&chain[..first]) else { return false; };
+    let right_key = match leaf.key {
+        x509::Key::P256(p) => p == cert_public,
+        _ => false,
+    };
+    if !right_key || !has_names(c, &chain[..first], &leaf) {
+        say(b"rattle_web_acme: the certificate is not for this key and these names\n");
+        return false;
+    }
+    let key_der = sec1(&cert_private, &cert_public);
+    // Both are on disk before either takes its place: the servers don't start with a key and a chain that don't match, and a
+    // full disk must leave the old pair. Then the key goes first. If only that happens, the old chain is still due (unless
+    // this run was forced), so the next one renews again; and segments-rs-h3-reload.path takes a new chain to mean that both are new.
+    if !store(tls_dir, b"key.der.new\0".as_slice(), &key_der, 0o600)
+        || !store(tls_dir, b"chain.der.new\0".as_slice(), &chain[..chain_len], 0o644)
+        || !rename(tls_dir, b"key.der.new\0".as_slice(), b"key.der\0".as_slice())
+        || !rename(tls_dir, b"chain.der.new\0".as_slice(), b"chain.der\0".as_slice())
+    {
+        say(b"rattle_web_acme: cannot write the new key and chain\n");
+        return false;
+    }
+    true
+}
+
+/// Renews the certificate if it is due. Exit status 0 when there was nothing to do or the renewal worked.
+fn main() -> u8
+    always io { specs.Own specs.WritesPlain io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let Some(state) = directory_fd(AT_FDCWD, b".\0".as_slice()) else { return 1; };
+    let mut c = Config {
+        directory: empty_text(),
+        names: [empty_text(); NAMES_MOST],
+        names_len: 0,
+        contact: empty_text(),
+        eab_kid: empty_text(),
+        eab_key: [0u8; 128],
+        eab_key_len: 0,
+        webroot: empty_text(),
+        resolver: [0u8; 4],
+        has_resolver: false,
+        anchor: [0u8; ANCHOR_MOST],
+        anchor_len: 0,
+        renew_days: 30,
+        force: false,
+    };
+    if !config(state, &mut c) {
+        return 1;
+    }
+    let Some(tls_dir) = directory_fd(state, b"tls\0".as_slice()) else {
+        say(b"rattle_web_acme: no tls directory\n");
+        return 1;
+    };
+    if !c.force && still_good(&c, tls_dir, c.renew_days) {
+        say(b"rattle_web_acme: the certificate is not due\n");
+        return 0;
+    }
+    if renew(&c, state, tls_dir) {
+        say(b"rattle_web_acme: renewed\n");
+        0
+    } else {
+        1
+    }
+}
