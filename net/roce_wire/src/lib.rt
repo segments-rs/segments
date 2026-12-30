@@ -1,0 +1,506 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The packets of RoCE v2, which carry remote direct memory access (RDMA) over UDP and IP: InfiniBand's transport headers, and the
+//! invariant check (ICRC) at the end.
+//!
+//! It reads and writes bytes and does no IO. It is proved that each header reads back as it was written, that `open` finds the data
+//! of a packet behind the headers that its operation has, and never outside of the packet, and that a packet that `seal` closed is
+//! `intact`.
+//!
+//! - `Base` is the header that every packet has (BTH). `Remote`, `Acknowledge`, `Datagram` and `Atomic` come behind it, each only
+//!   for some operations.
+//! - `open` reads what is behind the UDP header, all headers at once.
+//! - `seal` and `intact` are for the invariant check. It covers the IP and UDP headers, too, but for the fields that a router may
+//!   change.
+//! - `congested` is the packet that asks a sender to slow down (CNP), after a router marked a packet of its (ECN).
+//!
+//! RoCE needs a network that drops next to nothing: [flow_control](/s/flow_control) has the frames that stop a sender. The UDP port
+//! is `PORT`, and [udp](/s/udp) and [ipwire](/s/ipwire) have the headers before this.
+//!
+//! Not here: queue pairs with their acknowledgments and repeats, the first version without IP, and the operations of reliable
+//! datagrams and of shared receive queues (XRC).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The UDP port that packets go to (IANA's list).
+pub const PORT: u16 = 4791;
+
+/// The size of the base header, and of the invariant check at the end.
+pub const BASE: usize = 12;
+pub const CHECK: usize = 4;
+
+/// What an operation's number starts with: the kind of connection. The rest of it is the operation.
+pub const RELIABLE: u8 = 0x00;
+pub const UNRELIABLE: u8 = 0x20;
+pub const DATAGRAM: u8 = 0x60;
+
+// Operations, as they are for a reliable connection. Add `UNRELIABLE` for the first twelve on an unreliable one.
+pub const SEND_FIRST: u8 = 0x00;
+pub const SEND_MIDDLE: u8 = 0x01;
+pub const SEND_LAST: u8 = 0x02;
+pub const SEND_LAST_IMMEDIATE: u8 = 0x03;
+pub const SEND_ONLY: u8 = 0x04;
+pub const SEND_ONLY_IMMEDIATE: u8 = 0x05;
+pub const WRITE_FIRST: u8 = 0x06;
+pub const WRITE_MIDDLE: u8 = 0x07;
+pub const WRITE_LAST: u8 = 0x08;
+pub const WRITE_LAST_IMMEDIATE: u8 = 0x09;
+pub const WRITE_ONLY: u8 = 0x0a;
+pub const WRITE_ONLY_IMMEDIATE: u8 = 0x0b;
+pub const READ_REQUEST: u8 = 0x0c;
+pub const READ_FIRST: u8 = 0x0d;
+pub const READ_MIDDLE: u8 = 0x0e;
+pub const READ_LAST: u8 = 0x0f;
+pub const READ_ONLY: u8 = 0x10;
+pub const ACKNOWLEDGE: u8 = 0x11;
+pub const ATOMIC_ACKNOWLEDGE: u8 = 0x12;
+pub const COMPARE_SWAP: u8 = 0x13;
+pub const FETCH_ADD: u8 = 0x14;
+pub const SEND_LAST_INVALIDATE: u8 = 0x16;
+pub const SEND_ONLY_INVALIDATE: u8 = 0x17;
+
+/// A datagram, without and with an immediate word.
+pub const DATAGRAM_SEND: u8 = 0x64;
+pub const DATAGRAM_SEND_IMMEDIATE: u8 = 0x65;
+
+/// Asks a sender to slow down.
+pub const CONGESTION: u8 = 0x81;
+
+fn two(bytes: &[u8], at: usize) -> u16
+    requires { at + 2 ≤ length bytes.now }
+    ensures { result ≡ specs.two bytes.now at }
+{
+    bytes[at] as u16 * 256 + bytes[at + 1] as u16
+}
+
+fn three(bytes: &[u8], at: usize) -> u32
+    requires { at + 3 ≤ length bytes.now }
+    ensures { result ≡ specs.three bytes.now at }
+{
+    bytes[at] as u32 * 65536 + two(bytes, at + 1) as u32
+}
+
+fn four(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.four bytes.now at }
+{
+    two(bytes, at) as u32 * 65536 + two(bytes, at + 2) as u32
+}
+
+fn eight(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.eight bytes.now at }
+{
+    four(bytes, at) as u64 * 4294967296 + four(bytes, at + 4) as u64
+}
+
+/// BTH: the header of every packet.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Base {
+    pub operation: u8,
+    /// Whether the receiver's program is to be woken.
+    pub event: bool,
+    /// The state of path migration.
+    pub migrated: bool,
+    /// How many bytes of padding are behind the data, 0 to 3.
+    pub padding: u8,
+    /// The partition (P_Key).
+    pub partition: u16,
+    /// Congestion was seen on the way here, or on the way back. RoCE v2 has the IP header's marks and `CONGESTION` for that.
+    pub forward: bool,
+    pub backward: bool,
+    /// The queue pair that it is for, a number of 24 bits.
+    pub destination: u32,
+    /// Whether the sender wants an acknowledgment.
+    pub acknowledge: bool,
+    /// The packet's number, of 24 bits (PSN).
+    pub sequence: u32,
+}
+
+impl Base {
+    /// Reads it at the start of what is behind the UDP header. `None` if it is cut off, or if its version isn't 0.
+    pub fn read(packet: &[u8]) -> Option<Base>
+        ensures {
+            result
+              ≡ cond (ltb (length packet.now) 12) None
+                (cond (eqb (specs.byte packet.now 1 % 16) 0) (Some (specs.base packet.now)) None)
+        }
+    {
+        if packet.len() < 12 || packet[1] % 16 != 0 {
+            return None;
+        }
+        let flags = packet[1];
+        Some(Base {
+            operation: packet[0],
+            event: flags / 128 == 1,
+            migrated: flags / 64 % 2 == 1,
+            padding: flags / 16 % 4,
+            partition: two(packet, 2),
+            forward: packet[4] / 128 == 1,
+            backward: packet[4] / 64 % 2 == 1,
+            destination: three(packet, 5),
+            acknowledge: packet[8] / 128 == 1,
+            sequence: three(packet, 9),
+        })
+    }
+
+    /// Only the last 2 bits of `padding` and the last 24 of the two numbers are used.
+    pub fn bytes(&self) -> [u8; 12]
+        ensures version { specs.byte result 1 % 16 ≡ 0 }
+        ensures back {
+            self.now.padding < 4 → self.now.destination < 16777216 → self.now.sequence < 16777216
+            → specs.base result ≡ self.now
+        }
+    {
+        let event = if self.event { 128 } else { 0 };
+        let migrated = if self.migrated { 64 } else { 0 };
+        let forward = if self.forward { 128 } else { 0 };
+        let backward = if self.backward { 64 } else { 0 };
+        [
+            self.operation, event + migrated + self.padding % 4 * 16, (self.partition / 256) as u8,
+            (self.partition % 256) as u8, forward + backward, (self.destination / 65536 % 256) as u8,
+            (self.destination / 256 % 256) as u8, (self.destination % 256) as u8, if self.acknowledge { 128 } else { 0 },
+            (self.sequence / 65536 % 256) as u8, (self.sequence / 256 % 256) as u8, (self.sequence % 256) as u8,
+        ]
+    }
+}
+
+/// RETH: the memory of the other side that is read or written.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Remote {
+    pub address: u64,
+    /// The key that opens this memory (R_Key).
+    pub key: u32,
+    pub length: u32,
+}
+
+impl Remote {
+    /// Reads it at `at`. `None` if it is cut off.
+    pub fn read(packet: &[u8], at: usize) -> Option<Remote>
+        ensures { result ≡ cond (ltb (length packet.now) (at + 16)) None (Some (specs.remote packet.now at)) }
+    {
+        if at > packet.len() || packet.len() - at < 16 {
+            return None;
+        }
+        Some(Remote { address: eight(packet, at), key: four(packet, at + 8), length: four(packet, at + 12) })
+    }
+
+    pub fn bytes(&self) -> [u8; 16]
+        ensures { specs.remote result 0 ≡ self.now }
+    {
+        [
+            (self.address / 72057594037927936) as u8, (self.address / 281474976710656 % 256) as u8,
+            (self.address / 1099511627776 % 256) as u8, (self.address / 4294967296 % 256) as u8,
+            (self.address / 16777216 % 256) as u8, (self.address / 65536 % 256) as u8, (self.address / 256 % 256) as u8,
+            (self.address % 256) as u8, (self.key / 16777216) as u8, (self.key / 65536 % 256) as u8,
+            (self.key / 256 % 256) as u8, (self.key % 256) as u8, (self.length / 16777216) as u8,
+            (self.length / 65536 % 256) as u8, (self.length / 256 % 256) as u8, (self.length % 256) as u8,
+        ]
+    }
+}
+
+/// AETH: how the other side took what was sent.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Acknowledge {
+    /// 0 to 31: all is well, with credits. 32 to 63: not ready, with a time to wait. 96 to 127: refused, with a reason.
+    pub syndrome: u8,
+    /// How many messages it has completed, as a number of 24 bits (MSN).
+    pub messages: u32,
+}
+
+impl Acknowledge {
+    /// Reads it at `at`. `None` if it is cut off.
+    pub fn read(packet: &[u8], at: usize) -> Option<Acknowledge>
+        ensures { result ≡ cond (ltb (length packet.now) (at + 4)) None (Some (specs.acknowledge packet.now at)) }
+    {
+        if at > packet.len() || packet.len() - at < 4 {
+            return None;
+        }
+        Some(Acknowledge { syndrome: packet[at], messages: three(packet, at + 1) })
+    }
+
+    pub fn bytes(&self) -> [u8; 4]
+        ensures { self.now.messages < 16777216 → specs.acknowledge result 0 ≡ self.now }
+    {
+        [
+            (self.syndrome) as u8, (self.messages / 65536 % 256) as u8, (self.messages / 256 % 256) as u8,
+            (self.messages % 256) as u8,
+        ]
+    }
+}
+
+/// DETH: who sent a datagram, and the key that lets it in.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Datagram {
+    /// Q_Key
+    pub key: u32,
+    /// The queue pair that sent it, a number of 24 bits.
+    pub source: u32,
+}
+
+impl Datagram {
+    /// Reads it at `at`. `None` if it is cut off.
+    pub fn read(packet: &[u8], at: usize) -> Option<Datagram>
+        ensures { result ≡ cond (ltb (length packet.now) (at + 8)) None (Some (specs.datagram packet.now at)) }
+    {
+        if at > packet.len() || packet.len() - at < 8 {
+            return None;
+        }
+        Some(Datagram { key: four(packet, at), source: three(packet, at + 5) })
+    }
+
+    pub fn bytes(&self) -> [u8; 8]
+        ensures { self.now.source < 16777216 → specs.datagram result 0 ≡ self.now }
+    {
+        [
+            (self.key / 16777216) as u8, (self.key / 65536 % 256) as u8, (self.key / 256 % 256) as u8,
+            (self.key % 256) as u8, 0, (self.source / 65536 % 256) as u8, (self.source / 256 % 256) as u8,
+            (self.source % 256) as u8,
+        ]
+    }
+}
+
+/// AtomicETH: a word of memory to change in one step.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Atomic {
+    pub address: u64,
+    pub key: u32,
+    /// The new value, or what to add.
+    pub swap: u64,
+    /// The value that has to be there for a swap.
+    pub compare: u64,
+}
+
+impl Atomic {
+    /// Reads it at `at`. `None` if it is cut off.
+    pub fn read(packet: &[u8], at: usize) -> Option<Atomic>
+        ensures { result ≡ cond (ltb (length packet.now) (at + 28)) None (Some (specs.atomic packet.now at)) }
+    {
+        if at > packet.len() || packet.len() - at < 28 {
+            return None;
+        }
+        Some(Atomic {
+            address: eight(packet, at),
+            key: four(packet, at + 8),
+            swap: eight(packet, at + 12),
+            compare: eight(packet, at + 20),
+        })
+    }
+
+    pub fn bytes(&self) -> [u8; 28]
+        ensures { specs.atomic result 0 ≡ self.now }
+    {
+        [
+            (self.address / 72057594037927936) as u8, (self.address / 281474976710656 % 256) as u8,
+            (self.address / 1099511627776 % 256) as u8, (self.address / 4294967296 % 256) as u8,
+            (self.address / 16777216 % 256) as u8, (self.address / 65536 % 256) as u8, (self.address / 256 % 256) as u8,
+            (self.address % 256) as u8, (self.key / 16777216) as u8, (self.key / 65536 % 256) as u8,
+            (self.key / 256 % 256) as u8, (self.key % 256) as u8, (self.swap / 72057594037927936) as u8,
+            (self.swap / 281474976710656 % 256) as u8, (self.swap / 1099511627776 % 256) as u8,
+            (self.swap / 4294967296 % 256) as u8, (self.swap / 16777216 % 256) as u8, (self.swap / 65536 % 256) as u8,
+            (self.swap / 256 % 256) as u8, (self.swap % 256) as u8, (self.compare / 72057594037927936) as u8,
+            (self.compare / 281474976710656 % 256) as u8, (self.compare / 1099511627776 % 256) as u8,
+            (self.compare / 4294967296 % 256) as u8, (self.compare / 16777216 % 256) as u8,
+            (self.compare / 65536 % 256) as u8, (self.compare / 256 % 256) as u8, (self.compare % 256) as u8,
+        ]
+    }
+}
+
+/// Which headers are behind the base header, and how long they are together.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Layout {
+    pub datagram: bool,
+    pub remote: bool,
+    pub acknowledge: bool,
+    pub atomic: bool,
+    /// The old value of a word that was changed in one step: 8 bytes.
+    pub original: bool,
+    /// A word for the receiver's program, or a key that is no longer good: 4 bytes.
+    pub word: bool,
+}
+
+/// What comes behind the base header for this operation. `None` if the operation isn't one of those above.
+pub fn layout(operation: u8) -> Option<Layout>
+    ensures { result ≡ specs.layout operation }
+{
+    let kind = if operation >= UNRELIABLE && operation < UNRELIABLE + 12 { operation - UNRELIABLE } else { operation };
+    let none =
+        Layout { datagram: false, remote: false, acknowledge: false, atomic: false, original: false, word: false };
+    if kind == DATAGRAM_SEND || kind == DATAGRAM_SEND_IMMEDIATE {
+        return Some(Layout { datagram: true, word: kind == DATAGRAM_SEND_IMMEDIATE, ..none });
+    }
+    if kind == CONGESTION {
+        return Some(none);
+    }
+    if kind > SEND_ONLY_INVALIDATE || kind == 0x15 {
+        return None;
+    }
+    Some(Layout {
+        datagram: false,
+        remote: kind == WRITE_FIRST || kind == WRITE_ONLY || kind == WRITE_ONLY_IMMEDIATE || kind == READ_REQUEST,
+        acknowledge: kind == READ_FIRST || kind >= READ_LAST && kind <= ATOMIC_ACKNOWLEDGE,
+        atomic: kind == COMPARE_SWAP || kind == FETCH_ADD,
+        original: kind == ATOMIC_ACKNOWLEDGE,
+        word: kind == SEND_LAST_IMMEDIATE || kind == SEND_ONLY_IMMEDIATE || kind == WRITE_LAST_IMMEDIATE
+            || kind == WRITE_ONLY_IMMEDIATE || kind >= SEND_LAST_INVALIDATE,
+    })
+}
+
+/// A packet whose headers were read. Its data is `start..end`.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Packet {
+    pub base: Base,
+    pub datagram: Option<Datagram>,
+    pub remote: Option<Remote>,
+    pub acknowledge: Option<Acknowledge>,
+    pub atomic: Option<Atomic>,
+    pub original: Option<u64>,
+    /// The immediate word, or for the two operations with `INVALIDATE` the key that is no longer good.
+    pub word: Option<u32>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Reads the headers of `packet`, which is all that is behind the UDP header, with the invariant check. `None` if one is cut off,
+/// or the operation isn't known here. Look first whether the packet is `intact`.
+pub fn open(packet: &[u8]) -> Option<Packet>
+    ensures inside {
+        elim result
+            [ Some it ↦ (12 ≤ it.start) × (it.start ≤ it.end) × (it.end + it.base.padding + 4 ≡ length packet.now)
+            | None ↦ ⊤ ]
+    }
+    ensures base { elim result [ Some it ↦ it.base ≡ specs.base packet.now | None ↦ ⊤ ] }
+    ensures start {
+        elim result
+            [ Some it ↦ elim (specs.layout it.base.operation) [ Some l ↦ it.start ≡ 12 + specs.size l | None ↦ ⊥ ]
+            | None ↦ ⊤ ]
+    }
+{
+    let base = Base::read(packet)?;
+    let has = layout(base.operation)?;
+    let mut at = BASE;
+    let mut datagram = None;
+    if has.datagram {
+        datagram = Some(Datagram::read(packet, at)?);
+        at += 8;
+    }
+    let mut remote = None;
+    if has.remote {
+        remote = Some(Remote::read(packet, at)?);
+        at += 16;
+    }
+    let mut acknowledge = None;
+    if has.acknowledge {
+        acknowledge = Some(Acknowledge::read(packet, at)?);
+        at += 4;
+    }
+    let mut atomic = None;
+    if has.atomic {
+        atomic = Some(Atomic::read(packet, at)?);
+        at += 28;
+    }
+    let mut original = None;
+    if has.original {
+        if packet.len() < at + 8 {
+            return None;
+        }
+        original = Some(eight(packet, at));
+        at += 8;
+    }
+    let mut word = None;
+    if has.word {
+        if packet.len() < at + 4 {
+            return None;
+        }
+        word = Some(four(packet, at));
+        at += 4;
+    }
+    let behind = base.padding as usize + CHECK;
+    if packet.len() < at + behind {
+        return None;
+    }
+    Some(Packet { base, datagram, remote, acknowledge, atomic, original, word, start: at, end: packet.len() - behind })
+}
+
+/// The IP header before the UDP header. IPv4's has no options.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Ip {
+    V4([u8; 20]),
+    V6([u8; 40]),
+}
+
+/// The invariant check over the UDP header and all behind it, `sent`, without the check itself. A field that a router may change,
+/// and the UDP checksum, count as all ones.
+pub fn check(ip: &Ip, sent: &[u8]) -> Option<u32>
+    ensures { result ≡ cond (ltb (length sent.now) 20) None (Some (specs.sum ip.now sent.now)) }
+{
+    if sent.len() < 20 {
+        return None;
+    }
+    let head = match ip {
+        Ip::V4(i) => {
+            // The type of service, the time to live and the header's checksum.
+            crc32::crc32(&[
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, i[0], 0xff, i[2], i[3], i[4], i[5], i[6], i[7], 0xff, i[9],
+                0xff, 0xff, i[12], i[13], i[14], i[15], i[16], i[17], i[18], i[19],
+            ])
+        }
+        Ip::V6(i) => {
+            // The traffic class, the flow label and the hop limit.
+            crc32::crc32(&[
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, i[0] / 16 * 16 + 15, 0xff, 0xff, 0xff, i[4], i[5], i[6],
+                0xff, i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15], i[16], i[17], i[18], i[19], i[20], i[21], i[22],
+                i[23], i[24], i[25], i[26], i[27], i[28], i[29], i[30], i[31], i[32], i[33], i[34], i[35], i[36], i[37],
+                i[38], i[39],
+            ])
+        }
+    };
+    // The UDP header, and the base header with its byte of congestion marks.
+    let middle = crc32::crc32_more(head, &[
+        sent[0], sent[1], sent[2], sent[3], sent[4], sent[5], 0xff, 0xff, sent[8], sent[9], sent[10], sent[11], 0xff, sent[13],
+        sent[14], sent[15], sent[16], sent[17], sent[18], sent[19],
+    ]);
+    Some(crc32::crc32_more(middle, &sent[20..]))
+}
+
+/// The four bytes that go behind `sent`: see `check`.
+pub fn seal(ip: &Ip, sent: &[u8]) -> Option<[u8; 4]>
+    ensures {
+        elim result
+            [ Some it ↦ specs.intact ip.now (sent.now ++ it) ≡ true
+            | None ↦ length sent.now < 20 ]
+    }
+{
+    let sum = check(ip, sent)?;
+    Some([(sum % 256) as u8, (sum / 256 % 256) as u8, (sum / 65536 % 256) as u8, (sum / 16777216) as u8])
+}
+
+/// Whether a packet came as it was sent. `came` starts with the UDP header and ends with the check.
+pub fn intact(ip: &Ip, came: &[u8]) -> bool
+    ensures { result ≡ specs.intact ip.now came.now }
+{
+    if came.len() < 24 {
+        return false;
+    }
+    let end = came.len() - 4;
+    let said = came[end] as u32 + came[end + 1] as u32 * 256 + came[end + 2] as u32 * 65536 + came[end + 3] as u32 * 16777216;
+    match check(ip, &came[..end]) {
+        Some(sum) => sum == said,
+        None => false,
+    }
+}
+
+/// The packet without its check that asks the sender of a marked packet to slow down: for its queue pair, with 16 bytes that are 0.
+pub fn congested(partition: u16, destination: u32) -> [u8; 28]
+    ensures { destination < 16777216 → specs.base result ≡ specs.congested partition destination }
+{
+    [
+        CONGESTION, 0, (partition / 256) as u8, (partition % 256) as u8, 0x40, (destination / 65536 % 256) as u8,
+        (destination / 256 % 256) as u8, (destination % 256) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
