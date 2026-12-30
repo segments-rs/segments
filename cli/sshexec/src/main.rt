@@ -1,0 +1,340 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `sshexec [USER@]HOST COMMAND...` runs a command on another computer over SSH, once the host's key is checked. The command
+//! gets standard input, and its output, its errors and its exit status come back. There is no interactive shell, and no
+//! passwords: it signs in with a key, from ssh-agent or a file.
+//!
+//! The host's key has to be in `known_hosts`, have a certificate by an authority that is listed there, or have the
+//! fingerprint that `--fingerprint` gives. With `--dns trust`, an SSHFP record is enough if sshexec itself can prove it by
+//! DNSSEC, from the root's keys down; what the resolver says of that counts for nothing. A key that changed or was revoked
+//! is always refused, and there is no option against that.
+//!
+//! `~/.ssh/config` says who a host is, as for ssh: `Host`, `HostName`, `Port`, `User`, `IdentityFile`, `IdentitiesOnly`, `ProxyJump` and
+//! `Include` count. What could lead elsewhere and can't be followed ends it, and other keywords mean nothing. A host can be reached
+//! over others (`-J`, or `ProxyJump`). Each host's key is checked here, and the hosts on the way see nothing of what goes through them.
+//!
+//! A line that dies doesn't leave it waiting: it asks a silent server whether it is still there (`--alive`), and gives up after three
+//! questions without an answer. `--tries` lets it connect again by itself, but only until the command is sent. After that nobody could
+//! say whether the command has run.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it starts no process, listens nowhere, and removes nothing.
+//!
+//! Exit codes: the command's own, or 255 if it didn't run to its end, as ssh does.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Check, Command, Matches, NoCustom, Opt, Positional, Problem, Takes};
+use dnsclient::{say, write_all, STDERR, STDOUT};
+use ssh_config::{place, Place};
+use ssh_dial::route::{add_stop, Stop, Wish};
+use ssh_dial::system::{self, add, Got};
+use ssh_dial::options::{self, identities, number_of, rules_of};
+use ssh_dial::{tell, Agent, Connection, Happening, Rules, Start, Want, INPUT_MOST};
+
+const PROGRAM: &[u8] = b"sshexec";
+
+const HELP: usize = 0;
+const PORT: usize = 1;
+const USER: usize = 2;
+const NO_INPUT: usize = 11;
+const TRIES: usize = 21;
+const JUMP: usize = 22;
+const CONFIG: usize = 23;
+const THROUGH: usize = 24;
+const SHOW: usize = 25;
+
+const OPTIONS: &[Opt] = &[
+    options::HELP,
+    options::PORT,
+    options::USER,
+    options::IDENTITY,
+    options::KNOWN,
+    options::UNKNOWN,
+    options::PRINT,
+    options::DNS,
+    options::SERVER,
+    options::FOUR,
+    options::SIX,
+    Opt { names: &[b"-n"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"give the command no input" },
+    options::TIMEOUT,
+    options::VERBOSE,
+    options::KEX,
+    options::CIPHER,
+    options::MAC,
+    options::DNS_PORT,
+    options::ANCHOR,
+    options::ALIVE,
+    options::NEW_KEYS,
+    options::TRIES,
+    options::JUMP,
+    options::CONFIG,
+    Opt { names: &[b"-W", b"--through"], takes: Takes::Value(b"HOST:PORT"), check: Check::Any, required: false, repeats: false, stops: false, help: b"run no command, but connect to this host and port from there, with standard input and output" },
+    options::SHOW,
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"[USER@]HOST", check: Check::Any, required: true, repeats: false, help: b"the host, by name or address" },
+];
+
+const COMMAND: Command = Command {
+    program: b"sshexec",
+    summary: b"Runs a command on another computer over SSH, once the host's key is checked. Write the command after the host: sshexec [OPTIONS] [USER@]HOST COMMAND...",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"sshexec --help",
+};
+
+/// What ssh gives too when something other than the command fails.
+const FAILED: u8 = 255;
+
+/// How many of the arguments are ours: up to the host. What follows is the command, whose options are its own.
+fn ours(all: &[&[u8]]) -> usize {
+    let mut value = false;
+    let mut last = false;
+    for i in 0..all.len() {
+        let a = all[i];
+        if value {
+            value = false;
+        } else if last || !a.starts_with(b"-") || a.len() < 2 {
+            return i + 1;
+        } else if a == b"--" {
+            last = true;
+        } else {
+            for o in OPTIONS {
+                if let Takes::Value(_) = o.takes {
+                    for name in o.names {
+                        if *name == a {
+                            value = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all.len()
+}
+
+/// The arguments after the host, with blanks between them, as ssh sends them to the server's shell.
+fn joined(words: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    for word in words {
+        if !first && !add(&mut out, b" ") {
+            return None;
+        }
+        first = false;
+        if !add(&mut out, word) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return FAILED;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return FAILED };
+    let (Some(options), Some(rest)) = (given.get(..ours(given)), given.get(ours(given)..)) else { return FAILED };
+    let m = match args::parse(&COMMAND, options, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            say(&text[..n]);
+            return FAILED;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let Some(command) = joined(rest) else { return FAILED };
+    if command.is_empty() != (m.has(THROUGH) || m.has(SHOW)) {
+        if m.has(THROUGH) || m.has(SHOW) {
+            tell(PROGRAM, &[b"no command goes with -W or -G"]);
+            return FAILED;
+        }
+        tell(PROGRAM, &[b"write the command after the host: there is no interactive shell"]);
+        return FAILED;
+    }
+    connect(&m, &command)
+}
+
+fn connect(m: &Matches<'_>, command: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(target) = m.positional(0) else { return FAILED };
+    // The last @: a user's name may have one.
+    let mut last = None;
+    for i in 0..target.len() {
+        if target[i] == b'@' {
+            last = Some(i);
+        }
+    }
+    let (user, name) = match last {
+        Some(at) => (target.get(..at), target.get(at.saturating_add(1)..).unwrap_or(b"")),
+        None => (None, target),
+    };
+    let user = match m.value(USER) {
+        Some(user) => Some(user),
+        None => user,
+    };
+    let port = if m.has(PORT) { Some((number_of(m, PORT, 22, 65535) % 65536) as u16) } else { None };
+    let through = match m.value(THROUGH) {
+        Some(text) => match place(text) {
+            Some(Place { user: None, host, port: Some(port) }) => Some((host, port)),
+            _ => {
+                tell(PROGRAM, &[b"-W takes HOST:PORT"]);
+                return FAILED;
+            }
+        },
+        None => None,
+    };
+
+    let Some(mut rules) = rules_of(PROGRAM, OPTIONS, m) else { return FAILED };
+
+    // The way and its keys come first: without them there is nothing to connect for.
+    let agent = Agent::connect();
+    let mut keys: [&[u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let count = identities(OPTIONS, m, &mut keys);
+    let wish = Wish {
+        place: Place { user, host: name, port },
+        keys: keys.get(..count).unwrap_or(&[]),
+        jump: m.value(JUMP),
+        config: m.value(CONFIG),
+    };
+    let mut stops: Vec<Stop> = Vec::new();
+    if !add_stop(PROGRAM, &wish, &agent, 0, &mut stops) {
+        return FAILED;
+    }
+    if m.has(SHOW) {
+        return show_way(&stops);
+    }
+
+    let start = match through {
+        Some((host, port)) => Start::Tcp(host, port),
+        None => Start::Command(command),
+    };
+    let tries = number_of(m, TRIES, 1, 1000);
+    for k in 0..tries {
+        if k > 0 {
+            system::wait(u32::MAX, false, 1000);
+            tell(PROGRAM, &[b"trying again"]);
+        }
+        match Connection::open(&rules, &stops, agent, start) {
+            Ok(mut connection) => {
+                let end = run(&mut connection, &mut rules, !m.has(NO_INPUT));
+                connection.close();
+                if let Some(code) = end {
+                    return code;
+                }
+            }
+            Err(Happening::Lost) => {}
+            Err(_) => return FAILED,
+        }
+    }
+    FAILED
+}
+
+/// Shows the way, a host in each line and after it the files of its keys.
+fn show_way(stops: &[Stop]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for stop in stops {
+        let mut port = [0u8; 5];
+        let mut left = stop.port;
+        let mut from = 5;
+        for i in 0..5 {
+            port[4 - i] = b'0' + (left % 10) as u8;
+            if left > 0 {
+                from = 4 - i;
+            }
+            left /= 10;
+        }
+        let fine = add(&mut out, b"host ") && add(&mut out, &stop.name) && add(&mut out, b"\nport ") && add(&mut out, port.get(from..).unwrap_or(b""))
+            && add(&mut out, b"\nuser ") && add(&mut out, &stop.user) && add(&mut out, b"\n");
+        if !fine {
+            return FAILED;
+        }
+        for file in stop.files.iter() {
+            if !add(&mut out, b"key ") || !add(&mut out, file) || !add(&mut out, b"\n") {
+                return FAILED;
+            }
+        }
+    }
+    if write_all(STDOUT, &out) { 0 } else { FAILED }
+}
+
+/// Runs to the end: the exit code. `None` if the connection was lost before the command was sent.
+fn run(connection: &mut Connection<'_>, rules: &mut Rules<'_>, input: bool) -> Option<u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut status = None;
+    let mut part = [0u8; INPUT_MOST];
+    if !input {
+        connection.end_input();
+    }
+    loop {
+        match connection.next(rules, Want::Stdin) {
+            Happening::Started | Happening::NoMore => {}
+            Happening::Output(a, b) => {
+                if !write_all(STDOUT, connection.bytes(a, b)) {
+                    tell(PROGRAM, &[b"the output can't be written"]);
+                    return Some(FAILED);
+                }
+            }
+            Happening::Errors(a, b) => {
+                let _ = write_all(STDERR, connection.bytes(a, b));
+            }
+            Happening::Status(code) => status = Some(if code > 255 { FAILED } else { code as u8 }),
+            Happening::Signal => status = Some(FAILED),
+            Happening::Input => {
+                let room = connection.room().min(INPUT_MOST);
+                let Some(part) = part.get_mut(..room) else { return Some(FAILED) };
+                match system::read(0, part) {
+                    Got::Later => {}
+                    Got::Bytes(n) => {
+                        if !connection.input(part.get(..n).unwrap_or(b"")) {
+                            tell(PROGRAM, &[b"the connection is lost"]);
+                            return Some(status.unwrap_or(FAILED));
+                        }
+                    }
+                    _ => connection.end_input(),
+                }
+            }
+            Happening::Ended => {
+                if connection.is_command() {
+                    if status.is_none() {
+                        tell(PROGRAM, &[b"the command ended without a status"]);
+                    }
+                    return Some(status.unwrap_or(FAILED));
+                }
+                return Some(0);
+            }
+            Happening::Lost => return if connection.sent { Some(status.unwrap_or(FAILED)) } else { None },
+            Happening::Failed => return Some(FAILED),
+        }
+    }
+}
