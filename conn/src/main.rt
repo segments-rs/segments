@@ -1,0 +1,922 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The M3 shell: one process per connection.
+//!
+//! systemd accepts the connection (`Accept=yes`) and passes it as fd 0 and fd 1, with the document root as the
+//! working directory. The process serves that one connection, single-threaded, and exits. Every function that
+//! does IO has `io` clauses rather than being unconfined, so `main` can carry a whole-program allowlist
+//! (`specs.allowed`): `read`, `write` to fd 1 only, `pread64`, `openat2`, `fstat`, `close` and three socket
+//! options (the two timeouts and TCP_NODELAY). It may not panic, spawn, map pages, or make any other call.
+//!
+//! It also carries the response theorem (`specs.Serves`): after each of its calls, every byte that it has written to the
+//! client was the next one of the response that was due, with the right length, from the file that the request names.
+//!
+//! A file named `.redirect-to-https` in the document root turns on redirect mode, for a port-80 server: a request
+//! for a file that isn't there gets `301 Moved Permanently` to the same host and target over HTTPS, instead of 404.
+//! Files that are there are still served, such as ACME's HTTP-01 tokens.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use http_head::{field, scan, Method, Scan};
+use http_range::{choose as part_asked, content_range, Answer};
+use static_path::map;
+use http_date::parse;
+use date_calc_format::{format as render_date, update as tick_date};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+ghost { from RattleDescriptions.Mode use no_effects };
+ghost { from Rattle.http_range.specs use decimal };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const LOG: u32 = 2;
+/// A file is sent in pieces of this many bytes.
+const CHUNK: usize = 16384;
+/// A request head has this long to arrive once its first byte has.
+const DEADLINE: u64 = 10;
+/// An idle connection waits this long for its next request. Each connection is a process, so an idle one is not
+/// free: 30 s keeps a browser's connection for the next click without holding processes for long.
+const IDLE: u64 = 30;
+const HEAD_LIMIT: usize = 16384;
+const PATH_LIMIT: usize = 1024;
+/// The longest target that a redirect carries over, and the longest host name.
+const TARGET_LIMIT: usize = 2048;
+const HOST_LIMIT: usize = 253;
+const AT_FDCWD: u32 = 4294967196;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const SOL_TCP: u32 = 6;
+const TCP_NODELAY: u32 = 1;
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some end ↦ (end ≤ length out.new) × (end ≡ at + length bytes.now) × (take end out.new ≡ take at out.old ++ bytes.now)
+        | None ↦ ⊤
+        ]
+    }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Writes `n` in decimal to `out` at `at`.
+fn put_number(out: &mut [u8], at: usize, n: u64) -> Option<usize>
+    ensures {
+        elim result [ Some end ↦ (end ≤ length out.new) × (take end out.new ≡ take at out.old ++ decimal n) | None ↦ ⊤ ]
+    }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut digits = [b'0'; 20];
+    let mut left = n;
+    let mut start = 20;
+    while start > 0 {
+        start -= 1;
+        digits[start] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    put(out, at, &digits[start..])
+}
+
+/// Whether the two texts are the same.
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let mut i = 0;
+    while i < a.len() {
+        let next = a[i];
+        if i >= b.len() {
+            return false;
+        }
+        if next != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    i >= b.len()
+}
+
+/// What follows the last dot of the path's last segment, if it has one.
+fn extension(path: &[u8]) -> Option<&[u8]>
+    ensures { elim result [ Some e ↦ specs.extension path.now ≡ Some e.now | None ↦ specs.extension path.now ≡ None ] }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut dotted = false;
+    let mut from = 0;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            dotted = false;
+        } else if path[i] == b'.' {
+            dotted = true;
+            from = i + 1;
+        }
+        i += 1;
+    }
+    if dotted && from <= path.len() { Some(&path[from..]) } else { None }
+}
+
+/// The media type of a path, by its extension.
+fn media_type(path: &[u8]) -> &'static [u8]
+    ensures { result.now ≡ specs.media path.now }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let Some(ext) = extension(path) else { return b"application/octet-stream"; };
+    if same(ext, b"html") || same(ext, b"htm") {
+        b"text/html; charset=utf-8"
+    } else if same(ext, b"css") {
+        b"text/css; charset=utf-8"
+    } else if same(ext, b"js") || same(ext, b"mjs") {
+        b"text/javascript; charset=utf-8"
+    } else if same(ext, b"json") {
+        b"application/json"
+    } else if same(ext, b"txt") {
+        b"text/plain; charset=utf-8"
+    } else if same(ext, b"svg") {
+        b"image/svg+xml"
+    } else if same(ext, b"png") {
+        b"image/png"
+    } else if same(ext, b"jpg") || same(ext, b"jpeg") {
+        b"image/jpeg"
+    } else if same(ext, b"webp") {
+        b"image/webp"
+    } else if same(ext, b"ico") {
+        b"image/x-icon"
+    } else if same(ext, b"woff2") {
+        b"font/woff2"
+    } else if same(ext, b"xml") {
+        b"application/xml"
+    } else if same(ext, b"pdf") {
+        b"application/pdf"
+    } else if same(ext, b"wasm") {
+        b"application/wasm"
+    } else {
+        b"application/octet-stream"
+    }
+}
+
+fn reason(status: u16) -> &'static [u8]
+    ensures { result.now ≡ specs.reason status }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    match status {
+        200 => b"OK",
+        206 => b"Partial Content",
+        301 => b"Moved Permanently",
+        304 => b"Not Modified",
+        400 => b"Bad Request",
+        404 => b"Not Found",
+        405 => b"Method Not Allowed",
+        408 => b"Request Timeout",
+        416 => b"Range Not Satisfiable",
+        431 => b"Request Header Fields Too Large",
+        _ => b"Internal Server Error",
+    }
+}
+
+/// A response head, `specs.head_text`. A 304 has no type and no length, since it has no body. `modified` is the text of the
+/// file's time and `range` that of a Content-Range, each empty for no such field.
+fn response_head(
+    out: &mut [u8],
+    status: u16,
+    media: &[u8],
+    size: u64,
+    close: bool,
+    date: &[u8],
+    modified: &[u8],
+    range: &[u8],
+) -> Option<usize>
+    ensures {
+        elim result [
+          Some end ↦
+            (end ≤ length out.new)
+              × (take end out.new ≡ specs.head_text status media.now size close date.now modified.now range.now)
+        | None ↦ ⊤
+        ]
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let at = put(out, 0, b"HTTP/1.1 ")?;
+    let at = put_number(out, at, status as u64)?;
+    let at = put(out, at, b" ")?;
+    let at = put(out, at, reason(status))?;
+    let at = put(out, at, b"\r\nDate: ")?;
+    let at = put(out, at, date)?;
+    let at = if status == 304 { at } else { body_fields(out, at, media, size)? };
+    let accepts: &[u8] = if status == 200 || status == 206 { b"\r\nAccept-Ranges: bytes" } else { b"" };
+    let at = put(out, at, accepts)?;
+    let at = put(out, at, if range.is_empty() { b"".as_slice() } else { b"\r\nContent-Range: ".as_slice() })?;
+    let at = put(out, at, range)?;
+    let at = put(out, at, if modified.is_empty() { b"".as_slice() } else { b"\r\nLast-Modified: ".as_slice() })?;
+    let at = put(out, at, modified)?;
+    head_end(out, at, close)
+}
+
+/// The fields that say what the body is.
+fn body_fields(out: &mut [u8], at: usize, media: &[u8], size: u64) -> Option<usize>
+    ensures {
+        elim result [
+          Some end ↦
+            (end ≤ length out.new)
+              × (take end out.new
+                  ≡ specs.all_of (take at out.old) (specs.type_name ∷ media.now ∷ specs.length_name ∷ decimal size ∷ []))
+        | None ↦ ⊤
+        ]
+    }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let at = put(out, at, b"\r\nContent-Type: ")?;
+    let at = put(out, at, media)?;
+    let at = put(out, at, b"\r\nContent-Length: ")?;
+    put_number(out, at, size)
+}
+
+/// What every head ends with.
+fn head_end(out: &mut [u8], at: usize, close: bool) -> Option<usize>
+    ensures {
+        elim result [
+          Some end ↦
+            (end ≤ length out.new)
+              × (take end out.new
+                  ≡ specs.all_of (take at out.old) (specs.policy ∷ cond close specs.closes_text [] ∷ specs.crlf ∷ []))
+        | None ↦ ⊤
+        ]
+    }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let at = put(out, at, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n")?;
+    let at = put(out, at, if close { b"Connection: close\r\n".as_slice() } else { b"".as_slice() })?;
+    put(out, at, b"\r\n")
+}
+
+/// A redirect's head, `specs.moved_head`: as `response_head` gives it for a text body, with `Location`.
+fn redirect_head(out: &mut [u8], host: &[u8], target: &[u8], close: bool, date: &[u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some end ↦ (end ≤ length out.new) × (take end out.new ≡ specs.moved_head host.now target.now close date.now)
+        | None ↦ ⊤
+        ]
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let at = put(out, 0, b"HTTP/1.1 ")?;
+    let at = put_number(out, at, 301)?;
+    let at = put(out, at, b" ")?;
+    let at = put(out, at, reason(301))?;
+    let at = put(out, at, b"\r\nDate: ")?;
+    let at = put(out, at, date)?;
+    let at = put(out, at, b"\r\nLocation: https://")?;
+    let at = put(out, at, host)?;
+    let at = put(out, at, target)?;
+    let at = body_fields(out, at, b"text/plain; charset=utf-8", reason(301).len() as u64 + 2)?;
+    head_end(out, at, close)
+}
+
+/// Letters, digits, dots and hyphens only: a host name or an IPv4 address.
+fn is_host(host: &[u8]) -> bool
+    ensures { result ≡ specs.is_host host.now }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut i = 0;
+    while i < host.len() {
+        let c = host[i];
+        let letter = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z');
+        if !(letter || (c >= b'0' && c <= b'9') || c == b'.' || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Digits only.
+fn is_digits(bytes: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Writes all of `bytes`, unless the connection fails.
+fn write_all(bytes: &[u8]) -> bool
+    requires io { specs.OnConnection io.old × specs.Owes io.old bytes.now }
+    always io { specs.Own specs.Serves io.log }
+    ensures io { specs.Serves io.new × (result ≡ true → specs.Paid bytes.now io.old io.new) }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(OUTPUT, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// A response with a short text body, and the connection closes or stays as `close` says.
+fn send_status(status: u16, head_only: bool, close: bool, date: &[u8]) -> bool
+    requires { specs.IsDate date.now }
+    requires io { specs.OnConnection io.old × specs.Owes io.old (specs.short_text status head_only close date.now) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result ≡ true → specs.Paid (specs.short_text status head_only close date.now) io.old io.new)
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let body = reason(status);
+    let mut out = [0u8; 512];
+    let Some(end) =
+        response_head(&mut out, status, b"text/plain; charset=utf-8", body.len() as u64 + 2, close, date, b"", b"")
+    else {
+        return false;
+    };
+    send_short(&out[..end], status, head_only)
+}
+
+/// Sends a head and, unless that is all, the short text of its status.
+fn send_short(head: &[u8], status: u16, head_only: bool) -> bool
+    requires io { specs.OnConnection io.old × specs.Owes io.old (head.now ++ specs.short_body status head_only) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result ≡ true → specs.Paid (head.now ++ specs.short_body status head_only) io.old io.new)
+    }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !write_all(head) {
+        return false;
+    }
+    if head_only {
+        return true;
+    }
+    if !write_all(reason(status)) {
+        return false;
+    }
+    write_all(b"\r\n")
+}
+
+/// The little-endian number of eight bytes of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.word bytes.now at }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let high = bytes[at + 4] as u64 + 256 * (bytes[at + 5] as u64 + 256 * (bytes[at + 6] as u64 + 256 * bytes[at + 7] as u64));
+    let low = bytes[at + 2] as u64 + 256 * (bytes[at + 3] as u64 + 256 * high);
+    bytes[at] as u64 + 256 * (bytes[at + 1] as u64 + 256 * low)
+}
+
+/// The eight bytes of `val`, little-endian first, written into `off`.
+fn store_word(off: &mut [u8], val: u64)
+    requires { length off.old ≡ 8 }
+    ensures { (length off.new ≡ 8) × (specs.word off.new 0 ≡ val) }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    off[0] = (val % 256) as u8;
+    off[1] = ((val / 256) % 256) as u8;
+    off[2] = ((val / 256 / 256) % 256) as u8;
+    off[3] = ((val / 256 / 256 / 256) % 256) as u8;
+    off[4] = ((val / 256 / 256 / 256 / 256) % 256) as u8;
+    off[5] = ((val / 256 / 256 / 256 / 256 / 256) % 256) as u8;
+    off[6] = ((val / 256 / 256 / 256 / 256 / 256 / 256) % 256) as u8;
+    off[7] = ((val / 256 / 256 / 256 / 256 / 256 / 256 / 256) % 256) as u8;
+}
+
+/// Seconds of a clock or of a file's time, or zero for a time before 1970.
+fn since_1970(value: u64) -> u64
+    ensures { result ≡ specs.since_1970 value }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if value >= 0x8000_0000_0000_0000 { 0 } else { value }
+}
+
+fn realtime() -> u64
+    requires io { specs.Serves io.old }
+    always io { specs.Own specs.Serves io.log }
+    ensures io { specs.Serves io.new × specs.Stays io.old io.new }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    since_1970(word(&time, 0))
+}
+
+fn monotonic() -> u64
+    requires io { specs.Serves io.old }
+    always io { specs.Own specs.Serves io.log }
+    ensures io { specs.Serves io.new × specs.Stays io.old io.new }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    since_1970(word(&time, 0))
+}
+
+/// One line of the access log on fd 2: status, method, the whole target and the body's size. The
+/// target holds only VCHAR, as `http_parse` proves, so a line can't be split or forged.
+fn log(status: u16, method: &[u8], target: &[u8], size: u64)
+    requires io { specs.Serves io.old }
+    always io { specs.Own specs.Serves io.log }
+    ensures io { specs.Serves io.new × specs.Stays io.old io.new }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; 400 + HEAD_LIMIT];
+    let Some(at) = put_number(&mut line, 0, status as u64) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, method) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, target) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put_number(&mut line, at, size) else { return; };
+    let Some(end) = put(&mut line, at, b"\n") else { return; };
+    sys::write(LOG, &line[..end]);
+}
+
+/// The document root, and whether a file that isn't there gets a redirect to HTTPS.
+#[derive(Clone, Copy, Drop)]
+struct Site {
+    root: u32,
+    redirect: bool,
+}
+
+/// A request head as `scan` gives it: every range is an offset into what the client sent.
+#[derive(Clone, Copy, Drop)]
+struct Request {
+    len: usize,
+    method: Method,
+    target_start: usize,
+    target_end: usize,
+    minor: u8,
+    host_start: usize,
+    host_end: usize,
+    since_start: usize,
+    since_end: usize,
+    close: bool,
+}
+
+/// What one response was: whether the connection may serve another, its status and its body's size.
+#[derive(Clone, Copy, Drop)]
+struct Outcome {
+    keep: bool,
+    status: u16,
+    size: u64,
+}
+
+fn refused(status: u16, head_only: bool, close: bool, date: &[u8]) -> Outcome
+    requires { specs.IsDate date.now }
+    requires io { specs.OnConnection io.old × specs.Owes io.old (specs.short_text status head_only close date.now) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new
+          × (result.keep ≡ true → (close ≡ false) × specs.Paid (specs.short_text status head_only close date.now) io.old io.new)
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let sent = send_status(status, head_only, close, date);
+    Outcome { keep: sent && !close, status, size: if head_only { 0 } else { reason(status).len() as u64 + 2 } }
+}
+
+/// The host's name in a Host value: what stands before its port.
+fn host_name(field: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.before_colon field.now }
+    ensures short { length result.now ≤ length field.now }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut n = 0;
+    while n < field.len() {
+        if field[n] == b':' {
+            break;
+        }
+        n += 1;
+    }
+    if n > field.len() { field } else { &field[..n] }
+}
+
+/// A permanent redirect to the same host and target over HTTPS. The host is the request's Host without its port,
+/// letters, digits, dots and hyphens; the target must be in origin form. Anything else gets 400, and the
+/// connection closes.
+fn moved(site: Site, buf: &[u8], head: Request, date: &[u8]) -> Outcome
+    requires { specs.IsDate date.now × (site.redirect ≡ true) }
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.missing site buf.now head) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result.keep ≡ true → specs.Reaches io.new (specs.waiting site (drop head.len buf.now)))
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let head_only = matches!(head.method, Method::Head);
+    if head.host_start > head.host_end || head.host_end > buf.len() || head.target_start > head.target_end
+        || head.target_end > buf.len()
+    {
+        return refused(400, head_only, true, date);
+    }
+    let field = &buf[head.host_start..head.host_end];
+    let host = host_name(field);
+    let port = if host.len() < field.len() { &field[host.len() + 1..] } else { &field[..0] };
+    if host.is_empty() || host.len() > HOST_LIMIT || !is_host(host) || !is_digits(port) {
+        return refused(400, head_only, true, date);
+    }
+    let target = &buf[head.target_start..head.target_end];
+    if target.is_empty() || target[0] != b'/' || target.len() > TARGET_LIMIT {
+        return refused(400, head_only, true, date);
+    }
+    let mut out = [0u8; 3072];
+    let Some(end) = redirect_head(&mut out, host, target, head.close, date) else {
+        return Outcome { keep: false, status: 500, size: 0 };
+    };
+    let sent = send_short(&out[..end], 301, head_only);
+    Outcome { keep: sent && !head.close, status: 301, size: if head_only { 0 } else { reason(301).len() as u64 + 2 } }
+}
+
+/// A file that isn't there: 404, or in redirect mode the same target over HTTPS.
+fn missing(site: Site, buf: &[u8], head: Request, date: &[u8]) -> Outcome
+    requires { specs.IsDate date.now }
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.missing site buf.now head) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result.keep ≡ true → specs.Reaches io.new (specs.waiting site (drop head.len buf.now)))
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if site.redirect {
+        moved(site, buf, head, date)
+    } else {
+        refused(404, matches!(head.method, Method::Head), head.close, date)
+    }
+}
+
+/// Answers one request whose head `scan` accepted.
+fn respond(site: Site, buf: &[u8], head: Request, date: &[u8]) -> Outcome
+    requires { specs.IsDate date.now × specs.IsRequest buf.now head }
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.waiting site buf.now) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result.keep ≡ true → specs.Reaches io.new (specs.waiting site (drop head.len buf.now)))
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if matches!(head.method, Method::Other) {
+        return refused(405, false, true, date);
+    }
+    if head.target_end > buf.len() || head.target_start > head.target_end {
+        return Outcome { keep: false, status: 500, size: 0 };
+    }
+    let mut path = [0u8; PATH_LIMIT];
+    let Some(n) = map(&buf[head.target_start..head.target_end], &mut path[..PATH_LIMIT - 1]) else {
+        return missing(site, buf, head, date);
+    };
+    path[n] = 0;
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS
+    // | RESOLVE_BENEATH.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(site.root, &path[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return missing(site, buf, head, date);
+    }
+    let file = file as u32;
+    let outcome = answer_with(site, buf, head, date, &path[..n], file);
+    unsafe {
+        sys::close(file);
+    }
+    outcome
+}
+
+/// Answers a request for the file at `path`, open as `file`.
+fn answer_with(site: Site, buf: &[u8], head: Request, date: &[u8], path: &[u8], file: u32) -> Outcome
+    requires { specs.IsDate date.now }
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.opened site buf.now head path.now file) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result.keep ≡ true → specs.Reaches io.new (specs.waiting site (drop head.len buf.now)))
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(file, &mut stat) != 0 || stat[25] / 16 != 8 {
+        return missing(site, buf, head, date);
+    }
+    send_found(site, buf, head, date, path, file, &stat)
+}
+
+/// Sends a regular file, or the part of it that was asked for, or that it didn't change.
+fn send_found(site: Site, buf: &[u8], head: Request, date: &[u8], path: &[u8], file: u32, stat: &[u8; 144]) -> Outcome
+    requires { specs.IsDate date.now }
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.found site buf.now head path.now file stat.now) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new × (result.keep ≡ true → specs.Reaches io.new (specs.waiting site (drop head.len buf.now)))
+    }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let size = word(stat, 48);
+    let time = since_1970(word(stat, 88));
+    let stamp = render_date(time);
+    let modified: &[u8] = if time == 0 { b"" } else { &stamp };
+    let media = media_type(path);
+    let mut out = [0u8; 640];
+    if unchanged(buf, head, time) {
+        let Some(h) = response_head(&mut out, 304, media, 0, head.close, date, modified, b"") else {
+            return Outcome { keep: false, status: 500, size: 0 };
+        };
+        let sent = write_all(&out[..h]);
+        return Outcome { keep: sent && !head.close, status: 304, size: 0 };
+    }
+    if head.len > buf.len() {
+        return Outcome { keep: false, status: 500, size: 0 };
+    }
+    let answer = part_of(buf, head, size);
+    let (text, len) = content_range(answer, size);
+    let (status, start, end): (u16, u64, u64) = match answer {
+        Answer::Whole => (200, 0, size),
+        Answer::Outside => (416, size, size),
+        Answer::Part(from, to) => (206, from, to),
+    };
+    if len > text.len() || start > end {
+        return Outcome { keep: false, status: 500, size: 0 };
+    }
+    let size = end - start;
+    let Some(h) = response_head(&mut out, status, media, size, head.close, date, modified, &text[..len]) else {
+        return Outcome { keep: false, status: 500, size: 0 };
+    };
+    // The answer to a HEAD is over with its head.
+    let head_only = matches!(head.method, Method::Head);
+    // One read and one write for a small body; the head and the body go out together. A short read means the
+    // file shrank, as in `send_file`.
+    let sent = if !head_only && size > 0 && size <= (CHUNK as u64) {
+        // Room for the head and one chunk.
+        let mut fused = [0u8; 17024];
+        let Some(m) = put(&mut fused, 0, &out[..h]) else {
+            return Outcome { keep: false, status: 500, size: 0 };
+        };
+        let mut chunk = [0u8; CHUNK];
+        let n = sys::pread64(file, &mut chunk[..size as usize], start as usize);
+        if n <= 0 || n as usize != size as usize {
+            false
+        } else {
+            let Some(e) = put(&mut fused, m, &chunk[..n as usize]) else {
+                return Outcome { keep: false, status: 500, size: 0 };
+            };
+            write_all(&fused[..e])
+        }
+    } else {
+        write_all(&out[..h]) && send_file(file, start, if head_only { start } else { end })
+    };
+    Outcome { keep: sent && !head.close, status, size: if head_only { 0 } else { size } }
+}
+
+/// Whether the request has an If-Modified-Since in IMF-fixdate that is no earlier than the file's time. Another format, or a
+/// date before that, gives the file.
+fn unchanged(buf: &[u8], head: Request, time: u64) -> bool
+    ensures { result ≡ true → (head.since_start < head.since_end) × ¬ (time ≡ 0) }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if time == 0 || head.since_start >= head.since_end || head.since_end > buf.len() {
+        return false;
+    }
+    match parse(&buf[head.since_start..head.since_end]) {
+        Some(since) => time <= since,
+        None => false,
+    }
+}
+
+/// The value of the request's first field with this name, or nothing.
+fn value_of<'a>(buf: &'a [u8], head: Request, name: &[u8]) -> &'a [u8]
+    ensures { result.now ≡ specs.value_of buf.now head name.now }
+    requires { head.len ≤ length buf.now }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let text = &buf[..head.len];
+    match field(text, name) {
+        Some((from, to)) => &text[from..to],
+        None => &text[..0],
+    }
+}
+
+/// What the request asks for of a file of `size` bytes. There is no entity tag here, so an If-Range is never the file's:
+/// it gets the whole file.
+fn part_of(buf: &[u8], head: Request, size: u64) -> Answer
+    requires { head.len ≤ length buf.now }
+    ensures { result ≡ specs.asked buf.now head size }
+    ensures within { specs.IsWithin result size }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let range: &[u8] = if matches!(head.method, Method::Get) { value_of(buf, head, b"range") } else { b"" };
+    part_asked(range, value_of(buf, head, b"if-range"), b"", size)
+}
+
+/// Sends the bytes of `file` from `start` to `end`, read by `pread64` and written with `write_all`, so every byte
+/// sent is in the IO log.
+fn send_file(file: u32, start: u64, end: u64) -> bool
+    requires io { specs.OnConnection io.old × specs.SomeDebt file start end (λ d. specs.Reaches io.old (specs.owes d [])) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io { specs.Serves io.new × (result ≡ true → specs.Sent file start end io.old io.new) }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut off = [0u8; 8];
+    let mut done: u64 = start;
+    while done < end {
+        // One call moves the whole rest; the kernel reports a short count past its limit, and the loop goes on.
+        let want = (end - done) as usize;
+        store_word(&mut off, done);
+        let n = sys::sendfile(OUTPUT, file, Some(&mut off[..]), want);
+        if n <= 0 || n as usize > want {
+            return false;
+        }
+        done += n as u64;
+    }
+    true
+}
+
+/// `by` seconds after `time`, or `time` if that would overflow.
+fn later(time: u64, by: u64) -> u64
+    requires { by ≤ 0xffff }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if time > 0xffff_ffff_ffff_0000 { time } else { time + by }
+}
+
+/// Waits at most until `deadline` for the next bytes. Each read gets only the time that is left.
+fn read_until(buf: &mut [u8], deadline: u64) -> isize
+    requires io { specs.OnConnection io.old × specs.Waits io.old }
+    always io { specs.Own specs.Serves io.log }
+    ensures same { length buf.new ≡ length buf.old }
+    ensures io {
+        specs.Serves io.new
+          × ((site : types.Site) (unread : List ℕ) → specs.Reaches io.old (specs.waiting site unread)
+              → specs.HasRead site unread buf.new result io.new)
+    }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = monotonic();
+    if now >= deadline {
+        return -110;
+    }
+    let left = deadline - now;
+    let left = if left > 255 { 255 } else { left };
+    let timeout = [left as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(INPUT, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    sys::read(INPUT, buf)
+}
+
+/// Whether the document root asks for redirect mode, by holding a file named `.redirect-to-https`.
+fn redirects(root: u32) -> bool
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.rooted root) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io {
+        specs.Serves io.new
+          × ((site : types.Site) → site.root ≡ root → site.redirect ≡ result → specs.Reaches io.new (specs.waiting site []))
+    }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    // As `respond` opens a file: read-only, beneath the root, no symbolic or magic links.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let marker = sys::openat2(root, b".redirect-to-https\0".as_slice(), &how, 24);
+    if marker < 0 || marker > 0x7fff_ffff {
+        return false;
+    }
+    unsafe {
+        sys::close(marker as u32);
+    }
+    true
+}
+
+/// Serves one connection until it closes, fails or times out.
+fn serve(site: Site)
+    requires io { specs.OnConnection io.old × specs.Reaches io.old (specs.waiting site []) }
+    always io { specs.Own specs.Serves io.log }
+    ensures io { specs.Serves io.new }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    // Each write may wait 10 seconds.
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(INPUT, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    // Small responses go out at once, not after the delayed-ACK timer.
+    let one = [1u8, 0, 0, 0];
+    sys::setsockopt_nodelay(INPUT, SOL_TCP, TCP_NODELAY, Some(&one), 4);
+    let mut buf = [0u8; HEAD_LIMIT];
+    let mut filled = 0;
+    // The cached `Date`: the text of `sec`, starting at the epoch. Most requests reuse it.
+    let mut sec = 0;
+    let mut date = render_date(0);
+    'requests: loop {
+        // An idle connection waits IDLE for a request, and a request that has begun has DEADLINE to finish
+        // its head. Bytes left from the last request count as begun.
+        let start = monotonic();
+        let mut deadline = if filled == 0 { later(start, IDLE) } else { later(start, DEADLINE) };
+        let head = 'reading: loop {
+            match scan(&buf[..filled], HEAD_LIMIT) {
+                Scan::Done(head) => break 'reading head,
+                Scan::Refuse(status) => {
+                    let stamp = render_date(realtime());
+                    send_status(status, false, true, &stamp);
+                    log(status, b"-", b"-", 0);
+                    break 'requests;
+                }
+                Scan::More => {
+                    if filled >= HEAD_LIMIT {
+                        break 'requests;
+                    }
+                    let n = read_until(&mut buf[filled..], deadline);
+                    if n <= 0 || n as usize > HEAD_LIMIT - filled {
+                        if n < 0 && filled > 0 {
+                            let stamp = render_date(realtime());
+                            send_status(408, false, true, &stamp);
+                            log(408, b"-", b"-", 0);
+                        }
+                        break 'requests;
+                    }
+                    if filled == 0 {
+                        deadline = later(monotonic(), DEADLINE);
+                    }
+                    filled += n as usize;
+                }
+            }
+        };
+        let head = Request {
+            len: head.len,
+            method: head.method,
+            target_start: head.target_start,
+            target_end: head.target_end,
+            minor: head.minor,
+            host_start: head.host_start,
+            host_end: head.host_end,
+            since_start: head.since_start,
+            since_end: head.since_end,
+            close: head.close,
+        };
+        if head.len > filled || head.target_start > head.target_end || head.target_end > filled {
+            break 'requests;
+        }
+        let now = realtime();
+        let ticked = tick_date(sec, &date, now);
+        let outcome = respond(site, &buf[..filled], head, &ticked.0);
+        date = ticked.0;
+        sec = ticked.1;
+        let method: &[u8] = match head.method {
+            Method::Get => b"GET",
+            Method::Head => b"HEAD",
+            Method::Other => b"OTHER",
+        };
+        log(outcome.status, method, &buf[head.target_start..head.target_end], outcome.size);
+        if !outcome.keep {
+            break 'requests;
+        }
+        // Keep what the client sent after this request.
+        let mut k = 0;
+        'keep: while head.len + k < filled {
+            buf[k] = buf[head.len + k];
+            k += 1;
+        }
+        filled = k;
+    }
+}
+
+/// The whole program keeps to `specs.allowed`: it may not panic, spawn threads, map pages, or make a call that
+/// the list leaves out, and it writes only to fd 1 and, for its log, fd 2.
+fn main() -> u8
+    always io { specs.Own specs.Serves io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let root = sys::openat2(AT_FDCWD, b".\0".as_slice(), &how, 24);
+    if root < 0 || root > 0x7fff_ffff {
+        return 1;
+    }
+    let redirect = redirects(root as u32);
+    serve(Site { root: root as u32, redirect });
+    0
+}
