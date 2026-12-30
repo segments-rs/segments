@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What one call does: from its request to the messages of its answer.
+
+use crate::messages::{self, Limits, Request, COUNT, FAMILY, HOPS, INTERVAL, MOST, PORT, SIZE, TIMEOUT, TRIES, WAY};
+use dnsclient::{address_of, Address};
+use prober::{Pinging, Sizing, Tracing, Turn, Way, Wire};
+use probing::{may_probe, summary, Search, Slot, Trace, What, Why};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Method {
+    Ping,
+    Trace,
+    Mtu,
+    Connect,
+    Resolve,
+    /// Of grpc.health.v1.Health.
+    Check,
+}
+
+/// Which method a path is.
+pub fn method_of(path: &[u8]) -> Option<Method> {
+    if path == b"/re.qed.netprobe.v1.Netprobe/Ping".as_slice() {
+        Some(Method::Ping)
+    } else if path == b"/re.qed.netprobe.v1.Netprobe/Trace".as_slice() {
+        Some(Method::Trace)
+    } else if path == b"/re.qed.netprobe.v1.Netprobe/Mtu".as_slice() {
+        Some(Method::Mtu)
+    } else if path == b"/re.qed.netprobe.v1.Netprobe/Connect".as_slice() {
+        Some(Method::Connect)
+    } else if path == b"/re.qed.netprobe.v1.Netprobe/Resolve".as_slice() {
+        Some(Method::Resolve)
+    } else if path == b"/grpc.health.v1.Health/Check".as_slice() {
+        Some(Method::Check)
+    } else {
+        None
+    }
+}
+
+pub fn name_of(method: Method) -> &'static [u8] {
+    match method {
+        Method::Ping => b"Ping",
+        Method::Trace => b"Trace",
+        Method::Mtu => b"Mtu",
+        Method::Connect => b"Connect",
+        Method::Resolve => b"Resolve",
+        Method::Check => b"Check",
+    }
+}
+
+const PERMISSION_DENIED: u32 = 7;
+const FAILED_PRECONDITION: u32 = 9;
+
+/// Why a call ends without an answer: its status, and words for a person.
+#[derive(Clone, Copy, Drop)]
+pub struct Refused {
+    pub status: u32,
+    pub why: &'static [u8],
+}
+
+fn wrong(why: &'static [u8]) -> Refused {
+    Refused { status: grpc::INVALID_ARGUMENT, why }
+}
+
+#[derive(Drop)]
+enum Asks {
+    Ping(Pinging),
+    Trace(Tracing),
+    Mtu(Sizing),
+}
+
+/// A job that is under way.
+#[derive(Drop)]
+pub struct Job {
+    asks: Asks,
+    wire: Wire,
+    /// How many sizes were tried.
+    tried: u32,
+    /// The last message is made.
+    over: bool,
+}
+
+/// What `Job::step` came to.
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    /// The next message of the answer is in `out`, up to here.
+    Message(usize),
+    /// The client has something to say.
+    Client,
+    Over,
+    Refused(Refused),
+}
+
+/// What a call begins with.
+pub enum Begun {
+    /// A job, whose first message is in `out`, up to here.
+    Job(Job, usize),
+    /// The whole answer is in `out`, up to here.
+    Answer(usize),
+    Refused(Refused),
+}
+
+/// A number of the request, or the default if it isn't there. None if it can't be.
+fn within(given: u32, default: u32, least: u32, most: u32) -> Option<u32>
+    ensures { elim result [ Some n ↦ (n ≤ most) ⊎ (n ≡ default) | None ↦ ⊤ ] }
+{
+    if given == 0 { Some(default) } else if given < least || given > most { None } else { Some(given) }
+}
+
+/// Begins what a request asks for. A name is looked up at once.
+pub fn begin(method: Method, message: &[u8], limits: &Limits, out: &mut [u8]) -> Begun
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if method == Method::Check {
+        // The service's name is its only field.
+        return if message.is_empty() || message == b"\x0a\x1bre.qed.netprobe.v1.Netprobe".as_slice() {
+            // SERVING
+            match messages::put(out, 0, b"\x08\x01") {
+                Some(n) => Begun::Answer(n),
+                None => too_long(),
+            }
+        } else {
+            Begun::Refused(Refused { status: grpc::NOT_FOUND, why: b"there is no such service" })
+        };
+    }
+    let Some(request) = messages::request(message) else { return Begun::Refused(wrong(b"the message can't be read")) };
+    let host = request.host.get(..request.host_len).unwrap_or(b"");
+    if !args::host_name(host) && args::ipv6(host).is_none() {
+        return Begun::Refused(wrong(b"host: it must be a name or an address"));
+    }
+    let only = match request.numbers[FAMILY] {
+        0 => None,
+        1 => Some(false),
+        2 => Some(true),
+        _ => return Begun::Refused(wrong(b"family: there is no such one")),
+    };
+    let Some(wait) = within(request.numbers[TIMEOUT], 2000, 1, 10_000) else { return Begun::Refused(wrong(b"timeout_ms: at most 10000")) };
+    let seconds = wait as u64 / 1000 + 1;
+    if method == Method::Resolve {
+        return resolve(host, only, seconds, out);
+    }
+    let found = prober::addresses(host, only, seconds);
+    if found.count == 0 {
+        return Begun::Refused(not_found(found.rcode));
+    }
+    let to = found.addresses[0];
+    if !may_probe(to.bytes.get(..if to.v6 { 16 } else { 4 }).unwrap_or(b""), limits.local) {
+        return Begun::Refused(Refused { status: PERMISSION_DENIED, why: b"the settings don't allow this address: it is local, or for many or for none" });
+    }
+    match start(method, &request, &to, wait as u64 * 1000, limits) {
+        Ok(job) => match messages::target(out, &to) {
+            Some(n) => Begun::Job(job, n),
+            None => too_long(),
+        },
+        Err(why) => Begun::Refused(why),
+    }
+}
+
+fn too_long() -> Begun {
+    Begun::Refused(Refused { status: grpc::INTERNAL, why: b"the answer is too long" })
+}
+
+fn not_found(rcode: Option<u16>) -> Refused {
+    match rcode {
+        Some(0) => Refused { status: grpc::NOT_FOUND, why: b"the name has no such address" },
+        Some(3) => Refused { status: grpc::NOT_FOUND, why: b"there is no such name" },
+        Some(_) => Refused { status: grpc::UNAVAILABLE, why: b"the resolver can't tell" },
+        None => Refused { status: grpc::UNAVAILABLE, why: b"no resolver answers" },
+    }
+}
+
+fn resolve(host: &[u8], only: Option<bool>, seconds: u64, out: &mut [u8]) -> Begun
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(address) = address_of(host) {
+        let mut name = [0u8; 1024];
+        let Some(n) = prober::name_of(&address, seconds, &mut name) else {
+            return Begun::Refused(Refused { status: grpc::NOT_FOUND, why: b"this address has no name, or no resolver said it" });
+        };
+        return match messages::bytes(out, 0, 2, name.get(..n).unwrap_or(b"")) {
+            Some(n) => Begun::Answer(n),
+            None => too_long(),
+        };
+    }
+    let found = prober::addresses(host, only, seconds);
+    if found.count == 0 {
+        return Begun::Refused(not_found(found.rcode));
+    }
+    let mut at = 0;
+    for k in 0..prober::NAMES_MOST {
+        if k < found.count {
+            match messages::address(out, at, 1, &found.addresses[k]) {
+                Some(end) => at = end,
+                None => return too_long(),
+            }
+        }
+    }
+    Begun::Answer(at)
+}
+
+fn start(method: Method, request: &Request, to: &Address, patience: u64, limits: &Limits) -> Result<Job, Refused>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let n = &request.numbers;
+    let mut way = Way::Echo;
+    let mut port = 0;
+    let asks = match method {
+        Method::Trace => {
+            let Some(hops) = within(n[HOPS], 30, 1, 64) else { return Err(wrong(b"most_hops: from 1 to 64")) };
+            let Some(tries) = within(n[TRIES], 3, 1, 10) else { return Err(wrong(b"tries: from 1 to 10")) };
+            way = match n[WAY] {
+                0 => Way::Echo,
+                1 => Way::Echo,
+                2 => Way::Datagram,
+                3 => Way::Stream,
+                _ => return Err(wrong(b"way: there is no such one")),
+            };
+            if way == Way::Datagram {
+                port = prober::PORT;
+            }
+            let Some(plan) = Trace::new(hops, tries) else { return Err(wrong(b"most_hops: from 1 to 64")) };
+            Asks::Trace(Tracing::new(plan, patience, 60))
+        }
+        Method::Mtu => {
+            let Some(most) = within(n[MOST], 1500, 1281, 9216) else { return Err(wrong(b"most: from 1281 to 9216")) };
+            let Some(search) = Search::new(if to.v6 { 1280 } else { 576 }, most) else { return Err(wrong(b"most: from 1281 to 9216")) };
+            Asks::Mtu(Sizing::new(search, patience))
+        }
+        _ => {
+            let default = if limits.most_probes < 5 { limits.most_probes } else { 5 };
+            let Some(count) = within(n[COUNT], default, 1, limits.most_probes) else {
+                return Err(wrong(b"count: more than the settings' most_probes"));
+            };
+            let Some(interval) = within(n[INTERVAL], 1000, 100, 60_000) else { return Err(wrong(b"interval_ms: from 100 to 60000")) };
+            let Some(size) = within(if method == Method::Ping { n[SIZE] } else { 0 }, 84, 64, 9216) else { return Err(wrong(b"size: from 64 to 9216")) };
+            if method == Method::Connect {
+                way = Way::Stream;
+            }
+            Asks::Ping(Pinging::new(count, interval as u64 * 1000, patience, size as usize))
+        }
+    };
+    if way == Way::Stream {
+        if n[PORT] == 0 || n[PORT] > 65_535 {
+            return Err(wrong(b"port: from 1 to 65535"));
+        }
+        port = n[PORT] as u16;
+    }
+    let (v4, v6) = prober::raw_sockets();
+    let raw = if to.v6 { v6 } else { v4 };
+    if raw.is_none() && method != Method::Connect {
+        return Err(Refused { status: FAILED_PRECONDITION, why: b"rexecd's configuration gives no raw socket for this family: opens: [ICMP, ICMPV6]" });
+    }
+    match Wire::new(way, *to, port, raw) {
+        Some(wire) => Ok(Job { asks, wire, tried: 0, over: false }),
+        None => Err(Refused { status: grpc::INTERNAL, why: b"no socket can be opened" }),
+    }
+}
+
+/// Whether the target itself answered. One that refuses a connection does.
+fn answered(what: What, way: Way) -> bool {
+    what == What::Reply || (way == Way::Stream && what == What::Unreachable(Why::Port))
+}
+
+/// The probes of a ping, summed up.
+fn sums(ping: &Pinging, way: Way, out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    let mut times: Vec<u32> = Vec::new();
+    for slot in ping.flight.slots.as_slice() {
+        if let Slot::Done(reply) = *slot {
+            if answered(reply.what, way) && times.try_push(reply.micros).is_err() {
+                return None;
+            }
+        }
+    }
+    if times.len() >= 0x1_0000_0000 {
+        return None;
+    }
+    let sent = ping.flight.slots.len();
+    messages::summed(out, if sent > 65_536 { 65_536 } else { sent as u32 }, &summary(&times))
+}
+
+impl Job {
+    /// Goes on until there is a message, or until `other` has something to read.
+    pub fn step(&mut self, other: u32, out: &mut [u8]) -> Step
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        if self.over {
+            return Step::Over;
+        }
+        let v6 = self.wire.to.v6;
+        let turn = match &mut self.asks {
+            Asks::Ping(ping) => ping.turn(&mut self.wire, Some(other)),
+            Asks::Trace(trace) => trace.turn(&mut self.wire, Some(other)),
+            Asks::Mtu(sizes) => sizes.turn(&mut self.wire, Some(other)),
+        };
+        let made = match turn {
+            Turn::Other => return Step::Client,
+            Turn::Broken => return Step::Refused(Refused { status: grpc::INTERNAL, why: b"the system can't wait for answers" }),
+            Turn::Settled(k) => match &self.asks {
+                Asks::Ping(ping) => {
+                    let slot = match ping.flight.slots.get(k as usize) {
+                        Some(slot) => *slot,
+                        None => Slot::Lost,
+                    };
+                    messages::probe(out, 0, 2, k.saturating_add(1), &slot, v6)
+                }
+                Asks::Trace(trace) => {
+                    let start = (k.saturating_sub(1) as usize).saturating_mul(trace.trace.tries as usize);
+                    let slots = trace.trace.flight().slots.get(start..start.saturating_add(trace.trace.tries as usize)).unwrap_or(&[]);
+                    messages::hop(out, k, slots, v6)
+                }
+                Asks::Mtu(sizes) => {
+                    self.tried = self.tried.saturating_add(1);
+                    messages::attempt(out, self.tried, k, &sizes.last, v6)
+                }
+            },
+            Turn::Over => {
+                self.over = true;
+                match &self.asks {
+                    Asks::Ping(ping) => sums(ping, self.wire.way, out),
+                    Asks::Trace(_) => return Step::Over,
+                    Asks::Mtu(sizes) => {
+                        if !sizes.reached {
+                            return Step::Over;
+                        }
+                        messages::mtu(out, sizes.search.fits)
+                    }
+                }
+            }
+        };
+        match made {
+            Some(n) => Step::Message(n),
+            None => Step::Refused(Refused { status: grpc::INTERNAL, why: b"a message is too long, or no memory is left" }),
+        }
+    }
+
+    /// Closes the sockets that it opened.
+    pub fn end(self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        self.wire.close();
+    }
+}
