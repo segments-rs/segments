@@ -1,0 +1,561 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! IPv6 addresses without a server (RFC 4862): a station makes its own address on its link, and one more for each network that a
+//! router names. It asks whether an address is free before it uses it, and gives it up when its time is over.
+//!
+//! It does no IO and has no clock: it is told what came and what time it is, and says what to do. [ndp](/s/ndp) has the messages.
+//!
+//! Proved:
+//!
+//! - `address` and `mine` name an address only if nobody objected to it from its question until the wait was over, if its time isn't
+//!   over, and if the station may be on this link at all.
+//! - Only `wake` makes an address ready, and only when its wait is over. No message from the network does.
+//! - An address is made of the router's 64 bits and of `Maker`'s, and never has bits that are reserved.
+//! - A router can't make the time of an address shorter than two hours at once, unless less is left anyway (RFC 4862, 5.5.3).
+//!   Otherwise anybody on the link could take away all addresses with one message.
+//!
+//! How to use it:
+//!
+//! 1. Call `wake` when `due` says so, until it says `Nothing`, and do what it says.
+//! 2. Give it each message that `ndp::receive` takes: a router's to `router`, all others to `heard`. Leave out those that this
+//!    card sent itself, if they come back: its own question would look like an objection.
+//! 3. Answer questions for an address only if `mine` says so.
+//! 4. When the link was gone and is back, start with a new `Host`. With `Maker::Secret`, the addresses are the same again.
+//!
+//! The random numbers are the caller's. They only spread the questions of stations that start together.
+//!
+//! Nothing here says who is speaking: anybody on the link can object to each address, or play the router. If a router says
+//! `managed`, [dhcp6_client](/s/dhcp6_client) can ask a server for an address, once this station has its own on the link.
+//!
+//! Not here: addresses that change each day (RFC 8981), a question that is marked so that its echo can be told apart (RFC 7527),
+//! the list of routers, which address to use for which packet (RFC 6724), and prefixes that are for DHCPv6 (RFC 9762).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod frames;
+#[cfg(test)]
+mod tests;
+
+use ndp::{Message, Prefix, Router};
+
+ghost { from native.Bool use eqb, ltb };
+ghost { from native.List use drop, get_elem?, set, take };
+ghost { from std.List use List, ◌++◌ };
+ghost { from Rattle.ndp.specs use link_local };
+ghost { from Rattle.sha256.specs use hmac };
+
+/// Times are in microseconds.
+const SECOND: u64 = 1_000_000;
+const NEVER: u64 = 0xffff_ffff_ffff_ffff;
+
+/// The wait for the first and the longest wait for a router's answer (RFC 7559).
+const FIRST_WAIT: u64 = 4_000_000;
+const LONGEST_WAIT: u64 = 3600_000_000;
+
+/// How many addresses a card can have here, with that on its link, which is in slot 0. A router that names more gets no more.
+pub const SLOTS: usize = 8;
+
+/// The first half of an address on the link.
+const LINK: [u8; 8] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0];
+
+/// How often another address is tried when somebody has the first one (RFC 7217, 5 and 6).
+const TRIES: u8 = 3;
+
+/// What the second half of an address is made of.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Maker {
+    /// The card's own address. Everybody who sees an address then knows the card, in each network that it visits. If somebody else
+    /// has such an address, there is no other to try.
+    Card([u8; 6]),
+    /// RFC 7217, which RFC 8064 recommends: always the same in one network, and another in each other network. `key` is secret, random,
+    /// and kept for as long as the addresses shall stay the same. `interface` tells the station's cards apart, such as by their name.
+    Secret { key: [u8; 32], interface: [u8; 16] },
+}
+
+/// The second half of the address in the network `head`. `count` says how many before this one were taken.
+fn identifier(maker: &Maker, head: &[u8; 8], count: u8) -> [u8; 8]
+    ensures { result ≡ specs.identifier maker.now head.now count }
+{
+    match maker {
+        Maker::Card(card) => of_card(card),
+        Maker::Secret { key, interface } => of_secret(key, interface, head, count),
+    }
+}
+
+fn of_card(card: &[u8; 6]) -> [u8; 8]
+    ensures { result ≡ drop 8 (link_local card.now) }
+{
+    let it = ndp::link_local(card);
+    [it[8], it[9], it[10], it[11], it[12], it[13], it[14], it[15]]
+}
+
+fn of_secret(key: &[u8; 32], interface: &[u8; 16], head: &[u8; 8], count: u8) -> [u8; 8]
+    ensures { result ≡ drop 24 (hmac key.now (head.now ++ interface.now ++ [ count ])) }
+{
+    let h = *head;
+    let i = *interface;
+    let it = sha256::hmac(key, &[
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13], i[14], i[15],
+        count,
+    ]);
+    [it[24], it[25], it[26], it[27], it[28], it[29], it[30], it[31]]
+}
+
+/// Whether this second half is kept for something else (RFC 5453).
+fn reserved(it: &[u8; 8]) -> bool
+    ensures { result ≡ specs.reserved it.now }
+{
+    let zero = it[0] == 0 && it[1] == 0 && it[2] == 0 && it[3] == 0 && it[4] == 0 && it[5] == 0 && it[6] == 0 && it[7] == 0;
+    let cards = it[0] == 0x02 && it[1] == 0x00 && it[2] == 0x5e && it[3] == 0xff && it[4] == 0xfe;
+    let groups = it[0] == 0xfd && it[1] == 0xff && it[2] == 0xff && it[3] == 0xff && it[4] == 0xff && it[5] == 0xff
+        && it[6] == 0xff && it[7] >= 128;
+    zero || cards || groups
+}
+
+/// The first one from `from` on that isn't reserved, and its number.
+fn pick(maker: &Maker, head: &[u8; 8], from: u8) -> Option<(u8, [u8; 8])>
+    ensures {
+        elim result
+            [ Some it ↦ (it.1 ≡ specs.identifier maker.now head.now it.0) × (specs.reserved it.1 ≡ false) × (from ≤ it.0)
+                × (it.0 ≤ 3)
+            | None ↦ ⊤ ]
+    }
+{
+    let most = match maker {
+        Maker::Card(_) => 0,
+        Maker::Secret { .. } => TRIES,
+    };
+    let mut count = from;
+    while count <= most {
+        let it = identifier(maker, head, count);
+        if !reserved(&it) {
+            return Some((count, it));
+        }
+        count += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Kind {
+    /// There is no address in this slot.
+    Free,
+    /// The question whether it is free goes out at `due`.
+    Waiting,
+    /// The question went out. If nobody objects until `due`, it is ours.
+    Probing,
+    Good,
+    /// Somebody else has it, and there is no other to try. The slot keeps it, so that it isn't tried again.
+    Failed,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+struct Own {
+    kind: Kind,
+    address: [u8; 16],
+    count: u8,
+    due: u64,
+    /// Until when new connections may start from it, and until when it may be used at all.
+    preferred: u64,
+    valid: u64,
+}
+
+const FREE: Own = Own { kind: Kind::Free, address: [0; 16], count: 0, due: 0, preferred: 0, valid: 0 };
+
+/// What to do now.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Act {
+    /// Nothing until `due`.
+    Nothing,
+    /// Listen to the group `ndp::solicited_node` of this address, and then send it `ndp::probe`.
+    Probe([u8; 16]),
+    /// The address is ours: put it on the card.
+    Ready([u8; 16]),
+    /// Send `ndp::solicit_router` from this address.
+    AskRouter([u8; 16]),
+    /// The time of this address is over: take it off the card. It may never have been ready.
+    Lost([u8; 16]),
+}
+
+/// What a message meant.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum News {
+    /// Nothing changed.
+    Unrelated,
+    /// This address will be asked for. It isn't ours yet.
+    New([u8; 16]),
+    /// The router said again how long this address is good. That doesn't make it ours: see `address`.
+    Renewed([u8; 16]),
+    /// Somebody else has this address. Another one is tried if there is one. If not, see `stopped`.
+    Taken([u8; 16]),
+}
+
+/// An address that this station may use now.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Held {
+    pub address: [u8; 16],
+    /// Whether new connections may start from it. If not, it is only for those that are there already.
+    pub preferred: bool,
+    /// Until when it may be used.
+    pub until: u64,
+}
+
+/// A time that is so many seconds from now. All ones stand for ever (RFC 4861, 4.6.2).
+fn end(now: u64, seconds: u32) -> u64
+    ensures { result ≡ specs.end now seconds }
+{
+    if seconds == 0xffff_ffff { NEVER } else { now.saturating_add(seconds as u64 * SECOND) }
+}
+
+/// Until when an address is good that was good until `until`, if a router now gives it `seconds` (RFC 4862, 5.5.3 e).
+fn kept(until: u64, now: u64, seconds: u32) -> u64
+    ensures { result ≡ max (specs.end now seconds) (min until (specs.end now 7200)) }
+{
+    let new = end(now, seconds);
+    let short = end(now, 7200);
+    if new > short || new > until {
+        new
+    } else if until <= short {
+        until
+    } else {
+        short
+    }
+}
+
+/// A moment in the next second.
+fn soon(now: u64, random: u32) -> u64
+    ensures { result ≤ now + 1000000 }
+{
+    now.saturating_add(random as u64 % SECOND)
+}
+
+/// The wait for a router's answer (RFC 7559, with RFC 9915, 15): 4 seconds, then twice as long each time up to an hour, and up to a
+/// tenth more or less.
+fn pause(last: u64, random: u32) -> u64
+    ensures { (3600000 ≤ result) × (result ≤ 3960000000) }
+    ensures next { 3600000 ≤ last → last * 21 ≤ 36000000000 → (last * 19 ≤ result * 10 + 10) × (result * 10 ≤ last * 21) }
+{
+    let near = 900_000 + random as u64 % 200_001;
+    if last == 0 {
+        return FIRST_WAIT * near / SECOND;
+    }
+    let next = if last < LONGEST_WAIT { last + last * near / SECOND } else { last };
+    if next >= LONGEST_WAIT { LONGEST_WAIT * near / SECOND } else if next < 3_600_000 { 3_600_000 } else { next }
+}
+
+/// Two halves of an address.
+fn join(head: &[u8; 8], tail: &[u8; 8]) -> [u8; 16]
+    ensures { result ≡ head.now ++ tail.now }
+{
+    [
+        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+        tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+    ]
+}
+
+fn head(address: &[u8; 16]) -> [u8; 8]
+    ensures { result ≡ take 8 address.now }
+{
+    let a = *address;
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]
+}
+
+/// Whether a station may make an address from this prefix (RFC 4862, 5.5.3 a to d).
+fn usable(it: &Prefix) -> bool
+    ensures { result ≡ specs.usable it.now }
+{
+    it.autonomous && it.length == 64 && it.preferred <= it.valid && it.prefix[0] != 0xff
+        && !(it.prefix[0] == 0xfe && it.prefix[1] / 64 == 2)
+}
+
+/// A card that gets its addresses by itself.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Host {
+    maker: Maker,
+    all: [Own; 8],
+    /// For how long to wait for an objection.
+    wait: u64,
+    /// When to ask for a router. The last wait for one.
+    ask: u64,
+    paused: u64,
+    /// Whether there is one.
+    routed: bool,
+}
+
+impl Host {
+    pub fn new(maker: Maker, now: u64, random: u32) -> Host
+        ensures none { (i : ℕ) (one : types.Own) → specs.Slot result i one → one.kind ≢ types.Good }
+        ensures calm { specs.Calm result }
+    {
+        let mut all = [FREE; 8];
+        all[0] = match pick(&maker, &LINK, 0) {
+            Some((count, tail)) => Own {
+                kind: Kind::Waiting,
+                address: join(&LINK, &tail),
+                count,
+                due: soon(now, random),
+                preferred: NEVER,
+                valid: NEVER,
+            },
+            None => Own { kind: Kind::Failed, valid: NEVER, ..FREE },
+        };
+        Host { maker, all, wait: SECOND, ask: NEVER, paused: 0, routed: false }
+    }
+
+    /// Somebody else has this station's address on the link, and there is no other to try. It must not send or take any IPv6 packet
+    /// here (RFC 4862, 5.4.5).
+    pub fn stopped(&self) -> bool
+        ensures { result ≡ specs.stopped self.now }
+    {
+        self.all[0].kind == Kind::Failed
+    }
+
+    /// The address in this slot, if this station may use it now. The one on the link is in slot 0, those of routers in 1 to 7.
+    pub fn address(&self, slot: usize, now: u64) -> Option<Held>
+        ensures {
+            elim result
+                [ Some it ↦ (one : types.Own) × specs.Usable self.now slot one now × (it.address ≡ one.address)
+                    × (it.preferred ≡ ltb now one.preferred) × (it.until ≡ one.valid)
+                | None ↦ (one : types.Own) → specs.Usable self.now slot one now → ⊥ ]
+        }
+    {
+        if slot >= SLOTS || self.stopped() {
+            return None;
+        }
+        let one = &self.all[slot];
+        if one.kind != Kind::Good || now >= one.valid {
+            return None;
+        }
+        Some(Held { address: one.address, preferred: now < one.preferred, until: one.valid })
+    }
+
+    /// Whether this address is ours now, so that packets to it are for us, and questions for it get an answer.
+    pub fn mine(&self, target: &[u8; 16], now: u64) -> bool
+        ensures yes_ {
+            result ≡ true → (i : ℕ) × (one : types.Own) × specs.Usable self.now i one now × (one.address ≡ target.now)
+        }
+        ensures no_ { result ≡ false → (i : ℕ) (one : types.Own) → specs.Usable self.now i one now → one.address ≢ target.now }
+    {
+        for i in 0..SLOTS {
+            if let Some(it) = self.address(i, now) {
+                if it.address == *target {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// When to call `wake`. `None`: never.
+    pub fn due(&self) -> Option<u64>
+        ensures {
+            elim result
+                [ Some it ↦ (i : ℕ) (one : types.Own) → specs.Slot self.now i one → one.kind ≢ types.Free
+                    → it ≤ specs.need one
+                | None ↦ ⊤ ]
+        }
+    {
+        if self.stopped() {
+            return None;
+        }
+        let mut first = self.ask;
+        for i in 0..SLOTS {
+            let it = need(&self.all[i]);
+            if it < first {
+                first = it;
+            }
+        }
+        if first == NEVER { None } else { Some(first) }
+    }
+
+    /// Does what is due, one thing at a time. Call it until it says `Nothing`.
+    pub fn wake(&mut self, now: u64, random: u32) -> Act
+        ensures { specs.Woke self.old self.new now result }
+        ensures rest { (self.new.maker ≡ self.old.maker) × (self.new.wait ≡ self.old.wait) × (self.new.routed ≡ self.old.routed) }
+        ensures asks { self.old.routed ≡ true → self.new.ask ≡ self.old.ask ⊎ ((a : List ℕ) × (result ≡ types.AskRouter a)) }
+        ensures calm { specs.Calm self.old → specs.Calm self.new }
+    {
+        if self.stopped() {
+            return Act::Nothing;
+        }
+        for i in 0..SLOTS {
+            let one = self.all[i];
+            if one.kind != Kind::Free && one.valid <= now {
+                self.all[i] = Own { kind: Kind::Free, ..one };
+                return Act::Lost(one.address);
+            }
+            if one.kind == Kind::Waiting && one.due <= now {
+                self.all[i] = Own { kind: Kind::Probing, due: now.saturating_add(self.wait), ..one };
+                return Act::Probe(one.address);
+            }
+            if one.kind == Kind::Probing && one.due <= now {
+                self.all[i] = Own { kind: Kind::Good, ..one };
+                if i == 0 && !self.routed {
+                    self.ask = now;
+                }
+                return Act::Ready(one.address);
+            }
+        }
+        let one = self.all[0];
+        if self.ask <= now && one.kind == Kind::Good {
+            self.paused = pause(self.paused, random);
+            self.ask = now.saturating_add(self.paused);
+            return Act::AskRouter(one.address);
+        }
+        Act::Nothing
+    }
+
+    /// The slot of the address in this network.
+    fn find(&self, head_: &[u8; 8]) -> Option<usize>
+        ensures {
+            elim result
+                [ Some i ↦ (one : types.Own) × specs.Slot self.now i one × (0 < i) × (i < 8) × (one.kind ≢ types.Free)
+                    × (take 8 one.address ≡ head_.now)
+                | None ↦ ⊤ ]
+        }
+    {
+        for i in 1..SLOTS {
+            let one = &self.all[i];
+            if one.kind != Kind::Free && head(&one.address) == *head_ {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn free(&self) -> Option<usize>
+        ensures { elim result [ Some i ↦ (0 < i) × (i < 8) | None ↦ ⊤ ] }
+    {
+        for i in 1..SLOTS {
+            if self.all[i].kind == Kind::Free {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// A router's message has this prefix.
+    pub fn prefix(&mut self, it: &Prefix, now: u64, random: u32) -> News
+        ensures ignored { specs.usable it.now ≡ false → result ≡ types.Unrelated }
+        ensures { specs.Named self.old self.new it.now now result }
+        ensures rest { specs.Rest self.old self.new }
+        ensures safe { specs.Safe self.old self.new }
+        ensures calm { specs.Calm self.old → specs.Calm self.new }
+    {
+        if !usable(it) {
+            return News::Unrelated;
+        }
+        let network = head(&it.prefix);
+        let slot = match self.find(&network) {
+            Some(i) => {
+                let one = self.all[i];
+                if now < one.valid {
+                    self.all[i] = Own { preferred: end(now, it.preferred), valid: kept(one.valid, now, it.valid), ..one };
+                    return News::Renewed(one.address);
+                }
+                // Its time was over before this message came, so that it has to be asked for again.
+                i
+            }
+            None => match self.free() {
+                Some(i) => i,
+                None => return News::Unrelated,
+            },
+        };
+        if it.valid == 0 {
+            return News::Unrelated;
+        }
+        let Some((count, tail)) = pick(&self.maker, &network, 0) else {
+            return News::Unrelated;
+        };
+        let address = join(&network, &tail);
+        self.all[slot] = Own {
+            kind: Kind::Waiting,
+            address,
+            count,
+            due: soon(now, random),
+            preferred: end(now, it.preferred),
+            valid: end(now, it.valid),
+        };
+        News::New(address)
+    }
+
+    /// A router's message came: `it` is what `ndp::receive` read in `message`.
+    pub fn router(&mut self, it: &Router, message: &[u8], now: u64, random: u32)
+        ensures told { it.now.lifetime ≢ 0 → (self.new.ask ≡ types.NEVER) × (self.new.routed ≡ true) }
+        ensures untold { it.now.lifetime ≡ 0 → (self.new.ask ≡ self.old.ask) × (self.new.routed ≡ self.old.routed) }
+        ensures maker { self.new.maker ≡ self.old.maker }
+        ensures safe { specs.Safe self.old self.new }
+        ensures calm { specs.Calm self.old → specs.Calm self.new }
+    {
+        if it.lifetime != 0 {
+            self.routed = true;
+            self.ask = NEVER;
+        }
+        // Not shorter than the usual second: a stranger could take away the time for an objection.
+        if it.retransmit != 0 {
+            let wait = it.retransmit as u64 * 1000;
+            self.wait = if wait < SECOND { SECOND } else if wait > 10 * SECOND { 10 * SECOND } else { wait };
+        }
+        let mut at = 16;
+        while let Some(choice) = ndp::option(message, at) {
+            if let Some(prefix) = ndp::prefix(message, &choice) {
+                self.prefix(&prefix, now, random);
+            }
+            at = choice.end;
+        }
+    }
+
+    /// Any other message came from `source`: a question or an answer that may be about an address that this station wants.
+    pub fn heard(&mut self, source: &[u8; 16], message: &Message, now: u64, random: u32) -> News
+        ensures { specs.Heard self.old self.new source.now message.now now result }
+        ensures rest { specs.Rest self.old self.new }
+        ensures safe { specs.Safe self.old self.new }
+        ensures calm { specs.Calm self.old → specs.Calm self.new }
+    {
+        let target = match message {
+            // Somebody else wants it as well. A question that comes from an address is only for the card.
+            Message::Asked { target, .. } => {
+                if *source != ndp::NONE {
+                    return News::Unrelated;
+                }
+                *target
+            }
+            Message::Advertised(it) => it.target,
+            _ => return News::Unrelated,
+        };
+        for i in 0..SLOTS {
+            let one = self.all[i];
+            if (one.kind == Kind::Waiting || one.kind == Kind::Probing) && one.address == target {
+                let network = head(&target);
+                self.all[i] = match pick(&self.maker, &network, one.count.saturating_add(1)) {
+                    Some((count, tail)) => Own {
+                        kind: Kind::Waiting,
+                        address: join(&network, &tail),
+                        count,
+                        due: soon(now, random),
+                        ..one
+                    },
+                    None => Own { kind: Kind::Failed, ..one },
+                };
+                return News::Taken(target);
+            }
+        }
+        News::Unrelated
+    }
+}
+
+/// When something is due for this address.
+fn need(one: &Own) -> u64
+    ensures free { one.now.kind ≡ types.Free → result ≡ types.NEVER }
+    ensures due { one.now.kind ≢ types.Free → result ≡ specs.need one.now }
+{
+    match one.kind {
+        Kind::Free => NEVER,
+        Kind::Waiting | Kind::Probing => if one.due < one.valid { one.due } else { one.valid },
+        _ => one.valid,
+    }
+}
