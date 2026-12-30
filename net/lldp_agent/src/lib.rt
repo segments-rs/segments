@@ -1,0 +1,280 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! When to send LLDP frames, and which neighbours are still there (IEEE 802.1AB, 9).
+//!
+//! It does no IO and has no clock: it is told what came and what time it is. [lldp_wire](/s/lldp_wire) reads and writes the frames.
+//!
+//! - `Sender` says when to send. Something new is told at once, a new neighbour hears four frames quickly, and never do more than
+//!   five frames go out at once or more than one in each second after that.
+//! - `Neighbors` keeps up to eight neighbours of a port by their names, and says when one comes or goes.
+//!
+//! Proved: `Sender` spends one of its at most five credits with each frame, gets one back with each second, and says to send only
+//! if it has one. A neighbour is there until exactly the time that its last frame gave, and it is known by all bytes of the names
+//! of the station and of its port.
+//!
+//! What a neighbour says is for the caller to keep, by the number of its slot. [dcbx](/s/dcbx) works only with exactly one
+//! neighbour, which `Neighbors::only` gives.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use lldp_wire::Station;
+
+ghost { from native.List use get_elem?, get_or, take };
+ghost { from native.Bool use ltb };
+
+/// Times are in microseconds.
+const SECOND: u64 = 1_000_000;
+const NEVER: u64 = 0xffff_ffff_ffff_ffff;
+
+/// How many frames may go out at once.
+const MOST: u8 = 5;
+/// How many frames a new neighbour hears quickly.
+const QUICK: u8 = 4;
+
+/// How many neighbours one port remembers.
+pub const SLOTS: usize = 8;
+/// The most bytes of the names of a station and of its port in a frame.
+const NAMES: usize = 516;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Sender {
+    /// Seconds between two frames, and for how many such times a frame is believed.
+    every: u16,
+    hold: u8,
+    credit: u8,
+    /// When the last credit came.
+    counted: u64,
+    next: u64,
+    quick: u8,
+}
+
+impl Sender {
+    /// The standard's usual values are 30 for `every` and 4 for `hold`.
+    pub fn new(every: u16, hold: u8, now: u64) -> Sender
+        ensures { (result.credit ≡ 5) × (result.next ≡ now) }
+    {
+        Sender { every: if every == 0 { 1 } else { every }, hold, credit: MOST, counted: now, next: now, quick: 0 }
+    }
+
+    /// For how many seconds a frame is to be believed: the time for `lldp_wire::begin`. A station that goes away sends a last frame
+    /// with 0 there.
+    pub fn life(&self) -> u16
+        ensures { result ≡ min (self.now.every * self.now.hold + 1) 65535 }
+    {
+        let life = self.every as u32 * self.hold as u32 + 1;
+        if life > 65535 { 65535 } else { life as u16 }
+    }
+
+    /// When to call `wake`.
+    pub fn due(&self) -> u64
+        ensures { self.now.next ≤ result }
+    {
+        let paid = self.counted.saturating_add(SECOND);
+        if self.credit == 0 && paid > self.next { paid } else { self.next }
+    }
+
+    /// Whether to send a frame now.
+    pub fn wake(&mut self, now: u64) -> bool
+        ensures early { now < self.old.next → result ≡ false }
+        ensures paid { result ≡ true → self.new.credit + 1 ≡ specs.credit self.old now }
+        ensures kept { result ≡ false → self.new.credit ≡ specs.credit self.old now }
+        ensures sent { result ≡ false → self.old.next ≤ now → specs.credit self.old now ≡ 0 }
+        ensures few { self.new.credit ≤ 5 }
+    {
+        let more = now.saturating_sub(self.counted) / SECOND;
+        if more + self.credit as u64 >= MOST as u64 {
+            self.credit = MOST;
+            self.counted = now;
+        } else {
+            self.credit += more as u8;
+            self.counted += more * SECOND;
+        }
+        if now < self.next || self.credit == 0 {
+            return false;
+        }
+        self.credit -= 1;
+        let wait = if self.quick > 0 {
+            self.quick -= 1;
+            1
+        } else {
+            self.every as u64
+        };
+        self.next = now.saturating_add(wait * SECOND);
+        true
+    }
+
+    /// Something that the frames say is new.
+    pub fn changed(&mut self, now: u64)
+        ensures { (self.new.credit ≡ self.old.credit) × (self.new.next ≤ now) }
+    {
+        if now < self.next {
+            self.next = now;
+        }
+    }
+
+    /// There is a new neighbour.
+    pub fn greet(&mut self, now: u64)
+        ensures { (self.new.credit ≡ self.old.credit) × (self.new.next ≤ now) }
+    {
+        self.quick = QUICK - 1;
+        self.changed(now);
+    }
+}
+
+/// One neighbour. If `until` is 0, the slot is free.
+#[derive(Clone, Copy, Drop, PartialEq)]
+struct Neighbor {
+    /// The first two parts of its frames, as they came.
+    name: [u8; 516],
+    size: usize,
+    until: u64,
+}
+
+/// What a frame meant.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Heard {
+    /// It wasn't a whole LLDP frame, or said goodbye without having been there.
+    Unrelated,
+    /// A neighbour that wasn't there before has this slot now.
+    New(usize),
+    /// The neighbour in this slot is still there. What it says may be new.
+    Known(usize),
+    /// The neighbour in this slot went away.
+    Left(usize),
+    /// There is no slot for this new neighbour.
+    Full,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Neighbors {
+    all: [Neighbor; 8],
+}
+
+impl Neighbors {
+    pub fn new() -> Neighbors
+        ensures { (i : ℕ) → specs.until result i ≡ 0 }
+    {
+        Neighbors { all: [Neighbor { name: [0; 516], size: 0, until: 0 }; 8] }
+    }
+
+    /// Whether the neighbour in this slot is there.
+    pub fn here(&self, slot: usize, now: u64) -> bool
+        ensures { result ≡ ltb now (specs.until self.now slot) }
+    {
+        slot < SLOTS && now < self.all[slot].until
+    }
+
+    /// The slot of the neighbour with this name.
+    fn find(&self, name: &[u8]) -> Option<usize>
+        ensures { elim result [ Some i ↦ (i < 8) × specs.Named self.now i name.now | None ↦ ⊤ ] }
+    {
+        for i in 0..SLOTS {
+            let it = &self.all[i];
+            if it.until != 0 && it.size <= NAMES && it.name[..it.size] == *name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn free(&self) -> Option<usize>
+        ensures { elim result [ Some i ↦ (i < 8) × (specs.until self.now i ≡ 0) | None ↦ ⊤ ] }
+    {
+        for i in 0..SLOTS {
+            if self.all[i].until == 0 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Reads the data of an LLDP frame.
+    pub fn hear(&mut self, frame: &[u8], now: u64) -> Heard
+        ensures unrelated { result ≡ types.Unrelated ⊎ (result ≡ types.Full) → self.new ≡ self.old }
+        ensures new_ { (i : ℕ) → result ≡ types.New i → specs.Told self.new i frame.now now }
+        ensures known { (i : ℕ) → result ≡ types.Known i → specs.Told self.new i frame.now now × (specs.until self.old i ≢ 0) }
+        ensures left { (i : ℕ) → result ≡ types.Left i → (specs.until self.new i ≡ 0) × (specs.until self.old i ≢ 0) }
+    {
+        let Some(it) = Station::read(frame) else {
+            return Heard::Unrelated;
+        };
+        let size = it.port.end;
+        let old = self.find(&frame[..size]);
+        if it.seconds == 0 {
+            return match old {
+                Some(i) => {
+                    self.all[i].until = 0;
+                    Heard::Left(i)
+                }
+                None => Heard::Unrelated,
+            };
+        }
+        let (i, known) = match old {
+            Some(i) => (i, true),
+            None => match self.free() {
+                Some(i) => (i, false),
+                None => return Heard::Full,
+            },
+        };
+        let mut name = [0; 516];
+        name[..size].copy_from_slice(&frame[..size]);
+        self.all[i] = Neighbor { name, size, until: now.saturating_add(it.seconds as u64 * SECOND) };
+        if known { Heard::Known(i) } else { Heard::New(i) }
+    }
+
+    /// When to call `wake`. `None` if there is no neighbour.
+    pub fn due(&self) -> Option<u64> {
+        let mut first = NEVER;
+        for i in 0..SLOTS {
+            let until = self.all[i].until;
+            if until != 0 && until < first {
+                first = until;
+            }
+        }
+        if first == NEVER { None } else { Some(first) }
+    }
+
+    /// A neighbour whose time is over, if there is one. Its slot is free now. Call it again until it gives `None`.
+    pub fn wake(&mut self, now: u64) -> Option<usize>
+        ensures {
+            elim result
+                [ Some i ↦ (specs.until self.new i ≡ 0) × (specs.until self.old i ≢ 0) × (specs.until self.old i ≤ now)
+                | None ↦ (self.new ≡ self.old)
+                    × ((i : ℕ) → i < 8 → (specs.until self.new i ≡ 0) ⊎ (now < specs.until self.new i)) ]
+        }
+    {
+        for i in 0..SLOTS {
+            let until = self.all[i].until;
+            if until != 0 && until <= now {
+                self.all[i].until = 0;
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The neighbour, if there is exactly one.
+    pub fn only(&self, now: u64) -> Option<usize>
+        ensures {
+            elim result
+                [ Some i ↦ (now < specs.until self.now i) × ((j : ℕ) → j < 8 → now < specs.until self.now j → j ≡ i)
+                | None ↦ ⊤ ]
+        }
+    {
+        let mut one: Option<usize> = None;
+        for i in 0..SLOTS {
+            if self.here(i, now) {
+                if one.is_some() {
+                    return None;
+                }
+                one = Some(i);
+            }
+        }
+        one
+    }
+}
