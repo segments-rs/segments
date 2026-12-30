@@ -1,0 +1,398 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Says what a build proved, for prove-rattle's prove.sh (cli/proofreport does the reading and the writing):
+//!
+//! provereport places PREFIX        copies Bazel's output from stdin, with the places of errors from the repository's
+//!                                  folder (PREFIX, which may be empty)
+//! provereport query EVENTS         prints the Bazel query for what was built and all below it
+//! provereport report EVENTS GRAPH [OPTION]...
+//!                                  prints the job's summary and the runner's lines, adds the summary to a file and
+//!                                  the outputs to another, and exits 0 if the job may pass, 1 if not
+//!
+//! EVENTS is Bazel's --build_event_json_file, and GRAPH that query's streamed_jsonproto. The options of `report`:
+//! `--status N` and `--query-status N` (Bazel's exit codes, 0 if not given), `--seconds N`, `--toolchain VERSION`,
+//! `--allow-unproved`, `--recheck`, `--summary FILE` (GITHUB_STEP_SUMMARY) and `--output FILE` (GITHUB_OUTPUT).
+//!
+//! Exit codes: 0 the job may pass, 1 it may not, 2 the arguments are wrong, 5 a file can't be read or written, 7 a file
+//! isn't what Bazel writes.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use proofreport::{place_line, query, read_events, read_graph, report, Places, Run, Text};
+use std::os::linux as sys;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// Linux's answer to a call that it doesn't have, as under Rosetta: `openat` then does the same.
+const ENOSYS: isize = -38;
+/// The largest file of events or rules read.
+const FILE_MOST: usize = 1 << 30;
+/// The most arguments.
+const ARGS_MOST: usize = 24;
+/// A line of Bazel's output longer than this is copied in parts, as it is.
+const LINE_MOST: usize = 1 << 16;
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent: usize = 0;
+    for _ in 0..1 << 30 {
+        if sent >= bytes.len() {
+            return true;
+        }
+        let Some(rest) = bytes.get(sent..) else { return false };
+        let n = sys::write(fd, rest);
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        sent += n as usize;
+    }
+    false
+}
+
+fn say(bytes: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(2, bytes);
+}
+
+/// Whether `bytes` ends at its first zero, as Linux's paths do: `specs.linux`'s own definition, clause by clause.
+fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ linux.ends_at_first_zero bytes.now }
+{
+    match bytes.split_first() {
+        Some((first, rest)) => {
+            if *first == 0 { rest.is_empty() } else { ends_at_first_zero(rest) }
+        }
+        None => false,
+    }
+}
+
+/// `path` with its zero, in `buf`, if Linux can take it.
+fn terminated<'b>(path: &[u8], buf: &'b mut [u8; 4096]) -> Option<&'b [u8]> {
+    if path.len() >= buf.len() {
+        return None;
+    }
+    for k in 0..path.len() {
+        if k >= buf.len() {
+            return None;
+        }
+        if path[k] == 0 {
+            return None;
+        }
+        buf[k] = path[k];
+    }
+    buf[path.len()] = 0;
+    buf.get(..path.len() + 1)
+}
+
+fn append(text: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
+    text.try_reserve(bytes.len()).ok()?;
+    for k in 0..bytes.len() {
+        text.push_within_capacity(bytes[k]).ok()?;
+    }
+    Some(())
+}
+
+/// Opens `path`: to read it, or to add to its end, made if it isn't there, which everybody may read and only its owner
+/// may change.
+fn open(path: &[u8], adding: bool) -> Option<u32>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; 4096];
+    let string = terminated(path, &mut name)?;
+    if !(ends_at_first_zero(string) && string.len() <= 4096) {
+        return None;
+    }
+    let fd = if adding {
+        // struct open_how: O_WRONLY | O_CREAT | O_APPEND | O_NOCTTY | O_CLOEXEC, and the mode 0644.
+        let how = [0x41u8, 5, 8, 0, 0, 0, 0, 0, 0xa4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let fd = sys::openat2(AT_FDCWD, string, &how, 24);
+        if fd == ENOSYS { sys::openat(AT_FDCWD, string, 0x80541, 0x1a4) } else { fd }
+    } else {
+        // O_RDONLY | O_NOCTTY | O_CLOEXEC.
+        let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let fd = sys::openat2(AT_FDCWD, string, &how, 24);
+        if fd == ENOSYS { sys::openat(AT_FDCWD, string, 0x80100, 0) } else { fd }
+    };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    Some(fd as u32)
+}
+
+/// A file's bytes, at most FILE_MOST.
+fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let fd = open(path, false)?;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let mut failed = false;
+    for _ in 0..1 << 16 {
+        if bytes.len() > FILE_MOST {
+            failed = true;
+            break;
+        }
+        let n = sys::pread64(fd, &mut chunk, bytes.len());
+        if n == 0 {
+            break;
+        }
+        if n < 0 || n as usize > chunk.len() {
+            failed = true;
+            break;
+        }
+        let Some(got) = chunk.get(..n as usize) else {
+            failed = true;
+            break;
+        };
+        if append(&mut bytes, got).is_none() {
+            failed = true;
+            break;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    if failed { None } else { Some(bytes) }
+}
+
+/// Adds `bytes` to the end of the file at `path`.
+fn add_to(path: &[u8], bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(fd) = open(path, true) else { return false };
+    let ok = write_all(fd, bytes);
+    unsafe {
+        sys::close(fd);
+    }
+    ok
+}
+
+/// `places PREFIX`: Bazel's output from stdin to stdout, a line at a time, as soon as each line comes.
+fn places(prefix: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut state = Places::new();
+    let mut line: Vec<u8> = Vec::new();
+    if line.try_reserve(LINE_MOST).is_err() {
+        return 5;
+    }
+    let mut chunk = [0u8; 65536];
+    for _ in 0..1u64 << 40 {
+        let n = sys::read(0, &mut chunk);
+        if n == 0 {
+            break;
+        }
+        if n == -4 {
+            // EINTR: read again.
+            continue;
+        }
+        if n < 0 || n as usize > chunk.len() {
+            say(b"provereport: can't read Bazel's output\n");
+            return 5;
+        }
+        let Some(got) = chunk.get(..n as usize) else { return 5 };
+        for &b in got {
+            if line.push_within_capacity(b).is_err() {
+                return 5;
+            }
+            if b == b'\n' || line.len() >= LINE_MOST {
+                let mut out = Text::new();
+                place_line(&line, prefix, &mut state, &mut out);
+                if !out.whole || !write_all(1, &out.bytes) {
+                    return 5;
+                }
+                line.clear();
+            }
+        }
+    }
+    if !line.is_empty() {
+        let mut out = Text::new();
+        place_line(&line, prefix, &mut state, &mut out);
+        if !out.whole || !write_all(1, &out.bytes) {
+            return 5;
+        }
+    }
+    0
+}
+
+/// `query EVENTS`.
+fn query_of(events: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(doc) = read_file(events) else {
+        say(b"provereport: can't read the build's events\n");
+        return 5;
+    };
+    let Some(ev) = read_events(&doc) else {
+        say(b"provereport: the build's events aren't Bazel's JSON lines\n");
+        return 7;
+    };
+    let Some(q) = query(&ev) else { return 5 };
+    if write_all(1, &q.bytes) { 0 } else { 5 }
+}
+
+/// A decimal number.
+fn number(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in text {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(n)
+}
+
+/// `report EVENTS GRAPH [OPTION]...`.
+fn report_of(events: &[u8], graph: &[u8], options: &[&'static [u8]]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut run = Run { status: 0, query_status: 0, allow_unproved: false, recheck: false, seconds: 0, toolchain: b"" };
+    let mut summary_file: &[u8] = b"";
+    let mut output_file: &[u8] = b"";
+    let mut i: usize = 0;
+    for _ in 0..options.len() {
+        if i >= options.len() {
+            break;
+        }
+        let o: &[u8] = match options.get(i) {
+            Some(o) => o,
+            None => b"",
+        };
+        if o == b"--allow-unproved" {
+            run.allow_unproved = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if o == b"--recheck" {
+            run.recheck = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        let Some(&value) = options.get(i.saturating_add(1)) else {
+            say(b"provereport: an option without its value, or one it doesn't know\n");
+            return 2;
+        };
+        if o == b"--status" || o == b"--query-status" || o == b"--seconds" {
+            let Some(n) = number(value) else {
+                say(b"provereport: ");
+                say(o);
+                say(b" takes a number\n");
+                return 2;
+            };
+            if o == b"--status" {
+                run.status = n;
+            } else if o == b"--query-status" {
+                run.query_status = n;
+            } else {
+                run.seconds = n;
+            }
+        } else if o == b"--toolchain" {
+            run.toolchain = value;
+        } else if o == b"--summary" {
+            summary_file = value;
+        } else if o == b"--output" {
+            output_file = value;
+        } else {
+            say(b"provereport: no option ");
+            say(o);
+            say(b"\n");
+            return 2;
+        }
+        i = i.saturating_add(2);
+    }
+    let (Some(e), Some(g)) = (read_file(events), read_file(graph)) else {
+        say(b"provereport: can't read the build's events or the query's rules\n");
+        return 5;
+    };
+    let Some(ev) = read_events(&e) else {
+        say(b"provereport: the build's events aren't Bazel's JSON lines\n");
+        return 7;
+    };
+    let Some(cr) = read_graph(&g) else {
+        say(b"provereport: the query's rules aren't Bazel's JSON lines\n");
+        return 7;
+    };
+    let Some(r) = report(&ev, &cr, run) else {
+        say(b"provereport: out of memory\n");
+        return 5;
+    };
+    if !(write_all(1, &r.summary.bytes) && write_all(1, b"\n")) {
+        return 5;
+    }
+    if !summary_file.is_empty() && !add_to(summary_file, &r.summary.bytes) {
+        say(b"provereport: can't add to the summary file\n");
+        return 5;
+    }
+    if !output_file.is_empty() && !add_to(output_file, &r.outputs.bytes) {
+        say(b"provereport: can't add to the output file\n");
+        return 5;
+    }
+    if !write_all(1, &r.notes.bytes) {
+        return 5;
+    }
+    if r.passes { 0 } else { 1 }
+}
+
+fn arg(given: &[&'static [u8]], i: usize) -> &'static [u8] {
+    match given.get(i) {
+        Some(x) => x,
+        None => b"",
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; ARGS_MOST] = [b""; ARGS_MOST];
+    let mut count: usize = 0;
+    for _ in 0..ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        let Some(slot) = list.get_mut(count) else {
+            count = ARGS_MOST + 1;
+            break;
+        };
+        *slot = a;
+        let Some(next) = count.checked_add(1) else { break };
+        count = next;
+    }
+    let Some(given) = list.get(..count) else {
+        say(b"provereport: too many arguments\n");
+        return 2;
+    };
+    let cmd = arg(given, 0);
+    let n = given.len();
+    if n == 2 && cmd == b"places" {
+        return places(arg(given, 1));
+    }
+    if n == 2 && cmd == b"query" {
+        return query_of(arg(given, 1));
+    }
+    if n >= 3 && cmd == b"report" {
+        if let Some(options) = given.get(3..) {
+            return report_of(arg(given, 1), arg(given, 2), options);
+        }
+    }
+    say(b"usage: provereport places PREFIX | query EVENTS | report EVENTS GRAPH [--status N] [--query-status N]\n");
+    say(b"       [--seconds N] [--toolchain VERSION] [--allow-unproved] [--recheck] [--summary FILE] [--output FILE]\n");
+    2
+}
