@@ -1,0 +1,507 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Trusted lists (ETSI TS 119 612): a country's own statement of whose certificates and time stamps it vouches for, since when, and
+//! what for. The EU has one for each member state, and a list of those lists. Ukraine has three.
+//!
+//! ```
+//! let trusted = tsl::open(bytes, Signers::Certificates(&own))?;    // one of these signed all of it
+//! for provider in &trusted.list.providers {
+//!     for service in &provider.services {
+//!         let state = service.at(time);             // what the country said of it at that time
+//!     }
+//! }
+//! ```
+//!
+//! **A list is only as good as the way to its signer.** `open` takes the certificates that may have signed it, or their hashes, and
+//! nothing in the list itself can add to them. Where they come from is the caller's to know: from a trust bundle, or from a list that was
+//! checked before (`Pointer::certificates`). `look` reads a list that nobody has checked, and is only for finding out what is needed to do that.
+//!
+//! - The signature has to be over the whole list, and there can be only one. A list with another list inside it, or with a second
+//!   signature, is refused.
+//! - `List::compare` tells an older list from a newer one. Whoever keeps lists has to refuse the older, or somebody can bring back a
+//!   service that was withdrawn.
+//! - `Trail` follows the EU's list of lists from the signers that a trust bundle has to those of today, through its pivots.
+//! - A list whose `next` has passed is still read. Whether that matters depends on the question.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod read;
+mod rules;
+#[cfg(test)]
+mod tests;
+mod trail;
+
+pub use rules::{qualifiers, Rules};
+pub use trail::Trail;
+
+use certificate::Certificate;
+use refusals::Refusal;
+use signature::{AnyHash, Hash, PublicKey};
+use xades::{Extent, Role, Signed};
+use xml::{Document, What};
+
+/// Why a list isn't taken.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Refused {
+    /// It isn't XML as it has to be, and why.
+    Unreadable(What),
+    /// It is XML, but no trusted list.
+    NotAList,
+    /// It is written by a version of the standard that isn't known here.
+    Version,
+    /// Something that every list has is missing or makes no sense.
+    Malformed,
+    /// Nobody has signed it.
+    NotSigned,
+    /// It has several signatures, or its signature isn't where it has to be.
+    Signatures,
+    /// The signature is only over a part of it, or over something else.
+    Part,
+    /// None of the certificates that may sign it did.
+    OtherSigner,
+    /// Its signature is no good, and why.
+    Signature(Refusal),
+    /// It was changed after it was signed.
+    Changed,
+    /// It is older than the one before.
+    Older,
+    NoMemory,
+}
+
+impl Refused {
+    /// For a person to read, after the name of the list and a colon.
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Refused::Unreadable(what) => what.text(),
+            Refused::NotAList => b"it isn't a trusted list",
+            Refused::Version => b"it is written by a version of the standard that isn't known here",
+            Refused::Malformed => b"something that every list has is missing in it, or makes no sense",
+            Refused::NotSigned => b"nobody has signed it",
+            Refused::Signatures => b"it has several signatures, or one in the wrong place",
+            Refused::Part => b"its signature is only over a part of it",
+            Refused::OtherSigner => b"none of those who may sign it did",
+            Refused::Signature(why) => why.text(),
+            Refused::Changed => b"it was changed after it was signed",
+            Refused::Older => b"it is older than the one that is already here",
+            Refused::NoMemory => b"there isn't enough memory",
+        }
+    }
+}
+
+impl From<Refusal> for Refused {
+    fn from(why: Refusal) -> Refused {
+        match why {
+            Refusal::NoMemory => Refused::NoMemory,
+            _ => Refused::Malformed,
+        }
+    }
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+/// A list. Its texts are as they stand in it, without the space around them.
+#[derive(Drop)]
+pub struct List {
+    /// The version of the standard: 3 to 6.
+    pub version: u64,
+    /// Each new list has a higher number.
+    pub sequence: u64,
+    /// What kind of list it is, as an address: `…/EUgeneric`, `…/EUlistofthelists`, `…/UAlist` and so on.
+    pub kind: Vec<u8>,
+    /// Its country, in two letters. Empty if it doesn't say.
+    pub territory: Vec<u8>,
+    /// Who makes it, in English if it has that.
+    pub operator: Vec<u8>,
+    /// Addresses with more about it. The EU's list of lists has its pivots here.
+    pub about: Vec<Vec<u8>>,
+    /// Where it can be had. A country with several lists tells them apart by this.
+    pub places: Vec<Vec<u8>>,
+    /// When it was made, and when the next one has to be there at the latest, in seconds since 1970. Only a list that says that it is
+    /// the last one has no such time.
+    pub issued: u64,
+    pub next: Option<u64>,
+    pub pointers: Vec<Pointer>,
+    pub providers: Vec<Provider>,
+}
+
+/// Where another list is, and who signs it.
+#[derive(Drop)]
+pub struct Pointer {
+    pub address: Vec<u8>,
+    pub kind: Vec<u8>,
+    pub territory: Vec<u8>,
+    /// `application/vnd.etsi.tsl+xml` for a list that a program can read. There are also some for people, in PDF.
+    pub media: Vec<u8>,
+    /// Certificates in DER. Whoever has one of these signs the other list.
+    pub certificates: Vec<Vec<u8>>,
+}
+
+/// A provider of services.
+#[derive(Drop)]
+pub struct Provider {
+    /// In English if the list has that.
+    pub name: Vec<u8>,
+    /// All its names and trade names, in all languages.
+    pub names: Vec<Vec<u8>>,
+    pub services: Vec<Service>,
+}
+
+/// A service, such as an authority that gives out certificates.
+#[derive(Drop)]
+pub struct Service {
+    pub name: Vec<u8>,
+    /// Its certificates in DER, and its key's identifiers.
+    pub certificates: Vec<Vec<u8>>,
+    pub key_ids: Vec<Vec<u8>>,
+    /// What was said of it and since when. The first is what is said today.
+    pub states: Vec<State>,
+}
+
+/// What a service does.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Does {
+    /// Gives out qualified certificates.
+    QualifiedCertificates,
+    /// Answers whether qualified certificates were revoked, or lists those.
+    QualifiedAnswers,
+    QualifiedLists,
+    /// Makes qualified time stamps.
+    QualifiedStamps,
+    /// The same without being qualified.
+    Certificates,
+    Answers,
+    Lists,
+    Stamps,
+    /// It is the root of the country's own system.
+    Root,
+    /// Something else, such as delivering registered mail.
+    Other,
+}
+
+/// What a country says of a service.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Status {
+    Granted,
+    Withdrawn,
+    /// What the words were before July 2016. The first four stand for a service that was good.
+    UnderSupervision,
+    InCessation,
+    Accredited,
+    InAccord,
+    Ceased,
+    Revoked,
+    /// For services that aren't qualified.
+    Recognised,
+    Deprecated,
+    Unknown,
+}
+
+impl Status {
+    /// Whether a service with this status was one that the country vouched for as qualified.
+    pub fn is_good(self) -> bool {
+        match self {
+            Status::Granted | Status::UnderSupervision | Status::InCessation | Status::Accredited | Status::InAccord => true,
+            _ => false,
+        }
+    }
+}
+
+/// What is said of a service from some time on.
+#[derive(Drop)]
+pub struct State {
+    pub does: Does,
+    pub status: Status,
+    /// The words of the list itself for both.
+    pub kind: Vec<u8>,
+    pub words: Vec<u8>,
+    /// Whether the kind or the status is a country's own, and not one of the EU's.
+    pub is_national: bool,
+    /// Since when, in seconds since 1970.
+    pub from: u64,
+    /// What the certificates are for, if it says so: see the constants `FOR_…`.
+    pub uses: u8,
+    /// What is said of some of its certificates only.
+    pub rules: Rules,
+    /// Certificates that have expired can still be asked about, for those that expired after this.
+    pub expired_since: Option<u64>,
+    /// It has something that has to be understood, and isn't known here.
+    pub has_unknown: bool,
+}
+
+pub const FOR_SIGNATURES: u8 = 1;
+pub const FOR_SEALS: u8 = 2;
+pub const FOR_WEBSITES: u8 = 4;
+
+/// Which of two lists of one country is newer.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Age {
+    Older,
+    Same,
+    Newer,
+}
+
+impl List {
+    /// How this list stands to one that is already here, by that one's number and time.
+    pub fn compare(&self, sequence: u64, issued: u64) -> Age {
+        if self.sequence == sequence && self.issued == issued {
+            Age::Same
+        } else if self.sequence >= sequence && self.issued >= issued {
+            Age::Newer
+        } else {
+            Age::Older
+        }
+    }
+
+    /// Where the list of a country is that a program can read. `kind` is how the address of its kind ends.
+    pub fn pointer(&self, territory: &[u8], kind: &[u8]) -> Option<&Pointer> {
+        for pointer in &self.pointers {
+            if pointer.territory.as_slice() == territory && pointer.kind.ends_with(kind) && pointer.is_for_programs() {
+                return Some(pointer);
+            }
+        }
+        None
+    }
+}
+
+impl Pointer {
+    pub fn is_for_programs(&self) -> bool {
+        self.media.as_slice() == b"application/vnd.etsi.tsl+xml"
+    }
+
+    /// Who signs that list, as `open` takes it.
+    pub fn signers(&self) -> Result<Vec<&[u8]>, Refused> {
+        let mut out = Vec::new();
+        for own in &self.certificates {
+            push(&mut out, own.as_slice())?;
+        }
+        Ok(out)
+    }
+}
+
+impl State {
+    /// Whether another entry only adds to this one what the certificates are for. Ukraine's list says in one entry that a service is for
+    /// signatures, and in another one with the same time that it is for seals. Where one entry has all that the other has and more, one of
+    /// them was a mistake, and the first one counts.
+    fn is_continued_by(&self, other: &State) -> bool {
+        self.from == other.from
+            && self.does == other.does
+            && self.status == other.status
+            && self.uses != 0
+            && other.uses != 0
+            && self.uses & other.uses == 0
+            && self.rules.is_empty()
+            && other.rules.is_empty()
+            && self.expired_since == other.expired_since
+            && !self.has_unknown
+            && !other.has_unknown
+    }
+}
+
+impl Service {
+    /// What was said of it at a time. `None` if it wasn't on the list yet.
+    pub fn at(&self, time: u64) -> Option<&State> {
+        let mut found: Option<&State> = None;
+        for state in &self.states {
+            if state.from > time {
+                continue;
+            }
+            match found {
+                Some(before) if before.from >= state.from => {}
+                _ => found = Some(state),
+            }
+        }
+        found
+    }
+
+    /// Whether a certificate is this service's: it has the key and the name of one that the list has.
+    pub fn is(&self, c: &Certificate) -> bool {
+        for own in &self.certificates {
+            if own.as_slice() == c.der {
+                return true;
+            }
+            if let Ok(own) = certificate::read(own.as_slice()) {
+                if own.key == c.key && certificate::name::same(own.subject, c.subject) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A list whose signature is good.
+#[derive(Drop)]
+pub struct Trusted {
+    pub list: List,
+    /// Which of the certificates signed it, or which of the hashes is that of the one that did.
+    pub signer: usize,
+    /// And that certificate, in DER.
+    pub certificate: Vec<u8>,
+    /// The hash of the list that was signed. Two files with the same one say the same, whatever stands in them that nobody signed.
+    pub digest: Vec<u8>,
+    /// When it was signed, as its signer says. A last list can be signed again long after it was made.
+    pub signed: Option<u64>,
+}
+
+fn document<'a>(bytes: &'a [u8]) -> Result<Document<'a>, Refused> {
+    match Document::read(bytes) {
+        Ok(file) => Ok(file),
+        Err(t) => match t.what {
+            What::NoMemory => Err(Refused::NoMemory),
+            what => Err(Refused::Unreadable(what)),
+        },
+    }
+}
+
+/// Reads a list **without checking who made it**.
+pub fn look(bytes: &[u8]) -> Result<List, Refused> {
+    read::list(&document(bytes)?)
+}
+
+/// Who may sign a list.
+#[derive(Clone, Copy, Drop)]
+pub enum Signers<'s> {
+    /// These certificates, in DER.
+    Certificates(&'s [&'s [u8]]),
+    /// The certificates with these SHA-256 hashes. The list has to bring the one that signed it.
+    Hashes(&'s [&'s [u8]]),
+}
+
+/// Reads a list that one of these certificates has signed.
+pub fn open(bytes: &[u8], signers: Signers) -> Result<Trusted, Refused> {
+    let file = document(bytes)?;
+    let list = read::list(&file)?;
+    let signed = match Signed::read(file) {
+        Ok(signed) => signed,
+        Err(Refusal::NoMemory) => return Err(Refused::NoMemory),
+        Err(why) => return Err(Refused::Signature(why)),
+    };
+    let mut certificate = Vec::new();
+    let signer = match signers {
+        Signers::Certificates(own) => {
+            let n = signer(&signed, own)?;
+            copy(own.get(n), &mut certificate)?;
+            n
+        }
+        Signers::Hashes(hashes) => {
+            let mut own = Vec::new();
+            let mut numbers = Vec::new();
+            let brought = match signed.own_certificates(0) {
+                Ok(brought) => brought,
+                Err(Refusal::NoMemory) => return Err(Refused::NoMemory),
+                Err(_) => Vec::new(),
+            };
+            for der in &brought {
+                let hash = AnyHash::Common(Hash::Sha256).digest(der);
+                for n in 0..hashes.len() {
+                    if hashes.get(n) == Some(&hash.bytes()) {
+                        push(&mut own, *der)?;
+                        push(&mut numbers, n)?;
+                    }
+                }
+            }
+            let n = signer(&signed, own.as_slice())?;
+            copy(own.get(n), &mut certificate)?;
+            match numbers.get(n) {
+                Some(n) => *n,
+                None => return Err(Refused::OtherSigner),
+            }
+        }
+    };
+    let mut digest = Vec::new();
+    let mut time = None;
+    for own in signed.signatures() {
+        time = own.time;
+        for reference in &own.references {
+            if reference.role == Role::Content && digest.is_empty() {
+                copy(Some(&reference.digest.as_slice()), &mut digest)?;
+            }
+        }
+    }
+    Ok(Trusted { list, signer, certificate, digest, signed: time })
+}
+
+fn copy(from: Option<&&[u8]>, out: &mut Vec<u8>) -> Result<(), Refused> {
+    match from {
+        Some(own) if !der::append(out, own) => Err(Refused::NoMemory),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the signature has this certificate in it.
+fn brings(signed: &Signed, der: &[u8]) -> bool {
+    let mut out = false;
+    if let Ok(own) = signed.own_certificates(0) {
+        for c in &own {
+            out |= *c == der;
+        }
+    }
+    out
+}
+
+/// Which of the certificates has signed all of a list.
+fn signer(signed: &Signed, signers: &[&[u8]]) -> Result<usize, Refused> {
+    let own = match signed.signatures() {
+        [] => return Err(Refused::NotSigned),
+        [own] => own,
+        _ => return Err(Refused::Signatures),
+    };
+    if signed.document().parent(own.element) != Some(signed.document().root()) {
+        return Err(Refused::Signatures);
+    }
+    if signed.extent(0) != Extent::Whole {
+        return Err(Refused::Part);
+    }
+    let mut why = Refused::OtherSigner;
+    for n in 0..signers.len() {
+        let Some(der) = signers.get(n) else { break };
+        // A certificate that can't be read signs nothing, and the others still can.
+        let Ok(c) = certificate::read(der) else { continue };
+        let key = match PublicKey::read(c.key) {
+            Ok(key) => key,
+            Err(e) => {
+                // It only matters if the list says that this one signed it.
+                if brings(signed, der) {
+                    why = Refused::Signature(e);
+                }
+                continue;
+            }
+        };
+        let sbox = cms::substitution(&key);
+        match signed.is_bound_to(0, &c, &sbox) {
+            Ok(Some(false)) => continue,
+            Ok(_) => {}
+            Err(Refusal::NoMemory) => return Err(Refused::NoMemory),
+            Err(e) => {
+                why = Refused::Signature(e);
+                continue;
+            }
+        }
+        match signed.verify(0, &key) {
+            Ok(()) => {}
+            Err(Refusal::NoMemory) => return Err(Refused::NoMemory),
+            // Another of the certificates may be the right one.
+            Err(Refusal::WrongSignature | Refusal::OtherKey) => continue,
+            Err(e) => {
+                why = Refused::Signature(e);
+                continue;
+            }
+        }
+        for reference in &own.references {
+            match signed.is_right(0, reference, &[], &sbox) {
+                Ok(true) => {}
+                Ok(false) => return Err(Refused::Changed),
+                Err(Refusal::NoMemory) => return Err(Refused::NoMemory),
+                Err(e) => return Err(Refused::Signature(e)),
+            }
+        }
+        return Ok(n);
+    }
+    Err(why)
+}
