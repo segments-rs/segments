@@ -1,0 +1,746 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The IO that dig and nslookup share: UDP and TCP exchanges with a DNS server, reported as BIND reports them;
+//! the system's resolver from /etc/resolv.conf; a server's name looked up; the clocks; and writing out.
+//!
+//! Each function that does IO keeps within `specs.allowed`: reading /etc/resolv.conf, sockets, their timeouts,
+//! reading and writing, and the clocks. A program's own allowlist has to include those.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+use dnswire::{Edns, Query};
+
+const AT_FDCWD: u32 = 4294967196;
+/// Linux's answer to a call that it doesn't have. Rosetta, which runs x86-64 programs in Docker on Apple silicon,
+/// has no `openat2`, and systemd hides it from a service with `DynamicUser=`. `openat` then does the same, as no
+/// `RESOLVE_` flag is asked for.
+const ENOSYS: isize = -38;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+pub const STDOUT: u32 = 1;
+pub const STDERR: u32 = 2;
+/// The longest message, over TCP.
+pub const MESSAGE_MOST: usize = 65535;
+
+/// The longest query: a name, an EDNS record, an SOA and a TSIG record take less.
+pub const QUERY_MOST: usize = 1024;
+
+/// How to ask a server: its port, how long to wait for each answer, and how many times to ask over UDP.
+#[derive(Clone, Copy, Drop)]
+pub struct Ask {
+    pub port: u16,
+    pub seconds: u64,
+    pub tries: u64,
+}
+
+pub fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent: usize = 0;
+    for _ in 0..1024 {
+        if sent >= bytes.len() {
+            return true;
+        }
+        let Some(rest) = bytes.get(sent..) else { return false };
+        let n = sys::write(fd, rest);
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        sent += n as usize;
+    }
+    false
+}
+
+pub fn say(bytes: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(STDERR, bytes);
+}
+
+/// `v` in decimal: its digits are `digits[start..]`.
+pub fn decimal(v: u64, digits: &mut [u8; 20]) -> usize {
+    let mut rest = v;
+    for k in 0..20 {
+        digits[19 - k] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            return 19 - k;
+        }
+    }
+    0
+}
+
+pub fn print_number(fd: u32, v: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let start = decimal(v, &mut digits);
+    match digits.get(start..) {
+        Some(d) => write_all(fd, d),
+        None => false,
+    }
+}
+
+/// A two-digit number, with a leading zero.
+pub fn print_two(fd: u32, v: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let pair = [b'0' + (v / 10 % 10) as u8, b'0' + (v % 10) as u8];
+    write_all(fd, &pair)
+}
+
+/// An address to send to: 4 or 16 bytes.
+#[derive(Clone, Copy, Drop)]
+pub struct Address {
+    pub bytes: [u8; 16],
+    pub v6: bool,
+}
+
+pub fn address_of(text: &[u8]) -> Option<Address> {
+    if let Some(a) = args::ipv4(text) {
+        let mut bytes = [0u8; 16];
+        for k in 0..4 {
+            bytes[k] = a[k];
+        }
+        return Some(Address { bytes, v6: false });
+    }
+    match args::ipv6(text) {
+        Some(bytes) => Some(Address { bytes, v6: true }),
+        None => None,
+    }
+}
+
+/// A connected UDP or TCP socket to `address` and `port`, with send and receive timeouts.
+pub fn connected(stream: bool, address: &Address, port: u16, seconds: u64) -> Result<u32, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let family: u32 = if address.v6 { 10 } else { 2 };
+    // SOCK_STREAM or SOCK_DGRAM with SOCK_CLOEXEC, TCP or UDP.
+    let fd = if stream { sys::socket(family, 0x80001, 6) } else { sys::socket(family, 0x80002, 17) };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return Err(Failure::NetworkUnreachable);
+    }
+    let fd = fd as u32;
+    let s = seconds.to_le_bytes();
+    let timeout = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, 0, 0, 0, 0, 0, 0, 0];
+    // SO_SNDTIMEO also bounds connect.
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    let p = port.to_be_bytes();
+    let b = address.bytes;
+    let ok: isize = if address.v6 {
+        let sockaddr = [
+            10u8, 0, p[0], p[1], 0, 0, 0, 0, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
+            b[12], b[13], b[14], b[15], 0, 0, 0, 0,
+        ];
+        sys::connect(fd, Some(&sockaddr), 28)
+    } else {
+        let sockaddr = [2u8, 0, p[0], p[1], b[0], b[1], b[2], b[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        sys::connect(fd, Some(&sockaddr), 16)
+    };
+    if ok != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return Err(failure_of(ok));
+    }
+    Ok(fd)
+}
+
+/// Why no answer came.
+#[derive(Clone, Copy, Drop)]
+pub enum Failure {
+    /// The server's port is closed (ECONNREFUSED).
+    Refused,
+    NetworkUnreachable,
+    HostUnreachable,
+    /// Nothing that matched came back in time.
+    TimedOut,
+    /// The server closed the connection before its answer was whole.
+    EndOfFile,
+    ConnectionReset,
+    /// A length that no message has.
+    OutOfRange,
+    /// An answer came, but not to this query.
+    Unfit,
+}
+
+/// A failure, and whether it came in setting up the socket (BIND then writes no first lines).
+#[derive(Clone, Copy, Drop)]
+pub struct Trouble {
+    pub failure: Failure,
+    pub setup: bool,
+}
+
+/// The failure that a system call's error number means.
+pub fn failure_of(code: isize) -> Failure {
+    match code {
+        -111 => Failure::Refused,
+        -101 => Failure::NetworkUnreachable,
+        -113 => Failure::HostUnreachable,
+        -104 => Failure::ConnectionReset,
+        _ => Failure::TimedOut,
+    }
+}
+
+pub fn reason_text(failure: Failure) -> &'static [u8] {
+    match failure {
+        Failure::Refused => b"connection refused".as_slice(),
+        Failure::NetworkUnreachable => b"network unreachable".as_slice(),
+        Failure::HostUnreachable => b"host unreachable".as_slice(),
+        Failure::TimedOut => b"timed out".as_slice(),
+        Failure::EndOfFile => b"end of file".as_slice(),
+        Failure::ConnectionReset => b"connection reset".as_slice(),
+        Failure::OutOfRange => b"out of range".as_slice(),
+        Failure::Unfit => b"unexpected answer".as_slice(),
+    }
+}
+
+/// `;; UDP setup with 192.0.2.1#53(192.0.2.1) for example.com failed: network unreachable.`, or for TCP
+/// `;; Connection to ...`, as BIND writes a socket that couldn't be set up: to the address `shown`, of the server as
+/// it was `given`.
+pub fn report_setup(stream: bool, shown: &[u8], given: &[u8], port: u16, name: &[u8], failure: Failure)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(STDOUT, if stream { b";; Connection to ".as_slice() } else { b";; UDP setup with ".as_slice() })
+        && write_all(STDOUT, shown)
+        && write_all(STDOUT, b"#")
+        && print_number(STDOUT, port as u64)
+        && write_all(STDOUT, b"(")
+        && write_all(STDOUT, given)
+        && write_all(STDOUT, b") for ")
+        && write_all(STDOUT, name)
+        && write_all(STDOUT, b" failed: ")
+        && write_all(STDOUT, reason_text(failure))
+        && write_all(STDOUT, b".\n");
+}
+
+/// `;; communications error to 192.0.2.1#53: timed out`, as BIND writes it for each failed try.
+pub fn report(shown: &[u8], port: u16, failure: Failure)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(STDOUT, b";; communications error to ")
+        && write_all(STDOUT, shown)
+        && write_all(STDOUT, b"#")
+        && print_number(STDOUT, port as u64)
+        && write_all(STDOUT, b": ")
+        && write_all(STDOUT, reason_text(failure))
+        && write_all(STDOUT, b"\n");
+}
+
+/// The query over UDP: an answer that matches it, into `answer`, and its length. A reply that doesn't match is
+/// dropped and the wait goes on. Each try that fails is reported as BIND reports it, a refusal too.
+pub fn over_udp(address: &Address, ask: &Ask, q: &[u8], answer: &mut [u8; MESSAGE_MOST], shown: &[u8], given: &[u8], name: &[u8]) -> Result<usize, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = match connected(false, address, ask.port, ask.seconds) {
+        Ok(fd) => fd,
+        Err(failure) => {
+            report_setup(false, shown, given, ask.port, name, failure);
+            return Err(Trouble { failure, setup: true });
+        }
+    };
+    let mut result = Err(Trouble { failure: Failure::TimedOut, setup: false });
+    'tries: for _ in 0..ask.tries {
+        let sent = sys::write(fd, q);
+        if sent < 0 || sent as usize != q.len() {
+            let failure = failure_of(sent);
+            report(shown, ask.port, failure);
+            result = Err(Trouble { failure, setup: false });
+            continue 'tries;
+        }
+        for _ in 0..16 {
+            let n = sys::read(fd, answer);
+            if n <= 0 || n as usize > answer.len() {
+                let failure = failure_of(n);
+                report(shown, ask.port, failure);
+                result = Err(Trouble { failure, setup: false });
+                continue 'tries;
+            }
+            let got = n as usize;
+            if let Some(a) = answer.get(..got) {
+                if dnswire::answers_query(q, a) {
+                    result = Ok(got);
+                    break 'tries;
+                }
+            }
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    result
+}
+
+/// The query sent over TCP, with its length first (RFC 7766): the connection, to read answers from. `setup` in the
+/// trouble says that it couldn't be made.
+pub fn ask_tcp(address: &Address, ask: &Ask, q: &[u8]) -> Result<u32, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = match connected(true, address, ask.port, ask.seconds) {
+        Ok(fd) => fd,
+        Err(failure) => return Err(Trouble { failure, setup: true }),
+    };
+    let len = q.len();
+    // One write, so that the length and the query leave in one segment.
+    let mut framed = [0u8; QUERY_MOST + 2];
+    if len > QUERY_MOST {
+        hang_up(fd);
+        return Err(Trouble { failure: Failure::OutOfRange, setup: false });
+    }
+    framed[0] = (len / 256) as u8;
+    framed[1] = (len % 256) as u8;
+    for k in 0..len {
+        framed[2 + k] = q[k];
+    }
+    let sent = match framed.get(..2 + len) {
+        Some(f) => write_all(fd, f),
+        None => false,
+    };
+    if !sent {
+        hang_up(fd);
+        return Err(Trouble { failure: Failure::EndOfFile, setup: false });
+    }
+    Ok(fd)
+}
+
+pub fn hang_up(fd: u32)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    unsafe {
+        sys::close(fd);
+    }
+}
+
+/// The next message on a TCP connection, after its length (RFC 1035 section 4.2.2), into `answer`. The wait starts
+/// again with each part that comes.
+pub fn read_message(fd: u32, answer: &mut [u8; MESSAGE_MOST]) -> Result<usize, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut head = [0u8; 2];
+    read_whole(fd, &mut head)?;
+    let got = dnswire::frame_length(head);
+    if got == 0 {
+        return Err(Failure::OutOfRange);
+    }
+    match answer.get_mut(..got) {
+        Some(part) => read_whole(fd, part)?,
+        None => return Err(Failure::OutOfRange),
+    }
+    Ok(got)
+}
+
+/// Fills `buf`, or says why not.
+fn read_whole(fd: u32, buf: &mut [u8]) -> Result<(), Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got: usize = 0;
+    for _ in 0..65536 {
+        if got >= buf.len() {
+            return Ok(());
+        }
+        let Some(rest) = buf.get_mut(got..) else { return Err(Failure::OutOfRange) };
+        let n = sys::read(fd, rest);
+        if n == 0 || (n > 0 && n as usize > rest.len()) {
+            return Err(Failure::EndOfFile);
+        }
+        if n < 0 {
+            return Err(failure_of(n));
+        }
+        got += n as usize;
+    }
+    Err(Failure::TimedOut)
+}
+
+/// What BIND says of an answer that isn't the query's, or can't be one: its line, or nothing if the answer will do.
+/// The first message must have the query's id; of a later one, `later`, a wrong id is only warned of, as is one that
+/// doesn't say it is a response.
+pub fn unfit(q: &[u8], a: &[u8], later: bool) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (Some(asked), Some(h)) = (dnswire::header(q), dnswire::header(a)) else {
+        let _ = write_all(STDOUT, b";; ERROR: short (< header size) message\n");
+        return true;
+    };
+    if h.id != asked.id {
+        let _ = write_all(STDOUT, if later { b";; WARNING".as_slice() } else { b";; ERROR".as_slice() })
+            && write_all(STDOUT, b": ID mismatch: expected ID ")
+            && print_number(STDOUT, asked.id as u64)
+            && write_all(STDOUT, b", got ")
+            && print_number(STDOUT, h.id as u64)
+            && write_all(STDOUT, b"\n");
+        if !later {
+            return true;
+        }
+    }
+    if !h.is_response() {
+        let _ = write_all(STDOUT, b";; Warning: query response not set\n");
+    }
+    false
+}
+
+/// `;; ;; Question section mismatch: got other.test/A/IN`, if the answer has a question that isn't the query's.
+pub fn other_question(q: &[u8], a: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; 1100];
+    let Some(n) = dnswire::other_question(q, a, &mut text) else { return false };
+    let _ = write_all(STDOUT, b";; ;; Question section mismatch: got ") && write_all(STDOUT, &text[..n]) && write_all(STDOUT, b"\n");
+    true
+}
+
+/// The query over TCP: its answer into `answer`, and the answer's length. Each try that fails is reported as BIND
+/// reports it, and so is an answer to something else, which ends the tries (`Failure::Unfit`).
+pub fn over_tcp(address: &Address, ask: &Ask, q: &[u8], answer: &mut [u8; MESSAGE_MOST], shown: &[u8], given: &[u8], name: &[u8]) -> Result<usize, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut last = Trouble { failure: Failure::TimedOut, setup: false };
+    for t in 0..ask.tries {
+        if t > 0 && last.setup {
+            let _ = write_all(STDOUT, b";; no servers could be reached\n");
+        }
+        let fd = match ask_tcp(address, ask, q) {
+            Ok(fd) => fd,
+            Err(trouble) => {
+                last = trouble;
+                if trouble.setup {
+                    report_setup(true, shown, given, ask.port, name, trouble.failure);
+                } else {
+                    report(shown, ask.port, trouble.failure);
+                }
+                continue;
+            }
+        };
+        let result = read_message(fd, answer);
+        hang_up(fd);
+        match result {
+            Ok(got) => {
+                let Some(a) = answer.get(..got) else { return Err(last) };
+                if unfit(q, a, false) || other_question(q, a) {
+                    return Err(Trouble { failure: Failure::Unfit, setup: false });
+                }
+                return Ok(got);
+            }
+            Err(failure) => {
+                report(shown, ask.port, failure);
+                last = Trouble { failure, setup: false };
+            }
+        }
+    }
+    Err(last)
+}
+
+/// The first `nameserver` in /etc/resolv.conf whose address dig may use, as text into `out`.
+pub fn resolver(family: u8, out: &mut [u8; 64]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, b"/etc/resolv.conf\0".as_slice(), &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, b"/etc/resolv.conf\0".as_slice(), 0x80100, 0);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut text = [0u8; 8192];
+    let n = sys::pread64(fd, &mut text, 0);
+    unsafe {
+        sys::close(fd);
+    }
+    if n <= 0 || n as usize > text.len() {
+        return None;
+    }
+    let text = text.get(..n as usize)?;
+    nameserver(text, family, out)
+}
+
+/// Whether `bytes` ends at its first zero, as Linux's paths do: `specs.linux`'s own definition, clause by clause.
+fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ linux.ends_at_first_zero bytes.now }
+{
+    match bytes.split_first() {
+        Some((first, rest)) => {
+            if *first == 0 { rest.is_empty() } else { ends_at_first_zero(rest) }
+        }
+        None => false,
+    }
+}
+
+/// Opens the file at `path`, to read or, if `create`, to write a new or emptied one: its descriptor, or the error number. A
+/// path that Linux can't take is `Err(-36)`, ENAMETOOLONG, or `Err(-22)`, EINVAL.
+fn open_file(path: &[u8], create: bool) -> Result<u32, isize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut ended = [0u8; 4096];
+    if path.len() >= 4096 {
+        return Err(-36);
+    }
+    for k in 0..path.len() {
+        if k < 4096 {
+            ended[k] = path[k];
+        }
+    }
+    let Some(path) = ended.get(..path.len() + 1) else { return Err(-36) };
+    if !(ends_at_first_zero(path) && path.len() <= 4096) {
+        return Err(-22);
+    }
+    // struct open_how: flags and mode.
+    let fd = if create {
+        // O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC, mode 0644.
+        let how = [0x41u8, 3, 8, 0, 0, 0, 0, 0, 0xa4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+        if fd == ENOSYS { sys::openat(AT_FDCWD, path, 0x80341, 0x1a4) } else { fd }
+    } else {
+        // O_RDONLY | O_NOCTTY | O_CLOEXEC.
+        let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+        if fd == ENOSYS { sys::openat(AT_FDCWD, path, 0x80100, 0) } else { fd }
+    };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return Err(fd);
+    }
+    Ok(fd as u32)
+}
+
+/// Creates the file at `path`, or empties it: its descriptor, or the error number, as `open_file` gives them.
+pub fn create_file(path: &[u8]) -> Result<u32, isize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    open_file(path, true)
+}
+
+/// The file at `path` into `out`: its length, or the error number, as `open_file` gives them. A file that fills `out` is
+/// `Err(-27)`, EFBIG.
+pub fn read_file(path: &[u8], out: &mut [u8; 8192]) -> Result<usize, isize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = open_file(path, false)?;
+    let n = sys::pread64(fd, out, 0);
+    unsafe {
+        sys::close(fd);
+    }
+    if n < 0 {
+        return Err(n);
+    }
+    if n as usize >= out.len() {
+        return Err(-27);
+    }
+    Ok(n as usize)
+}
+
+/// The first `nameserver` line's address in resolv.conf text that is of `family` (0 for either).
+pub fn nameserver(text: &[u8], family: u8, out: &mut [u8; 64]) -> Option<usize> {
+    let mut start: usize = 0;
+    for i in 0..text.len() + 1 {
+        let ends = match text.get(i) {
+            Some(c) => *c == b'\n',
+            None => true,
+        };
+        if !ends {
+            continue;
+        }
+        let line = text.get(start..i)?;
+        start = i + 1;
+        // `nameserver`, blanks, the address, and nothing after it but blanks.
+        let key = b"nameserver";
+        let Some(head) = line.get(..key.len()) else { continue };
+        if !same(head, key) {
+            continue;
+        }
+        let Some(rest) = line.get(key.len()..) else { continue };
+        let mut a: usize = 0;
+        let mut b: usize = 0;
+        let mut seen = false;
+        for k in 0..rest.len() {
+            let c = rest[k];
+            let blank = c == b' ' || c == b'\t' || c == b'\r';
+            if !blank && !seen {
+                a = k;
+                seen = true;
+            }
+            if seen && !blank {
+                b = k + 1;
+            }
+        }
+        let Some(word) = rest.get(a..b) else { continue };
+        let fits = if args::ipv4(word).is_some() {
+            family != 6
+        } else if args::ipv6(word).is_some() {
+            family != 4
+        } else {
+            false
+        };
+        if fits && word.len() <= out.len() {
+            for k in 0..word.len() {
+                out[k] = word[k];
+            }
+            return Some(word.len());
+        }
+    }
+    None
+}
+
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        match b.get(i) {
+            Some(v) => {
+                if a[i] != *v {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Milliseconds on the monotonic clock, or 0.
+pub fn now_ms() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    let s = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let ns = u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]);
+    s.saturating_mul(1000).saturating_add(ns / 1_000_000)
+}
+
+/// Seconds since 1970 on the real-time clock, or 0.
+pub fn now_seconds() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+/// `Mon Dec 21 23:21:07 UTC 2026`.
+pub fn print_when(fd: u32, seconds: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let days: [&[u8]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+    let months: [&[u8]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+    let (year, month, day, hour, minute, second) = dnswire::civil(seconds);
+    // 1970-01-01 was a Thursday.
+    let weekday = ((seconds / 86400).saturating_add(4) % 7) as usize;
+    let month_name = match months.get((month as usize).saturating_sub(1)) {
+        Some(m) => *m,
+        None => b"???".as_slice(),
+    };
+    let day_name = match days.get(weekday) {
+        Some(d) => *d,
+        None => b"???".as_slice(),
+    };
+    let day_text = [if day >= 10 { b'0' + (day / 10 % 10) as u8 } else { b' ' }, b'0' + (day % 10) as u8];
+    write_all(fd, day_name)
+        && write_all(fd, b" ")
+        && write_all(fd, month_name)
+        && write_all(fd, b" ")
+        && write_all(fd, &day_text)
+        && write_all(fd, b" ")
+        && print_two(fd, hour)
+        && write_all(fd, b":")
+        && print_two(fd, minute)
+        && write_all(fd, b":")
+        && print_two(fd, second)
+        && write_all(fd, b" UTC ")
+        && print_number(fd, year)
+}
+
+/// The first A (or AAAA, for `v6`) in an answer's answer section.
+pub fn first_address(msg: &[u8], v6: bool) -> Option<Address> {
+    let h = dnswire::header(msg)?;
+    let mut p = dnswire::HEADER_LEN;
+    for _ in 0..h.questions {
+        p = dnswire::question(msg, p)?.end;
+    }
+    for _ in 0..h.answers {
+        let r = dnswire::record(msg, p)?;
+        let data = dnswire::data(msg, &r)?;
+        if !v6 && r.kind == dnswire::TYPE_A && data.len() == 4 {
+            let mut bytes = [0u8; 16];
+            for k in 0..4 {
+                bytes[k] = data[k];
+            }
+            return Some(Address { bytes, v6: false });
+        }
+        if v6 && r.kind == dnswire::TYPE_AAAA && data.len() == 16 {
+            let mut bytes = [0u8; 16];
+            for k in 0..16 {
+                bytes[k] = data[k];
+            }
+            return Some(Address { bytes, v6: true });
+        }
+        p = r.end;
+    }
+    None
+}
+
+/// A host name's address (AAAA for `v6`, else A), asked of the system's resolver over UDP on port 53.
+pub fn look_up(name: &[u8], v6: bool, seconds: u64, id: u16) -> Option<Address>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; 64];
+    let n = resolver(0, &mut text)?;
+    let shown = text.get(..n)?;
+    let resolver_address = address_of(shown)?;
+    let ask = Ask { port: 53, seconds, tries: 2 };
+    let q = Query {
+        id,
+        name,
+        kind: if v6 { dnswire::TYPE_AAAA } else { dnswire::TYPE_A },
+        class: dnswire::CLASS_IN,
+        recurse: true,
+        authentic: false,
+        checking_disabled: false,
+        edns: Some(Edns { udp_size: 1232, dnssec_ok: false }),
+        have: None,
+    };
+    let mut wire = [0u8; 512];
+    let len = dnswire::query(&mut wire, &q)?;
+    let asked = wire.get(..len)?;
+    let mut answer = [0u8; MESSAGE_MOST];
+    let got = match over_udp(&resolver_address, &ask, asked, &mut answer, shown, shown, name) {
+        Ok(got) => got,
+        Err(_) => return None,
+    };
+    first_address(answer.get(..got)?, v6)
+}
