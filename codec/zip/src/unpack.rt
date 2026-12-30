@@ -1,0 +1,914 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The data of an entry, piece by piece.
+
+use crate::{Error, Method, Packed};
+use crate::blocks::Unblocker;
+use crate::frames::Unframer;
+use crate::inflate64::Inflater64;
+use crate::lock::{Cover, Key, Under, cost};
+use crate::source::{Item, Place, bytes_at, unread};
+use crate::unlegacy::Unlegacy;
+use crate::unlzma::Unlzma;
+use crate::unppmd::Unppmd;
+use byte_source::{Bytes, Source};
+use crc32::crc32_more;
+use inflater::Inflater;
+use zip_aes::{CHECK, CODE};
+
+ghost { from native.List use drop, length, take };
+
+/// What comes next.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Stage {
+    /// More data as it is.
+    Stored,
+    /// More data in DEFLATE's format.
+    Deflated,
+    /// The end of the entry, since DEFLATE's data ended.
+    End,
+    /// More data in Zstandard's format.
+    Zstd,
+    /// More data in BZIP2's format.
+    Bzip2,
+    /// More data in Deflate64's format.
+    Deflate64,
+    /// More data in LZMA's format.
+    Lzma,
+    /// More data in PPMd's format.
+    Ppmd,
+    /// More data that was shrunk, reduced or imploded.
+    Legacy,
+    /// Nothing, and all of it was right.
+    Over,
+    /// The data isn't what the file says.
+    Broken,
+    /// Nothing, since the entry is encrypted and there was no key.
+    Locked,
+    /// Nothing, since nothing here unpacks its method.
+    Closed,
+}
+
+/// The largest window of Zstandard's data that an `Unpacker` takes, if nobody says another: 8 MiB. Every program that reads
+/// Zstandard should take as much.
+const WINDOW: usize = 8 << 20;
+/// The same for LZMA's data: 64 MiB, as much as 7-Zip's highest level asks for.
+const LZMA_WINDOW: usize = 64 << 20;
+/// The most memory for the contexts of PPMd's data: 128 MiB, also as much as 7-Zip's highest level asks for.
+const PPMD_MEMORY: usize = 128 << 20;
+
+/// Unpacks the entries of a ZIP file that isn't in memory, one after another. It takes about 300 KB, however long they are.
+///
+/// ```
+/// let mut unpacker = Unpacker::new().ok_or(Error::NoMemory)?;
+/// for item in &zip::open_from(&mut disk)? {
+///     unpacker.start(item);
+///     loop {
+///         let n = unpacker.next(&mut disk, &mut out)?;
+///         if n == 0 {
+///             break;
+///         }
+///         ..
+///     }
+/// }
+/// ```
+///
+/// **The data comes before its checksum is known.** So what was read may still turn out to be wrong, and only `Ok(0)` says
+/// that all of it was right. It never gives more bytes than `Item::size` says.
+///
+/// **An entry in the format of Zstandard or LZMA needs more memory:** as much as its window, which the file chooses, but never
+/// more than its data has. `new` allows 8 MiB for Zstandard and 64 MiB for LZMA, and `with_window` something else. Then `next`
+/// gives `Unsupported` for a larger one. `read` and `read_with` take any, since their limit is one for the memory too. An entry
+/// in BZIP2's format needs up to about 10 MiB, one in Deflate64's 400 KB, and one that was shrunk, reduced or imploded 700 KB.
+///
+/// **An entry in PPMd's format needs as much as it says**, from 1 to 256 MiB, even if its data is short. `new` allows 128 MiB, and
+/// `with_window` what it is given. `read` and `read_with` take any here too.
+///
+/// The `Unpacker` keeps all such memory until another entry of the same method starts.
+///
+/// `start_with` is `start` for an encrypted entry. It reads the encrypted data once before it returns, since the code that
+/// tells whether anybody changed it stands at the end. So nothing comes out of data that was changed, and it is read twice.
+#[derive(Drop)]
+pub struct Unpacker {
+    pub(crate) inflater: Inflater,
+    /// The same for Zstandard's data.
+    unframer: Unframer,
+    /// And for BZIP2's.
+    unblocker: Unblocker,
+    /// And for Deflate64's.
+    inflater64: Inflater64,
+    /// And for LZMA's.
+    unlzma: Unlzma,
+    /// And for PPMd's.
+    unppmd: Unppmd,
+    /// And for that of the oldest methods.
+    unlegacy: Unlegacy,
+    /// The largest window that it takes for Zstandard's data.
+    window: usize,
+    /// And for LZMA's.
+    lzma_window: usize,
+    /// The most memory that it takes for PPMd's data.
+    ppmd_memory: usize,
+    stage: Stage,
+    /// What the file says of the data.
+    crc: u32,
+    has_crc: bool,
+    size: usize,
+    /// The CRC-32 of the data that was taken, and its length.
+    sum: u32,
+    given: usize,
+    /// What takes the encryption off, if there is one.
+    under: Under,
+}
+
+impl Unpacker {
+    /// None if there is no memory for it. It is at the end of an entry with no data.
+    pub fn new() -> Option<Unpacker>
+        ensures sound { (it : _) → result ≡ Some it → specs.Sound it }
+        ensures window {
+            (it : _) → result ≡ Some it → (it.window ≡ 8 * 2 ^ 20) × (it.lzma_window ≡ 64 * 2 ^ 20) × (it.ppmd_memory ≡ 128 * 2 ^ 20)
+        }
+    {
+        Unpacker::with_windows(WINDOW, LZMA_WINDOW, PPMD_MEMORY)
+    }
+
+    /// The same, but data in the format of Zstandard or LZMA may have a window of up to `most` bytes, and data in PPMd's may ask for
+    /// so much memory. It takes that only for an entry that says so, and a window only as far as the data goes.
+    pub fn with_window(most: usize) -> Option<Unpacker>
+        ensures sound { (it : _) → result ≡ Some it → specs.Sound it }
+        ensures window { (it : _) → result ≡ Some it → (it.window ≡ most) × (it.lzma_window ≡ most) × (it.ppmd_memory ≡ most) }
+    {
+        Unpacker::with_windows(most, most, most)
+    }
+
+    fn with_windows(zstd: usize, lzma: usize, ppmd: usize) -> Option<Unpacker>
+        ensures sound { (it : _) → result ≡ Some it → specs.Sound it }
+        ensures window { (it : _) → result ≡ Some it → (it.window ≡ zstd) × (it.lzma_window ≡ lzma) × (it.ppmd_memory ≡ ppmd) }
+    {
+        Some(Unpacker {
+            inflater: Inflater::new()?,
+            unframer: Unframer::new(0, 0, zstd),
+            unblocker: Unblocker::new(0, 0),
+            inflater64: Inflater64::new(0, 0),
+            unlzma: Unlzma::new(0, 0, 0, lzma),
+            unppmd: Unppmd::new(0, 0, 0, ppmd),
+            unlegacy: Unlegacy::new(0, 0, zip_legacy::Method::Shrunk, 0),
+            window: zstd,
+            lzma_window: lzma,
+            ppmd_memory: ppmd,
+            stage: Stage::Over,
+            crc: 0,
+            has_crc: true,
+            size: 0,
+            sum: 0,
+            given: 0,
+            under: Under(None),
+        })
+    }
+
+    /// Goes to data that stands from `start` to `end`, and of which `place` has the rest.
+    fn begin(&mut self, start: usize, end: usize, place: &Place)
+        requires { specs.Sound self.old }
+        ensures sound { specs.Sound self.new }
+        ensures starts {
+            (all : List ℕ)
+            → specs.Saw self.new all
+              × (specs.still self.new all
+                ≡ specs.opened (specs.bare place.now (specs.body start end (specs.under self.old.under.field-0 all))))
+        }
+        ensures stage { self.new.stage ≢ types.unpack-Stage.Locked }
+        ensures closed { self.new.stage ≡ types.unpack-Stage.Closed → specs.is_unpacked place.now.method ≡ false }
+        ensures windows { specs.Takes self.old.window self.old.lzma_window self.old.ppmd_memory self.new }
+    {
+        self.inflater.move_to(start, Some(end));
+        match place.method {
+            Method::Deflated => {
+                self.inflater.start();
+                self.stage = Stage::Deflated;
+            }
+            Method::Zstd => {
+                self.unframer = Unframer::new(start, end, self.window);
+                self.stage = Stage::Zstd;
+            }
+            Method::Bzip2 => {
+                self.unblocker = Unblocker::new(start, end);
+                self.stage = Stage::Bzip2;
+            }
+            Method::Deflate64 => {
+                self.inflater64 = Inflater64::new(start, end);
+                self.stage = Stage::Deflate64;
+            }
+            Method::Lzma => {
+                self.unlzma = Unlzma::new(start, end, place.size, self.lzma_window);
+                self.stage = Stage::Lzma;
+            }
+            Method::Ppmd => {
+                self.unppmd = Unppmd::new(start, end, place.size, self.ppmd_memory);
+                self.stage = Stage::Ppmd;
+            }
+            Method::Legacy(method) => {
+                self.unlegacy = Unlegacy::new(start, end, method, place.size);
+                self.stage = Stage::Legacy;
+            }
+            Method::Opaque => self.stage = Stage::Closed,
+            Method::Stored => self.stage = Stage::Stored,
+        }
+        self.crc = place.crc;
+        self.has_crc = place.has_crc;
+        self.size = place.size;
+        self.sum = 0;
+        self.given = 0;
+    }
+
+    /// Goes to the start of this entry's data, from wherever it was. An encrypted entry needs `start_with`: here `next` gives
+    /// `Unsupported` for it, as for one whose method isn't unpacked here (`Item::is_unpackable`).
+    pub fn start(&mut self, item: &Item)
+        requires { specs.Sound self.old }
+        ensures sound { specs.Sound self.new }
+        ensures starts {
+            (all : List ℕ)
+            → specs.Saw self.new all × (specs.still self.new all ≡ specs.content_of (specs.packed_in all item.now.place))
+        }
+        ensures locks { self.new.stage ≡ types.unpack-Stage.Locked → specs.is_plain item.now.place.lock ≡ false }
+        ensures closed { self.new.stage ≡ types.unpack-Stage.Closed → specs.is_unpacked item.now.place.method ≡ false }
+        ensures windows { specs.Takes self.old.window self.old.lzma_window self.old.ppmd_memory self.new }
+    {
+        let place = item.place;
+        self.under = Under(None);
+        self.begin(place.start, place.end, &place);
+        if place.lock.is_some() {
+            self.stage = Stage::Locked;
+        }
+    }
+
+    /// Whether the code of the encrypted data, which stands from `start` to `end`, is this one.
+    fn is_whole<S: Source>(&mut self, s: &mut S, key: &Key, start: usize, end: usize, code: &[u8]) -> Result<bool, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures tells {
+            (is : _) → result ≡ Ok is → (second : List ℕ) → specs.Keyed key.now.it.mac second []
+              → (all : List ℕ) → S-Source.agrees s.new all
+              → is ≡ specs.same code.now (specs.code second (specs.body start end all))
+        }
+        ensures errors { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+        ensures stage { self.new.stage ≡ self.old.stage }
+        ensures windows { specs.SameLimits self.old self.new }
+    {
+        self.inflater.move_to(start, Some(end));
+        let mut seen = key.it.code();
+        'reads: loop {
+            let n = match self.inflater.front(s, 1) {
+                Ok(bytes) => {
+                    seen.update(bytes);
+                    bytes.len()
+                }
+                Err(fault) => return Err(unread(fault)),
+            };
+            if n == 0 {
+                return Ok(seen.is(code));
+            }
+            self.inflater.skip(n);
+        }
+    }
+
+    /// Goes to the start of an encrypted entry's data, with the key that `Item::key` gave for it. First it reads all of the
+    /// data once, to see that nobody changed it. If somebody did, or if the key is another entry's, that is `Invalid`.
+    ///
+    /// After an error there is nothing to read here until the next `start`: `next` gives `Invalid`.
+    pub fn start_with<S: Source>(&mut self, s: &mut S, item: &Item, key: &Key) -> Result<(), Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { result ≡ Ok tt → (all : List ℕ) → specs.Saw self.new all }
+        ensures starts {
+            result ≡ Ok tt
+              → (all : List ℕ) → S-Source.agrees s.new all
+              → (password : List ℕ) → specs.IsFor key.now password (specs.packed_in all item.now.place)
+              → specs.still self.new all ≡ specs.content_with password (specs.packed_in all item.now.place)
+        }
+        ensures unlocks { result ≡ Ok tt → self.new.stage ≢ types.unpack-Stage.Locked }
+        ensures closed {
+            result ≡ Ok tt → self.new.stage ≡ types.unpack-Stage.Closed → specs.is_unpacked item.now.place.method ≡ false
+        }
+        ensures shuts { (e : _) → result ≡ Err e → self.new.stage ≡ types.unpack-Stage.Broken }
+        ensures windows { specs.Takes self.old.window self.old.lzma_window self.old.ppmd_memory self.new }
+        ensures errors {
+            (e : _) → result ≡ Err e
+              → specs.CantRead S-Source.fails e
+                ⊎ ((e ≡ types.Error.Invalid)
+                  × ((all : List ℕ) → S-Source.agrees s.new all
+                    → (password : List ℕ) → specs.IsFor key.now password (specs.packed_in all item.now.place)
+                    → specs.content_with password (specs.packed_in all item.now.place) ≡ None))
+        }
+    {
+        self.stage = Stage::Broken;
+        let place = item.place;
+        let Some(strength) = place.lock else {
+            return Err(Error::Invalid);
+        };
+        let size = match s.size() {
+            Ok(size) => size,
+            Err(fault) => return Err(unread(fault)),
+        };
+        let end = if place.end < size { place.end } else { size };
+        if end.saturating_sub(place.start) < cost(strength) {
+            return Err(Error::Invalid);
+        }
+        let start = place.start + strength.salt_len() + CHECK;
+        let code = bytes_at(s, end - CODE, CODE)?;
+        if !self.is_whole(s, key, start, end - CODE, &code)? {
+            return Err(Error::Invalid);
+        }
+        self.under = Under(Some(Cover { key: *key, start }));
+        self.begin(start, end - CODE, &place);
+        Ok(())
+    }
+
+    /// All of the data was taken: is it what the file says?
+    fn close(&mut self) -> Result<usize, Error>
+        requires { specs.Sound self.old }
+        ensures sound { specs.Sound self.new }
+        ensures same {
+            (self.new.inflater ≡ self.old.inflater) × (self.new.under ≡ self.old.under) × (self.new.unframer ≡ self.old.unframer)
+            × (self.new.unblocker ≡ self.old.unblocker) × (self.new.inflater64 ≡ self.old.inflater64)
+            × (self.new.unlzma ≡ self.old.unlzma) × (self.new.unppmd ≡ self.old.unppmd) × (self.new.unlegacy ≡ self.old.unlegacy)
+            × (self.new.window ≡ self.old.window) × (self.new.lzma_window ≡ self.old.lzma_window) × (self.new.ppmd_memory ≡ self.old.ppmd_memory)
+        }
+        ensures right {
+            (n : ℕ) → result ≡ Ok n
+              → (n ≡ 0) × (self.new.stage ≡ types.unpack-Stage.Over) × (specs.fits self.old (Some []) ≡ Some [])
+        }
+        ensures wrong {
+            (e : _) → result ≡ Err e
+              → (e ≡ types.Error.Invalid) × (self.new.stage ≡ types.unpack-Stage.Broken)
+                × (specs.fits self.old (Some []) ≡ None)
+        }
+    {
+        if self.given != self.size || (self.has_crc && self.sum != self.crc) {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        self.stage = Stage::Over;
+        Ok(0)
+    }
+
+    /// `fill` for data as it is, and for the end behind DEFLATE's data, where nothing may be left.
+    fn fill_stored<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { (self.old.stage ≡ types.unpack-Stage.Stored) ⊎ (self.old.stage ≡ types.unpack-Stage.End) }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures never { result ≡ Err types.Error.Unsupported → ⊥ }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures locks { specs.IsShut self.new.stage → specs.IsShut self.old.stage }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.inflater.front_filtered(s, &self.under, 1) {
+            Ok(bytes) => bytes.len(),
+            Err(fault) => return Err(unread(fault)),
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if self.stage == Stage::End || n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// `fill` for Zstandard's data.
+    fn fill_zstd<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { self.old.stage ≡ types.unpack-Stage.Zstd }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures wide { result ≡ Err types.Error.Unsupported → (all : List ℕ) → S-Source.agrees s.new all → specs.IsWide self.new all }
+        ensures locks { ¬ (specs.IsShut self.new.stage) }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.unframer.fill(s, &self.under) {
+            Ok(n) => n,
+            Err(error) => {
+                if error == Error::Invalid {
+                    self.stage = Stage::Broken;
+                }
+                return Err(error);
+            }
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// `fill` for BZIP2's data.
+    fn fill_bzip2<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { self.old.stage ≡ types.unpack-Stage.Bzip2 }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures never { result ≡ Err types.Error.Unsupported → ⊥ }
+        ensures locks { ¬ (specs.IsShut self.new.stage) }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.unblocker.fill(s, &self.under) {
+            Ok(n) => n,
+            Err(error) => {
+                if error == Error::Invalid {
+                    self.stage = Stage::Broken;
+                }
+                return Err(error);
+            }
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// `fill` for Deflate64's data.
+    fn fill_deflate64<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { self.old.stage ≡ types.unpack-Stage.Deflate64 }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures never { result ≡ Err types.Error.Unsupported → ⊥ }
+        ensures locks { ¬ (specs.IsShut self.new.stage) }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.inflater64.fill(s, &self.under) {
+            Ok(n) => n,
+            Err(error) => {
+                if error == Error::Invalid {
+                    self.stage = Stage::Broken;
+                }
+                return Err(error);
+            }
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// `fill` for LZMA's data.
+    fn fill_lzma<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { self.old.stage ≡ types.unpack-Stage.Lzma }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures wide {
+            result ≡ Err types.Error.Unsupported
+              → (self.new.stage ≡ types.unpack-Stage.Lzma)
+                × ((all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.IsWideLzma self.new all)
+        }
+        ensures locks { ¬ (specs.IsShut self.new.stage) }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.unlzma.fill(s, &self.under) {
+            Ok(n) => n,
+            Err(error) => {
+                if error == Error::Invalid {
+                    self.stage = Stage::Broken;
+                }
+                return Err(error);
+            }
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// `fill` for PPMd's data.
+    fn fill_ppmd<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { self.old.stage ≡ types.unpack-Stage.Ppmd }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures wide {
+            result ≡ Err types.Error.Unsupported
+              → (self.new.stage ≡ types.unpack-Stage.Ppmd)
+                × ((all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.IsWidePpmd self.new all)
+        }
+        ensures locks { ¬ (specs.IsShut self.new.stage) }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.unppmd.fill(s, &self.under) {
+            Ok(n) => n,
+            Err(error) => {
+                if error == Error::Invalid {
+                    self.stage = Stage::Broken;
+                }
+                return Err(error);
+            }
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// `fill` for data that was shrunk, reduced or imploded.
+    fn fill_legacy<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        requires stage { self.old.stage ≡ types.unpack-Stage.Legacy }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures never { result ≡ Err types.Error.Unsupported → ⊥ }
+        ensures locks { ¬ (specs.IsShut self.new.stage) }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let n = match self.unlegacy.fill(s, &self.under) {
+            Ok(n) => n,
+            Err(error) => {
+                if error == Error::Invalid {
+                    self.stage = Stage::Broken;
+                }
+                return Err(error);
+            }
+        };
+        if n == 0 {
+            return self.close();
+        }
+        if n > self.size - self.given {
+            self.stage = Stage::Broken;
+            return Err(Error::Invalid);
+        }
+        Ok(n)
+    }
+
+    /// Goes on until some of the data waits, and says how many bytes that is. It is 0 only at the end of the entry, if all
+    /// of its data was right.
+    fn fill<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures still {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.new all ≡ specs.still self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → specs.Waits n self.new }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures wide { result ≡ Err types.Error.Unsupported → specs.CantUnpack (S-Source.agrees s.new) self.old self.new }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures locks { specs.IsShut self.new.stage → specs.IsShut self.old.stage }
+        ensures shut { self.old.stage ≡ types.unpack-Stage.Broken → result ≡ Err types.Error.Invalid }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        match self.stage {
+            Stage::Stored | Stage::End => self.fill_stored(s),
+            Stage::Deflated => {
+                let n = match self.inflater.fill_filtered(s, &self.under) {
+                    Ok(n) => n,
+                    Err(inflater::Error::Invalid) => {
+                        self.stage = Stage::Broken;
+                        return Err(Error::Invalid);
+                    }
+                    Err(inflater::Error::Unread(fault)) => return Err(unread(fault)),
+                };
+                if n > self.size - self.given {
+                    self.stage = Stage::Broken;
+                    return Err(Error::Invalid);
+                }
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.stage = Stage::End;
+                self.fill_stored(s)
+            }
+            Stage::Zstd => self.fill_zstd(s),
+            Stage::Bzip2 => self.fill_bzip2(s),
+            Stage::Deflate64 => self.fill_deflate64(s),
+            Stage::Lzma => self.fill_lzma(s),
+            Stage::Ppmd => self.fill_ppmd(s),
+            Stage::Legacy => self.fill_legacy(s),
+            Stage::Over => Ok(0),
+            Stage::Broken => Err(Error::Invalid),
+            Stage::Locked => Err(Error::Unsupported),
+            Stage::Closed => Err(Error::Unsupported),
+        }
+    }
+
+    /// The data that waits after `fill`.
+    fn waiting(&self) -> &[u8]
+        requires { specs.Sound self.now }
+        ensures { result.now ≡ specs.waits self.now }
+    {
+        match self.stage {
+            Stage::Stored => self.inflater.peek(),
+            Stage::Deflated => self.inflater.waiting(),
+            Stage::Zstd => self.unframer.waiting(),
+            Stage::Bzip2 => self.unblocker.waiting(),
+            Stage::Deflate64 => self.inflater64.waiting(),
+            Stage::Lzma => self.unlzma.waiting(),
+            Stage::Ppmd => self.unppmd.waiting(),
+            Stage::Legacy => self.unlegacy.waiting(),
+            _ => &[],
+        }
+    }
+
+    /// Takes the first `n` bytes of the data that waits.
+    fn consume(&mut self, n: usize)
+        requires sound { specs.Sound self.old }
+        requires there { n ≤ length (specs.waits self.old) }
+        requires room { self.old.given + n ≤ self.old.size }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → specs.Saw self.old all → specs.Saw self.new all }
+        ensures gives {
+            (all : List ℕ)
+            → specs.Saw self.old all
+            → specs.still self.old all ≡ specs.in_front (take n (specs.waits self.old)) (specs.still self.new all)
+        }
+        ensures window { specs.SameWindows self.old self.new }
+        ensures stage { self.new.stage ≡ self.old.stage }
+        ensures left { specs.left self.new + n ≤ specs.left self.old }
+    {
+        match self.stage {
+            Stage::Stored => {
+                self.sum = crc32_more(self.sum, self.inflater.peek().split_at(n).0);
+                self.given += n;
+                self.inflater.skip(n);
+            }
+            Stage::Deflated => {
+                self.sum = crc32_more(self.sum, self.inflater.waiting().split_at(n).0);
+                self.given += n;
+                self.inflater.consume(n);
+            }
+            Stage::Zstd => {
+                self.sum = crc32_more(self.sum, self.unframer.waiting().split_at(n).0);
+                self.given += n;
+                self.unframer.consume(n);
+            }
+            Stage::Bzip2 => {
+                self.sum = crc32_more(self.sum, self.unblocker.waiting().split_at(n).0);
+                self.given += n;
+                self.unblocker.consume(n);
+            }
+            Stage::Deflate64 => {
+                self.sum = crc32_more(self.sum, self.inflater64.waiting().split_at(n).0);
+                self.given += n;
+                self.inflater64.consume(n);
+            }
+            Stage::Lzma => {
+                self.sum = crc32_more(self.sum, self.unlzma.waiting().split_at(n).0);
+                self.given += n;
+                self.unlzma.consume(n);
+            }
+            Stage::Ppmd => {
+                self.sum = crc32_more(self.sum, self.unppmd.waiting().split_at(n).0);
+                self.given += n;
+                self.unppmd.consume(n);
+            }
+            Stage::Legacy => {
+                self.sum = crc32_more(self.sum, self.unlegacy.waiting().split_at(n).0);
+                self.given += n;
+                self.unlegacy.consume(n);
+            }
+            _ => {}
+        }
+    }
+
+    /// Fills the start of `out` with the data that comes next, and says how many bytes that was. It is 0 only if `out` is
+    /// empty or the entry is over, and then all of its data was right.
+    pub fn next<S: Source>(&mut self, s: &mut S, out: &mut [u8]) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.Saw self.new all }
+        ensures gives {
+            (n : ℕ)
+            → result ≡ Ok n
+            → (all : List ℕ)
+            → S-Source.agrees s.new all
+            → specs.Saw self.old all → specs.still self.old all ≡ specs.in_front (take n out.new) (specs.still self.new all)
+        }
+        ensures ends { result ≡ Ok 0 → 0 < length out.old → (all : List ℕ) → specs.still self.new all ≡ Some [] }
+        ensures at_most { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+        ensures same_length { length out.new ≡ length out.old }
+        ensures errors { (e : _) → result ≡ Err e → specs.Stops S-Source.fails self.new e }
+        ensures wide { result ≡ Err types.Error.Unsupported → specs.CantUnpack (S-Source.agrees s.new) self.old self.new }
+        ensures shut { self.old.stage ≡ types.unpack-Stage.Broken → 0 < length out.old → result ≡ Err types.Error.Invalid }
+        ensures left {
+            (specs.left self.new ≤ specs.left self.old)
+            × ((n : ℕ) → result ≡ Ok n → specs.left self.new + n ≤ specs.left self.old)
+        }
+        ensures window { specs.SameWindows self.old self.new }
+    {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let there = self.fill(s)?;
+        let n = if there < out.len() { there } else { out.len() };
+        out.split_at_mut(n).0.copy_from_slice(self.waiting().split_at(n).0);
+        self.consume(n);
+        Ok(n)
+    }
+
+    /// All of this entry's data, but never more than `limit` bytes. The memory for it is asked for at once. An encrypted entry
+    /// is `Unsupported`, and so is one whose method isn't unpacked here.
+    pub fn read<S: Source>(&mut self, s: &mut S, item: &Item, limit: usize) -> Result<Vec<u8>, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures reads {
+            (all : List ℕ) → S-Source.agrees s.new all
+              → specs.ReadsFrom S-Source.fails limit (specs.packed_in all item.now.place) result
+        }
+        ensures windows { specs.SameLimits self.old self.new }
+    {
+        if !item.is_unpackable() {
+            return Err(Error::Unsupported);
+        }
+        if item.place.size > limit {
+            return Err(Error::TooLong);
+        }
+        self.start(item);
+        self.take_all(s)
+    }
+
+    /// The same for an encrypted entry, with the key that `Item::key` gave for it.
+    pub fn read_with<S: Source>(&mut self, s: &mut S, item: &Item, key: &Key, limit: usize) -> Result<Vec<u8>, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures reads {
+            (all : List ℕ) → S-Source.agrees s.new all
+              → (password : List ℕ) → specs.IsFor key.now password (specs.packed_in all item.now.place)
+              → specs.ReadsAsFrom S-Source.fails limit (specs.packed_in all item.now.place)
+                (specs.content_with password (specs.packed_in all item.now.place)) result
+        }
+        ensures windows { specs.SameLimits self.old self.new }
+    {
+        if item.place.size > limit {
+            return Err(Error::TooLong);
+        }
+        self.start_with(s, item, key)?;
+        self.take_all(s)
+    }
+
+    /// All of the data that is still to come.
+    fn take_all<S: Source>(&mut self, s: &mut S) -> Result<Vec<u8>, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Sound self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Sound self.new }
+        ensures all {
+            (out : _) → result ≡ Ok out
+              → (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.old all ≡ Some out
+        }
+        ensures errors { (e : _) → result ≡ Err e → specs.EndsAs S-Source.fails self.old.stage e }
+        ensures invalid {
+            result ≡ Err types.Error.Invalid
+              → (all : List ℕ) → S-Source.agrees s.new all → specs.Saw self.old all → specs.still self.old all ≡ None
+        }
+        ensures windows { specs.SameLimits self.old self.new }
+    {
+        self.unframer.allow_any();
+        self.unlzma.allow_any();
+        self.unppmd.allow_any();
+        let mut data = Vec::new();
+        if data.try_reserve(self.size - self.given).is_err() {
+            return Err(Error::NoMemory);
+        }
+        'pieces: loop {
+            let n = self.fill(s)?;
+            if n == 0 {
+                return Ok(data);
+            }
+            if data.try_extend_from_copies(self.waiting()).is_err() {
+                return Err(Error::NoMemory);
+            }
+            self.consume(n);
+        }
+    }
+}
+
+/// All of the data that these bytes hold, if `it` says what the data has to be. They aren't encrypted.
+pub(crate) fn unpack(it: &Packed, bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    requires { it.now.size ≤ limit }
+    ensures { specs.ReadsAs limit (specs.packed_of it.now) (specs.opened (specs.bare_of it.now bytes.now)) result }
+{
+    let Some(mut unpacker) = Unpacker::new() else {
+        return Err(Error::NoMemory);
+    };
+    unpacker.under = Under(None);
+    let place = Place {
+        method: it.method,
+        method_id: it.method_id,
+        crc: it.crc,
+        size: it.size,
+        start: 0,
+        end: bytes.len(),
+        lock: None,
+        has_crc: it.has_crc,
+    };
+    unpacker.begin(0, bytes.len(), &place);
+    unpacker.take_all(&mut Bytes::new(bytes))
+}
