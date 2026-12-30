@@ -1,0 +1,442 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A map from byte strings to numbers that answers two questions about beginnings: which is the longest key that a text
+//! begins with, and which keys begin with a text. The first one picks the handler of a path or the country of a phone
+//! number, the second one completes what somebody has typed so far.
+//!
+//! The keys are in order: byte by byte, and a key comes before the longer ones that begin with it. So the keys that begin
+//! with a text stand side by side, and [`PrefixTrie::under`] gives them as a range of places, without a list. What a key
+//! has is a number, such as the place of a value in a list of the caller's.
+//!
+//! It is a trie, a search tree over the bits of the keys, with a node only where two keys part. So a search passes at most
+//! nine nodes for each byte of the text, however many keys there are. Keys that an attacker chose can't make it slower
+//! than that.
+//!
+//! In a contract, a `PrefixTrie` is the list of its keys, each with its item, in their order.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use std::alloc::Global;
+use std::marker::Model;
+use std::mem;
+use std::ops::Range;
+
+ghost { from native.List use get_elem? as entry_at };
+
+/// A tree of keys. In a fork, all keys agree up to a bit, and that bit sends them to the left or to the right.
+///
+/// What stands at a place of a key is its byte there and 256, or 0 after its end: nine bits, of which the highest is
+/// bit 8. `byte` and `bit` say which of them a fork looks at, and `count` how many keys are below it.
+#[derive(Drop)]
+#[total]
+enum Node {
+    Empty,
+    Leaf { key: Vec<u8>, item: usize },
+    Fork { byte: usize, bit: u32, count: usize, left: Box<Node>, right: Box<Node> },
+}
+
+/// How many keys are in a tree.
+fn count(node: &Node) -> usize
+    ensures { result ≡ specs.size node.now }
+{
+    match node {
+        Node::Empty => 0,
+        Node::Leaf { .. } => 1,
+        Node::Fork { count, .. } => *count,
+    }
+}
+
+/// What stands at a place of a key: its byte there and 256, or 0 after its end.
+fn symbol(key: &[u8], byte: usize) -> u32
+    ensures is { result ≡ specs.symbol key.now byte }
+    ensures small { result < 512 }
+{
+    if byte < key.len() { 256 + key[byte] as u32 } else { 0 }
+}
+
+/// Whether a key goes to the right in a fork that looks at this bit.
+fn turns(key: &[u8], byte: usize, bit: u32) -> bool
+    requires { bit ≤ 8 }
+    ensures { result ≡ specs.turns key.now byte bit }
+{
+    (symbol(key, byte) >> bit) % 2 == 1
+}
+
+/// How many bytes at the start of both are the same.
+fn shared(one: &[u8], other: &[u8]) -> usize
+    ensures { result ≡ specs.shared one.now other.now }
+{
+    let mut i = 0;
+    while i < one.len() && i < other.len() && one[i] == other[i] {
+        i += 1;
+    }
+    i
+}
+
+/// The first bit in which two keys differ, or None if they are the same.
+fn difference(one: &[u8], other: &[u8]) -> Option<(usize, u32)>
+    ensures {
+        elim result [
+          Some at ↦ specs.PartAt at.0 at.1 one.now other.now
+        | None ↦ one.now ≡ other.now
+        ]
+    }
+{
+    let byte = shared(one, other);
+    if byte == one.len() && byte == other.len() {
+        return None;
+    }
+    let (x, y) = (symbol(one, byte), symbol(other, byte));
+    let mut bit = 8;
+    while bit > 0 && x >> bit == y >> bit {
+        bit -= 1;
+    }
+    Some((byte, bit))
+}
+
+/// Goes down the tree as this key would. If the key is in the tree, this comes to it, and otherwise to one that begins
+/// as much like it as any.
+fn nearest<'a>(root: &'a Node, key: &[u8]) -> &'a Node
+    requires { specs.HasBits root.now }
+    ensures { result.now ≡ specs.nearest key.now root.now }
+{
+    let mut node = root;
+    'down: while let Node::Fork { byte, bit, left, right, .. } = node {
+        node = if turns(key, *byte, *bit) { right } else { left };
+    }
+    node
+}
+
+/// Changes the item of the key that `nearest` comes to, and returns the one before.
+fn swap_item(root: &mut Node, key: &[u8], item: usize) -> Option<usize>
+    requires { specs.HasBits root.old }
+    ensures old { result ≡ specs.item_of (specs.nearest key.now root.old) }
+    ensures new { root.new ≡ specs.with_item key.now item root.old }
+{
+    let mut node = root;
+    'down: loop {
+        match node {
+            Node::Empty => return None,
+            Node::Leaf { item: old, .. } => return Some(mem::replace(old, item)),
+            Node::Fork { byte, bit, left, right, .. } => {
+                node = if turns(key, *byte, *bit) { right } else { left };
+            }
+        }
+    }
+}
+
+/// Whether a tree is a fork that stands above this bit: one that looks at an earlier place, or at a higher bit there.
+fn is_higher(node: &Node, byte: usize, bit: u32) -> bool
+    ensures { result ≡ specs.is_higher byte bit node.now }
+{
+    match node {
+        Node::Fork { byte: at, bit: of, .. } => *at < byte || (*at == byte && bit < *of),
+        _ => false,
+    }
+}
+
+/// Adds a key that isn't in the tree. It parts from the nearest one at this bit. `one` and `two` are room for its fork.
+fn grow(root: &mut Node, key: Vec<u8>, item: usize, byte: usize, bit: u32, mut one: Box<Node>, mut two: Box<Node>)
+    requires bits { specs.HasBits root.old }
+    requires bit { bit ≤ 8 }
+    requires room { specs.HasRoom root.old }
+    ensures { root.new ≡ specs.grow byte bit key item root.old }
+{
+    let mut node = root;
+    'down: while is_higher(node, byte, bit) {
+        match node {
+            Node::Fork { byte: at, bit: of, count, left, right } => {
+                *count += 1;
+                node = if turns(&key, *at, *of) { right } else { left };
+            }
+            _ => return,
+        }
+    }
+    let count = count(node) + 1;
+    let is_right = turns(&key, byte, bit);
+    mem::swap(node, &mut *one);
+    *two = Node::Leaf { key, item };
+    *node = if is_right {
+        Node::Fork { byte, bit, count, left: one, right: two }
+    } else {
+        Node::Fork { byte, bit, count, left: two, right: one }
+    };
+}
+
+/// Whether a tree is a single key.
+fn is_leaf(node: &Node) -> bool
+    ensures { result ≡ specs.is_leaf node.now }
+{
+    match node {
+        Node::Leaf { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a tree is a single key that ends at this place.
+fn ends_at(node: &Node, byte: usize) -> bool
+    ensures { result ≡ specs.ends_at byte node.now }
+{
+    match node {
+        Node::Leaf { key, .. } => key.len() == byte,
+        _ => false,
+    }
+}
+
+/// Whether this key's next step in the tree is its last one: from a fork to a single key.
+fn is_above(node: &Node, key: &[u8]) -> bool
+    requires { specs.HasBits node.now }
+    ensures { result ≡ specs.is_above key.now node.now }
+{
+    match node {
+        Node::Fork { byte, bit, left, right, .. } => is_leaf(if turns(key, *byte, *bit) { right } else { left }),
+        _ => false,
+    }
+}
+
+/// Takes the key that `nearest` comes to out of a tree with more than one key. What was beside it takes the fork's place.
+fn cut(root: &mut Node, key: &[u8])
+    requires { specs.HasBits root.old }
+    ensures { root.new ≡ specs.cut key.now root.old }
+{
+    let mut node = root;
+    'down: loop {
+        if is_above(node, key) {
+            if let Node::Fork { byte, bit, left, right, .. } = mem::replace(node, Node::Empty) {
+                *node = Box::into_inner(if turns(key, byte, bit) { left } else { right });
+            }
+            return;
+        }
+        match node {
+            Node::Fork { byte, bit, count, left, right } => {
+                *count = count.saturating_sub(1);
+                node = if turns(key, *byte, *bit) { right } else { left };
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Byte strings, each of them once and with an item, in order.
+pub struct PrefixTrie {
+    root: Node,
+    ghost fits: { specs.IsTrie root },
+}
+
+impl Model for PrefixTrie {
+    ghost Value = { List (List ℕ × ℕ) };
+    ghost PrefixTrie = { λ root. specs.entries root };
+}
+
+impl PrefixTrie {
+    /// A trie with no keys. It takes no memory until there are two keys in it.
+    pub fn new() -> PrefixTrie
+        ensures { result ≡ [] }
+    {
+        PrefixTrie { root: Node::Empty }
+    }
+
+    /// How many keys there are.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        count(&self.root)
+    }
+
+    /// Whether there are no keys.
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true ↔ self.now ≡ [] }
+    {
+        self.len() == 0
+    }
+
+    /// The item of this key, or None if the key isn't there.
+    pub fn get(&self, key: &[u8]) -> Option<usize>
+        ensures { result ≡ specs.lookup key.now self.now }
+    {
+        match nearest(&self.root, key) {
+            Node::Leaf { key: near, item } => if near.as_slice() == key { Some(*item) } else { None },
+            _ => None,
+        }
+    }
+
+    /// Puts a key in its place in the order, with its item, and returns None. If the key is there already, it gets the new
+    /// item, and this returns the one before.
+    ///
+    /// If there is no memory, the trie stays as it is, and the key comes back in `Err`.
+    pub fn insert(&mut self, key: Vec<u8>, item: usize) -> Result<Option<usize>, Vec<u8>>
+        ensures {
+            elim result [
+              Ok before ↦ (before ≡ specs.lookup key self.old) × (self.new ≡ specs.put key item self.old)
+            | Err back ↦ (back ≡ key) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        let place = match nearest(&self.root, &key) {
+            Node::Leaf { key: near, .. } => difference(&key, near),
+            _ => {
+                self.root = Node::Leaf { key, item };
+                return Ok(None);
+            }
+        };
+        let Some((byte, bit)) = place else {
+            return Ok(swap_item(&mut self.root, &key, item));
+        };
+        if self.len() == usize::MAX {
+            return Err(key);
+        }
+        let Ok(one) = Box::try_new_in(Node::Empty, Global) else {
+            return Err(key);
+        };
+        let Ok(two) = Box::try_new_in(Node::Empty, Global) else {
+            return Err(key);
+        };
+        grow(&mut self.root, key, item, byte, bit, one, two);
+        Ok(None)
+    }
+
+    /// Takes a key out and returns its item, or None if the key isn't there.
+    pub fn remove(&mut self, key: &[u8]) -> Option<usize>
+        ensures item { result ≡ specs.lookup key.now self.old }
+        ensures rest { self.new ≡ specs.without key.now self.old }
+    {
+        let item = self.get(key)?;
+        if is_leaf(&self.root) {
+            self.root = Node::Empty;
+        } else {
+            cut(&mut self.root, key);
+        }
+        Some(item)
+    }
+
+    /// The key at this place in the order, and its item. A key comes before those that begin with it, and otherwise the
+    /// first byte in which two keys differ says which comes first.
+    pub fn at(&self, index: usize) -> Option<(&[u8], usize)>
+        ensures ordered { specs.IsOrdered self.now }
+        ensures is {
+            elim result [
+              Some it ↦ entry_at self.now index ≡ Some (it.0.now, it.1)
+            | None ↦ length self.now ≤ index
+            ]
+        }
+    {
+        let mut left_over = index;
+        let mut node = &self.root;
+        'down: loop {
+            match node {
+                Node::Empty => return None,
+                Node::Leaf { key, item } => return if left_over == 0 { Some((key.as_slice(), *item)) } else { None },
+                Node::Fork { left, right, .. } => {
+                    let before = count(left);
+                    if left_over < before {
+                        node = left;
+                    } else {
+                        left_over -= before;
+                        node = right;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The longest key that this text begins with, and its item, or None if it begins with no key. The empty key is at the
+    /// start of every text.
+    pub fn longest_prefix(&self, text: &[u8]) -> Option<(&[u8], usize)>
+        ensures {
+            elim result [
+              Some it ↦ specs.IsLongest text.now (it.0.now, it.1) self.now
+            | None ↦ specs.NoneStarts text.now self.now
+            ]
+        }
+    {
+        let Node::Leaf { key: near, .. } = nearest(&self.root, text) else {
+            return None;
+        };
+        // No key has more in common with the text than this one.
+        let same = shared(near, text);
+        let mut best = None;
+        let mut node = &self.root;
+        'down: while let Node::Fork { byte, bit, left, right, .. } = node {
+            if same < *byte {
+                return best;
+            }
+            if turns(text, *byte, *bit) {
+                // If a key ends here, it is all there is on the left.
+                if *bit == 8 && ends_at(left, *byte) {
+                    best = only(left);
+                }
+                node = right;
+            } else {
+                node = left;
+            }
+        }
+        if near.len() == same { only(node) } else { best }
+    }
+
+    /// The places of the keys that begin with this text, one after the other: [`PrefixTrie::at`] gives the key at each.
+    /// The range is empty if there are none. With the empty text, it has every key.
+    pub fn under(&self, prefix: &[u8]) -> Range<usize>
+        ensures { specs.IsUnder prefix.now result.start result.end self.now }
+    {
+        let Node::Leaf { key: near, .. } = nearest(&self.root, prefix) else {
+            return 0..0;
+        };
+        if shared(prefix, near) < prefix.len() {
+            return 0..0;
+        }
+        let mut start = 0;
+        let mut end = self.len();
+        let mut node = &self.root;
+        'down: while let Node::Fork { byte, bit, left, right, .. } = node {
+            if prefix.len() <= *byte {
+                break;
+            }
+            let middle = start + count(left);
+            if turns(prefix, *byte, *bit) {
+                start = middle;
+                node = right;
+            } else {
+                end = middle;
+                node = left;
+            }
+        }
+        start..end
+    }
+}
+
+/// The key of a tree that has one, and its item.
+fn only(node: &Node) -> Option<(&[u8], usize)>
+    ensures {
+        elim result [
+          Some it ↦ specs.only node.now ≡ Some (it.0.now, it.1)
+        | None ↦ specs.only node.now ≡ None
+        ]
+    }
+{
+    match node {
+        Node::Leaf { key, item } => Some((key.as_slice(), *item)),
+        _ => None,
+    }
+}
+
+/// Takes the tree apart from the left, one fork at a time. The drop that comes with a tree calls itself for each part, and
+/// keys that an attacker chose could make that so deep that the stack overflows.
+impl Drop for PrefixTrie {
+    fn drop(&mut self) {
+        let mut node = mem::replace(&mut self.root, Node::Empty);
+        'apart: while let Node::Fork { byte, bit, count, mut left, right } = node {
+            node = match mem::replace(&mut *left, Node::Empty) {
+                Node::Fork { byte: at, bit: of, count: both, left: first, right: second } => {
+                    *left = Node::Fork { byte: at, bit: of, count: both, left: second, right };
+                    Node::Fork { byte, bit, count, left: first, right: left }
+                }
+                _ => Box::into_inner(right),
+            };
+        }
+    }
+}
