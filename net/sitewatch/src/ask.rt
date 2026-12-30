@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One check: an HTTPS request to one address, for the service's name. It is good if the certificate is right, the status is 200 and the
+//! body has the text that it should. All of it has to be over by one deadline, so a server that answers byte by byte fails too.
+
+use dnsclient::{connected, hang_up, now_seconds, Address};
+use http_reader::{Reader, Step as Found};
+use std::os::linux as sys;
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+/// Linux's answer "Interrupted system call".
+const EINTR: isize = -4;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const REQUEST_MOST: usize = 2048;
+/// The text has to come in so much of the body.
+const BODY_MOST: usize = 65536;
+
+/// What every site is asked.
+#[derive(Clone, Copy, Drop)]
+pub struct Question<'a> {
+    pub host: &'a [u8],
+    pub path: &'a [u8],
+    pub text: &'a [u8],
+    /// The seconds that a check may take.
+    pub seconds: u64,
+}
+
+/// Milliseconds on the clock that only goes forward.
+pub fn clock() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let nanos = u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]);
+    seconds.saturating_mul(1000).saturating_add(nanos / 1000000)
+}
+
+/// Gives the socket's next call what is left of the time. False if nothing is.
+fn in_time(fd: u32, deadline: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = clock();
+    if now >= deadline {
+        return false;
+    }
+    let left = deadline - now;
+    let (s, u) = ((left / 1000).to_le_bytes(), (left % 1000 * 1000).to_le_bytes());
+    let limit = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]];
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&limit), 16) == 0 && sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&limit), 16) == 0
+}
+
+fn write_all(fd: u32, bytes: &[u8], deadline: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent: usize = 0;
+    // Each call takes at least a byte, or is interrupted.
+    for _ in 0..1 << 20 {
+        let Some(rest) = bytes.get(sent..) else { return false };
+        if rest.is_empty() {
+            return true;
+        }
+        if !in_time(fd, deadline) {
+            return false;
+        }
+        let n = sys::write(fd, rest);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        sent = sent.saturating_add(n as usize);
+    }
+    false
+}
+
+/// Fills `buf`. False if the connection ends or breaks before, or the time is over.
+fn read_exact(fd: u32, buf: &mut [u8], deadline: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got: usize = 0;
+    for _ in 0..1 << 20 {
+        if got >= buf.len() {
+            return true;
+        }
+        if !in_time(fd, deadline) {
+            return false;
+        }
+        let most = buf.len() - got;
+        let n = sys::read(fd, &mut buf[got..]);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > most {
+            return false;
+        }
+        got = got.saturating_add(n as usize);
+    }
+    false
+}
+
+/// One TLS record, its header included: how long it is.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST], deadline: u64) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, &mut record[..5], deadline) {
+        return None;
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 || !read_exact(fd, &mut record[5..5 + len], deadline) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// Opens TLS 1.3 to `host` over the connection, trusting `roots`: certificates in DER, one after another. Or why it can't.
+fn handshake(fd: u32, host: &[u8], roots: &[u8], deadline: u64) -> Result<Client, &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let broken: &'static [u8] = b"the TLS handshake broke off, or took too long";
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 128 {
+        return Err(b"this machine gives no random bytes");
+    }
+    let mut tls = Client::web(&random, now_seconds());
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let Some(n) = tls.start(host, &mut out) else { return Err(broken) };
+    if !write_all(fd, out.get(..n).unwrap_or(b""), deadline) {
+        return Err(broken);
+    }
+    for _ in 0..64 {
+        if tls.is_open() {
+            return Ok(tls);
+        }
+        let Some(r) = read_record(fd, &mut record, deadline) else { return Err(broken) };
+        match tls.receive_with(record.get(..r).unwrap_or(b""), roots, &mut out, &mut data) {
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w).unwrap_or(b""), deadline) {
+                    return Err(broken);
+                }
+            }
+            Step::Nothing => {}
+            Step::Fatal(w) => {
+                write_all(fd, out.get(..w).unwrap_or(b""), deadline);
+                return Err(b"TLS was refused: the certificate isn't right for this name and time, or the server has no TLS 1.3");
+            }
+            _ => return Err(broken),
+        }
+    }
+    Err(broken)
+}
+
+/// Whether `text` is somewhere in `body`.
+pub fn has(body: &[u8], text: &[u8]) -> bool {
+    for k in 0..body.len().saturating_add(1) {
+        match body.get(k..k.saturating_add(text.len())) {
+            Some(part) if part == text => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Sends the request, and reads the response until it is known whether it is right.
+fn answered(fd: u32, tls: &mut Client, q: &Question, deadline: u64) -> Result<(), &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let broken: &'static [u8] = b"the response broke off, or took too long";
+    let mut asked: Vec<u8> = Vec::new();
+    for part in [b"GET ".as_slice(), q.path, b" HTTP/1.1\r\nHost: ", q.host, b"\r\nUser-Agent: sitewatch\r\nConnection: close\r\n\r\n"] {
+        if zonetool::append(&mut asked, part).is_none() {
+            return Err(b"out of memory");
+        }
+    }
+    let mut out = [0u8; OUT_MOST];
+    if asked.len() > REQUEST_MOST {
+        return Err(b"the request is too long");
+    }
+    let Some(n) = tls.send(asked.as_slice(), &mut out) else { return Err(broken) };
+    if !write_all(fd, out.get(..n).unwrap_or(b""), deadline) {
+        return Err(broken);
+    }
+    let mut reader = Reader::new(false);
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let mut body: Vec<u8> = Vec::new();
+    let mut over = false;
+    // A record has at least a byte of the body, or is one of a few others.
+    for _ in 0..BODY_MOST + 256 {
+        let Some(r) = read_record(fd, &mut record, deadline) else { return Err(broken) };
+        let mut input: &[u8] = b"";
+        match tls.receive(record.get(..r).unwrap_or(b""), &mut out, &mut data) {
+            Step::Data(n) => input = data.get(..n).unwrap_or(b""),
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w).unwrap_or(b""), deadline) {
+                    return Err(broken);
+                }
+            }
+            Step::Nothing => {}
+            Step::Closed => {
+                if !reader.closed(true) {
+                    return Err(broken);
+                }
+                over = true;
+            }
+            Step::Fatal(_) => return Err(broken),
+        }
+        let mut at: usize = 0;
+        for _ in 0..PLAIN + 2 {
+            if over {
+                break;
+            }
+            match reader.read(input, at) {
+                Found::More => break,
+                Found::Head(next) => {
+                    if reader.status() != 200 {
+                        return Err(b"the status isn't 200");
+                    }
+                    at = next;
+                }
+                Found::Body(from, to) => {
+                    if zonetool::append(&mut body, input.get(from..to).unwrap_or(b"")).is_none() {
+                        return Err(b"out of memory");
+                    }
+                    at = to;
+                }
+                Found::Done(_) => over = true,
+                Found::Bad(_) => return Err(b"the response isn't HTTP"),
+            }
+        }
+        if over || body.len() >= BODY_MOST {
+            return if reader.status() == 200 && has(body.as_slice(), q.text) { Ok(()) } else { Err(b"the body doesn't have the text") };
+        }
+    }
+    Err(broken)
+}
+
+/// Asks the service at one address. Or what was wrong.
+pub fn check(server: &Address, port: u16, q: &Question, roots: &[u8]) -> Result<(), &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let deadline = clock().saturating_add(q.seconds.saturating_mul(1000));
+    let Ok(fd) = connected(true, server, port, q.seconds) else { return Err(b"no connection") };
+    let result = match handshake(fd, q.host, roots, deadline) {
+        Ok(mut tls) => answered(fd, &mut tls, q, deadline),
+        Err(why) => Err(why),
+    };
+    hang_up(fd);
+    result
+}
