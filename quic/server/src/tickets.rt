@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Session tickets and the record that keeps 0-RTT from being replayed (RFC 8446 sections 4.6.1 and 8).
+//!
+//! A ticket is stateless: the resumption PSK, when it was issued, its age_add and the ALPN protocol, sealed with
+//! ChaCha20-Poly1305 under a key the program draws at start (so tickets end when the process does). It is good
+//! for LIFETIME_S seconds, and only in the QUIC version it was given in (RFC 9369 section 5), and by a server that takes
+//! DATAGRAM frames if and only if the one that gave it did: a client may send some in 0-RTT (RFC 9221 section 3).
+//!
+//! 0-RTT is taken from a ticket only within WINDOW_MS of the age the client should report, before or after, and only once: each
+//! ClientHello's binder is recorded (section 8.2, "ClientHello recording") for KEPT_MS, which is both, and one seen in
+//! that time gets no 0-RTT. The record holds RECORDS binders; when every place in it is still within the window, 0-RTT is refused
+//! rather than an entry forgotten. A refused 0-RTT costs a round trip, never a replay.
+//!
+//! Several processes may share a key, and one may start again with it (`again`). Then the record of the one before is gone, so
+//! none is taken for KEPT_MS. And the same 0-RTT must always come to the same process, which `//quic/steer` sees to.
+
+use crate::hello::ALPN_MOST;
+use chacha20poly1305::{open, seal, TAG};
+use quic_packet::VERSION_2;
+use sha256::{Hmac, LEN};
+
+pub const LIFETIME_S: u32 = 86400;
+pub const WINDOW_MS: u64 = 10_000;
+/// How long a ClientHello could be taken again, had it not been recorded: from WINDOW_MS too early to WINDOW_MS too late.
+pub const KEPT_MS: u64 = 2 * WINDOW_MS;
+pub const RECORDS: usize = 1024;
+/// The sealed contents: issued, in milliseconds (8), age_add (4), the PSK (32), the ALPN's length and bytes (1 + 32).
+pub const PLAIN: usize = 8 + 4 + LEN + 1 + ALPN_MOST;
+/// A ticket: its nonce, the sealed contents, the tag.
+pub const TICKET: usize = 12 + PLAIN + TAG;
+/// What a binder is recorded by: its first 16 bytes.
+const KEPT: usize = 16;
+
+/// The additional data a ticket is sealed with, which binds it to its version and to whether DATAGRAM frames are taken.
+fn bound(version: u32, datagrams: bool) -> &'static [u8] {
+    if datagrams {
+        if version == VERSION_2 { b"rattle quicv2 datagram ticket" } else { b"rattle quic datagram ticket" }
+    } else if version == VERSION_2 {
+        b"rattle quicv2 ticket"
+    } else {
+        b"rattle quic ticket"
+    }
+}
+
+/// What a ticket holds.
+#[derive(Clone, Copy, Drop)]
+pub struct Ticket {
+    pub issued_ms: u64,
+    pub age_add: u32,
+    pub psk: [u8; LEN],
+    pub alpn: [u8; ALPN_MOST],
+    pub alpn_len: usize,
+}
+
+/// The ticket key and the ClientHello record, one for the whole program.
+#[derive(Clone, Copy, Drop)]
+pub struct Tickets {
+    key: [u8; 32],
+    seen: [[u8; KEPT]; RECORDS],
+    at: [u64; RECORDS],
+    used: [bool; RECORDS],
+    next: usize,
+    /// No 0-RTT before this time, in milliseconds.
+    from_ms: u64,
+}
+
+impl Tickets {
+    /// The store for a program whose secret is `secret`: the ticket key is HMAC-SHA256 of it, so the program
+    /// draws one secret for its Retry tokens, stateless resets and tickets.
+    pub fn from_secret(secret: &[u8; 32]) -> Tickets {
+        Tickets::with(secret, 0)
+    }
+
+    /// The store of a process that starts at `now_ms` with a secret that others have, or had before it.
+    pub fn again(secret: &[u8; 32], now_ms: u64) -> Tickets {
+        Tickets::with(secret, now_ms.saturating_add(KEPT_MS).saturating_add(1))
+    }
+
+    fn with(secret: &[u8; 32], from_ms: u64) -> Tickets {
+        let mut h = Hmac::new(secret);
+        h.update(b"quic session ticket key");
+        let mut t = Tickets::new(&h.finish());
+        t.from_ms = from_ms;
+        t
+    }
+
+    pub fn new(key: &[u8; 32]) -> Tickets {
+        Tickets { key: *key, seen: [[0u8; KEPT]; RECORDS], at: [0u64; RECORDS], used: [false; RECORDS], next: 0, from_ms: 0 }
+    }
+
+    /// Seals a ticket with `nonce` (12 bytes no other ticket of this key has).
+    pub fn seal(&self, version: u32, datagrams: bool, nonce: &[u8; 12], t: &Ticket, out: &mut [u8; TICKET]) {
+        let mut plain = [0u8; PLAIN];
+        let issued = t.issued_ms.to_be_bytes();
+        let add = t.age_add.to_be_bytes();
+        for i in 0..8 {
+            plain[i] = issued[i];
+        }
+        for i in 0..4 {
+            plain[8 + i] = add[i];
+        }
+        for i in 0..LEN {
+            plain[12 + i] = t.psk[i];
+        }
+        let n = if t.alpn_len > ALPN_MOST { 0 } else { t.alpn_len };
+        plain[12 + LEN] = n as u8;
+        for i in 0..ALPN_MOST {
+            plain[13 + LEN + i] = if i < n { t.alpn[i] } else { 0 };
+        }
+        let tag = seal(&self.key, nonce, bound(version, datagrams), &mut plain);
+        for i in 0..12 {
+            out[i] = nonce[i];
+        }
+        for i in 0..PLAIN {
+            out[12 + i] = plain[i];
+        }
+        for i in 0..TAG {
+            out[12 + PLAIN + i] = tag[i];
+        }
+    }
+
+    /// Opens a ticket this key sealed in the same version: None for any other bytes.
+    pub fn open(&self, version: u32, datagrams: bool, ticket: &[u8]) -> Option<Ticket> {
+        if ticket.len() != TICKET {
+            return None;
+        }
+        let mut nonce = [0u8; 12];
+        let mut plain = [0u8; PLAIN];
+        let mut tag = [0u8; TAG];
+        for i in 0..12 {
+            nonce[i] = ticket[i];
+        }
+        for i in 0..PLAIN {
+            plain[i] = ticket[12 + i];
+        }
+        for i in 0..TAG {
+            tag[i] = ticket[12 + PLAIN + i];
+        }
+        if !open(&self.key, &nonce, bound(version, datagrams), &mut plain, &tag) {
+            return None;
+        }
+        let mut issued: u64 = 0;
+        for i in 0..8 {
+            issued = (issued << 8) | plain[i] as u64;
+        }
+        let mut add: u32 = 0;
+        for i in 0..4 {
+            add = (add << 8) | plain[8 + i] as u32;
+        }
+        let mut psk = [0u8; LEN];
+        for i in 0..LEN {
+            psk[i] = plain[12 + i];
+        }
+        let n = plain[12 + LEN] as usize;
+        if n > ALPN_MOST {
+            return None;
+        }
+        let mut alpn = [0u8; ALPN_MOST];
+        for i in 0..ALPN_MOST {
+            alpn[i] = plain[13 + LEN + i];
+        }
+        Some(Ticket { issued_ms: issued, age_add: add, psk, alpn, alpn_len: n })
+    }
+
+    /// Records a ClientHello's binder for 0-RTT at `now_ms`: false if the same binder was seen within the window
+    /// (a replay), or if the record is full of binders still within it.
+    pub fn first_use(&mut self, binder: &[u8], now_ms: u64) -> bool {
+        if binder.len() < KEPT || now_ms < self.from_ms {
+            return false;
+        }
+        let mut seen = false;
+        for i in 0..RECORDS {
+            if self.used[i] && self.at[i].saturating_add(KEPT_MS) >= now_ms {
+                let mut same = true;
+                for k in 0..KEPT {
+                    if self.seen[i][k] != binder[k] {
+                        same = false;
+                    }
+                }
+                if same {
+                    seen = true;
+                }
+            }
+        }
+        if seen {
+            return false;
+        }
+        let i = self.next % RECORDS;
+        if self.used[i] && self.at[i].saturating_add(KEPT_MS) >= now_ms {
+            return false;
+        }
+        for k in 0..KEPT {
+            self.seen[i][k] = binder[k];
+        }
+        self.at[i] = now_ms;
+        self.used[i] = true;
+        self.next = (i + 1) % RECORDS;
+        true
+    }
+}

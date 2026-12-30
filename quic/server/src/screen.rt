@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The stateless screen before a connection exists. A datagram from an address with no connection either gets a
+//! reply that keeps nothing (Version Negotiation, or Retry with a token), is admitted, or is dropped. A reply is
+//! never longer than the datagram it answers, which is at least 1200 bytes, so a spoofed address gets out no more
+//! than it put in.
+//!
+//! A Retry token is the time in seconds, the client's original Destination Connection ID, and an HMAC-SHA256 over
+//! the client's address, the time, that ID and the Retry's Source Connection ID (the ID the client then sends to).
+//! It is good for TOKEN_LIFETIME_S seconds. This server issues no NEW_TOKEN tokens, so any other token is ignored.
+
+use quic_packet::{parse, write_retry, write_version_negotiation, CID_MOST, INITIAL, MIN_INITIAL, VERSION_2, known};
+use sha256::{Hmac, LEN};
+
+pub const TOKEN_LIFETIME_S: u64 = 10;
+pub const TOKEN_LEN_MOST: usize = 8 + 1 + CID_MOST + LEN;
+/// The shortest Destination Connection ID a client's first Initial may have (RFC 9000 section 7.2).
+pub const FIRST_DCID_LEAST: usize = 8;
+
+/// A client admitted: the connection IDs its keys and transport parameters depend on.
+#[derive(Clone, Copy, Drop)]
+pub struct Admission {
+    /// The QUIC version of its Initial, 1 or 2, which the connection keeps.
+    pub version: u32,
+    /// The Destination Connection ID of the client's first Initial (before any Retry).
+    pub odcid: [u8; CID_MOST],
+    pub odcid_len: usize,
+    /// The Destination Connection ID of this Initial: the Initial keys come from it.
+    pub dcid: [u8; CID_MOST],
+    pub dcid_len: usize,
+    /// The client's Source Connection ID.
+    pub scid: [u8; CID_MOST],
+    pub scid_len: usize,
+    /// Whether it came back after a Retry, and so proved its address.
+    pub retried: bool,
+}
+
+impl Admission {
+    pub fn odcid(&self) -> &[u8] {
+        &self.odcid[..if self.odcid_len > CID_MOST { 0 } else { self.odcid_len }]
+    }
+    pub fn dcid(&self) -> &[u8] {
+        &self.dcid[..if self.dcid_len > CID_MOST { 0 } else { self.dcid_len }]
+    }
+    pub fn scid(&self) -> &[u8] {
+        &self.scid[..if self.scid_len > CID_MOST { 0 } else { self.scid_len }]
+    }
+}
+
+fn len8(n: usize) -> u8 {
+    if n > 255 { 255 } else { n as u8 }
+}
+
+fn mac(version: u32, secret: &[u8; LEN], peer: &[u8], time: u64, odcid: &[u8], retry_scid: &[u8]) -> [u8; LEN] {
+    let mut h = Hmac::new(secret);
+    // A token of one version is none in the other (RFC 9369 section 5).
+    let name: &[u8] = if version == VERSION_2 { b"quicv2 retry token" } else { b"quic retry token" };
+    h.update(name);
+    h.update(&[len8(peer.len())]);
+    h.update(peer);
+    h.update(&time.to_be_bytes());
+    h.update(&[len8(odcid.len())]);
+    h.update(odcid);
+    h.update(&[len8(retry_scid.len())]);
+    h.update(retry_scid);
+    h.finish()
+}
+
+/// Writes a token: the time, the original Destination Connection ID, and the HMAC.
+pub fn make_token(version: u32, out: &mut [u8; TOKEN_LEN_MOST], secret: &[u8; LEN], peer: &[u8], now_s: u64, odcid: &[u8], retry_scid: &[u8]) -> usize {
+    if odcid.len() > CID_MOST {
+        return 0;
+    }
+    let t = now_s.to_be_bytes();
+    for i in 0..8 {
+        out[i] = t[i];
+    }
+    out[8] = odcid.len() as u8;
+    for i in 0..odcid.len() {
+        out[9 + i] = odcid[i];
+    }
+    let m = mac(version, secret, peer, now_s, odcid, retry_scid);
+    let p = 9 + odcid.len();
+    for i in 0..LEN {
+        out[p + i] = m[i];
+    }
+    p + LEN
+}
+
+/// Checks a token for a client at `peer` whose Initial went to `dcid`: the original Destination Connection ID it
+/// holds, if it is good.
+pub fn check_token(version: u32, token: &[u8], secret: &[u8; LEN], peer: &[u8], now_s: u64, dcid: &[u8]) -> Option<([u8; CID_MOST], usize)> {
+    if token.len() < 9 + LEN || token.len() > TOKEN_LEN_MOST {
+        return None;
+    }
+    let mut time: u64 = 0;
+    for i in 0..8 {
+        time = (time << 8) | token[i] as u64;
+    }
+    let n = token[8] as usize;
+    if n > CID_MOST || token.len() != 9 + n + LEN {
+        return None;
+    }
+    if time > now_s || now_s - time > TOKEN_LIFETIME_S {
+        return None;
+    }
+    let mut odcid = [0u8; CID_MOST];
+    for i in 0..n {
+        odcid[i] = token[9 + i];
+    }
+    let m = mac(version, secret, peer, time, &odcid[..n], dcid);
+    let mut diff = 0u8;
+    for i in 0..LEN {
+        diff = diff | (m[i] ^ token[9 + n + i]);
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some((odcid, n))
+}
+
+const DROP: u8 = 0;
+const NEGOTIATE: u8 = 1;
+const RETRY: u8 = 2;
+const ADMIT: u8 = 3;
+
+/// What to do with a datagram from an address with no connection.
+fn decide(dg: &[u8], peer: &[u8], secret: &[u8; LEN], now_s: u64, demand_retry: bool) -> (u8, Option<Admission>) {
+    let h = match parse(dg, 0, 0) {
+        Some(h) => h,
+        None => return (DROP, None),
+    };
+    if !h.long || dg.len() < MIN_INITIAL {
+        return (DROP, None);
+    }
+    if !known(h.version) {
+        return (if h.version == 0 { DROP } else { NEGOTIATE }, None);
+    }
+    if h.kind != INITIAL || h.dcid_len < FIRST_DCID_LEAST || h.dcid_len > CID_MOST || h.scid_len > CID_MOST {
+        return (DROP, None);
+    }
+    let mut a = Admission {
+        version: h.version,
+        odcid: h.dcid,
+        odcid_len: h.dcid_len,
+        dcid: h.dcid,
+        dcid_len: h.dcid_len,
+        scid: h.scid,
+        scid_len: h.scid_len,
+        retried: false,
+    };
+    if h.token_start < h.token_end && h.token_end <= dg.len() {
+        match check_token(h.version, &dg[h.token_start..h.token_end], secret, peer, now_s, h.dcid()) {
+            Some((odcid, n)) => {
+                a.odcid = odcid;
+                a.odcid_len = n;
+                a.retried = true;
+                return (ADMIT, Some(a));
+            }
+            None => {}
+        }
+    }
+    if demand_retry {
+        return (RETRY, Some(a));
+    }
+    (ADMIT, Some(a))
+}
+
+/// The reply to a datagram from an address with no connection, if it gets one: Version Negotiation for another
+/// version, or a Retry (to `new_cid`) when `demand_retry` and the client hasn't one good token. Never longer than
+/// the datagram.
+pub fn reply(dg: &[u8], peer: &[u8], secret: &[u8; LEN], now_s: u64, demand_retry: bool, new_cid: &[u8; 8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n ≤ length dg.now) × (n ≤ length out.new) | None ↦ ⊤ ] }
+{
+    let (what, adm) = decide(dg, peer, secret, now_s, demand_retry);
+    let n = if what == NEGOTIATE {
+        let h = parse(dg, 0, 0)?;
+        write_version_negotiation(out, h.scid(), h.dcid(), (now_s & 0x7f) as u8)?
+    } else if what == RETRY {
+        let a = adm?;
+        let mut token = [0u8; TOKEN_LEN_MOST];
+        let t = make_token(a.version, &mut token, secret, peer, now_s, a.dcid(), new_cid);
+        if t > TOKEN_LEN_MOST {
+            return None;
+        }
+        write_retry(a.version, out, a.dcid(), a.scid(), new_cid, &token[..t], 0)?
+    } else {
+        return None;
+    };
+    if n > dg.len() || n > out.len() {
+        return None;
+    }
+    Some(n)
+}
+
+/// The admission of a datagram that opens a connection, if it does.
+pub fn admit(dg: &[u8], peer: &[u8], secret: &[u8; LEN], now_s: u64, demand_retry: bool) -> Option<Admission> {
+    let (what, adm) = decide(dg, peer, secret, now_s, demand_retry);
+    if what == ADMIT { adm } else { None }
+}
+
+/// The stateless reset token of one of this server's connection IDs: HMAC-SHA256 under the server's secret, its
+/// first 16 bytes (RFC 9000 section 10.3.2), so a server that forgot a connection can still end it.
+pub fn reset_token(secret: &[u8; LEN], cid: &[u8]) -> [u8; 16] {
+    let mut h = Hmac::new(secret);
+    h.update(b"quic stateless reset");
+    h.update(&[len8(cid.len())]);
+    h.update(cid);
+    let m = h.finish();
+    let mut t = [0u8; 16];
+    for i in 0..16 {
+        t[i] = m[i];
+    }
+    t
+}
+
+/// The smallest stateless reset sent: 5 bytes of header and packet number, 1 more, and the token.
+pub const RESET_LEAST: usize = 22;
+
+/// A Stateless Reset for a short-header datagram to a connection ID of this server's (`cid_len` bytes) that no
+/// connection has (RFC 9000 section 10.3): random bytes that look like a short header, ending in the token. It is
+/// one byte shorter than the datagram it answers, at most 64 bytes, and not sent under 22, so two endpoints can't
+/// answer each other forever.
+pub fn stateless_reset(dg: &[u8], cid_len: usize, secret: &[u8; LEN], noise: &[u8; 64], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n < length dg.now) × (n ≤ length out.new) | None ↦ ⊤ ] }
+{
+    if dg.is_empty() || dg[0] & 0x80 != 0 || cid_len > CID_MOST || dg.len() < 1 + cid_len {
+        return None;
+    }
+    let n = if dg.len() - 1 > 64 { 64 } else { dg.len() - 1 };
+    if n < RESET_LEAST || n > out.len() {
+        return None;
+    }
+    let token = reset_token(secret, &dg[1..1 + cid_len]);
+    out[0] = 0x40 | (noise[0] & 0x3f);
+    for i in 1..n - 16 {
+        out[i] = noise[i];
+    }
+    for i in 0..16 {
+        out[n - 16 + i] = token[i];
+    }
+    Some(n)
+}

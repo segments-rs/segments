@@ -1,0 +1,4029 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A QUIC server connection, version 1 or 2 (RFC 9000, RFC 9001, RFC 9002, RFC 9369), sans IO, over `quic_packet`, `quic_frame`,
+//! `quic_stream` and `quic_recovery`, with TLS 1.3 from `tls_wire` and `tls_schedule`.
+//!
+//! Before a connection exists, `screen::reply` and `screen::admit` judge a datagram without keeping anything:
+//! Version Negotiation, a Retry, an admission, or nothing. `Conn::new` then takes the admission, and `receive`,
+//! `datagram`, `poll` and `deadline` run the connection; times are microseconds.
+//!
+//! The profile: TLS_CHACHA20_POLY1305_SHA256 for Handshake and 1-RTT packets (Initial packets are AES-128-GCM, as
+//! RFC 9001 fixes them), x25519 (a client that sent no x25519 share is refused; there is no HelloRetryRequest),
+//! an ECDSA P-256 certificate, one ALPN protocol, no 0-RTT and no session tickets. Server only.
+//!
+//! **The anti-amplification limit** (RFC 9000 section 8): until the client's address is validated (a Handshake
+//! packet from it, or a Retry token), the server sends at most three times what it received from it. `Budget`
+//! keeps the count; every datagram `datagram` returns has been spent from it, and `datagram` is proved to return a
+//! datagram only when, counting it, `validated` holds or `sent ≤ 3 × received`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem? };
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_tickets;
+
+pub mod acks;
+pub mod hello;
+pub mod rest;
+pub mod screen;
+pub mod tickets;
+
+use acks::Received;
+use hello::{encrypted_extensions, extras, ALPN_MOST};
+use p256::{shared as p256_shared, sign};
+use quic_frame::{
+    ack_ranges, allowed, read_frame, read_params, write_ack, write_frame, write_params, Frame, Params, ACK,
+    ACK_ECN, ACTIVE_CONNECTION_ID_LIMIT, CONNECTION_CLOSE, CONNECTION_CLOSE_APP, CRYPTO, DATA_BLOCKED,
+    HANDSHAKE_DONE, INITIAL_MAX_DATA, INITIAL_MAX_STREAMS_BIDI, INITIAL_MAX_STREAMS_UNI,
+    INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, INITIAL_MAX_STREAM_DATA_UNI,
+    DATAGRAM as DATAGRAM_TO_END, DATAGRAM_LEN, INITIAL_SCID, MAX_ACK_DELAY, MAX_DATA, MAX_IDLE_TIMEOUT, MAX_STREAMS_BIDI, MAX_STREAMS_UNI, MAX_STREAM_DATA,
+    MAX_UDP_PAYLOAD_SIZE, NEW_CONNECTION_ID, ORIGINAL_DCID, PADDING, PATH_CHALLENGE, PATH_RESPONSE, PING,
+    PROTOCOL_VIOLATION, RESET_STREAM, RETIRE_CONNECTION_ID, RETRY_SCID, STOP_SENDING, STREAM, STREAMS_BLOCKED_BIDI,
+    STREAMS_BLOCKED_UNI, STREAM_DATA_BLOCKED, TRANSPORT_PARAMETER_ERROR, ACK_DELAY_EXPONENT,
+};
+use quic_packet::{
+    varint_len,
+    decrypt, parse, pn_length, seal_long_there, seal_short, seal_short_there, unmask, update_secret, Keys, Opened, CHACHA20, CID_MOST,
+    HANDSHAKE as HANDSHAKE_PACKET, INITIAL as INITIAL_PACKET, TAG, VARINT_MAX, VERSION, VERSION_2, ZERO_RTT as ZERO_RTT_PACKET,
+};
+use quic_recovery::{block_of, claim, find, pop, Held, Record, Records, Recovery, Settled, APPLICATION, CHUNK, DIR, FIN, SIZE_PROBE, HANDSHAKE, INITIAL, NO_RECORD};
+use quic_body::Body;
+use quic_stream::{Chunk, ConnRecv, Recv, Send, Streams, BIDI, UNI};
+use screen::Admission;
+use tickets::{Ticket, Tickets, LIFETIME_S, TICKET, WINDOW_MS};
+use sha256::{digest, Sha256, LEN};
+use tls_schedule::{application_in, client_early_in, handshake_in, handshake_psk_in, res_binder_key_in, resumption_master_in, resumption_psk_in, verify_data_in, TLS};
+use tls_wire::{certificate, certificate_verify, client_hello, finished, hello_retry_request, signed_content, Accepted};
+use mlkem::{encaps768, CT768, EK768};
+use tls_wire::{HYBRID_REPLY, P256_HYBRID_REPLY, REPLY_MOST};
+use x25519::{is_zero, public_key, x25519};
+
+/// The largest datagram this server sends before it knows that the path takes more.
+pub const DATAGRAM: usize = 1200;
+/// The sizes it then tries, in turn (`try_sizes`), and the largest: what 1,500-byte links leave for UDP over IPv4 (1,472)
+/// and IPv6 (1,452), PPPoE and common tunnels.
+pub const SIZES: [usize; 5] = [1280, 1352, 1444, 1452, 1472];
+pub const LARGEST: usize = 1472;
+/// DATAGRAM frames whose data one `receive` gives; more in the same UDP datagram are dropped, as any may be.
+pub const DATAGRAMS_IN: usize = 4;
+/// Stream bytes sent before the first try, so that a small page costs none.
+pub const TRY_AFTER: u64 = 65_536;
+/// How long after a size was lost it is tried again. More than the 10 minutes for which Linux remembers a path's MTU: until
+/// it forgets, it would send a larger datagram in fragments, and the size would seem to fit.
+pub const TRY_AGAIN: u64 = 660_000_000;
+/// The random bytes a connection takes: the ServerHello random, an x25519 key, ML-KEM's randomness, a P-256 key.
+pub const RANDOM_LEN: usize = 128;
+/// The length of this server's connection IDs.
+pub const CID_LEN: usize = 8;
+/// Streams open at once, of both kinds and both sides.
+pub const SLOTS: usize = 12;
+pub const RECV_RING: usize = 2048;
+pub const SEND_RING: usize = 8192;
+/// The most of a file asked for at a time (`body_need`).
+pub const PIECE: usize = 16_384;
+/// The CRYPTO rings: in (a ClientHello, a client's Finished) and out (a flight with its certificate chain).
+pub const CRYPTO_IN: usize = 4096;
+pub const CRYPTO_OUT: usize = 8192;
+/// The client's streams this server allows open at once.
+pub const MAX_BIDI: u64 = 8;
+pub const MAX_UNI: u64 = 3;
+/// This server's idle timeout, in microseconds, and its own max_ack_delay.
+pub const IDLE_US: u64 = 30_000_000;
+pub const OWN_MAX_ACK_DELAY: u64 = 25_000;
+/// Frames a packet's record keeps for retransmission.
+pub const META: usize = 6;
+/// Packets in flight that carried more than one frame to keep, for one connection: with that many, the next packets
+/// carry one each. The first few are in its flight, the others in the wide one it is lent as it grows.
+pub const EXTRAS: usize = 32;
+pub const FEW_EXTRAS: usize = 4;
+/// Chunks of records a flight names by itself, a power of two; the last place is for probes (`take_chunk`).
+pub const NEAR: usize = 16;
+const NO_EXTRA: u8 = 255;
+const NO_CHUNK: u32 = u32::MAX;
+/// Packet numbers never sent (RFC 9000 section 21.4), the latest of them kept: a client that acknowledges one is
+/// making its ACKs up. The first comes after SKIP_FIRST numbers and up to as many again; the distance doubles up to
+/// SKIP_MOST, because each leaves a gap in every ACK the client sends for a while.
+const SKIPS: usize = 4;
+const SKIP_FIRST: u64 = 128;
+const SKIP_MOST: u64 = 16_384;
+
+pub const HANDSHAKING: u8 = 0;
+pub const OPEN: u8 = 1;
+pub const CLOSING: u8 = 2;
+pub const DRAINING: u8 = 3;
+pub const CLOSED: u8 = 4;
+
+/// A TLS alert as a QUIC error code (RFC 9001 section 4.8).
+pub const CRYPTO_ERROR: u64 = 0x0100;
+pub const INTERNAL_ERROR: u64 = 0x01;
+pub const CONNECTION_REFUSED: u64 = 0x02;
+pub const FRAME_ENCODING_ERROR: u64 = 0x07;
+pub const APPLICATION_ERROR: u64 = 0x0c;
+const UNEXPECTED_MESSAGE: u64 = CRYPTO_ERROR + 10;
+const HANDSHAKE_FAILURE: u64 = CRYPTO_ERROR + 40;
+const ILLEGAL_PARAMETER: u64 = CRYPTO_ERROR + 47;
+const DECODE_ERROR: u64 = CRYPTO_ERROR + 50;
+const DECRYPT_ERROR: u64 = CRYPTO_ERROR + 51;
+const MISSING_EXTENSION: u64 = CRYPTO_ERROR + 109;
+const NO_APPLICATION_PROTOCOL: u64 = CRYPTO_ERROR + 120;
+
+/// Events `receive` reports, as bits.
+pub const EVENT_COMPLETE: u8 = 1;
+pub const EVENT_DATA: u8 = 2;
+pub const EVENT_CLOSED: u8 = 4;
+/// The client moved: send to the address the last datagram came from (the path is being validated).
+pub const EVENT_MIGRATED: u8 = 8;
+/// The new path failed validation: send to the address before it again.
+pub const EVENT_REVERTED: u8 = 16;
+
+/// This server's connection IDs the client may use at once, and the client's this server keeps
+/// (active_connection_id_limit both ways).
+pub const OWN_CIDS: usize = 4;
+pub const PEER_CIDS: usize = 4;
+pub const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09;
+/// RFC 9368 section 10.2.
+pub const VERSION_NEGOTIATION_ERROR: u64 = 0x11;
+
+/// Which path a datagram came on: the client's address, the same host from another port, or another address.
+pub const PATH_SAME: u8 = 0;
+pub const PATH_PORT: u8 = 1;
+pub const PATH_OTHER: u8 = 2;
+
+/// A packet's level when it is 0-RTT: Application Data's number space, the 0-RTT keys and frame rules.
+const LEVEL_EARLY: usize = 3;
+
+/// The anti-amplification budget.
+#[derive(Clone, Copy, Drop)]
+pub struct Budget {
+    pub validated: bool,
+    pub received: u64,
+    pub sent: u64,
+}
+
+impl Budget {
+    /// How many more bytes may go now.
+    pub fn allowance(&self) -> u64 {
+        if self.validated {
+            return u64::MAX;
+        }
+        let most = self.received.saturating_mul(3);
+        if most > self.sent { most - self.sent } else { 0 }
+    }
+
+    /// Spends `n` bytes, if the budget allows: true if it did.
+    pub fn spend(&mut self, n: u64) -> bool
+        ensures { result ≡ true → (self.new.validated ≡ false → self.new.sent ≤ 3 * self.new.received) }
+    {
+        if self.validated {
+            self.sent = self.sent.saturating_add(n);
+            return true;
+        }
+        let most = self.received.saturating_mul(3);
+        if most > 0xffff_ffff_ffff || n > most || self.sent > most - n {
+            return false;
+        }
+        self.sent = self.sent + n;
+        true
+    }
+}
+
+/// One crypto level's rings.
+#[derive(Clone, Copy, Drop)]
+pub struct Crypto {
+    pub recv: Recv,
+    pub rbuf: [u8; CRYPTO_IN],
+    pub rbits: [u8; CRYPTO_IN / 8],
+    pub send: Send,
+    pub sbuf: [u8; CRYPTO_OUT],
+    pub sent: [u8; CRYPTO_OUT / 8],
+    pub ackd: [u8; CRYPTO_OUT / 8],
+    /// Handshake messages gathered until whole.
+    pub msg: [u8; CRYPTO_IN],
+    pub msg_len: usize,
+}
+
+impl Crypto {
+    fn new() -> Crypto {
+        Crypto {
+            recv: Recv::crypto(CRYPTO_IN),
+            rbuf: [0u8; CRYPTO_IN],
+            rbits: [0u8; CRYPTO_IN / 8],
+            send: Send::new(quic_packet::VARINT_MAX),
+            sbuf: [0u8; CRYPTO_OUT],
+            sent: [0u8; CRYPTO_OUT / 8],
+            ackd: [0u8; CRYPTO_OUT / 8],
+            msg: [0u8; CRYPTO_IN],
+            msg_len: 0,
+        }
+    }
+
+    /// Queues handshake bytes to send: false if they don't fit.
+    fn queue(&mut self, bytes: &[u8]) -> bool {
+        self.send.write(&mut self.sbuf, &mut self.sent, &mut self.ackd, bytes) == bytes.len()
+    }
+}
+
+/// The 1-RTT CRYPTO stream this server sends on: a NewSessionTicket.
+/// A connection's handshake state that the server needs only until the handshake is confirmed: the Initial and
+/// Handshake CRYPTO streams, about 38 KB (docs/QUIC_SCALE.md, S3). The program keeps a pool of them and lends one to
+/// each connection from its admission until `handshake_spent`. `owner` is the connection's `serial`: a connection
+/// reads and writes only the one marked as its own, so a wrong one passed in is refused, never used.
+#[derive(Clone, Copy, Drop)]
+pub struct Handshake {
+    pub owner: u64,
+    pub crypto: [Crypto; 2],
+    /// The records of the Initial and Handshake spaces' packets in flight: four chunks each, used in turn
+    /// (`HS_DIR`), enough for the few packets a handshake may have there.
+    pub chunks: [Records; 8],
+    /// Whether another program has the key (`sign_apart`), and whether the server's flight waits for its signature now.
+    apart: bool,
+    waits: bool,
+    /// The handshake's traffic secrets, from the ServerHello to the server's Finished.
+    server_secret: [u8; LEN],
+    client_secret: [u8; LEN],
+}
+
+impl Handshake {
+    pub fn new() -> Handshake {
+        Handshake {
+            owner: 0,
+            crypto: [Crypto::new(), Crypto::new()],
+            chunks: [Records::new(); 8],
+            apart: false,
+            waits: false,
+            server_secret: [0; LEN],
+            client_secret: [0; LEN],
+        }
+    }
+
+    /// Another program has the key: this handshake stops where it needs a signature, and the key that `receive` gets isn't used.
+    /// Say so after `take_handshake`, which clears it, and look at `Conn::unsigned` after each `receive`.
+    pub fn sign_apart(&mut self) {
+        self.apart = true;
+    }
+}
+
+/// Which of `Handshake::chunks` Initial and Handshake use.
+const HS_DIR: [&'static [u32]; 2] = [&[0, 1, 2, 3], &[4, 5, 6, 7]];
+
+/// What a packet carried after its first frame, which is in its record.
+#[derive(Clone, Copy, Drop)]
+pub struct Extra {
+    pub items: [Item; META - 1],
+    pub n: usize,
+}
+
+const NO_EXTRAS: Extra = Extra { items: [NO_ITEM; META - 1], n: 0 };
+
+/// Where a connection's Application Data packets in flight are recorded, about 0.6 KB, lent from the program's pool
+/// while it has any outstanding (docs/QUIC_SCALE.md, S5b; docs/QUIC_MEMORY.md, M3): `dir` names the chunks of records it
+/// holds, by packet number. `owner` is the connection's `serial`. Bit k of `extra_used` says extra k is in use: the first
+/// are `extras`. `wide` is the wide directory it was lent, or NO_RING: that one then names the chunks, not `dir`.
+#[derive(Clone, Copy, Drop)]
+pub struct Flight {
+    pub owner: u64,
+    pub wide: u32,
+    pub dir: [u32; NEAR],
+    pub extra_used: u32,
+    pub extras: [Extra; FEW_EXTRAS],
+}
+
+impl Flight {
+    pub fn new() -> Flight {
+        Flight { owner: 0, wide: NO_RING, dir: [NO_CHUNK; NEAR], extra_used: 0, extras: [NO_EXTRAS; FEW_EXTRAS] }
+    }
+}
+
+/// A wide directory, about 12 KB, for a connection with more packets in flight than its flight's own can name (240 or
+/// so), until nothing of its is outstanding; and the rest of its extras.
+#[derive(Clone, Copy, Drop)]
+pub struct Wide {
+    pub owner: u64,
+    pub dir: [u32; DIR],
+    pub extras: [Extra; EXTRAS - FEW_EXTRAS],
+}
+
+impl Wide {
+    pub fn new() -> Wide {
+        Wide { owner: 0, dir: [NO_CHUNK; DIR], extras: [NO_EXTRAS; EXTRAS - FEW_EXTRAS] }
+    }
+}
+
+/// The program's pools of flights, of wide directories, and of the chunks of records (0.9 KB each) both name, lent for
+/// the length of a call, as `Rings` is. There may be no wide ones at all.
+#[derive(Drop)]
+pub struct Flights<'a> {
+    pub flight: &'a mut [Flight],
+    pub free: &'a mut [u32],
+    pub free_n: usize,
+    pub wide: &'a mut [Wide],
+    pub wide_free: &'a mut [u32],
+    pub wide_free_n: usize,
+    pub chunk: &'a mut [Records],
+    pub chunk_free: &'a mut [u32],
+    pub chunk_free_n: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct AppCrypto {
+    pub send: Send,
+    pub sbuf: [u8; 512],
+    pub sent: [u8; 64],
+    pub ackd: [u8; 64],
+}
+
+impl AppCrypto {
+    fn new() -> AppCrypto {
+        AppCrypto { send: Send::new(quic_packet::VARINT_MAX), sbuf: [0u8; 512], sent: [0u8; 64], ackd: [0u8; 64] }
+    }
+}
+
+/// A stream.
+#[derive(Clone, Copy, Drop)]
+pub struct Slot {
+    pub used: bool,
+    pub id: u64,
+    pub has_recv: bool,
+    pub has_send: bool,
+    pub recv: Recv,
+    pub send: Send,
+    /// The ring from the pool it holds (`Rings`), or NO_RING: only while it has bytes to keep (S4).
+    pub ring: u32,
+    /// When it was first seen to hold that ring, or 0 while it holds none (`ring_since`).
+    pub ring_at: u64,
+    /// Which of the pool's bodies (`Rings`) it holds, or NO_RING: from `send_file` until all of the file has arrived.
+    /// While it does, the stream's ring has what came before the file, and ends where the file begins.
+    pub body: u32,
+    /// The application has answered what came on this stream and wants no more of it.
+    pub answered: bool,
+    /// A MAX_STREAM_DATA is owed, and a RESET_STREAM.
+    pub max_due: bool,
+    pub reset_due: bool,
+    pub reset_code: u64,
+    pub reset_acked: bool,
+    /// The stream's end was reported to the application.
+    pub fin_told: bool,
+    /// Some of its data came in 0-RTT, which may be a replay of another connection's (RFC 8446 section 8).
+    pub early: bool,
+}
+
+impl Slot {
+    fn empty() -> Slot {
+        Slot {
+            used: false,
+            id: 0,
+            has_recv: false,
+            has_send: false,
+            recv: Recv::new(0),
+            send: Send::new(0),
+            ring: NO_RING,
+            ring_at: 0,
+            body: NO_RING,
+            answered: false,
+            max_due: false,
+            reset_due: false,
+            reset_code: 0,
+            reset_acked: false,
+            fin_told: false,
+            early: false,
+        }
+    }
+
+    /// Whether both directions are done with.
+    fn finished(&self) -> bool {
+        let r = !self.has_recv || self.recv.reset || (self.recv.finished() && self.fin_told);
+        let s = !self.has_send || self.send.done() || self.reset_acked;
+        r && s
+    }
+}
+
+/// A stream that holds no ring.
+pub const NO_RING: u32 = 0xffff_ffff;
+
+/// The most a STREAM frame of stream `id` takes besides its data: type, id, offset (no larger than `highest`, the first never
+/// sent) and length (2).
+fn stream_fields(id: u64, highest: u64) -> usize {
+    varint_len(id).saturating_add(varint_len(highest)).saturating_add(3)
+}
+
+/// A packet whose stream data had no ring to go in: it is neither taken nor acknowledged, and the client sends its
+/// frames again. Not a QUIC error code (those are below 2^62).
+const DEFER: u64 = 0x8000_0000_0000_0000;
+
+/// A stream's receive and send rings, with the bit for each byte beside them (12.5 KB), lent from the program's pool
+/// (docs/QUIC_SCALE.md, S4). `owner` is the connection's `serial` and `stream` the stream's ID: a stream uses only the
+/// ring marked as its own.
+#[derive(Clone, Copy, Drop)]
+pub struct Ring {
+    pub owner: u64,
+    pub stream: u64,
+    pub rbuf: [u8; RECV_RING],
+    pub rbits: [u8; RECV_RING / 8],
+    pub sbuf: [u8; SEND_RING],
+    pub sent: [u8; SEND_RING / 8],
+    pub ackd: [u8; SEND_RING / 8],
+}
+
+impl Ring {
+    pub fn new() -> Ring {
+        Ring { owner: 0, stream: 0, rbuf: [0u8; RECV_RING], rbits: [0u8; RECV_RING / 8], sbuf: [0u8; SEND_RING],
+            sent: [0u8; SEND_RING / 8], ackd: [0u8; SEND_RING / 8] }
+    }
+}
+
+/// A part of a file that a stream is sending, read by the program: `bytes` are those `offset` into what `send_file`
+/// promised for stream `id`. The connection copies from it into packets and keeps none of it.
+#[derive(Clone, Copy, Drop)]
+pub struct Piece<'a> {
+    pub id: u64,
+    pub offset: u64,
+    pub bytes: &'a [u8],
+}
+
+/// The part of a file that is to go next (`body_need`): for `datagram_with`, a piece that has at least its beginning.
+#[derive(Clone, Copy, Drop)]
+pub struct Need {
+    pub id: u64,
+    pub offset: u64,
+    pub len: usize,
+}
+
+/// The program's pool of rings, lent for the length of a call: the rings, and a stack of the free ones
+/// (`free[..free_n]`). A ring is free when no stream marks it as its own (`owner` 0). And the bodies, the state of
+/// files being sent, kept the same way; a program may have none.
+#[derive(Drop)]
+pub struct Rings<'a> {
+    pub ring: &'a mut [Ring],
+    pub free: &'a mut [u32],
+    pub free_n: usize,
+    pub body: &'a mut [Body],
+    pub body_free: &'a mut [u32],
+    pub body_free_n: usize,
+}
+
+const ITEM_NONE: u8 = 0;
+const ITEM_CRYPTO: u8 = 1;
+const ITEM_STREAM: u8 = 2;
+const ITEM_HANDSHAKE_DONE: u8 = 3;
+const ITEM_MAX_DATA: u8 = 4;
+const ITEM_MAX_STREAM_DATA: u8 = 5;
+const ITEM_MAX_STREAMS: u8 = 6;
+const ITEM_RESET: u8 = 7;
+const ITEM_NEW_CID: u8 = 8;
+const ITEM_RETIRE_CID: u8 = 9;
+/// A larger size being tried: `offset` is the size, `id` the round.
+const ITEM_SIZE: u8 = 10;
+
+/// A connection ID of this server's, with its stateless reset token.
+#[derive(Clone, Copy, Drop)]
+pub struct OwnCid {
+    pub seq: u64,
+    pub cid: [u8; CID_LEN],
+    pub token: [u8; 16],
+    pub live: bool,
+    /// Sent in NEW_CONNECTION_ID (or, for sequence 0, the handshake).
+    pub announced: bool,
+}
+
+/// A connection ID of the client's.
+#[derive(Clone, Copy, Drop)]
+pub struct PeerCid {
+    pub seq: u64,
+    pub cid: [u8; CID_MOST],
+    pub len: usize,
+    pub live: bool,
+}
+
+const NO_OWN: OwnCid = OwnCid { seq: 0, cid: [0u8; CID_LEN], token: [0u8; 16], live: false, announced: false };
+const NO_PEER: PeerCid = PeerCid { seq: 0, cid: [0u8; CID_MOST], len: 0, live: false };
+
+/// A frame a packet carried that matters when the packet is acknowledged or lost: 24 bytes (docs/QUIC_SCALE.md,
+/// S2). `slot` is a stream slot (below SLOTS), a connection ID's place (below OWN_CIDS) or a stream direction;
+/// `len` a frame's data, at most a datagram's.
+#[derive(Clone, Copy, Drop)]
+pub struct Item {
+    pub kind: u8,
+    pub slot: u8,
+    pub len: u16,
+    pub fin: bool,
+    pub id: u64,
+    pub offset: u64,
+}
+
+const NO_ITEM: Item = Item { kind: ITEM_NONE, slot: 0, len: 0, fin: false, id: 0, offset: 0 };
+
+/// An item. `slot` and `len` are small where they come from (a slot or place below 16, a frame's data inside one
+/// datagram), so the saturation never applies.
+fn item(kind: u8, slot: usize, id: u64, offset: u64, len: usize, fin: bool) -> Item {
+    let slot = if slot < 256 { slot as u8 } else { 255 };
+    let len = if len < 0x1_0000 { len as u16 } else { 0xffff };
+    Item { kind, slot, len, fin, id, offset }
+}
+
+/// What a packet being built carries, `most` frames at most. Its first goes into the packet's record, the others into
+/// one of the flight's `extras`.
+#[derive(Clone, Copy, Drop)]
+pub struct Meta {
+    pub items: [Item; META],
+    pub n: usize,
+    pub most: usize,
+}
+
+impl Meta {
+    fn new(most: usize) -> Meta {
+        Meta { items: [NO_ITEM; META], n: 0, most }
+    }
+
+    /// Whether another frame may go in.
+    fn room(&self) -> bool {
+        self.n < self.most && self.n < META
+    }
+
+    fn push(&mut self, it: Item) {
+        if self.n < META {
+            self.items[self.n] = it;
+            self.n += 1;
+        }
+    }
+
+    /// The packet's record, but for what recovery fills in; the others' place is `extra`.
+    fn record(&self, extra: u8) -> Record {
+        let it = self.items[0];
+        let mut p = NO_RECORD;
+        p.offset = it.offset;
+        p.id = it.id;
+        p.len = it.len;
+        p.kind = it.kind;
+        p.slot = it.slot;
+        p.flags = if it.kind == ITEM_SIZE { SIZE_PROBE } else if it.fin { FIN } else { 0 };
+        p.extra = extra;
+        p
+    }
+}
+
+fn first_item(p: &Record) -> Item {
+    Item { kind: p.kind, slot: p.slot, len: p.len, fin: p.flags & FIN != 0, id: p.id, offset: p.offset }
+}
+
+/// Ownership (docs/QUIC_SCALE.md, S5c). A connection reaches pooled state only through these five and
+/// `quic_recovery::owned_chunk`: each returns a place, or says yes, only when what is there is marked as the asker's, and its contract says so, so the build fails
+/// if a check is dropped.
+
+/// Ring `r`, if it is marked as `owner`'s stream `stream`.
+fn owned_ring(ring: &[Ring], r: usize, owner: u64, stream: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ r) × (elim (get_elem? ring.now r) [ Some x ↦ (x.owner ≡ owner) × (x.stream ≡ stream) | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+{
+    if r < ring.len() && ring[r].owner == owner && ring[r].stream == stream { Some(r) } else { None }
+}
+
+/// Body `w`, if it is marked as `owner`'s stream `stream`.
+fn owned_body(body: &[Body], w: usize, owner: u64, stream: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ w) × (elim (get_elem? body.now w) [ Some x ↦ (x.owner ≡ owner) × (x.stream ≡ stream) | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+{
+    if w < body.len() && body[w].owner == owner && body[w].stream == stream { Some(w) } else { None }
+}
+
+/// Flight `f`, if it is marked as `owner`'s.
+fn owned_flight(flight: &[Flight], f: usize, owner: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ f) × (elim (get_elem? flight.now f) [ Some x ↦ x.owner ≡ owner | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+{
+    if f < flight.len() && flight[f].owner == owner { Some(f) } else { None }
+}
+
+/// Wide directory `w`, if it is marked as `owner`'s.
+fn owned_wide(wide: &[Wide], w: usize, owner: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ w) × (elim (get_elem? wide.now w) [ Some x ↦ x.owner ≡ owner | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+{
+    if w < wide.len() && wide[w].owner == owner { Some(w) } else { None }
+}
+
+/// The directory of `owner`'s flight `f`: the wide one it was lent, or else its own. Empty if the flight isn't its.
+fn dir_of<'a>(flight: &'a [Flight], wide: &'a [Wide], f: usize, owner: u64) -> &'a [u32] {
+    match owned_flight(flight, f, owner) {
+        Some(f) => {
+            if f >= flight.len() {
+                return &[];
+            }
+            match owned_wide(wide, flight[f].wide as usize, owner) {
+                Some(w) => {
+                    if w < wide.len() { &wide[w].dir } else { &[] }
+                }
+                None => &flight[f].dir,
+            }
+        }
+        None => &[],
+    }
+}
+
+/// Whether handshake state `hs` is held and marked as `owner`'s.
+fn owned_hs(hs: &Handshake, owner: u64, held: bool) -> bool
+    ensures { result ≡ true → hs.now.owner ≡ owner }
+{
+    held && hs.owner == owner
+}
+
+/// The records of `space` that connection `owner` may use: of its handshake state, if it `holds` it, or of the chunks its
+/// flight names, if that is its own. None, otherwise.
+fn records<'a>(owner: u64, flight: u32, holds: bool, space: usize, hs: &'a mut Handshake, fl: &'a mut Flights) -> Held<'a> {
+    if space < 2 {
+        let dir: &[u32] = if owned_hs(hs, owner, holds) { HS_DIR[space] } else { &[] };
+        return Held { chunks: &mut hs.chunks, dir, owner };
+    }
+    Held { chunks: &mut *fl.chunk, dir: dir_of(&*fl.flight, &*fl.wide, flight as usize, owner), owner }
+}
+
+/// The chunk with the record of the connection's oldest Application Data packet in flight.
+#[cfg(test)]
+pub fn flight_chunk(c: &Conn, fl: &Flights) -> Option<usize> {
+    let f = c.flight_of(fl)?;
+    find(&*fl.chunk, dir_of(&*fl.flight, &*fl.wide, f, c.serial), c.serial, block_of(c.recovery.spaces[APPLICATION].oldest))
+}
+
+/// A QUIC server connection.
+#[derive(Clone, Copy, Drop)]
+pub struct Conn {
+    pub state: u8,
+    pub own_cid: [u8; CID_LEN],
+    pub own_cids: [OwnCid; OWN_CIDS],
+    pub next_own_seq: u64,
+    pub peer_cids: [PeerCid; PEER_CIDS],
+    pub peer_in_use: usize,
+    pub peer_retire_prior: u64,
+    pub retire_queue: [u64; PEER_CIDS],
+    pub retire_count: usize,
+    pub peer_cid_limit: u64,
+    /// The datagram being read came on another path, and the ID it was sent to.
+    on_path: u8,
+    dcid_now: [u8; CID_LEN],
+    /// Path validation (RFC 9000 section 8.2): the challenge, whether it is due, when to send it again, and when
+    /// to give up; the budget of the path before, to go back to.
+    pub validating: bool,
+    pub challenge: u64,
+    pub challenge_due: bool,
+    challenge_tries: u8,
+    challenge_next: u64,
+    validate_by: u64,
+    challenges: u64,
+    pub saved_budget: Budget,
+    /// Probing packets from another path, not (yet) moved to: what came from there, and a PATH_RESPONSE owed.
+    pub probe_budget: Budget,
+    pub probe_response: u64,
+    pub probe_response_due: bool,
+    pub admission: Admission,
+    /// The QUIC version, 1 or 2: the one its first Initial came in.
+    version: u32,
+    pub reset_token: [u8; 16],
+    random: [u8; 32],
+    ephemeral: [u8; 32],
+    pub alpn: [u8; ALPN_MOST],
+    pub alpn_len: usize,
+    keys_read: [Keys; 3],
+    keys_write: [Keys; 3],
+    pub has_keys: [bool; 3],
+    app_secret_read: [u8; LEN],
+    app_secret_write: [u8; LEN],
+    app_read_next: Keys,
+    app_read_prev: Keys,
+    has_prev: bool,
+    pub key_phase: bool,
+    pub key_updates: u64,
+    transcript: Sha256,
+    expected_finished: [u8; LEN],
+    pub hello_done: bool,
+    /// A HelloRetryRequest went out: the next ClientHello must have an x25519 share.
+    pub retried_hello: bool,
+    /// The group the HelloRetryRequest asked for.
+    pub retry_group: u16,
+    /// The master secret, for the resumption master secret once the client's Finished comes.
+    master: [u8; LEN],
+    /// The PSK of a ticket was taken; 0-RTT was accepted, and its keys, kept until 1-RTT packets come.
+    pub resumed: bool,
+    pub early_accepted: bool,
+    pub has_early: bool,
+    early_keys: Keys,
+    /// 1-RTT CRYPTO: the NewSessionTicket.
+    pub crypto_app: AppCrypto,
+    /// ML-KEM-768's encapsulation randomness, and the P-256 key for SecP256r1MLKEM768.
+    kem_seed: [u8; 32],
+    p256_key: [u8; 32],
+    pub complete: bool,
+    /// This connection's mark on the handshake state it holds (never 0), and whether it holds one.
+    pub serial: u64,
+    pub hs_held: bool,
+    /// A stream wanted a ring and the pool had none: try again at `ring_retry_at` (set at the next call with a time).
+    pub ring_wait: bool,
+    pub ring_timer: bool,
+    pub ring_retry_at: u64,
+    /// How often it has tried since a packet last went, for the time to the next: 2 ms at first, doubled up to 1 s.
+    /// So it waits no longer than it has waited already, and thousands that wait leave the program time for the others.
+    pub ring_tries: u8,
+    /// When stream data that waits for pacing may go (`sends_at`).
+    pub send_at: u64,
+    pub next_pn: [u64; 3],
+    /// The next Application Data packet number to skip, the least distance between such numbers now (0 until the first
+    /// is drawn), and the latest skipped.
+    pub skip_at: u64,
+    pub skip_gap: u64,
+    pub skipped: [u64; SKIPS],
+    pub received: [Received; 3],
+    pub recovery: Recovery,
+    /// The flight from the pool it holds, or NO_RING: while it has Application Data packets outstanding.
+    pub flight: u32,
+    pub conn_recv: ConnRecv,
+    pub send_credit: u64,
+    pub sent_total: u64,
+    pub max_data_due: bool,
+    pub streams: Streams,
+    pub slots: [Slot; SLOTS],
+    pub max_streams_due: [bool; 2],
+    pub peer_stream_data: [u64; 3],
+    pub peer_ack_delay_exponent: u64,
+    pub peer_idle: u64,
+    pub handshake_done_due: bool,
+    pub probes: [u8; 3],
+    pub path_response: u64,
+    pub path_response_due: bool,
+    pub budget: Budget,
+    pub idle_at: u64,
+    pub close_at: u64,
+    pub close_due: bool,
+    pub close_code: u64,
+    pub close_app: bool,
+    pub close_frame: u64,
+    pub events: u8,
+    next_slot: usize,
+    /// The stream slot whose file is sent now (`body_need`).
+    body_turn: usize,
+    /// The largest datagram to send now. Then the search for more (RFC 8899): the most this address family takes (0: don't
+    /// search) and the client accepts, the place in SIZES of the next to try, whether a try is on its way, when it left, not
+    /// before when the next may go, and a number that tells tries on this path from those before it.
+    pub size: usize,
+    pub family_most: usize,
+    pub client_most: u64,
+    pub try_at: usize,
+    pub trying: bool,
+    try_sent: u64,
+    pub try_after: u64,
+    pub try_round: u64,
+    /// Whether the program takes DATAGRAM frames (RFC 9221), and the longest one the client takes (0: none).
+    takes_datagrams: bool,
+    pub peer_datagram: u64,
+    /// The DATAGRAM frames in the last `receive`: where their data is, and whether it came in 0-RTT.
+    dgram_from: [usize; DATAGRAMS_IN],
+    dgram_to: [usize; DATAGRAMS_IN],
+    dgram_early: [bool; DATAGRAMS_IN],
+    dgram_n: usize,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for i in 0..a.len() {
+        d = d | (a[i] ^ b[i]);
+    }
+    d == 0
+}
+
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(bytes.len())?;
+    if end > out.len() {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        out[at + i] = bytes[i];
+    }
+    Some(end)
+}
+
+/// Loss recovery for a new connection; BBR draws its probing times from the connection's own random bytes.
+fn fresh_recovery(random: &[u8; RANDOM_LEN]) -> Recovery {
+    let mut r = Recovery::new(DATAGRAM as u64, 25_000);
+    // The window decides, then the pool of records.
+    r.app_most = quic_recovery::SENT_MOST;
+    let mut seed: u64 = 0;
+    for i in 0..8 {
+        seed = (seed << 8) | (random[i] as u64);
+    }
+    r.seed(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    r
+}
+
+impl Conn {
+    /// A connection for an admitted client: `random` is 32 bytes of ServerHello random, an x25519 private key,
+    /// ML-KEM-768's encapsulation randomness and a P-256 private key; `own_cid` this server's connection ID, `reset_token` its stateless reset
+    /// token, `alpn` the one protocol, at `now`.
+    pub fn new(random: &[u8; RANDOM_LEN], own_cid: &[u8; CID_LEN], reset_token: &[u8; 16], adm: &Admission, alpn: &[u8], now: u64) -> Conn {
+        let mut r = [0u8; 32];
+        let mut e = [0u8; 32];
+        let mut k = [0u8; 32];
+        let mut pk = [0u8; 32];
+        for i in 0..32 {
+            r[i] = random[i];
+            e[i] = random[32 + i];
+            k[i] = random[64 + i];
+            pk[i] = random[96 + i];
+        }
+        // Below 2^255, so below P-256's group order; zero, a chance of 2^-255, is refused. As tls/server draws it.
+        pk[0] = pk[0] & 0x7f;
+        let mut a = [0u8; ALPN_MOST];
+        let alpn_len = if alpn.len() > ALPN_MOST { 0 } else { alpn.len() };
+        for i in 0..alpn_len {
+            a[i] = alpn[i];
+        }
+        let initial_read = Keys::initial(adm.version, adm.dcid(), false);
+        let initial_write = Keys::initial(adm.version, adm.dcid(), true);
+        let blank = Keys::from_secret(adm.version, CHACHA20, &[0u8; LEN]);
+        Conn {
+            state: HANDSHAKING,
+            own_cid: *own_cid,
+            own_cids: [OwnCid { seq: 0, cid: *own_cid, token: *reset_token, live: true, announced: true }, NO_OWN, NO_OWN, NO_OWN],
+            next_own_seq: 1,
+            peer_cids: [PeerCid { seq: 0, cid: adm.scid, len: adm.scid_len, live: true }, NO_PEER, NO_PEER, NO_PEER],
+            peer_in_use: 0,
+            peer_retire_prior: 0,
+            retire_queue: [0u64; PEER_CIDS],
+            retire_count: 0,
+            peer_cid_limit: 2,
+            on_path: PATH_SAME,
+            dcid_now: [0u8; CID_LEN],
+            validating: false,
+            challenge: 0,
+            challenge_due: false,
+            challenge_tries: 0,
+            challenge_next: 0,
+            validate_by: 0,
+            challenges: 0,
+            saved_budget: Budget { validated: true, received: 0, sent: 0 },
+            probe_budget: Budget { validated: false, received: 0, sent: 0 },
+            probe_response: 0,
+            probe_response_due: false,
+            admission: *adm,
+            version: adm.version,
+            reset_token: *reset_token,
+            random: r,
+            ephemeral: e,
+            alpn: a,
+            alpn_len,
+            keys_read: [initial_read, blank, blank],
+            keys_write: [initial_write, blank, blank],
+            has_keys: [true, false, false],
+            app_secret_read: [0u8; LEN],
+            app_secret_write: [0u8; LEN],
+            app_read_next: blank,
+            app_read_prev: blank,
+            has_prev: false,
+            key_phase: false,
+            key_updates: 0,
+            transcript: Sha256::new(),
+            expected_finished: [0u8; LEN],
+            hello_done: false,
+            retried_hello: false,
+            retry_group: 0,
+            master: [0u8; LEN],
+            resumed: false,
+            early_accepted: false,
+            has_early: false,
+            early_keys: blank,
+            crypto_app: AppCrypto::new(),
+            kem_seed: k,
+            p256_key: pk,
+            complete: false,
+            serial: (((random[0] as u64) << 56) | ((random[1] as u64) << 48) | ((random[2] as u64) << 40) | ((random[3] as u64) << 32)
+                | ((random[4] as u64) << 24) | ((random[5] as u64) << 16) | ((random[6] as u64) << 8) | (random[7] as u64)) | 1,
+            hs_held: false,
+            ring_wait: false,
+            ring_timer: false,
+            ring_retry_at: 0,
+            ring_tries: 0,
+            next_pn: [0, 0, 0],
+            skip_at: SKIP_FIRST,
+            skip_gap: 0,
+            skipped: [u64::MAX; SKIPS],
+            received: [Received::new(), Received::new(), Received::new()],
+            recovery: fresh_recovery(random),
+            flight: NO_RING,
+            conn_recv: ConnRecv::new((SLOTS * RECV_RING) as u64),
+            send_credit: 0,
+            sent_total: 0,
+            max_data_due: false,
+            streams: Streams::new(true, MAX_BIDI, MAX_UNI),
+            slots: [Slot::empty(); SLOTS],
+            max_streams_due: [false, false],
+            peer_stream_data: [0, 0, 0],
+            peer_ack_delay_exponent: 3,
+            peer_idle: 0,
+            handshake_done_due: false,
+            probes: [0, 0, 0],
+            path_response: 0,
+            path_response_due: false,
+            budget: Budget { validated: adm.retried, received: 0, sent: 0 },
+            idle_at: now.saturating_add(IDLE_US),
+            close_at: 0,
+            close_due: false,
+            close_code: 0,
+            close_app: false,
+            close_frame: 0,
+            events: 0,
+            next_slot: 0,
+            body_turn: 0,
+            size: DATAGRAM,
+            family_most: 0,
+            client_most: DATAGRAM as u64,
+            try_at: 0,
+            trying: false,
+            try_sent: 0,
+            try_after: 0,
+            try_round: 0,
+            takes_datagrams: false,
+            peer_datagram: 0,
+            dgram_from: [0; DATAGRAMS_IN],
+            dgram_to: [0; DATAGRAMS_IN],
+            dgram_early: [false; DATAGRAMS_IN],
+            dgram_n: 0,
+            send_at: u64::MAX,
+        }
+    }
+
+    /// The client's connection ID this server sends to.
+    pub fn peer_cid(&self) -> &[u8] {
+        let i = if self.peer_in_use < PEER_CIDS { self.peer_in_use } else { 0 };
+        let p = &self.peer_cids[i];
+        &p.cid[..if p.len > CID_MOST { 0 } else { p.len }]
+    }
+
+    /// Whether `dcid` is one of this server's live connection IDs.
+    pub fn owns(&self, dcid: &[u8]) -> bool {
+        let mut hit = false;
+        for i in 0..OWN_CIDS {
+            if self.own_cids[i].live && same(dcid, &self.own_cids[i].cid) {
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    /// Whether the connection wants another connection ID of this server's (`add_cid`): after the handshake, up
+    /// to the client's active_connection_id_limit.
+    pub fn wants_cid(&self) -> bool {
+        if !self.complete || self.state != OPEN {
+            return false;
+        }
+        let mut live: u64 = 0;
+        let mut free = false;
+        for i in 0..OWN_CIDS {
+            if self.own_cids[i].live {
+                live = live.saturating_add(1);
+            } else {
+                free = true;
+            }
+        }
+        free && live < self.peer_cid_limit
+    }
+
+    /// A new connection ID of this server's, with its stateless reset token, to announce in NEW_CONNECTION_ID.
+    pub fn add_cid(&mut self, cid: &[u8; CID_LEN], token: &[u8; 16]) -> bool {
+        if !self.wants_cid() {
+            return false;
+        }
+        for i in 0..OWN_CIDS {
+            if !self.own_cids[i].live {
+                self.own_cids[i] = OwnCid { seq: self.next_own_seq, cid: *cid, token: *token, live: true, announced: false };
+                self.next_own_seq = self.next_own_seq.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The next path challenge: 8 bytes from SHA-256 over the connection's secret random and a counter.
+    fn next_challenge(&mut self) -> u64 {
+        let mut h = Sha256::new();
+        h.update(b"quic path challenge");
+        h.update(&self.random);
+        h.update(&self.ephemeral);
+        h.update(&self.challenges.to_be_bytes());
+        self.challenges = self.challenges.saturating_add(1);
+        let d = h.finish();
+        let mut v: u64 = 0;
+        for i in 0..8 {
+            v = (v << 8) | d[i] as u64;
+        }
+        v
+    }
+
+    /// Leaves out the next Application Data packet number if its turn has come, and draws the next one to skip. A client
+    /// can't tell which: they come from the connection's secret.
+    fn skip_number(&mut self) {
+        if self.skip_gap != 0 {
+            if self.next_pn[APPLICATION] < self.skip_at {
+                return;
+            }
+            for i in 1..SKIPS {
+                self.skipped[SKIPS - i] = self.skipped[SKIPS - i - 1];
+            }
+            self.skipped[0] = self.next_pn[APPLICATION];
+            self.next_pn[APPLICATION] = self.next_pn[APPLICATION].saturating_add(1);
+        }
+        let gap = if self.skip_gap == 0 { SKIP_FIRST } else if self.skip_gap < SKIP_MOST { self.skip_gap * 2 } else { SKIP_MOST };
+        self.skip_gap = gap;
+        let mut h = Sha256::new();
+        h.update(b"quic skipped number");
+        h.update(&self.random);
+        h.update(&self.ephemeral);
+        h.update(&self.next_pn[APPLICATION].to_be_bytes());
+        let d = h.finish();
+        let v = ((d[0] as u64) << 8) | d[1] as u64;
+        self.skip_at = self.next_pn[APPLICATION].saturating_add(gap).saturating_add(v % gap);
+    }
+
+    /// The client moved to the path the last datagram came on (RFC 9000 section 9): validate it, keeping within
+    /// three times what came on it until then, use a fresh connection ID of the client's if it gave one, and, if
+    /// the address changed and not just the port, start the RTT estimate and congestion window afresh.
+    fn migrate(&mut self, now: u64) {
+        self.saved_budget = self.budget;
+        self.budget = Budget { validated: false, received: self.probe_budget.received, sent: self.probe_budget.sent };
+        self.probe_budget = Budget { validated: false, received: 0, sent: 0 };
+        if self.probe_response_due {
+            self.path_response = self.probe_response;
+            self.path_response_due = true;
+        }
+        self.probe_response_due = false;
+        self.validating = true;
+        self.challenge = self.next_challenge();
+        self.challenge_due = true;
+        self.challenge_tries = 0;
+        self.challenge_next = now.saturating_add(self.three_pto() / 3);
+        let t = self.three_pto();
+        self.validate_by = now.saturating_add(if t < 2_000_000 { 2_000_000 } else { t });
+        // A connection ID the client hasn't used, if it gave one; the old one is retired.
+        let mut fresh = PEER_CIDS;
+        for i in 0..PEER_CIDS {
+            if fresh == PEER_CIDS && i != self.peer_in_use && self.peer_cids[i].live {
+                fresh = i;
+            }
+        }
+        if fresh < PEER_CIDS && self.peer_in_use < PEER_CIDS {
+            let old = self.peer_cids[self.peer_in_use].seq;
+            self.peer_cids[self.peer_in_use].live = false;
+            self.queue_retire(old);
+            self.peer_in_use = fresh;
+        }
+        if self.on_path == PATH_OTHER {
+            self.back_to_small(0);
+            self.recovery.reset_path(now);
+        }
+        self.events = self.events | EVENT_MIGRATED;
+    }
+
+    fn queue_retire(&mut self, seq: u64) {
+        if self.retire_count < PEER_CIDS {
+            self.retire_queue[self.retire_count] = seq;
+            self.retire_count += 1;
+        }
+    }
+
+    /// NEW_CONNECTION_ID from the client.
+    fn new_peer_cid(&mut self, f: &Frame) -> Result<(), u64> {
+        if self.peer_cids[0].len == 0 && self.peer_cids[0].seq == 0 && self.peer_cids[0].live {
+            // A client with a zero-length connection ID can't give others (RFC 9000 section 19.15).
+            return Err(PROTOCOL_VIOLATION);
+        }
+        let seq = f.a;
+        // Already known: the same one again, or a violation.
+        for i in 0..PEER_CIDS {
+            let p = self.peer_cids[i];
+            if p.live && p.seq == seq {
+                return if same(&p.cid[..if p.len > CID_MOST { 0 } else { p.len }], f.cid()) { Ok(()) } else { Err(PROTOCOL_VIOLATION) };
+            }
+        }
+        if seq < self.peer_retire_prior {
+            self.queue_retire(seq);
+        } else {
+            let mut free = PEER_CIDS;
+            for i in 0..PEER_CIDS {
+                if free == PEER_CIDS && !self.peer_cids[i].live {
+                    free = i;
+                }
+            }
+            if free >= PEER_CIDS {
+                return Err(CONNECTION_ID_LIMIT_ERROR);
+            }
+            self.peer_cids[free] = PeerCid { seq, cid: f.cid, len: f.cid_len, live: true };
+        }
+        if f.b > self.peer_retire_prior {
+            self.peer_retire_prior = f.b;
+            for i in 0..PEER_CIDS {
+                if self.peer_cids[i].live && self.peer_cids[i].seq < f.b {
+                    self.peer_cids[i].live = false;
+                    let s = self.peer_cids[i].seq;
+                    self.queue_retire(s);
+                }
+            }
+            // The one in use was retired: move to a live one.
+            if self.peer_in_use >= PEER_CIDS || !self.peer_cids[self.peer_in_use].live {
+                for i in 0..PEER_CIDS {
+                    if self.peer_cids[i].live {
+                        self.peer_in_use = i;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// RETIRE_CONNECTION_ID from the client, about this server's.
+    fn retire_own(&mut self, seq: u64) -> Result<(), u64> {
+        if seq >= self.next_own_seq {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        for i in 0..OWN_CIDS {
+            if self.own_cids[i].live && self.own_cids[i].seq == seq {
+                // Not the one the packet carrying it was sent to (RFC 9000 section 19.16).
+                if same(&self.own_cids[i].cid, &self.dcid_now) {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                self.own_cids[i].live = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn alpn(&self) -> &[u8] {
+        &self.alpn[..if self.alpn_len > ALPN_MOST { 0 } else { self.alpn_len }]
+    }
+
+    /// The idle timeout in force: the smaller of the two sides' (zero is none), at least three PTOs.
+    fn idle_us(&self) -> u64 {
+        let peer = self.peer_idle.saturating_mul(1000);
+        let t = if peer > 0 && peer < IDLE_US { peer } else { IDLE_US };
+        let pto = self.recovery.smoothed_rtt.saturating_add(self.recovery.rttvar.saturating_mul(4)).saturating_mul(3);
+        if t < pto { pto } else { t }
+    }
+
+    /// Three PTOs: how long closing and draining last.
+    fn three_pto(&self) -> u64 {
+        let v = self.recovery.rttvar.saturating_mul(4);
+        let v = if v < 1000 { 1000 } else { v };
+        self.recovery.smoothed_rtt.saturating_add(v).saturating_add(self.recovery.max_ack_delay).saturating_mul(3)
+    }
+
+    /// Closes the connection with a transport error (or, if `app`, an application error).
+    pub fn close(&mut self, code: u64, app: bool, frame: u64, now: u64) {
+        if self.state == CLOSING || self.state == DRAINING || self.state == CLOSED {
+            return;
+        }
+        self.state = CLOSING;
+        self.close_code = code;
+        self.close_app = app;
+        self.close_frame = frame;
+        self.close_due = true;
+        self.close_at = now.saturating_add(self.three_pto());
+        self.events = self.events | EVENT_CLOSED;
+    }
+
+    fn drain(&mut self, now: u64) {
+        if self.state == DRAINING || self.state == CLOSED {
+            return;
+        }
+        self.state = DRAINING;
+        self.close_due = false;
+        self.close_at = now.saturating_add(self.three_pto());
+        self.events = self.events | EVENT_CLOSED;
+    }
+
+    /// Whether the connection is over and can be forgotten.
+    pub fn is_closed(&self) -> bool {
+        self.state == CLOSED
+    }
+
+    /// When `poll` next has work.
+    pub fn deadline(&self) -> Option<u64> {
+        if self.state == CLOSED {
+            return None;
+        }
+        if self.state == CLOSING || self.state == DRAINING {
+            return Some(self.close_at);
+        }
+        let mut t = self.idle_at;
+        if self.validating {
+            if self.validate_by < t {
+                t = self.validate_by;
+            }
+            if self.challenge_tries < 3 && self.challenge_next < t {
+                t = self.challenge_next;
+            }
+        }
+        match self.recovery.deadline() {
+            Some(d) => {
+                if d < t {
+                    t = d;
+                }
+            }
+            None => {}
+        }
+        if self.ring_wait && self.ring_timer && self.ring_retry_at < t {
+            t = self.ring_retry_at;
+        }
+        if self.send_at < t {
+            t = self.send_at;
+        }
+        for s in 0..3usize {
+            let r = &self.received[s];
+            // Only spaces that can still send one.
+            if !self.has_keys[s] {
+                continue;
+            }
+            if r.ack_now && t > 0 {
+                t = 0;
+            } else if r.ack_later && r.ack_by < t {
+                t = r.ack_by;
+            }
+        }
+        Some(t)
+    }
+
+    /// When the connection, which has stream data waiting, may go on sending it; u64::MAX if it waits for something else
+    /// (an ACK, the client's credit, the application). Never past unless its turn was cut short (`turn_over`).
+    pub fn sends_at(&self) -> u64 {
+        if self.state == OPEN { self.send_at } else { u64::MAX }
+    }
+
+    /// The program stops asking for datagrams though the last call gave one: others have a turn, and this connection
+    /// goes on as soon as they had it.
+    pub fn turn_over(&mut self, now: u64) {
+        self.send_at = now;
+    }
+
+    /// Whether the congestion window and pacing let a packet of stream data go.
+    fn may_send(&self, now: u64) -> bool {
+        self.recovery.can_send(self.size as u64) && self.recovery.bbr.may_send(now)
+    }
+
+    /// After a call that gave no datagram: what the connection waits for. If the window has room, that is pacing, or it
+    /// has nothing it could send, which BBR must know: what it measures then says nothing of the path's rate. Waiting
+    /// for the client's credit or for records counts as that too, unlike in the draft (section 4.1.1.3.1), which takes
+    /// a client's window that is still growing for the path's limit.
+    fn waits(&mut self, now: u64, rings: &Rings) {
+        self.send_at = u64::MAX;
+        if !self.complete || self.state != OPEN || !self.recovery.can_send(self.size as u64) {
+            return;
+        }
+        if !self.recovery.bbr.may_send(now) && self.has_data(rings) {
+            self.send_at = self.recovery.bbr.send_at();
+        } else {
+            self.recovery.bbr.on_app_limited(self.recovery.bytes_in_flight);
+        }
+    }
+
+    /// Timers: closing and draining end, the idle timeout, loss detection and probes.
+    pub fn poll(&mut self, now: u64, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) {
+        self.settle_rings(rings, now, fl);
+        if self.ring_wait && self.ring_timer && now >= self.ring_retry_at {
+            // Time to try again for a ring: whatever wanted one runs again now.
+            self.ring_wait = false;
+            self.ring_timer = false;
+        }
+        if self.state == CLOSED {
+            return;
+        }
+        if self.state == CLOSING || self.state == DRAINING {
+            if now >= self.close_at {
+                self.state = CLOSED;
+            }
+            return;
+        }
+        if now >= self.idle_at {
+            self.state = CLOSED;
+            self.events = self.events | EVENT_CLOSED;
+            return;
+        }
+        if self.validating {
+            if now >= self.validate_by {
+                // The new path failed: back to the one before (RFC 9000 section 9.3.2).
+                self.budget = self.saved_budget;
+                self.validating = false;
+                self.challenge_due = false;
+                self.back_to_small(0);
+                self.events = self.events | EVENT_REVERTED;
+            } else if now >= self.challenge_next && self.challenge_tries < 3 {
+                let tries = self.challenge_tries + 1;
+                let wait = (self.three_pto() / 3) << tries as u64;
+                self.challenge = self.next_challenge();
+                self.challenge_due = true;
+                self.challenge_tries = tries;
+                self.challenge_next = now.saturating_add(wait);
+            }
+        }
+        let t = self.recovery.on_timeout(now);
+        if t.kind == 1 {
+            let settled = self.recovery.on_loss_time(t.space, now, &mut records(self.serial, self.flight, self.holds(hs), t.space, hs, fl));
+            self.settle(t.space, &settled, hs, rings, fl);
+        } else if t.kind == 2 && t.space < 3 {
+            // Two at a time, and one after three timeouts in a row: a client gone silent shouldn't fill the pool of records
+            // with probes (RFC 9002 section 6.2.4 asks for one at least).
+            self.probes[t.space] = if t.space == APPLICATION && self.recovery.pto_count > 3 { 1 } else { 2 };
+            // Nothing comes back: perhaps the path stopped taking larger datagrams.
+            if self.recovery.pto_count >= 2 && self.size > DATAGRAM {
+                self.back_to_small(now.saturating_add(TRY_AGAIN));
+            }
+            // During the handshake, crypto data not yet acknowledged goes again at both levels with the probe
+            // (RFC 9002 section 6.2.4 allows probes in other spaces).
+            if t.space < 2 {
+                for s in 0..2usize {
+                    if self.has_keys[s] {
+                        if self.probes[s] == 0 {
+                            self.probes[s] = 1;
+                        }
+                        self.requeue(s, hs, rings);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks every packet of `space` (Initial or Handshake) in flight as lost for its frames (not for recovery): a PTO's
+    /// retransmission.
+    fn requeue(&mut self, space: usize, hs: &mut Handshake, rings: &mut Rings) {
+        if space >= 2 || !self.holds(hs) {
+            return;
+        }
+        for c in 4 * space..4 * space + 4 {
+            for k in 0..CHUNK {
+                if c < 8 && hs.chunks[c].owner == self.serial && (hs.chunks[c].live >> (k as u64)) & 1 != 0 {
+                    let it = first_item(&hs.chunks[c].recs[k]);
+                    self.item_lost(space, &it, hs, rings);
+                }
+            }
+        }
+    }
+
+    /// The flight the connection holds, if it is marked as its own.
+    fn flight_of(&self, fl: &Flights) -> Option<usize> {
+        owned_flight(&*fl.flight, self.flight as usize, self.serial)
+    }
+
+    /// The connection's flight, taking one from the pool if it holds none. It names no chunk and has no extra in use: it
+    /// goes back so (`give_flight`), and has no wide directory. None if the pool is empty.
+    fn take_flight(&mut self, fl: &mut Flights) -> Option<usize> {
+        if let Some(f) = self.flight_of(fl) {
+            return Some(f);
+        }
+        if fl.free_n == 0 || fl.free_n > fl.free.len() {
+            self.ring_wait = true;
+            return None;
+        }
+        let f = fl.free[fl.free_n - 1] as usize;
+        if f >= fl.flight.len() || f >= NO_RING as usize || fl.flight[f].owner != 0 {
+            self.ring_wait = true;
+            return None;
+        }
+        fl.free_n -= 1;
+        fl.flight[f].owner = self.serial;
+        self.flight = f as u32;
+        self.flight_of(fl)
+    }
+
+    /// The wide directory flight `f` was lent, if both are the connection's own.
+    fn wide_of(&self, f: usize, fl: &Flights) -> Option<usize> {
+        let f = owned_flight(&*fl.flight, f, self.serial)?;
+        if f < fl.flight.len() { owned_wide(&*fl.wide, fl.flight[f].wide as usize, self.serial) } else { None }
+    }
+
+    /// Places in the directory flight `f` uses.
+    fn places(&self, f: usize, fl: &Flights) -> usize {
+        dir_of(&*fl.flight, &*fl.wide, f, self.serial).len()
+    }
+
+    /// The chunk that place `d` of flight `f`'s directory names, or NO_CHUNK.
+    fn named(&self, f: usize, d: usize, fl: &Flights) -> u32 {
+        let dir = dir_of(&*fl.flight, &*fl.wide, f, self.serial);
+        if d < dir.len() { dir[d] } else { NO_CHUNK }
+    }
+
+    /// Makes place `d` of flight `f`'s directory name chunk `c`, or none.
+    fn name(&self, f: usize, d: usize, c: u32, fl: &mut Flights) {
+        if let Some(w) = self.wide_of(f, fl) {
+            if w < fl.wide.len() && d < DIR {
+                fl.wide[w].dir[d] = c;
+            }
+        } else if let Some(f) = owned_flight(&*fl.flight, f, self.serial) {
+            if f < fl.flight.len() && d < NEAR {
+                fl.flight[f].dir[d] = c;
+            }
+        }
+    }
+
+    /// Whether flight `f` has a wide directory, taking one from the pool if it doesn't yet: the chunks its own names are
+    /// named there from then on. False if there is none to be had.
+    fn widen(&self, f: usize, fl: &mut Flights) -> bool {
+        if self.wide_of(f, fl).is_some() {
+            return true;
+        }
+        if f >= fl.flight.len() || fl.flight[f].owner != self.serial || fl.wide_free_n == 0 || fl.wide_free_n > fl.wide_free.len() {
+            return false;
+        }
+        let w = fl.wide_free[fl.wide_free_n - 1] as usize;
+        if w >= fl.wide.len() || w >= NO_RING as usize || fl.wide[w].owner != 0 {
+            return false;
+        }
+        fl.wide_free_n -= 1;
+        fl.wide[w].owner = self.serial;
+        for d in 0..NEAR {
+            let c = fl.flight[f].dir[d];
+            fl.flight[f].dir[d] = NO_CHUNK;
+            if (c as usize) < fl.chunk.len() {
+                let p = quic_recovery::place(DIR, fl.chunk[c as usize].block);
+                if p < DIR {
+                    fl.wide[w].dir[p] = c;
+                }
+            }
+        }
+        fl.flight[f].wide = w as u32;
+        true
+    }
+
+    /// Gives back the wide directory of flight `f`, which names no chunk by now, if it has one.
+    fn give_wide(&self, f: usize, fl: &mut Flights) {
+        if let Some(w) = self.wide_of(f, fl) {
+            if w < fl.wide.len() && w < NO_RING as usize {
+                fl.wide[w].owner = 0;
+                if fl.wide_free_n < fl.wide_free.len() {
+                    let n = fl.wide_free_n;
+                    fl.wide_free[n] = w as u32;
+                    fl.wide_free_n = n + 1;
+                }
+            }
+        }
+        if f < fl.flight.len() {
+            fl.flight[f].wide = NO_RING;
+        }
+    }
+
+    /// Gives the flight back, if it holds its own, and every chunk of records and the wide directory it names.
+    fn give_flight(&mut self, fl: &mut Flights) {
+        if let Some(f) = self.flight_of(fl) {
+            for d in 0..self.places(f, fl) {
+                self.give_chunk(f, d, fl);
+            }
+            self.give_wide(f, fl);
+            if f < fl.flight.len() && f < NO_RING as usize {
+                fl.flight[f].extra_used = 0;
+                fl.flight[f].owner = 0;
+                if fl.free_n < fl.free.len() {
+                    let n = fl.free_n;
+                    fl.free[n] = f as u32;
+                    fl.free_n = n + 1;
+                }
+            }
+        }
+        self.flight = NO_RING;
+    }
+
+    /// Gives back the chunk that place `d` of flight `f` names, if it is the connection's own.
+    fn give_chunk(&self, f: usize, d: usize, fl: &mut Flights) {
+        let c = self.named(f, d, fl);
+        if c == NO_CHUNK {
+            return;
+        }
+        let c = c as usize;
+        self.name(f, d, NO_CHUNK, fl);
+        if c < fl.chunk.len() && c < NO_CHUNK as usize && fl.chunk[c].owner == self.serial {
+            fl.chunk[c].owner = 0;
+            if fl.chunk_free_n < fl.chunk_free.len() {
+                let n = fl.chunk_free_n;
+                fl.chunk_free[n] = c as u32;
+                fl.chunk_free_n = n + 1;
+            }
+        }
+    }
+
+    /// Whether flight `f` names a chunk for Application Data packet `pn`, taking one from the pool if it doesn't yet.
+    fn take_chunk(&mut self, f: usize, pn: u64, fl: &mut Flights) -> bool {
+        let block = block_of(pn);
+        let s = &self.recovery.spaces[APPLICATION];
+        let has = if s.count > 0 { block.saturating_sub(block_of(s.oldest)) } else { 0 };
+        // The flight's own directory is full but for its last place: the connection needs a wide one. While there is
+        // none it goes on with what its own names, and the last place is for probes: were they to find it taken, a
+        // connection whose packets were all lost could send nothing more. ACKs make room, so nothing waits on a timer.
+        if has >= (NEAR - 1) as u64 && !self.widen(f, fl) && self.probes[APPLICATION] == 0 {
+            return false;
+        }
+        if find(&*fl.chunk, dir_of(&*fl.flight, &*fl.wide, f, self.serial), self.serial, block).is_some() {
+            return true;
+        }
+        let d = quic_recovery::place(self.places(f, fl), block);
+        if d >= self.places(f, fl) {
+            return false;
+        }
+        let old = self.named(f, d, fl) as usize;
+        if old < fl.chunk.len() && fl.chunk[old].owner == self.serial && !fl.chunk[old].is_empty() {
+            // The place still names packets in flight. In a wide directory `Recovery::room` never lets it come to this.
+            return false;
+        }
+        self.give_chunk(f, d, fl);
+        // Shared fairly: a connection that has chunks takes another only while it has fewer than are free beyond a
+        // sixth of the pool, which is for connections that have none. A probe may take one of those too.
+        if self.recovery.spaces[APPLICATION].count > 0 && self.probes[APPLICATION] == 0 {
+            if has >= (fl.chunk_free_n as u64).saturating_sub((fl.chunk.len() / 6) as u64) {
+                self.ring_wait = true;
+                return false;
+            }
+        }
+        if fl.chunk_free_n == 0 || fl.chunk_free_n > fl.chunk_free.len() {
+            self.ring_wait = true;
+            return false;
+        }
+        let c = fl.chunk_free[fl.chunk_free_n - 1] as usize;
+        if c >= fl.chunk.len() || c >= NO_CHUNK as usize || fl.chunk[c].owner != 0 {
+            self.ring_wait = true;
+            return false;
+        }
+        fl.chunk_free_n -= 1;
+        let k = &mut fl.chunk[c];
+        k.owner = self.serial;
+        k.block = block;
+        k.live = 0;
+        k.acked = 0;
+        k.lost = 0;
+        self.name(f, d, c as u32, fl);
+        true
+    }
+
+    /// Gives back the flight when nothing is outstanding in Application Data.
+    fn give_back_flight(&mut self, fl: &mut Flights) {
+        if self.flight != NO_RING && self.recovery.spaces[APPLICATION].count == 0 {
+            self.give_flight(fl);
+        }
+    }
+
+    /// Gives back the flight whatever it holds: the program does this before the connection's slot is used again.
+    pub fn drop_flight(&mut self, fl: &mut Flights) {
+        if self.flight != NO_RING {
+            self.give_flight(fl);
+        }
+    }
+
+    /// The ring stream slot `i` holds, if it is marked as that stream's.
+    fn ring_of(&self, i: usize, rings: &Rings) -> Option<usize> {
+        if i >= SLOTS {
+            return None;
+        }
+        owned_ring(&*rings.ring, self.slots[i].ring as usize, self.serial, self.slots[i].id)
+    }
+
+    /// The body stream slot `i` holds, if it is marked as that stream's.
+    fn body_of(&self, i: usize, rings: &Rings) -> Option<usize> {
+        if i >= SLOTS {
+            return None;
+        }
+        owned_body(&*rings.body, self.slots[i].body as usize, self.serial, self.slots[i].id)
+    }
+
+    /// Stream `id` sends `len` bytes of a file after what was written to it, and then ends: from now on the program
+    /// brings them when `body_need` asks, again for those that are lost, until `sends_file` says no. False if the pool
+    /// has no body free, or the stream can't.
+    pub fn send_file(&mut self, id: u64, len: u64, rings: &mut Rings) -> bool {
+        let i = match self.find_slot(id) {
+            Some(i) => i,
+            None => return false,
+        };
+        if i >= SLOTS || self.slots[i].body != NO_RING || !self.slots[i].has_send || self.slots[i].send.reset || self.slots[i].send.fin {
+            return false;
+        }
+        let base = self.slots[i].send.end;
+        if len == 0 || len > VARINT_MAX || base > VARINT_MAX - len {
+            return false;
+        }
+        if rings.body_free_n == 0 || rings.body_free_n > rings.body_free.len() {
+            return false;
+        }
+        let w = rings.body_free[rings.body_free_n - 1] as usize;
+        if w >= rings.body.len() || w >= NO_RING as usize || rings.body[w].owner != 0 {
+            return false;
+        }
+        rings.body_free_n -= 1;
+        let mut b = Body::new();
+        b.owner = self.serial;
+        b.stream = id;
+        b.base = base;
+        b.next = base;
+        b.end = base + len;
+        rings.body[w] = b;
+        self.slots[i].body = w as u32;
+        true
+    }
+
+    /// Whether stream `id` still needs its file: not all of it has arrived, and the stream wasn't reset.
+    pub fn sends_file(&self, id: u64) -> bool {
+        match self.find_slot(id) {
+            Some(i) => i < SLOTS && self.slots[i].body != NO_RING && !self.slots[i].send.reset,
+            None => false,
+        }
+    }
+
+    /// Whether stream `id` sends nothing more because it is gone or was reset, by either side.
+    pub fn gave_up(&self, id: u64) -> bool {
+        match self.find_slot(id) {
+            Some(i) => i >= SLOTS || self.slots[i].send.reset,
+            None => true,
+        }
+    }
+
+    /// Whether nothing more comes on stream `id` because the client reset it, or it is gone.
+    pub fn was_reset(&self, id: u64) -> bool {
+        match self.find_slot(id) {
+            Some(i) => i >= SLOTS || self.slots[i].recv.reset,
+            None => true,
+        }
+    }
+
+    /// The part of a file to bring for the next packets, if one may go now: PIECE bytes at most, and no more than the
+    /// congestion window, pacing, the client's limits and the records have room for. Streams take turns (`next_file`).
+    pub fn body_need(&self, rings: &Rings, now: u64) -> Option<Need> {
+        let left = self.recovery.left(APPLICATION, self.next_pn[APPLICATION]);
+        if !self.complete || self.state != OPEN || left == 0 || !(self.may_send(now) || self.probes[APPLICATION] > 0) {
+            return None;
+        }
+        let window = self.recovery.bbr.cwnd.saturating_sub(self.recovery.bytes_in_flight);
+        let paced = self.recovery.bbr.allowance(now);
+        let window = if paced < window { paced } else { window };
+        let most = if window < self.size as u64 { self.size as u64 } else { window };
+        let records = left.saturating_mul(self.size as u64);
+        let most = if records < most { records } else { most };
+        let most = if most < PIECE as u64 { most as usize } else { PIECE };
+        let start = self.body_turn % SLOTS;
+        for k in 0..SLOTS {
+            let i = (start + k) % SLOTS;
+            if self.slots[i].used && self.slots[i].body != NO_RING && !self.slots[i].send.reset {
+                if let Some(w) = self.body_of(i, rings) {
+                    if w < rings.body.len() {
+                        let b = &rings.body[w];
+                        if let Some(c) = b.next(most, self.credit(), self.slots[i].send.limit) {
+                            return Some(Need { id: self.slots[i].id, offset: c.offset.saturating_sub(b.base), len: c.len });
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Stream `id` had a piece: the next stream with a file has its turn.
+    pub fn next_file(&mut self, id: u64) {
+        if let Some(i) = self.find_slot(id) {
+            if i < SLOTS {
+                self.body_turn = (i + 1) % SLOTS;
+            }
+        }
+    }
+
+    /// Abandons stream `id` with an error code of the application's: a RESET_STREAM goes instead of the rest.
+    pub fn reset_stream(&mut self, id: u64, code: u64) {
+        if let Some(i) = self.find_slot(id) {
+            if i < SLOTS && self.slots[i].has_send && !self.slots[i].send.reset && !self.slots[i].send.done() && code <= VARINT_MAX {
+                self.slots[i].send.abandon();
+                self.slots[i].reset_due = true;
+                self.slots[i].reset_code = code;
+            }
+        }
+    }
+
+    /// Gives slot `i`'s body back to the pool, if it holds its own.
+    fn give_body(&mut self, i: usize, rings: &mut Rings) {
+        if i >= SLOTS {
+            return;
+        }
+        if let Some(w) = self.body_of(i, rings) {
+            if w < rings.body.len() && w < NO_RING as usize {
+                rings.body[w].owner = 0;
+                if rings.body_free_n < rings.body_free.len() {
+                    let n = rings.body_free_n;
+                    rings.body_free[n] = w as u32;
+                    rings.body_free_n = n + 1;
+                }
+            }
+        }
+        self.slots[i].body = NO_RING;
+    }
+
+    /// How many more bytes stream `id` can take now.
+    pub fn send_room(&self, id: u64) -> usize {
+        match self.find_slot(id) {
+            Some(i) => {
+                if i >= SLOTS || !self.slots[i].has_send || self.slots[i].send.reset || self.slots[i].body != NO_RING {
+                    return 0;
+                }
+                let s = &self.slots[i];
+                let cap = SEND_RING as u64;
+                let used = s.send.end.saturating_sub(s.send.acked);
+                if used < cap { (cap - used) as usize } else { 0 }
+            }
+            None => 0,
+        }
+    }
+
+    /// The application has answered stream `id`: whatever else the client sends on it is to be read and dropped.
+    pub fn set_answered(&mut self, id: u64) {
+        if let Some(i) = self.find_slot(id) {
+            if i < SLOTS {
+                self.slots[i].answered = true;
+            }
+        }
+    }
+
+    /// Whether stream `id` was answered.
+    pub fn is_answered(&self, id: u64) -> bool {
+        match self.find_slot(id) {
+            Some(i) => i < SLOTS && self.slots[i].answered,
+            None => false,
+        }
+    }
+
+    /// The ring of slot `i`, taking one from the pool (cleared and marked) if it holds none. None if the pool is empty:
+    /// the connection then tries again shortly.
+    fn take_ring(&mut self, i: usize, rings: &mut Rings) -> Option<usize> {
+        if i >= SLOTS {
+            return None;
+        }
+        if let Some(r) = self.ring_of(i, rings) {
+            return Some(r);
+        }
+        if rings.free_n == 0 || rings.free_n > rings.free.len() {
+            self.ring_wait = true;
+            return None;
+        }
+        let r = rings.free[rings.free_n - 1] as usize;
+        if r >= rings.ring.len() || r >= NO_RING as usize || rings.ring[r].owner != 0 {
+            self.ring_wait = true;
+            return None;
+        }
+        rings.free_n -= 1;
+        rings.ring[r] = Ring::new();
+        rings.ring[r].owner = self.serial;
+        rings.ring[r].stream = self.slots[i].id;
+        self.slots[i].ring = r as u32;
+        self.ring_of(i, rings)
+    }
+
+    /// Gives slot `i`'s ring back to the pool, if it holds its own.
+    fn give_ring(&mut self, i: usize, rings: &mut Rings) {
+        if i >= SLOTS {
+            return;
+        }
+        if let Some(r) = self.ring_of(i, rings) {
+            if r < rings.ring.len() && r < NO_RING as usize {
+                rings.ring[r].owner = 0;
+                if rings.free_n < rings.free.len() {
+                    let n = rings.free_n;
+                    rings.free[n] = r as u32;
+                    rings.free_n = n + 1;
+                }
+            }
+        }
+        self.slots[i].ring = NO_RING;
+        self.slots[i].ring_at = 0;
+    }
+
+    /// Whether slot `i` keeps nothing in a ring: every byte that came was read, every byte sent acknowledged (or
+    /// abandoned), and no end is waiting to go.
+    fn quiet(&self, i: usize) -> bool {
+        if i >= SLOTS {
+            return true;
+        }
+        let s = &self.slots[i];
+        let r = !s.has_recv || s.recv.reset || s.recv.base >= s.recv.highest;
+        let w = !s.has_send || s.send.reset || (s.send.acked >= s.send.end && s.send.fin == s.send.fin_acked);
+        !s.used || (r && w)
+    }
+
+    /// Gives back the rings of streams that keep nothing in them; and, at `now`, sets when to try again for a ring.
+    fn settle_rings(&mut self, rings: &mut Rings, now: u64, fl: &mut Flights) {
+        self.give_back_quiet(rings);
+        for i in 0..SLOTS {
+            if self.slots[i].ring != NO_RING && self.slots[i].ring_at == 0 {
+                self.slots[i].ring_at = now;
+            }
+        }
+        self.give_back_flight(fl);
+        self.try_later(now);
+    }
+
+    /// Sets when to try again, if something was wanted from a pool that had none.
+    fn try_later(&mut self, now: u64) {
+        if self.ring_wait && !self.ring_timer {
+            let k = if self.ring_tries < 9 { self.ring_tries } else { 9 };
+            self.ring_retry_at = now.saturating_add(2000 << (k as u64));
+            self.ring_timer = true;
+            self.ring_tries = k + 1;
+        }
+    }
+
+    /// Gives back the rings of streams that keep nothing in them.
+    fn give_back_quiet(&mut self, rings: &mut Rings) {
+        for i in 0..SLOTS {
+            if self.slots[i].ring != NO_RING && self.quiet(i) {
+                self.give_ring(i, rings);
+            }
+            if self.slots[i].body != NO_RING && (!self.slots[i].used || self.slots[i].send.reset) {
+                self.give_body(i, rings);
+            }
+        }
+    }
+
+    /// Since when the stream that has held its ring longest holds it, or None if no stream holds one. A ring is held while
+    /// something is missing: bytes before those that came, or the acknowledgement of what was sent. A client can keep it
+    /// so for as long as it likes, and the pool is everyone's, so the program ends a connection that does.
+    pub fn ring_since(&self) -> Option<u64> {
+        let mut first = None;
+        for i in 0..SLOTS {
+            if self.slots[i].ring != NO_RING && self.slots[i].ring_at != 0 {
+                let sooner = match first {
+                    Some(t) => self.slots[i].ring_at < t,
+                    None => true,
+                };
+                if sooner {
+                    first = Some(self.slots[i].ring_at);
+                }
+            }
+        }
+        first
+    }
+
+    /// How many bytes of stream `id`'s file haven't arrived, as far as the client has said; None if it sends no file.
+    pub fn file_left(&self, id: u64, rings: &Rings) -> Option<u64> {
+        let i = self.find_slot(id)?;
+        let w = self.body_of(i, rings)?;
+        if w < rings.body.len() { Some(rings.body[w].left()) } else { None }
+    }
+
+    /// Gives back every ring the connection holds: the program does this before its slot is used again.
+    pub fn drop_rings(&mut self, rings: &mut Rings) {
+        for i in 0..SLOTS {
+            if self.slots[i].ring != NO_RING {
+                self.give_ring(i, rings);
+            }
+            if self.slots[i].body != NO_RING {
+                self.give_body(i, rings);
+            }
+        }
+    }
+
+    /// Whether `hs` is the handshake state this connection holds.
+    fn holds(&self, hs: &Handshake) -> bool {
+        owned_hs(hs, self.serial, self.hs_held)
+    }
+
+    /// Takes `hs` as this connection's handshake state, cleared and marked as its own. The program does this at
+    /// admission, before the first `receive`.
+    pub fn take_handshake(&mut self, hs: &mut Handshake) {
+        *hs = Handshake::new();
+        hs.owner = self.serial;
+        self.hs_held = true;
+    }
+
+    /// Whether the connection holds handshake state it will never need again: its Initial and Handshake keys are
+    /// gone (the handshake is confirmed), or it is closed.
+    pub fn handshake_spent(&self) -> bool {
+        self.hs_held && ((self.complete && !self.has_keys[INITIAL] && !self.has_keys[HANDSHAKE]) || self.state == CLOSED)
+    }
+
+    /// Lets go of its handshake state: from now on the connection touches none, and `hs` is no one's.
+    pub fn drop_handshake(&mut self, hs: &mut Handshake) {
+        if self.holds(hs) {
+            hs.owner = 0;
+        }
+        self.hs_held = false;
+    }
+
+    /// Whether another packet may go in `space`: recovery has room for its number, and there is a chunk for its record.
+    fn room(&mut self, space: usize, hs: &mut Handshake, fl: &mut Flights) -> bool {
+        if space >= 2 {
+            return space == APPLICATION && self.app_room(fl);
+        }
+        let pn = self.next_pn[space];
+        self.recovery.room(space, pn) && self.holds(hs) && claim(&mut hs.chunks, HS_DIR[space], self.serial, block_of(pn))
+    }
+
+    /// Whether another Application Data packet may go: recovery has room for its number, and the connection holds a
+    /// flight and a chunk for its record, taking them if they are to be had.
+    fn app_room(&mut self, fl: &mut Flights) -> bool {
+        self.skip_number();
+        let pn = self.next_pn[APPLICATION];
+        if !self.recovery.room(APPLICATION, pn) {
+            return false;
+        }
+        match self.take_flight(fl) {
+            Some(f) => self.take_chunk(f, pn, fl),
+            None => false,
+        }
+    }
+
+    /// A free extra of the connection's flight: one of its own few, or of those that come with a wide directory.
+    fn free_extra(&self, fl: &Flights) -> Option<usize> {
+        let f = self.flight_of(fl)?;
+        if f >= fl.flight.len() {
+            return None;
+        }
+        let k = (!fl.flight[f].extra_used).trailing_zeros() as usize;
+        if k < FEW_EXTRAS || (k < EXTRAS && self.wide_of(f, fl).is_some()) { Some(k) } else { None }
+    }
+
+    /// How many frames to keep the next packet of `space` may carry: one, if there is no free extra.
+    fn frames_most(&self, space: usize, fl: &Flights) -> usize {
+        if space != APPLICATION {
+            return 1;
+        }
+        if self.free_extra(fl).is_some() { META } else { 1 }
+    }
+
+    /// Records packet `pn` of `space`, sent just now with `meta` in it.
+    fn record(&mut self, space: usize, pn: u64, now: u64, size: u64, eliciting: bool, in_flight: bool, meta: &Meta, hs: &mut Handshake, fl: &mut Flights) {
+        let held = self.holds(hs);
+        let mut extra = NO_EXTRA;
+        if space == APPLICATION && meta.n > 1 {
+            if let Some(k) = self.free_extra(fl) {
+                let mut x = NO_EXTRAS;
+                for j in 1..META {
+                    x.items[j - 1] = meta.items[j];
+                }
+                x.n = meta.n - 1;
+                if k < EXTRAS && self.set_extra(k, x, fl) {
+                    extra = k as u8;
+                }
+            }
+        }
+        let rec = meta.record(extra);
+        let ok = self.recovery.on_sent(space, pn, now, size, eliciting, in_flight, &rec, &mut records(self.serial, self.flight, held, space, hs, fl));
+        if ok && space == APPLICATION {
+            self.ring_tries = 0;
+        }
+        if ok && extra < 32 {
+            if let Some(f) = self.flight_of(fl) {
+                if f < fl.flight.len() {
+                    fl.flight[f].extra_used = fl.flight[f].extra_used | (1u32 << (extra as u32));
+                }
+            }
+        }
+    }
+
+    /// Writes extra `k` of the connection's flight. False if it has no such place.
+    fn set_extra(&self, k: usize, x: Extra, fl: &mut Flights) -> bool {
+        let f = match self.flight_of(fl) {
+            Some(f) => f,
+            None => return false,
+        };
+        if k < FEW_EXTRAS {
+            if f < fl.flight.len() {
+                fl.flight[f].extras[k] = x;
+                return true;
+            }
+            return false;
+        }
+        match self.wide_of(f, fl) {
+            Some(w) => {
+                if w < fl.wide.len() && k < EXTRAS {
+                    fl.wide[w].extras[k - FEW_EXTRAS] = x;
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// What a settled packet carried after its first frame; its place is free again.
+    fn take_extra(&mut self, extra: u8, fl: &mut Flights) -> Extra {
+        let k = extra as usize;
+        if k < EXTRAS && k < 32 {
+            if let Some(f) = self.flight_of(fl) {
+                if f < fl.flight.len() && (fl.flight[f].extra_used >> (extra as u32)) & 1 != 0 {
+                    fl.flight[f].extra_used = fl.flight[f].extra_used & !(1u32 << (extra as u32));
+                    if k < FEW_EXTRAS {
+                        return fl.flight[f].extras[k];
+                    }
+                    if let Some(w) = self.wide_of(f, fl) {
+                        if w < fl.wide.len() {
+                            return fl.wide[w].extras[k - FEW_EXTRAS];
+                        }
+                    }
+                }
+            }
+        }
+        NO_EXTRAS
+    }
+
+    /// Takes the packets an ACK or a timeout settled out of their chunks, and gives back the chunks that leaves empty.
+    fn settle(&mut self, space: usize, settled: &Settled, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) {
+        if settled.first >= settled.end {
+            return;
+        }
+        let held = self.holds(hs);
+        for b in settled.first..settled.end {
+            for acked in [true, false] {
+                for _ in 0..CHUNK {
+                    let p = match pop(&mut records(self.serial, self.flight, held, space, hs, fl), b, acked) {
+                        Some(p) => p,
+                        None => break,
+                    };
+                    let it = first_item(&p);
+                    if acked { self.item_acked(space, &it, hs, rings) } else { self.item_lost(space, &it, hs, rings) }
+                    if space == APPLICATION && p.extra != NO_EXTRA {
+                        let x = self.take_extra(p.extra, fl);
+                        for k in 0..META - 1 {
+                            if k < x.n {
+                                if acked { self.item_acked(space, &x.items[k], hs, rings) } else { self.item_lost(space, &x.items[k], hs, rings) }
+                            }
+                        }
+                    }
+                }
+            }
+            if space == APPLICATION {
+                if let Some(f) = self.flight_of(fl) {
+                    if let Some(c) = find(&*fl.chunk, dir_of(&*fl.flight, &*fl.wide, f, self.serial), self.serial, b) {
+                        if c < fl.chunk.len() && fl.chunk[c].is_empty() {
+                            self.give_chunk(f, quic_recovery::place(self.places(f, fl), b), fl);
+                        }
+                    }
+                }
+            }
+        }
+        self.collect(rings);
+    }
+
+    fn item_acked(&mut self, space: usize, it: &Item, hs: &mut Handshake, rings: &mut Rings) {
+        let c = Chunk { offset: it.offset, len: it.len as usize, fin: it.fin };
+        if it.kind == ITEM_CRYPTO && space < 2 && self.holds(hs) {
+            let cr = &mut hs.crypto[space];
+            cr.send.on_acked(&mut cr.sent, &mut cr.ackd, &cr.sbuf, &c);
+        } else if it.kind == ITEM_CRYPTO && space == APPLICATION {
+            let cr = &mut self.crypto_app;
+            cr.send.on_acked(&mut cr.sent, &mut cr.ackd, &cr.sbuf, &c);
+        } else if it.kind == ITEM_STREAM && (it.slot as usize) < SLOTS && self.slots[it.slot as usize].used && self.slots[it.slot as usize].id == it.id {
+            let mut file = false;
+            if let Some(w) = self.body_of(it.slot as usize, rings) {
+                if w < rings.body.len() && it.offset >= rings.body[w].base {
+                    rings.body[w].on_acked(&c);
+                    file = true;
+                }
+            }
+            if file {
+                // Its bytes are in no ring.
+            } else if let Some(r) = self.ring_of(it.slot as usize, rings) {
+                if r < rings.ring.len() {
+                    let ring = &mut rings.ring[r];
+                    let s = &mut self.slots[it.slot as usize];
+                    s.send.on_acked(&mut ring.sent, &mut ring.ackd, &ring.sbuf, &c);
+                }
+            }
+        } else if it.kind == ITEM_RESET && (it.slot as usize) < SLOTS && self.slots[it.slot as usize].used && self.slots[it.slot as usize].id == it.id {
+            self.slots[it.slot as usize].reset_acked = true;
+        } else if it.kind == ITEM_SIZE && self.trying && it.id == self.try_round && it.offset <= LARGEST as u64 {
+            self.trying = false;
+            self.try_at = self.try_at.saturating_add(1);
+            self.size = it.offset as usize;
+            self.recovery.set_datagram(it.offset);
+        }
+    }
+
+    fn item_lost(&mut self, space: usize, it: &Item, hs: &mut Handshake, rings: &mut Rings) {
+        let c = Chunk { offset: it.offset, len: it.len as usize, fin: it.fin };
+        if it.kind == ITEM_CRYPTO && space < 2 && self.holds(hs) {
+            let cr = &mut hs.crypto[space];
+            cr.send.on_lost(&mut cr.sent, &cr.ackd, &cr.sbuf, &c);
+        } else if it.kind == ITEM_CRYPTO && space == APPLICATION {
+            let cr = &mut self.crypto_app;
+            cr.send.on_lost(&mut cr.sent, &cr.ackd, &cr.sbuf, &c);
+        } else if it.kind == ITEM_STREAM && (it.slot as usize) < SLOTS && self.slots[it.slot as usize].used && self.slots[it.slot as usize].id == it.id {
+            let mut file = false;
+            if let Some(w) = self.body_of(it.slot as usize, rings) {
+                if w < rings.body.len() && it.offset >= rings.body[w].base {
+                    rings.body[w].on_lost(&c);
+                    file = true;
+                }
+            }
+            if file {
+                // Its bytes are in no ring.
+            } else if let Some(r) = self.ring_of(it.slot as usize, rings) {
+                if r < rings.ring.len() {
+                    let ring = &mut rings.ring[r];
+                    let s = &mut self.slots[it.slot as usize];
+                    s.send.on_lost(&mut ring.sent, &ring.ackd, &ring.sbuf, &c);
+                }
+            }
+        } else if it.kind == ITEM_HANDSHAKE_DONE {
+            self.handshake_done_due = true;
+        } else if it.kind == ITEM_MAX_DATA {
+            self.max_data_due = true;
+        } else if it.kind == ITEM_MAX_STREAM_DATA && (it.slot as usize) < SLOTS && self.slots[it.slot as usize].used && self.slots[it.slot as usize].id == it.id {
+            self.slots[it.slot as usize].max_due = true;
+        } else if it.kind == ITEM_MAX_STREAMS && it.slot < 2 {
+            self.max_streams_due[it.slot as usize] = true;
+        } else if it.kind == ITEM_RESET && (it.slot as usize) < SLOTS && self.slots[it.slot as usize].used && self.slots[it.slot as usize].id == it.id {
+            self.slots[it.slot as usize].reset_due = true;
+        } else if it.kind == ITEM_NEW_CID && (it.slot as usize) < OWN_CIDS && self.own_cids[it.slot as usize].live && self.own_cids[it.slot as usize].seq == it.id {
+            self.own_cids[it.slot as usize].announced = false;
+        } else if it.kind == ITEM_RETIRE_CID {
+            self.queue_retire(it.id);
+        } else if it.kind == ITEM_SIZE && self.trying && it.id == self.try_round {
+            self.trying = false;
+            self.try_after = self.try_sent.saturating_add(TRY_AGAIN);
+        }
+    }
+
+    /// Frees the slots of finished streams, raising MAX_STREAMS for the client's.
+    fn collect(&mut self, rings: &mut Rings) {
+        for i in 0..SLOTS {
+            // A file ends its stream: all of it arrived, and all that was written before it.
+            if self.slots[i].used && self.slots[i].send.acked >= self.slots[i].send.end {
+                if let Some(w) = self.body_of(i, rings) {
+                    if w < rings.body.len() && rings.body[w].done() {
+                        self.slots[i].send.fin = true;
+                        self.slots[i].send.fin_sent = true;
+                        self.slots[i].send.fin_acked = true;
+                        self.give_body(i, rings);
+                    }
+                }
+            }
+            if self.slots[i].used && self.slots[i].finished() {
+                let id = self.slots[i].id;
+                self.give_ring(i, rings);
+                self.give_body(i, rings);
+                self.slots[i].used = false;
+                if !self.streams.is_local(id) {
+                    let t = if id & 2 == 0 { BIDI } else { UNI };
+                    self.streams.closed(t);
+                    let window = if t == BIDI { MAX_BIDI } else { MAX_UNI };
+                    if self.streams.next_limit(t, window).is_some() {
+                        self.max_streams_due[t] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_slot(&self, id: u64) -> Option<usize>
+        ensures { elim result [ Some i ↦ i < 12 | None ↦ ⊤ ] }
+    {
+        let mut found: Option<usize> = None;
+        for i in 0..SLOTS {
+            if self.slots[i].used && self.slots[i].id == id {
+                found = Some(i);
+            }
+        }
+        match found {
+            Some(i) => {
+                if i < SLOTS { Some(i) } else { None }
+            }
+            None => None,
+        }
+    }
+
+    /// A slot for a new stream `id`: its receiving part if the client can send on it, its sending part if this
+    /// server can.
+    fn new_slot(&mut self, id: u64) -> Option<usize>
+        ensures { elim result [ Some i ↦ i < 12 | None ↦ ⊤ ] }
+    {
+        let mut free: Option<usize> = None;
+        for i in 0..SLOTS {
+            if !self.slots[i].used && free.is_none() {
+                free = Some(i);
+            }
+        }
+        let i = free?;
+        if i >= SLOTS {
+            return None;
+        }
+        let local = self.streams.is_local(id);
+        let uni = id & 2 != 0;
+        let mut s = Slot::empty();
+        s.used = true;
+        s.id = id;
+        s.has_recv = !(local && uni);
+        s.has_send = !(!local && uni);
+        s.recv = Recv::new(RECV_RING as u64);
+        // The client's limits for what this server sends: bidi_local for its own streams, uni for this server's.
+        let limit = if local { self.peer_stream_data[2] } else { self.peer_stream_data[0] };
+        s.send = Send::new(limit);
+        self.slots[i] = s;
+        Some(i)
+    }
+
+    /// Takes a datagram from the client, which came on `path` (PATH_SAME, PATH_PORT or PATH_OTHER, as the
+    /// caller sees the address). Returns the events since the last call, as bits.
+    pub fn receive(&mut self, dg: &mut [u8], now: u64, chain: &[u8], key: &[u8; 32], path: u8, tickets: &mut Tickets, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) -> u8 {
+        self.settle_rings(rings, now, fl);
+        self.dgram_n = 0;
+        self.on_path = path;
+        if path == PATH_SAME {
+            if !self.budget.validated {
+                self.budget.received = self.budget.received.saturating_add(dg.len() as u64);
+            }
+        } else {
+            self.probe_budget.received = self.probe_budget.received.saturating_add(dg.len() as u64);
+        }
+        if self.state == DRAINING || self.state == CLOSED {
+            return self.take_events();
+        }
+        if self.state == CLOSING {
+            // Answer with the close again, now and then.
+            self.close_due = true;
+            return self.take_events();
+        }
+        let mut at: usize = 0;
+        for _ in 0..8 {
+            if at < dg.len() && (self.state == HANDSHAKING || self.state == OPEN) {
+                at = self.packet(dg, at, now, chain, key, tickets, hs, rings, fl);
+            }
+        }
+        self.take_events()
+    }
+
+    /// The events since the last call (`receive` returns them too), as bits.
+    pub fn events(&mut self) -> u8 {
+        self.take_events()
+    }
+
+    fn take_events(&mut self) -> u8 {
+        let e = self.events;
+        self.events = 0;
+        e
+    }
+
+    /// One packet at `at`: where the next one starts (the datagram's end if the rest can't be read).
+    fn packet(&mut self, dg: &mut [u8], at: usize, now: u64, chain: &[u8], key: &[u8; 32], tickets: &mut Tickets, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) -> usize {
+        let h = match parse(dg, at, CID_LEN) {
+            Some(h) => h,
+            None => return dg.len(),
+        };
+        let next = h.end;
+        let early = h.long && h.version == self.version() && h.kind == ZERO_RTT_PACKET;
+        let space = if !h.long || early {
+            APPLICATION
+        } else if h.version != self.version() {
+            return dg.len();
+        } else if h.kind == INITIAL_PACKET {
+            INITIAL
+        } else if h.kind == HANDSHAKE_PACKET {
+            HANDSHAKE
+        } else {
+            // A Retry never comes to a server.
+            return next;
+        };
+        // 0-RTT only while its keys are kept: from a ticket that allowed it, until 1-RTT packets come.
+        if early && !self.has_early {
+            return next;
+        }
+        if space >= 3 || (!early && !self.has_keys[space]) {
+            return next;
+        }
+        let level = if early { LEVEL_EARLY } else { space };
+        // From another path, only 1-RTT packets count (RFC 9000 section 9: no migration before the handshake).
+        if self.on_path != PATH_SAME && space != APPLICATION {
+            return next;
+        }
+        // The client sends to one of this server's IDs, or, in its first Initials, to the one it chose.
+        let ours = self.owns(h.dcid());
+        if ours && h.dcid_len == CID_LEN {
+            for i in 0..CID_LEN {
+                self.dcid_now[i] = h.dcid[i];
+            }
+        }
+        if !ours && !((space == INITIAL || early) && same(h.dcid(), self.admission.dcid())) {
+            return next;
+        }
+        let read = if early { self.early_keys } else { self.keys_read[space] };
+        let u = match unmask(dg, &h, &read) {
+            Some(u) => u,
+            None => return next,
+        };
+        let largest = self.received[space].largest();
+        let mut opened = Opened::Dropped;
+        let mut rotate = false;
+        let mut old = false;
+        if space == APPLICATION && !h.long && u.key_phase() != self.key_phase {
+            // A key update (RFC 9001 section 6): the next keys, or a late packet under the previous ones.
+            let next_keys = self.app_read_next;
+            opened = decrypt(dg, &h, &u, &next_keys, largest);
+            match opened {
+                Opened::Packet(_) => rotate = true,
+                _ => {
+                    if self.has_prev {
+                        let prev = self.app_read_prev;
+                        opened = decrypt(dg, &h, &u, &prev, largest);
+                        old = true;
+                    }
+                }
+            }
+        } else {
+            opened = decrypt(dg, &h, &u, &read, largest);
+        }
+        let p = match opened {
+            Opened::Packet(p) => p,
+            Opened::Dropped => return next,
+            Opened::Reserved => {
+                self.close(PROTOCOL_VIOLATION, false, 0, now);
+                return dg.len();
+            }
+        };
+        if self.received[space].seen(p.pn) {
+            return next;
+        }
+        if old {
+            // Accept only packets older than the update.
+            match largest {
+                Some(l) => {
+                    if p.pn > l {
+                        return next;
+                    }
+                }
+                None => return next,
+            }
+        }
+        if rotate {
+            self.rotate_keys();
+        }
+        if space == APPLICATION && !early && self.has_early {
+            // A 1-RTT packet: the 0-RTT keys go (RFC 9001 section 4.9.3).
+            self.has_early = false;
+        }
+        if space == HANDSHAKE && !self.budget.validated {
+            // A Handshake packet proves the client's address (RFC 9000 section 8.1).
+            self.budget.validated = true;
+        }
+        if space == HANDSHAKE && self.has_keys[INITIAL] {
+            // The server discards Initial keys on its first Handshake packet (RFC 9001 section 4.9.1).
+            self.has_keys[INITIAL] = false;
+            let dir: &[u32] = if self.holds(hs) { HS_DIR[INITIAL] } else { &[] };
+            self.recovery.discard(INITIAL, &mut Held { chunks: &mut hs.chunks, dir, owner: self.serial });
+            self.probes[INITIAL] = 0;
+            // No ACK can go without the keys, so none is owed.
+            self.received[INITIAL].acked();
+        }
+        if p.start > p.end || p.end > dg.len() {
+            return next;
+        }
+        let dgrams = self.dgram_n;
+        let (eliciting, moving, deferred) = self.frames(dg, p.start, p.end, level, now, chain, key, tickets, hs, rings, fl);
+        if deferred {
+            self.dgram_n = dgrams;
+            return next;
+        }
+        // A non-probing packet, newer than any before, from another path: the client moved (section 9.2).
+        let newest = match largest {
+            Some(l) => p.pn > l,
+            None => true,
+        };
+        if self.on_path != PATH_SAME && space == APPLICATION && self.complete && moving && newest && self.state == OPEN {
+            self.migrate(now);
+            self.on_path = PATH_SAME;
+        }
+        self.received[space].add(p.pn, now);
+        // Not when the packet's own frames ended the space's keys (the client's Finished): no ACK can go then.
+        if eliciting && self.has_keys[space] {
+            self.received[space].elicited(now, space != APPLICATION, OWN_MAX_ACK_DELAY);
+        }
+        // Until the handshake is complete the client has IDLE_US in all, whatever it sends: there are few places for those.
+        if self.complete {
+            self.idle_at = now.saturating_add(self.idle_us());
+        }
+        next
+    }
+
+    /// The peer updated its keys: the next become current, both ways.
+    fn rotate_keys(&mut self) {
+        self.app_read_prev = self.keys_read[APPLICATION];
+        self.has_prev = true;
+        self.keys_read[APPLICATION] = self.app_read_next;
+        // Header protection keys never change.
+        self.keys_read[APPLICATION].hp = self.app_read_prev.hp;
+        self.app_secret_read = update_secret(self.version(), &self.app_secret_read);
+        let nxt = update_secret(self.version(), &self.app_secret_read);
+        self.app_read_next = Keys::from_secret(self.version(), CHACHA20, &nxt);
+        self.app_read_next.hp = self.app_read_prev.hp;
+        self.app_secret_write = update_secret(self.version(), &self.app_secret_write);
+        let hp = self.keys_write[APPLICATION].hp;
+        self.keys_write[APPLICATION] = Keys::from_secret(self.version(), CHACHA20, &self.app_secret_write);
+        self.keys_write[APPLICATION].hp = hp;
+        self.key_phase = !self.key_phase;
+        self.key_updates = self.key_updates.saturating_add(1);
+    }
+
+    /// The frames of a packet's payload: whether any was ack-eliciting. An error closes the connection.
+    /// Also whether any frame wasn't a probing one (PADDING, PATH_CHALLENGE, PATH_RESPONSE, NEW_CONNECTION_ID).
+    /// `level` is the packet's: INITIAL, HANDSHAKE, APPLICATION, or LEVEL_EARLY for 0-RTT.
+    fn frames(&mut self, dg: &[u8], start: usize, end: usize, level_in: usize, now: u64, chain: &[u8], key: &[u8; 32], tickets: &mut Tickets, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) -> (bool, bool, bool) {
+        let space = if level_in == LEVEL_EARLY { APPLICATION } else { level_in };
+        let mut p = start;
+        let mut eliciting = false;
+        let mut moving = false;
+        let level = if level_in == LEVEL_EARLY { 1 } else if space == INITIAL { 0 } else if space == HANDSHAKE { 2 } else { 3 };
+        for _ in 0..dg.len() {
+            if p < end && (self.state == HANDSHAKING || self.state == OPEN) {
+                let f = match read_frame(dg, p, end) {
+                    Ok(f) => f,
+                    Err(code) => {
+                        self.close(code, false, 0, now);
+                        return (eliciting, false, false);
+                    }
+                };
+                let bad = allowed(f.kind, level, true);
+                if bad != 0 {
+                    self.close(bad, false, f.kind as u64, now);
+                    return (eliciting, false, false);
+                }
+                if f.kind != PADDING && f.kind != PATH_CHALLENGE && f.kind != PATH_RESPONSE && f.kind != NEW_CONNECTION_ID {
+                    moving = true;
+                }
+                if f.kind != ACK && f.kind != ACK_ECN && f.kind != PADDING && f.kind != CONNECTION_CLOSE && f.kind != CONNECTION_CLOSE_APP {
+                    eliciting = true;
+                }
+                match self.frame(dg, &f, space, now, chain, key, tickets, level_in == LEVEL_EARLY, hs, rings, fl) {
+                    Ok(()) => {}
+                    Err(code) => {
+                        if code == DEFER {
+                            // No ring for its stream data: the packet is left as if it never came.
+                            return (eliciting, false, true);
+                        }
+                        self.close(code, false, f.kind as u64, now);
+                        return (eliciting, false, false);
+                    }
+                }
+                if f.next <= p {
+                    return (eliciting, moving, false);
+                }
+                p = f.next;
+            }
+        }
+        (eliciting, moving, false)
+    }
+
+    fn frame(&mut self, dg: &[u8], f: &Frame, space: usize, now: u64, chain: &[u8], key: &[u8; 32], tickets: &mut Tickets, early: bool, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) -> Result<(), u64> {
+        let kind = f.kind;
+        if kind == PADDING || kind == PING || kind == DATA_BLOCKED || kind == STREAMS_BLOCKED_BIDI || kind == STREAMS_BLOCKED_UNI {
+            return Ok(());
+        }
+        if kind == ACK || kind == ACK_ECN {
+            return self.ack(dg, f, space, now, hs, rings, fl);
+        }
+        if kind == CRYPTO {
+            if space >= 2 || f.start > f.end || f.end > dg.len() {
+                return Err(PROTOCOL_VIOLATION);
+            }
+            if !self.holds(hs) {
+                return Err(INTERNAL_ERROR);
+            }
+            let c = &mut hs.crypto[space];
+            c.recv.receive(&mut c.rbuf, &mut c.rbits, f.a, &dg[f.start..f.end], false)?;
+            return self.tls(space, now, chain, key, tickets, hs);
+        }
+        if kind == CONNECTION_CLOSE || kind == CONNECTION_CLOSE_APP {
+            self.drain(now);
+            return Ok(());
+        }
+        if kind == DATAGRAM_TO_END || kind == DATAGRAM_LEN {
+            // Not one that this server didn't say it takes (RFC 9221 section 3).
+            if !self.takes_datagrams || f.start > f.end || f.end > dg.len() {
+                return Err(PROTOCOL_VIOLATION);
+            }
+            let n = self.dgram_n;
+            if n < DATAGRAMS_IN {
+                self.dgram_from[n] = f.start;
+                self.dgram_to[n] = f.end;
+                self.dgram_early[n] = early;
+                self.dgram_n = n + 1;
+            }
+            return Ok(());
+        }
+        if kind == PATH_CHALLENGE {
+            // Answered on the path it came on (RFC 9000 section 8.2.2).
+            if self.on_path == PATH_SAME {
+                self.path_response = f.a;
+                self.path_response_due = true;
+            } else {
+                self.probe_response = f.a;
+                self.probe_response_due = true;
+            }
+            return Ok(());
+        }
+        if kind == PATH_RESPONSE {
+            if self.validating && f.a == self.challenge && self.on_path == PATH_SAME {
+                self.budget.validated = true;
+                self.validating = false;
+                self.challenge_due = false;
+            }
+            return Ok(());
+        }
+        if kind == NEW_CONNECTION_ID {
+            return self.new_peer_cid(f);
+        }
+        if kind == RETIRE_CONNECTION_ID {
+            return self.retire_own(f.a);
+        }
+        if kind == MAX_DATA {
+            if f.a > self.send_credit {
+                self.send_credit = f.a;
+            }
+            return Ok(());
+        }
+        if kind == MAX_STREAMS_BIDI || kind == MAX_STREAMS_UNI {
+            self.streams.allow(if kind == MAX_STREAMS_BIDI { BIDI } else { UNI }, f.a);
+            return Ok(());
+        }
+        // The rest name a stream.
+        let id = f.a;
+        let first = self.streams.opened_remote[if id & 2 == 0 { BIDI } else { UNI }];
+        let opened = self.streams.check(id, kind)?;
+        if opened {
+            // It opens those below it too (RFC 9000 section 3.2): their packets were lost or are late, and what they carry
+            // is no late copy. The client may not open more than there are slots for.
+            for k in 0..SLOTS as u64 {
+                let index = first.saturating_add(k);
+                if index < id >> 2 && self.new_slot((index << 2) | (id & 3)).is_none() {
+                    return Err(INTERNAL_ERROR);
+                }
+            }
+        }
+        let slot = match self.find_slot(id) {
+            Some(i) => i,
+            None => {
+                if !opened && id >> 2 < self.streams.opened_remote[if id & 2 == 0 { BIDI } else { UNI }] && !self.streams.is_local(id) {
+                    // A stream that finished and was forgotten: its frames are late copies.
+                    return Ok(());
+                }
+                if self.streams.is_local(id) {
+                    return Ok(());
+                }
+                match self.new_slot(id) {
+                    Some(i) => i,
+                    None => return Err(INTERNAL_ERROR),
+                }
+            }
+        };
+        if slot >= SLOTS {
+            return Err(INTERNAL_ERROR);
+        }
+        if kind >= STREAM && kind <= STREAM + 7 {
+            if f.start > f.end || f.end > dg.len() {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            let r = match self.take_ring(slot, rings) {
+                Some(r) => r,
+                None => return Err(DEFER),
+            };
+            if r >= rings.ring.len() {
+                return Err(INTERNAL_ERROR);
+            }
+            let ring = &mut rings.ring[r];
+            let s = &mut self.slots[slot];
+            if early {
+                s.early = true;
+            }
+            let grew = s.recv.receive(&mut ring.rbuf, &mut ring.rbits, f.b, &dg[f.start..f.end], f.fin)?;
+            self.conn_recv.add(grew)?;
+            self.events = self.events | EVENT_DATA;
+        } else if kind == RESET_STREAM {
+            let s = &mut self.slots[slot];
+            let grew = s.recv.on_reset(f.c, f.b)?;
+            self.conn_recv.add(grew)?;
+            // The bytes it won't read free the connection's window.
+            let base = self.slots[slot].recv.base;
+            self.conn_recv.consume(f.c.saturating_sub(base));
+            // Nothing of it was read, so the application may not know of it: its other direction ends here, or the stream would
+            // count against the client's limit for good.
+            let s = &mut self.slots[slot];
+            if base == 0 && s.has_send && !s.answered && !s.send.reset && !s.send.done() {
+                s.send.abandon();
+                s.reset_due = true;
+                s.reset_code = f.b;
+            }
+            self.events = self.events | EVENT_DATA;
+        } else if kind == STOP_SENDING {
+            let s = &mut self.slots[slot];
+            if s.has_send && !s.send.reset && !s.send.done() {
+                s.send.abandon();
+                s.reset_due = true;
+                s.reset_code = f.b;
+            }
+        } else if kind == MAX_STREAM_DATA {
+            self.slots[slot].send.allow(f.b);
+        }
+        self.collect(rings);
+        Ok(())
+    }
+
+    /// An ACK frame.
+    fn ack(&mut self, dg: &[u8], f: &Frame, space: usize, now: u64, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) -> Result<(), u64> {
+        if space >= 3 || f.a >= self.next_pn[space] {
+            // Acknowledging a packet never sent.
+            return Err(PROTOCOL_VIOLATION);
+        }
+        let mut smallest = [0u64; 32];
+        let mut largest = [0u64; 32];
+        let n = ack_ranges(dg, f, &mut smallest, &mut largest);
+        let delay = if space == APPLICATION {
+            let e = if self.peer_ack_delay_exponent > 20 { 20 } else { self.peer_ack_delay_exponent };
+            f.b.saturating_mul(1u64 << e)
+        } else {
+            0
+        };
+        if space == APPLICATION {
+            for k in 0..32 {
+                for j in 0..SKIPS {
+                    if k < n && smallest[k] <= self.skipped[j] && self.skipped[j] <= largest[k] {
+                        // A number this server skipped: the client acknowledges what it can't have got.
+                        return Err(PROTOCOL_VIOLATION);
+                    }
+                }
+            }
+        }
+        let held = self.holds(hs);
+        let settled = self.recovery.on_ack(space, &smallest, &largest, n, delay, now, &mut records(self.serial, self.flight, held, space, hs, fl));
+        self.settle(space, &settled, hs, rings, fl);
+        if space < 3 {
+            self.probes[space] = 0;
+        }
+        Ok(())
+    }
+
+    /// Handshake messages that came in CRYPTO frames at `space`.
+    fn tls(&mut self, space: usize, now: u64, chain: &[u8], key: &[u8; 32], tickets: &mut Tickets, hs: &mut Handshake) -> Result<(), u64> {
+        if space >= 2 {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        if !self.holds(hs) {
+            return Err(INTERNAL_ERROR);
+        }
+        // Gather what is readable after the bytes already gathered.
+        {
+            let c = &mut hs.crypto[space];
+            if c.msg_len < CRYPTO_IN {
+                let mut tmp = [0u8; CRYPTO_IN];
+                let room = CRYPTO_IN - c.msg_len;
+                let n = c.recv.read(&c.rbuf, &mut c.rbits, &mut tmp[..room]);
+                for i in 0..CRYPTO_IN {
+                    let k = c.msg_len.saturating_add(i);
+                    if i < n && k < CRYPTO_IN {
+                        c.msg[k] = tmp[i];
+                    }
+                }
+                c.msg_len = c.msg_len.saturating_add(n);
+                if c.msg_len > CRYPTO_IN {
+                    c.msg_len = CRYPTO_IN;
+                }
+            }
+        }
+        let have = hs.crypto[space].msg_len;
+        if have < 4 {
+            return Ok(());
+        }
+        let m = hs.crypto[space].msg;
+        let len = ((m[1] as usize) << 16) | ((m[2] as usize) << 8) | (m[3] as usize);
+        if len > CRYPTO_IN - 4 {
+            return Err(quic_stream::CRYPTO_BUFFER_EXCEEDED);
+        }
+        if have < len + 4 {
+            return Ok(());
+        }
+        if have > len + 4 {
+            // Nothing may follow a ClientHello, or the client's Finished.
+            return Err(UNEXPECTED_MESSAGE);
+        }
+        hs.crypto[space].msg_len = 0;
+        if space == INITIAL {
+            if self.hello_done || hs.waits || m[0] != 1 {
+                return Err(UNEXPECTED_MESSAGE);
+            }
+            return self.answer(&m[..len + 4], now, chain, key, tickets, hs);
+        }
+        if !self.hello_done || self.complete || m[0] != 20 || len != LEN {
+            return Err(UNEXPECTED_MESSAGE);
+        }
+        if !same(&m[4..4 + LEN], &self.expected_finished) {
+            return Err(DECRYPT_ERROR);
+        }
+        // A ticket for the next connection (RFC 8446 section 4.6.1), its PSK from the resumption master secret
+        // over the whole handshake, the client's Finished included.
+        self.transcript.update(&m[..len + 4]);
+        let res_master = resumption_master_in(&TLS, &self.master, &self.transcript.finish());
+        self.issue_ticket(&res_master, now, tickets)?;
+        self.complete = true;
+        self.state = OPEN;
+        self.handshake_done_due = true;
+        self.recovery.confirm_handshake();
+        // The handshake is confirmed at the server: its Handshake keys go (RFC 9001 section 4.9.2).
+        self.has_keys[HANDSHAKE] = false;
+        let dir: &[u32] = if self.holds(hs) { HS_DIR[HANDSHAKE] } else { &[] };
+        self.recovery.discard(HANDSHAKE, &mut Held { chunks: &mut hs.chunks, dir, owner: self.serial });
+        self.probes[HANDSHAKE] = 0;
+        // An ACK owed in Handshake can't go now that the keys have: owed, it would keep `deadline` at zero, and the
+        // program awake every millisecond, for the connection's life.
+        self.received[HANDSHAKE].acked();
+        self.events = self.events | EVENT_COMPLETE;
+        Ok(())
+    }
+
+    /// A NewSessionTicket, sent in 1-RTT CRYPTO frames once the handshake is complete. Its nonce, age_add and the
+    /// ticket's own nonce come from SHA-256 over the connection's secret random bytes.
+    fn issue_ticket(&mut self, res_master: &[u8; LEN], now: u64, tickets: &mut Tickets) -> Result<(), u64> {
+        let mut d = Sha256::new();
+        d.update(b"quic session ticket");
+        d.update(&self.random);
+        d.update(&self.ephemeral);
+        d.update(&self.kem_seed);
+        let r = d.finish();
+        let mut nonce = [0u8; 12];
+        for i in 0..12 {
+            nonce[i] = r[i];
+        }
+        let age_add = ((r[12] as u32) << 24) | ((r[13] as u32) << 16) | ((r[14] as u32) << 8) | (r[15] as u32);
+        let psk = resumption_psk_in(&TLS, res_master, &[0]);
+        let t = Ticket { issued_ms: now / 1000, age_add, psk, alpn: self.alpn, alpn_len: self.alpn_len };
+        let mut sealed = [0u8; TICKET];
+        tickets.seal(self.version(), self.takes_datagrams, &nonce, &t, &mut sealed);
+        let mut msg = [0u8; 256];
+        let n = match hello::new_session_ticket(&mut msg, LIFETIME_S, age_add, 0, &sealed) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        if n > msg.len() {
+            return Err(INTERNAL_ERROR);
+        }
+        let c = &mut self.crypto_app;
+        if c.send.write(&mut c.sbuf, &mut c.sent, &mut c.ackd, &msg[..n]) != n {
+            return Err(INTERNAL_ERROR);
+        }
+        Ok(())
+    }
+
+    /// The ClientHello: the server's flight, and the keys.
+    fn answer(&mut self, ch: &[u8], now: u64, chain: &[u8], key: &[u8; 32], tickets: &mut Tickets, hs: &mut Handshake) -> Result<(), u64> {
+        let x = match extras(ch, self.alpn()) {
+            Some(x) => x,
+            None => return Err(DECODE_ERROR),
+        };
+        // `tls_wire` knows ALPN only for HTTP; QUIC's is read here. In a copy for `tls_wire`, the ALPN extension's
+        // type becomes a GREASE value (RFC 8701), which it skips. The transcript takes the ClientHello as sent.
+        if ch.len() > CRYPTO_IN {
+            return Err(DECODE_ERROR);
+        }
+        let mut copy = [0u8; CRYPTO_IN];
+        for i in 0..ch.len() {
+            copy[i] = ch[i];
+        }
+        if x.has_alpn && x.alpn_at < ch.len() && ch.len() - x.alpn_at > 1 {
+            copy[x.alpn_at] = 0xfa;
+            copy[x.alpn_at + 1] = 0xfa;
+        }
+        // `tls_wire` chooses the group: a share for X25519MLKEM768, else SecP256r1MLKEM768, else x25519 (Go); or,
+        // with none of those shares, the first of them the client lists, to ask for (Retry).
+        let (mut h, go) = match client_hello(&copy[..ch.len()]) {
+            Ok(Accepted::Go(h)) => (h, true),
+            Ok(Accepted::Retry(h)) => (h, false),
+            Err(alert) => return Err(CRYPTO_ERROR + alert as u64),
+        };
+        if !x.session_id_empty {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        if !x.alpn_ok {
+            return Err(NO_APPLICATION_PROTOCOL);
+        }
+        if !x.has_params || x.params_start > x.params_end || x.params_end > ch.len() {
+            return Err(MISSING_EXTENSION);
+        }
+        let params = match read_params(&ch[x.params_start..x.params_end], false) {
+            Some(p) => p,
+            None => return Err(TRANSPORT_PARAMETER_ERROR),
+        };
+        // initial_source_connection_id must be the client's Source Connection ID (RFC 9000 section 7.3).
+        if !params.has(INITIAL_SCID) || !same(params.cid(INITIAL_SCID), self.peer_cid()) {
+            return Err(TRANSPORT_PARAMETER_ERROR);
+        }
+        // The version the client meant must be the one its packets have, or someone changed them (RFC 9368 section 4).
+        if params.chosen_version != 0 && params.chosen_version != self.version() {
+            return Err(VERSION_NEGOTIATION_ERROR);
+        }
+        self.apply_params(&params);
+        // After a HelloRetryRequest the share must be for the group it asked for (RFC 8446 section 4.1.2).
+        if self.retried_hello && (!go || h.group != self.retry_group) {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        if !go {
+            // No share this server can use: once, a HelloRetryRequest for the group `tls_wire` chose (section 4.1.4).
+            return self.retry_hello(ch, &mut h, hs);
+        }
+        let mut shared = [0u8; 64];
+        let mut share = [0u8; REPLY_MOST];
+        let ours = public_key(&self.ephemeral);
+        let (shared_len, share_len) = if h.group == tls_wire::GROUP_SECP256R1MLKEM768 {
+            // SecP256r1MLKEM768: the client's share is an uncompressed P-256 point then an ML-KEM-768 encapsulation
+            // key; the server's, its point then the ciphertext; the secret, ECDH's then ML-KEM's (P-256 first).
+            let mut peer = [0u8; 65];
+            let mut ek = [0u8; EK768];
+            for i in 0..65 {
+                peer[i] = h.p256_hybrid_share[i];
+            }
+            for i in 0..EK768 {
+                ek[i] = h.p256_hybrid_share[65 + i];
+            }
+            let dh = match p256_shared(&self.p256_key, &peer) {
+                Some(s) => s,
+                None => return Err(ILLEGAL_PARAMETER),
+            };
+            let point = match p256::public_key(&self.p256_key) {
+                Some(p) => p,
+                None => return Err(INTERNAL_ERROR),
+            };
+            let mut ct = [0u8; CT768];
+            let secret = match encaps768(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return Err(ILLEGAL_PARAMETER),
+            };
+            for i in 0..32 {
+                shared[i] = dh[i];
+                shared[32 + i] = secret[i];
+            }
+            for i in 0..65 {
+                share[i] = point[i];
+            }
+            for i in 0..CT768 {
+                share[65 + i] = ct[i];
+            }
+            (64, P256_HYBRID_REPLY)
+        } else if h.group == tls_wire::GROUP_X25519MLKEM768 {
+            // X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): the client's share is an ML-KEM-768 encapsulation key
+            // then an x25519 key; the server's, the ciphertext then its x25519 key; the secret, ML-KEM's then x25519's.
+            let mut ek = [0u8; EK768];
+            let mut peer = [0u8; 32];
+            for i in 0..EK768 {
+                ek[i] = h.hybrid_share[i];
+            }
+            for i in 0..32 {
+                peer[i] = h.hybrid_share[EK768 + i];
+            }
+            let mut ct = [0u8; CT768];
+            let secret = match encaps768(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return Err(ILLEGAL_PARAMETER),
+            };
+            let dh = x25519(&self.ephemeral, &peer);
+            if is_zero(&dh) {
+                return Err(ILLEGAL_PARAMETER);
+            }
+            for i in 0..32 {
+                shared[i] = secret[i];
+                shared[32 + i] = dh[i];
+                share[CT768 + i] = ours[i];
+            }
+            for i in 0..CT768 {
+                share[i] = ct[i];
+            }
+            (64, HYBRID_REPLY)
+        } else {
+            let dh = x25519(&self.ephemeral, &h.key_share);
+            if is_zero(&dh) {
+                return Err(HANDSHAKE_FAILURE);
+            }
+            for i in 0..32 {
+                shared[i] = dh[i];
+                share[i] = ours[i];
+            }
+            (32, 32)
+        };
+        // Resumption (RFC 8446 section 4.2.11): the first identity, if it is a ticket of this server's for this
+        // protocol, within its lifetime, with psk_dhe_ke offered; then its binder must be right.
+        let mut psk = [0u8; LEN];
+        let mut resumed = false;
+        let mut early_ok = false;
+        let now_ms = now / 1000;
+        if x.has_psk && x.psk_dhe && x.identity_start <= x.identity_end && x.identity_end <= ch.len()
+            && x.binders_at <= ch.len() && x.binder_start <= x.binder_end && x.binder_end <= ch.len()
+        {
+            if let Some(t) = tickets.open(self.version(), self.takes_datagrams, &ch[x.identity_start..x.identity_end]) {
+                let alive = now_ms >= t.issued_ms && now_ms - t.issued_ms <= (LIFETIME_S as u64) * 1000;
+                let n = if t.alpn_len > ALPN_MOST { 0 } else { t.alpn_len };
+                if alive && same(&t.alpn[..n], self.alpn()) {
+                    let mut partial = self.transcript;
+                    partial.update(&ch[..x.binders_at]);
+                    let want = verify_data_in(&TLS, &res_binder_key_in(&TLS, &t.psk), &partial.finish());
+                    if x.binder_end - x.binder_start != LEN || !same(&ch[x.binder_start..x.binder_end], &want) {
+                        return Err(DECRYPT_ERROR);
+                    }
+                    psk = t.psk;
+                    resumed = true;
+                    // 0-RTT (section 8): asked for, in a first ClientHello, the age the client reports within the
+                    // window of the age it should be, and this ClientHello not seen before within it.
+                    if x.early_data && !self.retried_hello {
+                        let expected = now_ms - t.issued_ms;
+                        let reported = x.obfuscated_age.wrapping_sub(t.age_add) as u64;
+                        let gap = if reported > expected { reported - expected } else { expected - reported };
+                        if gap <= WINDOW_MS && tickets.first_use(&ch[x.binder_start..x.binder_end], now_ms) {
+                            early_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.transcript.update(ch);
+        if early_ok {
+            let hello_hash = self.transcript.finish();
+            self.early_keys = Keys::from_secret(self.version(), CHACHA20, &client_early_in(&TLS, &psk, &hello_hash));
+            self.has_early = true;
+            self.early_accepted = true;
+        }
+        self.resumed = resumed;
+        let mut out = [0u8; 1500];
+        let n = match hello::server_hello(&mut out, &self.random, h.group, &share[..share_len], resumed) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        self.transcript.update(&out[..n]);
+        if !hs.crypto[INITIAL].queue(&out[..n]) {
+            return Err(INTERNAL_ERROR);
+        }
+        let secrets = if resumed {
+            handshake_psk_in(&TLS, &psk, &shared[..shared_len], &self.transcript.finish())
+        } else {
+            handshake_in(&TLS, &shared[..shared_len], &self.transcript.finish())
+        };
+        self.master = secrets.master;
+        self.keys_read[HANDSHAKE] = Keys::from_secret(self.version(), CHACHA20, &secrets.client_handshake);
+        self.keys_write[HANDSHAKE] = Keys::from_secret(self.version(), CHACHA20, &secrets.server_handshake);
+        self.has_keys[HANDSHAKE] = true;
+        self.flight(chain, resumed, early_ok, hs)?;
+        hs.server_secret = secrets.server_handshake;
+        hs.client_secret = secrets.client_handshake;
+        let _ = now;
+        if resumed {
+            return self.finish_flight(hs);
+        }
+        if hs.apart {
+            hs.waits = true;
+            return Ok(());
+        }
+        let (sig, s_len) = match sign(key, &signed_content(&self.transcript.finish())) {
+            Some(v) => v,
+            None => return Err(INTERNAL_ERROR),
+        };
+        if s_len > sig.len() {
+            return Err(INTERNAL_ERROR);
+        }
+        self.certified(&sig[..s_len], hs)
+    }
+
+    /// The text that this connection's handshake needs signed before it goes on, if it waits for that: what a CertificateVerify signs,
+    /// with ECDSA over P-256 and SHA-256. The answer goes to `signed`, before the next `receive`.
+    pub fn unsigned(&self, hs: &Handshake) -> Option<[u8; 130]> {
+        if self.holds(hs) && hs.waits { Some(signed_content(&self.transcript.finish())) } else { None }
+    }
+
+    /// Goes on with the signature of what `unsigned` gave, in DER. An empty one says that there is none: the connection closes.
+    pub fn signed(&mut self, signature: &[u8], now: u64, hs: &mut Handshake) {
+        if !self.holds(hs) || !hs.waits {
+            return;
+        }
+        hs.waits = false;
+        if signature.is_empty() || self.certified(signature, hs).is_err() {
+            self.close(INTERNAL_ERROR, false, 0, now);
+        }
+    }
+
+    /// The CertificateVerify with this signature, queued at Handshake, and the rest of the server's flight.
+    fn certified(&mut self, signature: &[u8], hs: &mut Handshake) -> Result<(), u64> {
+        let mut out = [0u8; CRYPTO_OUT];
+        let n = match certificate_verify(&mut out, signature) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        if n > out.len() {
+            return Err(INTERNAL_ERROR);
+        }
+        self.transcript.update(&out[..n]);
+        if !hs.crypto[HANDSHAKE].queue(&out[..n]) {
+            return Err(INTERNAL_ERROR);
+        }
+        self.finish_flight(hs)
+    }
+
+    /// The server's Finished, queued at Handshake, and the keys of 1-RTT packets. The handshake's secrets are cleared.
+    fn finish_flight(&mut self, hs: &mut Handshake) -> Result<(), u64> {
+        let server_secret = hs.server_secret;
+        let client_secret = hs.client_secret;
+        hs.server_secret = [0; LEN];
+        hs.client_secret = [0; LEN];
+        let f = verify_data_in(&TLS, &server_secret, &self.transcript.finish());
+        let mut fin = [0u8; 64];
+        let n = match finished(&mut fin, &f) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        self.transcript.update(&fin[..n]);
+        if !hs.crypto[HANDSHAKE].queue(&fin[..n]) {
+            return Err(INTERNAL_ERROR);
+        }
+        let through = self.transcript.finish();
+        let (c_app, s_app) = application_in(&TLS, &self.master, &through);
+        self.expected_finished = verify_data_in(&TLS, &client_secret, &through);
+        self.app_secret_read = c_app;
+        self.app_secret_write = s_app;
+        self.keys_read[APPLICATION] = Keys::from_secret(self.version(), CHACHA20, &c_app);
+        self.keys_write[APPLICATION] = Keys::from_secret(self.version(), CHACHA20, &s_app);
+        let mut nx = Keys::from_secret(self.version(), CHACHA20, &update_secret(self.version(), &c_app));
+        nx.hp = self.keys_read[APPLICATION].hp;
+        self.app_read_next = nx;
+        self.has_keys[APPLICATION] = true;
+        self.hello_done = true;
+        Ok(())
+    }
+
+    /// A HelloRetryRequest asking for a share of the group `tls_wire` chose, queued at Initial. The transcript starts again from the
+    /// first ClientHello's hash as a message_hash (RFC 8446 section 4.4.1), then the HelloRetryRequest; the second
+    /// ClientHello follows in the same Initial CRYPTO stream.
+    fn retry_hello(&mut self, ch: &[u8], h: &mut tls_wire::Hello, hs: &mut Handshake) -> Result<(), u64> {
+        let mut t = Sha256::new();
+        t.update(&[254, 0, 0, 32]);
+        t.update(&digest(ch));
+        self.retry_group = h.group;
+        let mut out = [0u8; 256];
+        let n = match hello_retry_request(&mut out, h) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        if n > out.len() {
+            return Err(INTERNAL_ERROR);
+        }
+        t.update(&out[..n]);
+        self.transcript = t;
+        if !hs.crypto[INITIAL].queue(&out[..n]) {
+            return Err(INTERNAL_ERROR);
+        }
+        self.retried_hello = true;
+        Ok(())
+    }
+
+    /// EncryptedExtensions, then the Certificate unless the PSK was taken (a resumption shows no certificate and signs nothing,
+    /// RFC 8446 section 4.4.2), queued at Handshake.
+    fn flight(&mut self, chain: &[u8], resumed: bool, early: bool, hs: &mut Handshake) -> Result<(), u64> {
+        let mut params = [0u8; 256];
+        let pn = match write_params(&mut params, 0, &self.own_params()) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        let mut out = [0u8; CRYPTO_OUT];
+        let alpn = self.alpn;
+        let alpn_len = if self.alpn_len > ALPN_MOST { 0 } else { self.alpn_len };
+        let n = match encrypted_extensions(&mut out, &alpn[..alpn_len], &params[..pn], early) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        self.transcript.update(&out[..n]);
+        if !hs.crypto[HANDSHAKE].queue(&out[..n]) {
+            return Err(INTERNAL_ERROR);
+        }
+        if resumed {
+            return Ok(());
+        }
+        let n = match certificate(&mut out, chain) {
+            Some(n) => n,
+            None => return Err(INTERNAL_ERROR),
+        };
+        self.transcript.update(&out[..n]);
+        if !hs.crypto[HANDSHAKE].queue(&out[..n]) {
+            return Err(INTERNAL_ERROR);
+        }
+        Ok(())
+    }
+
+    /// This server's transport parameters.
+    fn own_params(&self) -> Params {
+        let mut p = Params::new();
+        p.set_cid(ORIGINAL_DCID, self.admission.odcid());
+        p.set_cid(INITIAL_SCID, &self.own_cid);
+        if self.admission.retried {
+            p.set_cid(RETRY_SCID, self.admission.dcid());
+        }
+        p.set_token(&self.reset_token);
+        p.set(MAX_IDLE_TIMEOUT, IDLE_US / 1000);
+        p.set(MAX_UDP_PAYLOAD_SIZE, 1472);
+        p.set(INITIAL_MAX_DATA, (SLOTS * RECV_RING) as u64);
+        p.set(INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, RECV_RING as u64);
+        p.set(INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, RECV_RING as u64);
+        p.set(INITIAL_MAX_STREAM_DATA_UNI, RECV_RING as u64);
+        p.set(INITIAL_MAX_STREAMS_BIDI, MAX_BIDI);
+        p.set(INITIAL_MAX_STREAMS_UNI, MAX_UNI);
+        p.set(ACTIVE_CONNECTION_ID_LIMIT, PEER_CIDS as u64);
+        p.set_versions(self.version(), &[VERSION_2, VERSION]);
+        if self.takes_datagrams {
+            p.max_datagram = Some(65535);
+        }
+        p
+    }
+
+    /// The connection's QUIC version, 1 or 2: the one its first Initial came in. There is no upgrade of a client that
+    /// starts with the other.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The client's transport parameters.
+    fn apply_params(&mut self, p: &Params) {
+        self.peer_idle = p.ints[MAX_IDLE_TIMEOUT];
+        self.client_most = p.ints[MAX_UDP_PAYLOAD_SIZE];
+        self.send_credit = p.ints[INITIAL_MAX_DATA];
+        self.peer_datagram = match p.max_datagram {
+            Some(v) => v,
+            None => 0,
+        };
+        // What this server may send: on the client's bidirectional streams (its bidi_local), on this server's
+        // bidirectional ones (its bidi_remote), and on this server's unidirectional ones.
+        self.peer_stream_data = [
+            p.ints[INITIAL_MAX_STREAM_DATA_BIDI_LOCAL],
+            p.ints[INITIAL_MAX_STREAM_DATA_BIDI_REMOTE],
+            p.ints[INITIAL_MAX_STREAM_DATA_UNI],
+        ];
+        self.streams.allow(BIDI, p.ints[INITIAL_MAX_STREAMS_BIDI]);
+        self.streams.allow(UNI, p.ints[INITIAL_MAX_STREAMS_UNI]);
+        self.peer_ack_delay_exponent = p.ints[ACK_DELAY_EXPONENT];
+        let mad = p.ints[MAX_ACK_DELAY].saturating_mul(1000);
+        self.recovery.max_ack_delay = mad;
+        let limit = p.ints[ACTIVE_CONNECTION_ID_LIMIT];
+        self.peer_cid_limit = if limit > OWN_CIDS as u64 { OWN_CIDS as u64 } else { limit };
+    }
+
+    /// The next stream with something to read (data, or its end), if any.
+    pub fn readable(&self) -> Option<u64> {
+        let mut found: Option<u64> = None;
+        for i in 0..SLOTS {
+            let s = &self.slots[i];
+            if found.is_none() && s.used && s.has_recv && !s.recv.reset
+                && (s.recv.readable() > 0 || (s.recv.finished() && !s.fin_told))
+            {
+                found = Some(s.id);
+            }
+        }
+        found
+    }
+
+    /// Reads stream `id` into `out`: how many bytes, and whether its end was reached.
+    pub fn read(&mut self, id: u64, out: &mut [u8], rings: &mut Rings) -> (usize, bool) {
+        self.give_back_quiet(rings);
+        let i = match self.find_slot(id) {
+            Some(i) => i,
+            None => return (0, false),
+        };
+        if i >= SLOTS {
+            return (0, false);
+        }
+        if !self.slots[i].has_recv {
+            return (0, false);
+        }
+        let n = match self.ring_of(i, rings) {
+            Some(r) => {
+                if r < rings.ring.len() {
+                    let ring = &mut rings.ring[r];
+                    self.slots[i].recv.read(&ring.rbuf, &mut ring.rbits, out)
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        let s = &mut self.slots[i];
+        let fin = s.recv.finished() && !s.fin_told;
+        if fin {
+            s.fin_told = true;
+        }
+        if s.recv.next_limit(RECV_RING).is_some() {
+            s.max_due = true;
+        }
+        self.conn_recv.consume(n as u64);
+        if self.conn_recv.next_limit().is_some() {
+            self.max_data_due = true;
+        }
+        self.collect(rings);
+        (n, fin)
+    }
+
+    /// Whether any of stream `id`'s data came in 0-RTT: a request that may have been replayed, which only safe
+    /// methods may be answered for (RFC 9114 section 10.9).
+    pub fn is_early(&self, id: u64) -> bool {
+        match self.find_slot(id) {
+            Some(i) => i < SLOTS && self.slots[i].early,
+            None => false,
+        }
+    }
+
+    /// Writes to stream `id`: how many bytes the ring took.
+    pub fn write(&mut self, id: u64, data: &[u8], rings: &mut Rings) -> usize {
+        match self.find_slot(id) {
+            Some(i) => {
+                if i >= SLOTS {
+                    return 0;
+                }
+                if !self.slots[i].has_send || self.slots[i].body != NO_RING || data.is_empty() {
+                    return 0;
+                }
+                let r = match self.take_ring(i, rings) {
+                    Some(r) => r,
+                    None => return 0,
+                };
+                if r >= rings.ring.len() {
+                    return 0;
+                }
+                let ring = &mut rings.ring[r];
+                self.slots[i].send.write(&mut ring.sbuf, &mut ring.sent, &mut ring.ackd, data)
+            }
+            None => 0,
+        }
+    }
+
+    /// Ends stream `id`.
+    pub fn finish(&mut self, id: u64) {
+        match self.find_slot(id) {
+            Some(i) => {
+                if i < SLOTS && self.slots[i].body == NO_RING {
+                    self.slots[i].send.finish();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Opens a unidirectional stream of this server's.
+    pub fn open_uni(&mut self) -> Option<u64> {
+        let id = self.streams.open(UNI)?;
+        match self.new_slot(id) {
+            Some(_) => Some(id),
+            None => None,
+        }
+    }
+
+    /// A datagram for the other path the client probed from: a PATH_RESPONSE, padded to 1200 bytes if that is
+    /// within three times what came on that path, and never more.
+    pub fn probe_datagram(&mut self, out: &mut [u8], now: u64, fl: &mut Flights) -> Option<usize>
+        ensures { elim result [ Some n ↦ (self.new.probe_budget.validated ≡ false → self.new.probe_budget.sent ≤ 3 * self.new.probe_budget.received) | None ↦ ⊤ ] }
+    {
+        if !self.probe_response_due || !self.complete || self.state != OPEN || !self.app_room(fl) {
+            return None;
+        }
+        let allowance = self.probe_budget.allowance();
+        let most = if out.len() < DATAGRAM { out.len() } else { DATAGRAM };
+        let limit = if allowance < most as u64 { allowance as usize } else { most };
+        let pn = self.next_pn[APPLICATION];
+        let acked = if self.recovery.spaces[APPLICATION].any_acked { Some(self.recovery.spaces[APPLICATION].largest_acked) } else { None };
+        let pn_len = pn_length(pn, acked);
+        let overhead = self.header_len(APPLICATION, pn_len) + TAG;
+        if limit <= overhead + 9 {
+            return None;
+        }
+        let body = limit - overhead;
+        if body > DATAGRAM {
+            return None;
+        }
+        let mut pay = [0u8; DATAGRAM];
+        let mut f = Frame::new(PATH_RESPONSE);
+        f.a = self.probe_response;
+        write_frame(&mut pay[..body], 0, &f, b"")?;
+        let keys = self.keys_write[APPLICATION];
+        let end = seal_short(out, 0, self.peer_cid(), self.key_phase, pn, pn_len, &pay[..body], &keys)?;
+        if end == 0 || end > out.len() {
+            return None;
+        }
+        if !self.probe_budget.spend(end as u64) {
+            return None;
+        }
+        if let Some(f) = self.flight_of(fl) {
+            let mut held = Held { chunks: &mut *fl.chunk, dir: dir_of(&*fl.flight, &*fl.wide, f, self.serial), owner: self.serial };
+            self.recovery.on_sent(APPLICATION, pn, now, end as u64, true, true, &NO_RECORD, &mut held);
+        }
+        self.next_pn[APPLICATION] = pn.saturating_add(1);
+        self.probe_response_due = false;
+        Some(end)
+    }
+
+    /// Takes DATAGRAM frames (RFC 9221) from now on, and says so to the client: to be called before the first `receive`. All
+    /// the program's connections should, or none: a ticket is good for one kind only.
+    pub fn take_datagrams(&mut self) {
+        self.takes_datagrams = true;
+    }
+
+    /// The `i`th DATAGRAM frame that the last `receive` read: where its data starts and ends in the UDP datagram given to
+    /// it, and whether it came in 0-RTT, which someone may replay. At most DATAGRAMS_IN.
+    pub fn datagram_in(&self, i: usize) -> Option<(usize, usize, bool)> {
+        if i < self.dgram_n && i < DATAGRAMS_IN {
+            Some((self.dgram_from[i], self.dgram_to[i], self.dgram_early[i]))
+        } else {
+            None
+        }
+    }
+
+    /// The most data that a DATAGRAM frame can carry to the client now; None if it takes none.
+    pub fn datagram_room(&self) -> Option<usize> {
+        // The packet's header and tag; the frame's type and its length, in two bytes.
+        let over = self.header_len(APPLICATION, 4) + TAG + 3;
+        if self.peer_datagram < 4 || self.size <= over {
+            return None;
+        }
+        let room = self.size - over;
+        let most = self.peer_datagram - 3;
+        Some(if most < room as u64 { most as usize } else { room })
+    }
+
+    /// `data` in a DATAGRAM frame, in a UDP datagram of its own to send at once. None if it can't go: the client takes none
+    /// or none so long, the handshake isn't complete, or the congestion window or pacing holds it back (`sends_at` doesn't
+    /// tell when). The program then drops it or tries again. It is never sent twice: once lost, it is lost.
+    pub fn send_datagram(&mut self, out: &mut [u8], data: &[u8], now: u64, fl: &mut Flights) -> Option<usize>
+        ensures { elim result [ Some n ↦ (self.new.budget.validated ≡ false → self.new.budget.sent ≤ 3 * self.new.budget.received) | None ↦ ⊤ ] }
+    {
+        if !self.complete || self.state != OPEN || data.len() > self.datagram_room()? {
+            return None;
+        }
+        if !self.may_send(now) || !self.app_room(fl) {
+            return None;
+        }
+        let allowance = self.budget.allowance();
+        let mut limit = if out.len() < self.size { out.len() } else { self.size };
+        if allowance < limit as u64 {
+            limit = allowance as usize;
+        }
+        let pn = self.next_pn[APPLICATION];
+        let acked = if self.recovery.spaces[APPLICATION].any_acked { Some(self.recovery.spaces[APPLICATION].largest_acked) } else { None };
+        let pn_len = pn_length(pn, acked);
+        let start = self.header_len(APPLICATION, pn_len);
+        if limit <= start + TAG {
+            return None;
+        }
+        let end = write_frame(&mut out[start..limit - TAG], 0, &Frame::new(DATAGRAM_LEN), data)?;
+        let keys = self.keys_write[APPLICATION];
+        let n = seal_short_there(out, 0, self.peer_cid(), self.key_phase, pn, pn_len, start, end, &keys)?;
+        if n == 0 || n > out.len() || !self.budget.spend(n as u64) {
+            return None;
+        }
+        // Its record holds nothing to send again.
+        if let Some(f) = self.flight_of(fl) {
+            let mut held = Held { chunks: &mut *fl.chunk, dir: dir_of(&*fl.flight, &*fl.wide, f, self.serial), owner: self.serial };
+            self.recovery.on_sent(APPLICATION, pn, now, n as u64, true, true, &NO_RECORD, &mut held);
+        }
+        self.next_pn[APPLICATION] = pn.saturating_add(1);
+        Some(n)
+    }
+
+    /// The next datagram to send, if any; within the anti-amplification limit.
+    pub fn datagram(&mut self, out: &mut [u8], now: u64, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights) -> Option<usize>
+        ensures { elim result [ Some n ↦ (self.new.budget.validated ≡ false → self.new.budget.sent ≤ 3 * self.new.budget.received) | None ↦ ⊤ ] }
+    {
+        self.datagram_with(out, now, hs, rings, fl, &Piece { id: 0, offset: 0, bytes: b"" })
+    }
+
+    /// The same, with a piece of the file that one of its streams sends (`body_need`).
+    pub fn datagram_with(&mut self, out: &mut [u8], now: u64, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights, piece: &Piece) -> Option<usize>
+        ensures { elim result [ Some n ↦ (self.new.budget.validated ≡ false → self.new.budget.sent ≤ 3 * self.new.budget.received) | None ↦ ⊤ ] }
+    {
+        self.settle_rings(rings, now, fl);
+        if self.state == DRAINING || self.state == CLOSED {
+            return None;
+        }
+        let allowance = self.budget.allowance();
+        let mut limit = if out.len() < self.size { out.len() } else { self.size };
+        if allowance < limit as u64 {
+            limit = allowance as usize;
+        }
+        if limit < 64 {
+            return None;
+        }
+        self.send_at = u64::MAX;
+        let built = match self.try_size(out, allowance, now, hs, fl) {
+            Some(n) => Some(n),
+            None => self.assemble(out, limit, now, hs, rings, fl, piece),
+        };
+        let n = match built {
+            Some(n) => n,
+            None => {
+                self.waits(now, rings);
+                self.try_later(now);
+                return None;
+            }
+        };
+        if n == 0 || n > out.len() {
+            return None;
+        }
+        if !self.budget.spend(n as u64) {
+            return None;
+        }
+        Some(n)
+    }
+
+    /// Lets the connection look for the largest datagram its path takes, `most` bytes at most (1,472 over IPv4, 1,452 over
+    /// IPv6). Without it, datagrams stay at 1,200 bytes.
+    pub fn try_sizes(&mut self, most: usize) {
+        self.family_most = most;
+    }
+
+    /// Datagrams are of 1,200 bytes again, and larger ones aren't tried before `after`.
+    fn back_to_small(&mut self, after: u64) {
+        self.size = DATAGRAM;
+        self.recovery.set_datagram(DATAGRAM as u64);
+        self.try_at = 0;
+        self.trying = false;
+        self.try_after = after;
+        self.try_round = self.try_round.wrapping_add(1);
+    }
+
+    /// A datagram of the next size to try, when one is due: a PING and padding. If it is acknowledged, datagrams grow to it.
+    fn try_size(&mut self, out: &mut [u8], allowance: u64, now: u64, hs: &mut Handshake, fl: &mut Flights) -> Option<usize> {
+        if !self.complete || self.state != OPEN || self.validating || self.trying || now < self.try_after || self.sent_total < TRY_AFTER
+            || self.try_at >= SIZES.len()
+        {
+            return None;
+        }
+        let size = SIZES[self.try_at];
+        if size > self.family_most || size as u64 > self.client_most || size as u64 > allowance || size > out.len()
+            || !self.recovery.can_send(size as u64) || !self.recovery.bbr.may_send(now) || !self.app_room(fl)
+        {
+            return None;
+        }
+        let pn = self.next_pn[APPLICATION];
+        let acked = if self.recovery.spaces[APPLICATION].any_acked { Some(self.recovery.spaces[APPLICATION].largest_acked) } else { None };
+        let pn_len = pn_length(pn, acked);
+        let start = self.header_len(APPLICATION, pn_len);
+        if size <= start + TAG {
+            return None;
+        }
+        let body = size - start - TAG;
+        out[start] = PING;
+        for i in 1..body {
+            out[start + i] = 0;
+        }
+        let keys = self.keys_write[APPLICATION];
+        let end = seal_short_there(out, 0, self.peer_cid(), self.key_phase, pn, pn_len, start, body, &keys)?;
+        let mut meta = Meta::new(1);
+        meta.push(item(ITEM_SIZE, 0, self.try_round, size as u64, 0, false));
+        self.record(APPLICATION, pn, now, end as u64, true, true, &meta, hs, fl);
+        self.next_pn[APPLICATION] = pn.saturating_add(1);
+        self.trying = true;
+        self.try_sent = now;
+        Some(end)
+    }
+
+    /// Builds a datagram of at most `limit` bytes into `out`: a packet per level with something to send.
+    fn assemble(&mut self, out: &mut [u8], limit: usize, now: u64, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights, piece: &Piece) -> Option<usize> {
+        if limit > out.len() {
+            return None;
+        }
+        let wants = [self.wants(INITIAL, now, hs, rings), self.wants(HANDSHAKE, now, hs, rings), self.wants(APPLICATION, now, hs, rings)];
+        let initial_eliciting = wants[INITIAL] == 2;
+        // A datagram with a PATH_CHALLENGE is padded to 1200 bytes when the budget allows (section 8.2.1).
+        let pad_challenge = wants[APPLICATION] == 2 && self.challenge_due && self.complete && limit >= DATAGRAM;
+        let mut last: usize = 3;
+        for s in 0..3usize {
+            if wants[s] > 0 {
+                last = s;
+            }
+        }
+        if last == 3 {
+            return None;
+        }
+        // A datagram with an ack-eliciting Initial is padded to 1200 bytes (RFC 9000 section 14.1).
+        if initial_eliciting && limit < DATAGRAM {
+            return None;
+        }
+        let mut at: usize = 0;
+        for s in 0..3usize {
+            if wants[s] > 0 && at < limit {
+                let pad_to = if (initial_eliciting || pad_challenge) && s == last { DATAGRAM } else { 0 };
+                match self.build(s, out, at, limit, pad_to, now, hs, rings, fl, piece) {
+                    Some(end) => {
+                        if end > at && end <= limit {
+                            at = end;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if at == 0 { None } else { Some(at) }
+    }
+
+    /// Whether `space` has something to send: 0 nothing, 1 only an ACK or a close, 2 something ack-eliciting.
+    fn wants(&self, space: usize, now: u64, hs: &mut Handshake, rings: &mut Rings) -> u8 {
+        if space >= 3 || !self.has_keys[space] {
+            return 0;
+        }
+        if self.state == CLOSING {
+            return if self.close_due { 1 } else { 0 };
+        }
+        let mut w: u8 = if self.received[space].ack_due(now) { 1 } else { 0 };
+        if self.probes[space] > 0 {
+            w = 2;
+        }
+        if space < 2 && self.holds(hs) {
+            let c = &hs.crypto[space];
+            if c.send.next(&c.sbuf, &c.sent, &c.ackd, 64, u64::MAX).is_some() {
+                w = 2;
+            }
+        } else if self.complete {
+            if self.handshake_done_due || self.max_data_due || self.max_streams_due[0] || self.max_streams_due[1] || self.path_response_due
+                || self.challenge_due || self.retire_count > 0
+            {
+                w = 2;
+            }
+            for i in 0..OWN_CIDS {
+                if self.own_cids[i].live && !self.own_cids[i].announced {
+                    w = 2;
+                }
+            }
+            let c = &self.crypto_app;
+            if c.send.next(&c.sbuf, &c.sent, &c.ackd, 64, u64::MAX).is_some() {
+                w = 2;
+            }
+            for i in 0..SLOTS {
+                let s = &self.slots[i];
+                if s.used && (s.max_due || s.reset_due) {
+                    w = 2;
+                }
+            }
+            if w < 2 && self.may_send(now) && self.has_data(rings) {
+                w = 2;
+            }
+        }
+        w
+    }
+
+    /// Whether a stream has something to send that the client's limits allow.
+    fn has_data(&self, rings: &Rings) -> bool {
+        for i in 0..SLOTS {
+            let s = &self.slots[i];
+            if s.used && s.has_send && !s.send.reset {
+                let in_file = match self.body_of(i, rings) {
+                    Some(w) => w < rings.body.len() && rings.body[w].next(64, self.credit(), s.send.limit).is_some(),
+                    None => false,
+                };
+                let more = in_file || match self.ring_of(i, rings) {
+                    Some(r) => r < rings.ring.len() && s.send.next(&rings.ring[r].sbuf, &rings.ring[r].sent, &rings.ring[r].ackd, 64, self.credit()).is_some(),
+                    // No ring: nothing is waiting but, perhaps, the stream's end.
+                    None => s.send.fin && !s.send.fin_sent && s.send.acked >= s.send.end,
+                };
+                if more {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// New bytes the client still allows on all streams.
+    fn credit(&self) -> u64 {
+        if self.send_credit > self.sent_total { self.send_credit - self.sent_total } else { 0 }
+    }
+
+    /// The header's length for `space` with a packet number of `pn_len` bytes.
+    fn header_len(&self, space: usize, pn_len: usize) -> usize
+        ensures { result ≤ 64 }
+    {
+        let pn_len = if pn_len > 4 { 4 } else { pn_len };
+        let len = self.peer_cid().len();
+        let dcid = if len > CID_MOST { CID_MOST } else { len };
+        if space == APPLICATION {
+            1 + dcid + pn_len
+        } else {
+            let token = if space == INITIAL { 1 } else { 0 };
+            1 + 4 + 1 + dcid + 1 + CID_LEN + token + 2 + pn_len
+        }
+    }
+
+    /// Builds and seals one packet of `space` at `at`, ending by `limit` (or exactly at `pad_to`, if not 0).
+    fn build(&mut self, space: usize, out: &mut [u8], at: usize, limit: usize, pad_to: usize, now: u64, hs: &mut Handshake, rings: &mut Rings, fl: &mut Flights, piece: &Piece) -> Option<usize> {
+        if space >= 3 || limit > out.len() || at >= limit {
+            return None;
+        }
+        // Without a place for its record only an ACK or a close may go, which need none: an ACK that is owed and can't go
+        // would wake the program again and again, and the client would think it is alone.
+        let room = self.room(space, hs, fl);
+        if !room && (space != APPLICATION || !(self.received[space].ack_due(now) || self.state == CLOSING)) {
+            return None;
+        }
+        let pn = self.next_pn[space];
+        let acked = if self.recovery.spaces[space].any_acked { Some(self.recovery.spaces[space].largest_acked) } else { None };
+        let pn_len = pn_length(pn, acked);
+        let overhead = self.header_len(space, pn_len) + TAG;
+        if limit - at <= overhead + 8 {
+            return None;
+        }
+        // The payload is written where it goes in the datagram, and sealed there.
+        let start = at + overhead - TAG;
+        let pay = &mut out[start..limit - TAG];
+        let mut meta = Meta::new(self.frames_most(space, fl));
+        let mut p: usize = 0;
+        let mut eliciting = false;
+        let mut with_ack = false;
+        // An ACK, when one is owed or anything else goes.
+        if self.received[space].count > 0 && (self.received[space].ack_due(now) || self.received[space].unacked_eliciting > 0 || self.wants(space, now, hs, rings) == 2) {
+            match self.write_ack_frame(space, &mut *pay, p, now) {
+                Some(q) => {
+                    p = q;
+                    with_ack = true;
+                }
+                None => {}
+            }
+        }
+        if self.state == CLOSING {
+            p = self.write_close(space, &mut *pay, p)?;
+        } else if room {
+            let before = p;
+            p = self.write_content(space, &mut *pay, p, &mut meta, now, hs, rings, piece)?;
+            if p > before {
+                eliciting = true;
+            }
+            if self.probes[space] > 0 && !eliciting && p < pay.len() {
+                pay[p] = PING;
+                p += 1;
+                eliciting = true;
+            }
+            if self.probes[space] > 0 && eliciting {
+                self.probes[space] -= 1;
+            }
+        }
+        if p == 0 {
+            return None;
+        }
+        // Padding to fill the datagram.
+        let mut body = p;
+        if pad_to > 0 && room {
+            let want = pad_to.saturating_sub(at).saturating_sub(overhead);
+            if want > body && want <= pay.len() {
+                body = want;
+            }
+        }
+        // A few bytes more make a full datagram of a nearly full one: only full ones go out in groups.
+        if space == APPLICATION && eliciting && body < pay.len() && pay.len() - body < 20 {
+            body = pay.len();
+        }
+        for i in p..body {
+            if i < pay.len() {
+                pay[i] = 0;
+            }
+        }
+        let keys = self.keys_write[space];
+        let end = if space == APPLICATION {
+            seal_short_there(out, at, self.peer_cid(), self.key_phase, pn, pn_len, start, body, &keys)?
+        } else {
+            let kind = if space == INITIAL { INITIAL_PACKET } else { HANDSHAKE_PACKET };
+            seal_long_there(out, at, kind, self.peer_cid(), &self.own_cid, pn, pn_len, start, body, &keys)?
+        };
+        if end <= at {
+            return None;
+        }
+        let in_flight = eliciting || body > p;
+        // A packet neither ack-eliciting nor in flight (an ACK alone) isn't recorded: nothing in it is ever sent
+        // again, and an idle connection that answers PINGs then holds no records (RFC 9002 section 2).
+        if eliciting || in_flight {
+            self.record(space, pn, now, (end - at) as u64, eliciting, in_flight, &meta, hs, fl);
+        }
+        self.next_pn[space] = pn.saturating_add(1);
+        if with_ack {
+            self.received[space].acked();
+        }
+        if self.state == CLOSING {
+            self.close_due = false;
+        }
+        Some(end)
+    }
+
+    fn write_ack_frame(&self, space: usize, pay: &mut [u8], p: usize, now: u64) -> Option<usize> {
+        if space >= 3 {
+            return None;
+        }
+        let r = &self.received[space];
+        let n = if r.count > acks::RANGES { acks::RANGES } else { r.count };
+        if n == 0 {
+            return None;
+        }
+        let delay = if space == APPLICATION { now.saturating_sub(r.largest_time) >> 3 } else { 0 };
+        write_ack(pay, p, &r.smallest, &r.largest, n, delay)
+    }
+
+    fn write_close(&self, space: usize, pay: &mut [u8], p: usize) -> Option<usize> {
+        let mut f = Frame::new(CONNECTION_CLOSE);
+        if self.close_app && space == APPLICATION {
+            f.kind = CONNECTION_CLOSE_APP;
+            f.a = self.close_code;
+        } else if self.close_app {
+            // An application error becomes APPLICATION_ERROR before 1-RTT (RFC 9000 section 10.2.3).
+            f.a = APPLICATION_ERROR;
+        } else {
+            f.a = self.close_code;
+            f.b = self.close_frame;
+        }
+        write_frame(pay, p, &f, b"")
+    }
+
+    /// The ack-eliciting frames for a packet: CRYPTO, or HANDSHAKE_DONE, flow control and stream data.
+    fn write_content(&mut self, space: usize, pay: &mut [u8], p: usize, meta: &mut Meta, now: u64, hs: &mut Handshake, rings: &mut Rings, piece: &Piece) -> Option<usize> {
+        let mut p = p;
+        let _ = now;
+        if space < 2 && self.holds(hs) {
+            let c = &mut hs.crypto[space];
+            // A CRYPTO frame's header: the type, an offset (up to 4 bytes here) and a length (2).
+            if p < pay.len() && pay.len() - p > 8 {
+                let most = pay.len() - p - 8;
+                match c.send.next(&c.sbuf, &c.sent, &c.ackd, most, u64::MAX) {
+                    Some(ch) => {
+                        let mut data = [0u8; LARGEST];
+                        let n = c.send.bytes(&c.sbuf, &c.sent, &ch, &mut data);
+                        let mut f = Frame::new(CRYPTO);
+                        f.a = ch.offset;
+                        let q = write_frame(pay, p, &f, &data[..if n > LARGEST { LARGEST } else { n }]);
+                        match q {
+                            Some(q) => {
+                                c.send.on_sent(&mut c.sent, &c.sbuf, &ch);
+                                meta.push(item(ITEM_CRYPTO, 0, 0, ch.offset, ch.len, false));
+                                p = q;
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            return Some(p);
+        }
+        if !self.complete {
+            return Some(p);
+        }
+        if self.handshake_done_due && p < pay.len() && meta.room() {
+            pay[p] = HANDSHAKE_DONE;
+            p += 1;
+            self.handshake_done_due = false;
+            meta.push(item(ITEM_HANDSHAKE_DONE, 0, 0, 0, 0, false));
+        }
+        if self.path_response_due {
+            let mut f = Frame::new(PATH_RESPONSE);
+            f.a = self.path_response;
+            match write_frame(pay, p, &f, b"") {
+                Some(q) => {
+                    p = q;
+                    self.path_response_due = false;
+                }
+                None => {}
+            }
+        }
+        // The NewSessionTicket, in CRYPTO frames.
+        if meta.room() && p < pay.len() && pay.len() - p > 8 {
+            let most = pay.len() - p - 8;
+            let c = &mut self.crypto_app;
+            match c.send.next(&c.sbuf, &c.sent, &c.ackd, most, u64::MAX) {
+                Some(ch) => {
+                    let mut data = [0u8; LARGEST];
+                    let n = c.send.bytes(&c.sbuf, &c.sent, &ch, &mut data);
+                    let mut f = Frame::new(CRYPTO);
+                    f.a = ch.offset;
+                    match write_frame(pay, p, &f, &data[..if n > LARGEST { LARGEST } else { n }]) {
+                        Some(q) => {
+                            c.send.on_sent(&mut c.sent, &c.sbuf, &ch);
+                            meta.push(item(ITEM_CRYPTO, 2, 0, ch.offset, ch.len, false));
+                            p = q;
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        if self.challenge_due {
+            let mut f = Frame::new(PATH_CHALLENGE);
+            f.a = self.challenge;
+            match write_frame(pay, p, &f, b"") {
+                Some(q) => {
+                    p = q;
+                    self.challenge_due = false;
+                }
+                None => {}
+            }
+        }
+        for i in 0..OWN_CIDS {
+            if self.own_cids[i].live && !self.own_cids[i].announced && meta.room() {
+                let c = self.own_cids[i];
+                let mut f = Frame::new(NEW_CONNECTION_ID);
+                f.a = c.seq;
+                f.b = 0;
+                for k in 0..CID_LEN {
+                    f.cid[k] = c.cid[k];
+                }
+                f.cid_len = CID_LEN;
+                f.token = c.token;
+                match write_frame(pay, p, &f, b"") {
+                    Some(q) => {
+                        p = q;
+                        self.own_cids[i].announced = true;
+                        meta.push(item(ITEM_NEW_CID, i, c.seq, 0, 0, false));
+                    }
+                    None => {}
+                }
+            }
+        }
+        for _ in 0..PEER_CIDS {
+            if self.retire_count > 0 && self.retire_count <= PEER_CIDS && meta.room() {
+                let seq = self.retire_queue[self.retire_count - 1];
+                let mut f = Frame::new(RETIRE_CONNECTION_ID);
+                f.a = seq;
+                match write_frame(pay, p, &f, b"") {
+                    Some(q) => {
+                        p = q;
+                        self.retire_count -= 1;
+                        meta.push(item(ITEM_RETIRE_CID, 0, seq, 0, 0, false));
+                    }
+                    None => {}
+                }
+            }
+        }
+        if self.max_data_due && meta.room() {
+            let mut f = Frame::new(MAX_DATA);
+            f.a = self.conn_recv.limit;
+            match write_frame(pay, p, &f, b"") {
+                Some(q) => {
+                    p = q;
+                    self.max_data_due = false;
+                    meta.push(item(ITEM_MAX_DATA, 0, 0, 0, 0, false));
+                }
+                None => {}
+            }
+        }
+        for t in 0..2usize {
+            if self.max_streams_due[t] && meta.room() {
+                let mut f = Frame::new(if t == BIDI { MAX_STREAMS_BIDI } else { MAX_STREAMS_UNI });
+                f.a = self.streams.max_remote[t];
+                match write_frame(pay, p, &f, b"") {
+                    Some(q) => {
+                        p = q;
+                        self.max_streams_due[t] = false;
+                        meta.push(item(ITEM_MAX_STREAMS, t, 0, 0, 0, false));
+                    }
+                    None => {}
+                }
+            }
+        }
+        for i in 0..SLOTS {
+            if self.slots[i].used && meta.room() {
+                p = self.slot_control(i, pay, p, meta);
+            }
+        }
+        // Stream data, round robin from the slot after the last one served.
+        if self.may_send(now) || self.probes[APPLICATION] > 0 {
+            let start = self.next_slot % SLOTS;
+            for k in 0..SLOTS {
+                let i = (start + k) % SLOTS;
+                if meta.room() && p < pay.len() && pay.len() - p > 24 {
+                    p = self.slot_data(i, pay, p, meta, rings);
+                    if self.slots[i].body != NO_RING {
+                        p = self.file_data(i, pay, p, meta, rings, piece);
+                    }
+                }
+            }
+            self.next_slot = (start + 1) % SLOTS;
+        }
+        Some(p)
+    }
+
+    /// A stream's MAX_STREAM_DATA and RESET_STREAM, if owed.
+    fn slot_control(&mut self, i: usize, pay: &mut [u8], p: usize, meta: &mut Meta) -> usize {
+        if i >= SLOTS {
+            return p;
+        }
+        let mut p = p;
+        let id = self.slots[i].id;
+        if self.slots[i].max_due && meta.room() {
+            let mut f = Frame::new(MAX_STREAM_DATA);
+            f.a = id;
+            f.b = self.slots[i].recv.limit;
+            match write_frame(pay, p, &f, b"") {
+                Some(q) => {
+                    p = q;
+                    self.slots[i].max_due = false;
+                    meta.push(item(ITEM_MAX_STREAM_DATA, i, id, 0, 0, false));
+                }
+                None => {}
+            }
+        }
+        if self.slots[i].reset_due && meta.room() {
+            let mut f = Frame::new(RESET_STREAM);
+            f.a = id;
+            f.b = self.slots[i].reset_code;
+            // The final size: what counted against the client's limits, not what waited to go.
+            f.c = self.slots[i].send.highest_sent;
+            match write_frame(pay, p, &f, b"") {
+                Some(q) => {
+                    p = q;
+                    self.slots[i].reset_due = false;
+                    meta.push(item(ITEM_RESET, i, id, 0, 0, false));
+                }
+                None => {}
+            }
+        }
+        p
+    }
+
+    /// A STREAM frame from slot `i`, if it has data the limits allow.
+    fn slot_data(&mut self, i: usize, pay: &mut [u8], p: usize, meta: &mut Meta, rings: &mut Rings) -> usize {
+        if i >= SLOTS || !self.slots[i].used || !self.slots[i].has_send || self.slots[i].send.reset || !meta.room() {
+            return p;
+        }
+        let fields = stream_fields(self.slots[i].id, self.slots[i].send.highest_sent);
+        if p >= pay.len() || pay.len() - p <= fields {
+            return p;
+        }
+        let most = pay.len() - p - fields;
+        let credit = self.credit();
+        // With a file, only what was written before it is in a ring, and that only until it has arrived.
+        let place = if self.slots[i].body != NO_RING { self.ring_of(i, rings) } else { self.take_ring(i, rings) };
+        let r = match place {
+            Some(r) => r,
+            None => return p,
+        };
+        if r >= rings.ring.len() {
+            return p;
+        }
+        let ring = &mut rings.ring[r];
+        let (sbuf, sent, ackd): (&mut [u8], &mut [u8], &mut [u8]) = (&mut ring.sbuf, &mut ring.sent, &mut ring.ackd);
+        let s = &mut self.slots[i];
+        let ch = match s.send.next(sbuf, sent, ackd, most, credit) {
+            Some(ch) => ch,
+            None => return p,
+        };
+        let mut data = [0u8; LARGEST];
+        let n = s.send.bytes(sbuf, sent, &ch, &mut data);
+        let mut f = Frame::new(STREAM | 0x04 | 0x02 | if ch.fin { 0x01 } else { 0 });
+        f.a = s.id;
+        f.b = ch.offset;
+        let id = s.id;
+        match write_frame(pay, p, &f, &data[..if n > LARGEST { LARGEST } else { n }]) {
+            Some(q) => {
+                let grew = s.send.on_sent(sent, sbuf, &ch);
+                self.sent_total = self.sent_total.saturating_add(grew);
+                meta.push(item(ITEM_STREAM, i, id, ch.offset, ch.len, ch.fin));
+                q
+            }
+            None => p,
+        }
+    }
+
+    /// A STREAM frame from the file slot `i` sends, if `piece` has what is to go next.
+    fn file_data(&mut self, i: usize, pay: &mut [u8], p: usize, meta: &mut Meta, rings: &mut Rings, piece: &Piece) -> usize {
+        if i >= SLOTS || !self.slots[i].used || self.slots[i].send.reset || self.slots[i].id != piece.id || piece.bytes.is_empty() || !meta.room() {
+            return p;
+        }
+        let fields = stream_fields(self.slots[i].id, self.slots[i].send.highest_sent);
+        if p >= pay.len() || pay.len() - p <= fields {
+            return p;
+        }
+        let most = pay.len() - p - fields;
+        let w = match self.body_of(i, rings) {
+            Some(w) => w,
+            None => return p,
+        };
+        if w >= rings.body.len() {
+            return p;
+        }
+        let mut ch = match rings.body[w].next(most, self.credit(), self.slots[i].send.limit) {
+            Some(ch) => ch,
+            None => return p,
+        };
+        if self.slots[i].send.highest_sent < rings.body[w].base {
+            // What was written before the file goes first, so that the client's limits are counted in order.
+            return p;
+        }
+        let from = ch.offset.saturating_sub(rings.body[w].base);
+        if from < piece.offset || from - piece.offset >= piece.bytes.len() as u64 {
+            return p;
+        }
+        let from = (from - piece.offset) as usize;
+        if from >= piece.bytes.len() {
+            return p;
+        }
+        let have = piece.bytes.len() - from;
+        if ch.len > have {
+            ch.len = have;
+            ch.fin = false;
+        }
+        let mut f = Frame::new(STREAM | 0x04 | 0x02 | if ch.fin { 0x01 } else { 0 });
+        f.a = piece.id;
+        f.b = ch.offset;
+        match write_frame(pay, p, &f, &piece.bytes[from..from + ch.len]) {
+            Some(q) => {
+                let grew = rings.body[w].on_sent(&ch);
+                self.sent_total = self.sent_total.saturating_add(grew);
+                self.slots[i].send.highest_sent = self.slots[i].send.highest_sent.saturating_add(grew);
+                meta.push(item(ITEM_STREAM, i, piece.id, ch.offset, ch.len, ch.fin));
+                q
+            }
+            None => p,
+        }
+    }
+}
