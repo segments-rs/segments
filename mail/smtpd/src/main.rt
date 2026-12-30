@@ -1,0 +1,1446 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The SMTP shell: a threaded mail receiver on loopback.
+//!
+//! It binds 127.0.0.1 twice, once plain (STARTTLS) and once implicit TLS, and each accepted connection gets
+//! a thread. EHLO/HELO, STARTTLS, AUTH PLAIN/LOGIN, MAIL/RCPT/DATA (10 MiB cap), RSET/NOOP/QUIT/VRFY/HELP.
+//! Mail for the local domains lands in Maildir `tmp` and is renamed to `new`; anything else needs prior
+//! AUTH and lands in the queue for the relay. A `Received:` line is prepended. Users come from the `users`
+//! file in the store. TLS 1.3 is the Rattle server in `//tls/server`: no foreign code takes part.
+//!
+//! ```sh
+//! smtpd --store DIR --plain PORT --tls PORT --cert CHAIN --key KEY --host NAME --domains a,b
+//! ```
+//!
+//! The chain and the key are DER files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use smtp::{
+    b64_decode, parse_command, parse_forward, parse_reverse, plain_parts, Server as Smtp, V_AUTH,
+    V_DATA, V_EHLO, V_HELO, V_HELP, V_MAIL, V_NOOP, V_QUIT, V_RCPT, V_RSET, V_STARTTLS, V_VRFY,
+    PATH_NULL,
+};
+use store::{file_name, find_user, map_name_ok, put_queue, push, start, MAX_PATH};
+use tls_server::{Server as Tls, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+use http_date::{format as format_date, LEN as DATE_LEN};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const SOCK_CLOEXEC: u32 = 0x80000;
+const SO_REUSEADDR: u32 = 2;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const AT_FDCWD: u32 = 4294967196;
+const STACK: usize = 8388608;
+/// A command line holds this many bytes at most.
+const LINE_LIMIT: usize = 4096;
+/// A message holds this many bytes at most.
+const SIZE_LIMIT: usize = 10485760;
+/// How many recipients one message may take.
+const RCPTS_MOST: usize = 64;
+/// The longest reverse- or forward-path kept.
+const ADDR_MOST: usize = 256;
+/// The longest users file read.
+const USERS_MOST: usize = 1048576;
+/// The longest certificate chain read.
+const CHAIN_MOST: usize = 65536;
+/// The longest key file read.
+const KEY_MOST: usize = 8192;
+
+/// A decimal port number, 1 to 65535.
+fn parse_port(text: &[u8]) -> Option<u16>
+    ensures { elim result [ Some _ ↦ ⊤ | None ↦ ⊤ ] }
+{
+    if text.is_empty() || text.len() > 5 {
+        return None;
+    }
+    let mut port: u32 = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] < b'0' || text[i] > b'9' {
+            return None;
+        }
+        // Past 6553, any fifth digit already exceeds 65535.
+        if port > 6553 {
+            return None;
+        }
+        port = port * 10 + (text[i] - b'0') as u32;
+        i += 1;
+    }
+    if port == 0 || port > 65535 {
+        return None;
+    }
+    Some(port as u16)
+}
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≡ at + length bytes.now × end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Appends `lit` to `msg`, a byte at a time.
+fn push_lit(msg: &mut std::vec::Vec<u8>, lit: &[u8]) {
+    let mut k = 0;
+    while k < lit.len() {
+        msg.push(lit[k]);
+        k += 1;
+    }
+}
+
+/// Where the first CRLF ends in `buf[..filled]`, if it holds one: the dot after the LF.
+fn find_crlf(buf: &[u8], filled: usize) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ filled × 2 ≤ end | None ↦ ⊤ ] }
+{
+    if filled > buf.len() || filled < 2 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 1 < filled {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `domain` is one of the comma-separated names in `list`, case-insensitively.
+fn domain_is_local(list: &[u8], domain: &[u8]) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    let mut at = 0;
+    while at <= list.len() {
+        let mut end = at;
+        while end < list.len() && list[end] != b',' {
+            end += 1;
+        }
+        if end - at == domain.len() {
+            let mut same = true;
+            let mut k = 0;
+            while k < domain.len() {
+                let a = list[at + k];
+                let b = domain[k];
+                let fold = |c: u8| if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+                if fold(a) != fold(b) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if same {
+                return true;
+            }
+        }
+        at = end + 1;
+    }
+    false
+}
+
+/// The bytes before the first NUL, and the NUL, as a string for `os::linux`.
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → linux.is_string bytes.now ≡ true }
+{
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1: the curve's OID must be present, and the key is
+/// the OCTET STRING of 32 bytes after the version, 1, of ECPrivateKey.
+fn private_key(der: &[u8]) -> Option<[u8; 32]> {
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    find_sub(der, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])?;
+    let at = find_sub(der, &[0x02, 0x01, 0x01, 0x04, 0x20])?;
+    if at + 5 + 32 > der.len() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = der[at + 5 + i];
+    }
+    Some(key)
+}
+
+/// Whether two byte strings hold the same bytes.
+fn arg_is(arg: &[u8], text: &[u8]) -> bool {
+    if arg.len() != text.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < arg.len() {
+        if arg[k] != text[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Where `needle` first stands in `hay`, if it does.
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some at ↦ at ≤ length hay.now | None ↦ ⊤ ] }
+{
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        let mut k = 0;
+        while k < needle.len() && hay[i + k] == needle[k] {
+            k += 1;
+        }
+        if k == needle.len() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads the whole file at `path` into `out`, and gives how much. Paths come from the command line.
+#[unconfined]
+fn load_file(path: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if !is_c_string(path) {
+        return None;
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve 0.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut got = 0;
+    while got < out.len() {
+        let n = sys::read(fd, &mut out[got..]);
+        if n <= 0 {
+            break;
+        }
+        if n as usize > out.len() - got {
+            unsafe {
+                sys::close(fd);
+            }
+            return None;
+        }
+        got += n as usize;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    Some(got)
+}
+
+/// The seconds since the epoch, or 0.
+#[unconfined]
+fn now_secs() -> u64 {
+    let mut ts = [0u8; 16];
+    if sys::clock_gettime(0, &mut ts) != 0 {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut k = 8;
+    while k > 0 {
+        k -= 1;
+        v = (v << 8) | ts[k] as u64;
+    }
+    v
+}
+
+/// Binds 127.0.0.1 and the port, and listens.
+#[unconfined]
+fn bind_loopback(port: u16) -> Option<u32> {
+    let fd = sys::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let one = [1u8, 0, 0, 0];
+    sys::setsockopt_reuseaddr(fd, SOL_SOCKET, SO_REUSEADDR, Some(&one), 4);
+    let addr = [
+        2u8, 0, (port >> 8) as u8, (port & 0xff) as u8, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    if sys::bind(fd, Some(&addr), 16) != 0 || sys::listen(fd, 64) != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+/// One connection: plain bytes, or TLS records once the handshake ran.
+#[derive(Drop)]
+struct Wire {
+    fd: u32,
+    tls: bool,
+    server: Tls,
+    out: [u8; OUT_MOST],
+    record: [u8; RECORD_MOST],
+    data: [u8; PLAIN],
+}
+
+impl Wire {
+    /// Writes all of `bytes`, unless the connection fails.
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> bool {
+        if !self.tls {
+            let mut sent = 0;
+            while sent < bytes.len() {
+                let n = sys::write(self.fd, &bytes[sent..]);
+                if n <= 0 || n as usize > bytes.len() - sent {
+                    return false;
+                }
+                sent += n as usize;
+            }
+            return true;
+        }
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let end = if bytes.len() - sent > PLAIN { sent + PLAIN } else { bytes.len() };
+            let Some(n) = self.server.send(&bytes[sent..end], &mut self.out) else {
+                return false;
+            };
+            if n > self.out.len() {
+                return false;
+            }
+            let mut w = 0;
+            while w < n {
+                let m = sys::write(self.fd, &self.out[w..n]);
+                if m <= 0 || m as usize > n - w {
+                    return false;
+                }
+                w += m as usize;
+            }
+            sent = end;
+        }
+        true
+    }
+
+    /// Reads application bytes into `data`: one plain read, or one TLS record.
+    #[unconfined]
+    fn read_more(&mut self, data: &mut [u8], chain: &[u8], key: &[u8; 32]) -> Option<usize> {
+        if !self.tls {
+            let n = sys::read(self.fd, data);
+            if n <= 0 || n as usize > data.len() {
+                return None;
+            }
+            return Some(n as usize);
+        }
+        let mut head = [0u8; 5];
+        let mut got = 0;
+        while got < 5 {
+            let n = sys::read(self.fd, &mut head[got..5]);
+            if n <= 0 || n as usize > 5 - got {
+                return None;
+            }
+            got += n as usize;
+        }
+        let len = ((head[3] as usize) << 8) | head[4] as usize;
+        if len == 0 || len > PLAIN + 256 || 5 + len > self.record.len() {
+            return None;
+        }
+        let mut k = 0;
+        while k < 5 {
+            self.record[k] = head[k];
+            k += 1;
+        }
+        got = 0;
+        while got < len {
+            let n = sys::read(self.fd, &mut self.record[5 + got..5 + len]);
+            if n <= 0 || n as usize > len - got {
+                return None;
+            }
+            got += n as usize;
+        }
+        let step = self.server.receive(&self.record[..5 + len], chain, key, &mut self.out, &mut self.data);
+        match step {
+            Step::Write(n) => {
+                if n > self.out.len() {
+                    return None;
+                }
+                let mut w = 0;
+                while w < n {
+                    let m = sys::write(self.fd, &self.out[w..n]);
+                    if m <= 0 || m as usize > n - w {
+                        return None;
+                    }
+                    w += m as usize;
+                }
+                Some(0)
+            }
+            Step::Data(got) => {
+                if got > self.data.len() || got > data.len() {
+                    return None;
+                }
+                let mut k = 0;
+                while k < got {
+                    data[k] = self.data[k];
+                    k += 1;
+                }
+                Some(got)
+            }
+            Step::Nothing => Some(0),
+            Step::Fatal(n) => {
+                if n <= self.out.len() {
+                    let mut w = 0;
+                    while w < n {
+                        let m = sys::write(self.fd, &self.out[w..n]);
+                        if m <= 0 || m as usize > n - w {
+                            break;
+                        }
+                        w += m as usize;
+                    }
+                }
+                None
+            }
+            Step::Closed => None,
+        }
+    }
+}
+
+/// What the command line said.
+#[derive(Clone, Copy, Drop)]
+struct Config {
+    store: [u8; 512],
+    store_len: usize,
+    plain: u16,
+    tls_port: u16,
+    cert: [u8; 512],
+    cert_len: usize,
+    key_path: [u8; 512],
+    key_len: usize,
+    host: [u8; 256],
+    host_len: usize,
+    domains: [u8; 1024],
+    domains_len: usize,
+}
+
+/// Copies an argument into a fixed buffer, with a trailing NUL for the syscalls.
+#[unconfined]
+fn take_arg(out: &mut [u8], arg: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n + 1 ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if arg.len() + 1 > out.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < arg.len() {
+        out[k] = arg[k];
+        k += 1;
+    }
+    out[arg.len()] = 0;
+    Some(arg.len())
+}
+
+/// Reads the command line. Anything missing or malformed refuses to start.
+#[unconfined]
+fn read_config() -> Option<Config> {
+    let mut c = Config {
+        store: [0u8; 512],
+        store_len: 0,
+        plain: 0,
+        tls_port: 0,
+        cert: [0u8; 512],
+        cert_len: 0,
+        key_path: [0u8; 512],
+        key_len: 0,
+        host: [0u8; 256],
+        host_len: 0,
+        domains: [0u8; 1024],
+        domains_len: 0,
+    };
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    while let Some(flag) = args.next_bytes() {
+        let Some(val) = args.next_bytes() else {
+            return None;
+        };
+        if arg_is(flag, b"--store") {
+            c.store_len = take_arg(&mut c.store, val)?;
+        } else if arg_is(flag, b"--plain") {
+            c.plain = parse_port(val)?;
+        } else if arg_is(flag, b"--tls") {
+            c.tls_port = parse_port(val)?;
+        } else if arg_is(flag, b"--cert") {
+            c.cert_len = take_arg(&mut c.cert, val)?;
+        } else if arg_is(flag, b"--key") {
+            c.key_len = take_arg(&mut c.key_path, val)?;
+        } else if arg_is(flag, b"--host") {
+            c.host_len = take_arg(&mut c.host, val)?;
+            // It goes into file names, which have to fit the UID map.
+            if !map_name_ok(&c.host[..c.host_len]) {
+                return None;
+            }
+        } else if arg_is(flag, b"--domains") {
+            c.domains_len = take_arg(&mut c.domains, val)?;
+        } else {
+            return None;
+        }
+    }
+    if c.store_len == 0 || c.plain == 0 || c.tls_port == 0 || c.cert_len == 0 || c.key_len == 0
+        || c.host_len == 0 || c.domains_len == 0
+    {
+        return None;
+    }
+    if !is_c_string(&c.store[..c.store_len + 1]) {
+        return None;
+    }
+    Some(c)
+}
+
+/// Writes `bytes` to a fresh file at `path`, which must not exist.
+#[unconfined]
+fn write_new(path: &[u8], bytes: &[u8]) -> bool {
+    if !is_c_string(path) {
+        return false;
+    }
+    // struct open_how: flags O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY | O_CLOEXEC, mode 0600, resolve 0.
+    let how = [0xc1u8, 1, 8, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return false;
+    }
+    let fd = fd as u32;
+    let mut sent = 0;
+    let mut ok = true;
+    while sent < bytes.len() {
+        let n = sys::write(fd, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            ok = false;
+            break;
+        }
+        sent += n as usize;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    ok
+}
+
+/// Moves `from` to `to`, when both are NUL-terminated paths.
+#[unconfined]
+fn rename_checked(from: &[u8], to: &[u8]) -> bool {
+    if !is_c_string(from) || !is_c_string(to) {
+        return false;
+    }
+    sys::renameat(AT_FDCWD, from, AT_FDCWD, to) == 0
+}
+
+/// Delivers one message to a local user's Maildir: `tmp`, then renamed to `new`. The name is unique;
+/// the seconds, 4 random bytes where the pid would stand, and 8 random bytes.
+#[unconfined]
+fn deliver_local(c: &Config, user: &[u8], msg: &[u8]) -> bool {
+    if c.store_len > 512 || c.host_len > 256 {
+        return false;
+    }
+    let mut rand = [0u8; 8];
+    if sys::getrandom(&mut rand, 0) != 8 {
+        return false;
+    }
+    let mut pb = [0u8; 4];
+    if sys::getrandom(&mut pb, 0) != 4 {
+        return false;
+    }
+    let pid = (pb[0] as u32) | ((pb[1] as u32) << 8) | ((pb[2] as u32) << 16) | ((pb[3] as u32) << 24);
+    let mut name = [0u8; 256];
+    let Some(nlen) = file_name(&mut name, now_secs(), pid, &rand, &c.host[..c.host_len]) else {
+        return false;
+    };
+    let mut tmp = [0u8; MAX_PATH];
+    let Some(at0) = start(&mut tmp, &c.store[..c.store_len]) else {
+        return false;
+    };
+    let Some(at1) = push(&mut tmp, at0, user) else {
+        return false;
+    };
+    let Some(at2) = push(&mut tmp, at1, b"tmp") else {
+        return false;
+    };
+    let Some(at3) = push(&mut tmp, at2, &name[..nlen]) else {
+        return false;
+    };
+    if at3 + 1 > tmp.len() {
+        return false;
+    }
+    tmp[at3] = 0;
+    if !write_new(&tmp[..at3 + 1], msg) {
+        return false;
+    }
+    let mut new = [0u8; MAX_PATH];
+    let Some(bt0) = start(&mut new, &c.store[..c.store_len]) else {
+        return false;
+    };
+    let Some(bt1) = push(&mut new, bt0, user) else {
+        return false;
+    };
+    let Some(bt2) = push(&mut new, bt1, b"new") else {
+        return false;
+    };
+    let Some(bt3) = push(&mut new, bt2, &name[..nlen]) else {
+        return false;
+    };
+    if bt3 + 1 > new.len() {
+        return false;
+    }
+    new[bt3] = 0;
+    rename_checked(&tmp[..at3 + 1], &new[..bt3 + 1])
+}
+
+/// Queues one message for the relay: `queue/tmp`, then renamed to `queue/new`.
+#[unconfined]
+fn deliver_queue(c: &Config, sender: &[u8], rcpt: &[u8], body: &[u8]) -> bool {
+    if c.store_len > 512 || c.host_len > 256 {
+        return false;
+    }
+    let mut rand = [0u8; 8];
+    if sys::getrandom(&mut rand, 0) != 8 {
+        return false;
+    }
+    let mut pb = [0u8; 4];
+    if sys::getrandom(&mut pb, 0) != 4 {
+        return false;
+    }
+    let pid = (pb[0] as u32) | ((pb[1] as u32) << 8) | ((pb[2] as u32) << 16) | ((pb[3] as u32) << 24);
+    let mut name = [0u8; 256];
+    let Some(nlen) = file_name(&mut name, now_secs(), pid, &rand, &c.host[..c.host_len]) else {
+        return false;
+    };
+    let mut tmp = [0u8; MAX_PATH];
+    let Some(at0) = start(&mut tmp, &c.store[..c.store_len]) else {
+        return false;
+    };
+    let Some(at1) = push(&mut tmp, at0, b"queue") else {
+        return false;
+    };
+    let Some(at2) = push(&mut tmp, at1, b"tmp") else {
+        return false;
+    };
+    let Some(at3) = push(&mut tmp, at2, &name[..nlen]) else {
+        return false;
+    };
+    if at3 + 1 > tmp.len() {
+        return false;
+    }
+    tmp[at3] = 0;
+    let mut env = std::vec::Vec::new();
+    let Some(n1) = 2usize.checked_add(sender.len()) else {
+        return false;
+    };
+    let Some(n2) = n1.checked_add(3) else {
+        return false;
+    };
+    let Some(n3) = n2.checked_add(rcpt.len()) else {
+        return false;
+    };
+    let Some(n4) = n3.checked_add(2) else {
+        return false;
+    };
+    let Some(need) = n4.checked_add(body.len()) else {
+        return false;
+    };
+    let mut k = 0;
+    while k < need {
+        env.push(0);
+        k += 1;
+    }
+    let Some(elen) = put_queue(env.as_mut_slice(), sender, rcpt, body) else {
+        return false;
+    };
+    if !write_new(&tmp[..at3 + 1], &env.as_slice()[..elen]) {
+        return false;
+    }
+    let mut new = [0u8; MAX_PATH];
+    let Some(bt0) = start(&mut new, &c.store[..c.store_len]) else {
+        return false;
+    };
+    let Some(bt1) = push(&mut new, bt0, b"queue") else {
+        return false;
+    };
+    let Some(bt2) = push(&mut new, bt1, b"new") else {
+        return false;
+    };
+    let Some(bt3) = push(&mut new, bt2, &name[..nlen]) else {
+        return false;
+    };
+    if bt3 + 1 > new.len() {
+        return false;
+    }
+    new[bt3] = 0;
+    rename_checked(&tmp[..at3 + 1], &new[..bt3 + 1])
+}
+
+/// Reads one line without the CRLF into `line`, shifting `buf`. Gives the length, or nothing on failure or
+/// an overlong line.
+#[unconfined]
+fn read_line(
+    w: &mut Wire,
+    buf: &mut [u8],
+    filled: &mut usize,
+    line: &mut [u8],
+    chain: &[u8],
+    key: &[u8; 32],
+) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length line.new × filled.new ≤ length buf.new | None ↦ filled.new ≤ length buf.new ] }
+    ensures same { length buf.new ≡ length buf.old × length line.new ≡ length line.old }
+{
+    if *filled > buf.len() {
+        *filled = 0;
+        return None;
+    }
+    loop {
+        if let Some(end) = find_crlf(buf, *filled) {
+            if end > line.len() + 2 {
+                return None;
+            }
+            let mut k = 0;
+            while k + 2 < end {
+                line[k] = buf[k];
+                k += 1;
+            }
+            let mut k = 0;
+            while end + k < *filled {
+                buf[k] = buf[end + k];
+                k += 1;
+            }
+            *filled -= end;
+            return Some(end - 2);
+        }
+        if *filled >= buf.len() {
+            return None;
+        }
+        let Some(n) = w.read_more(&mut buf[*filled..], chain, key) else {
+            return None;
+        };
+        if n == 0 {
+            continue;
+        }
+        if n > buf.len() - *filled {
+            return None;
+        }
+        *filled += n;
+    }
+}
+
+/// Runs the TLS handshake on a plain wire, then marks it. Leftover bytes stay in the session.
+#[unconfined]
+fn start_tls(w: &mut Wire, chain: &[u8], key: &[u8; 32]) -> bool {
+    let mut random = [0u8; RANDOM_LEN];
+    let mut got = 0;
+    while got < RANDOM_LEN {
+        let mut one = [0u8; 64];
+        let end = if RANDOM_LEN - got > 64 { 64 } else { RANDOM_LEN - got };
+        if sys::getrandom(&mut one[..end], 0) != end as isize {
+            return false;
+        }
+        let mut k = 0;
+        while k < end {
+            random[got + k] = one[k];
+            k += 1;
+        }
+        got += end;
+    }
+    w.server = Tls::new(&random);
+    w.tls = true;
+    let mut tries = 0;
+    while !w.server.is_open() {
+        if tries > 64 {
+            return false;
+        }
+        let mut junk = [0u8; 64];
+        if w.read_more(&mut junk, chain, key).is_none() {
+            return false;
+        }
+        tries += 1;
+    }
+    true
+}
+
+/// One SMTP connection.
+#[unconfined]
+#[allow(clippy::too_many_lines)]
+fn serve(
+    fd: u32,
+    c: &Config,
+    chain: &[u8],
+    key: &[u8; 32],
+    users: &[u8],
+    implicit_tls: bool,
+) {
+    let mut w = Wire {
+        fd,
+        tls: false,
+        server: Tls::new(&[0u8; RANDOM_LEN]),
+        out: [0u8; OUT_MOST],
+        record: [0u8; RECORD_MOST],
+        data: [0u8; PLAIN],
+    };
+    if implicit_tls && !start_tls(&mut w, chain, key) {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    // The lengths come from the command line; the delivery helpers check the store's own.
+    if c.host_len > 256 || c.domains_len > 1024 {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    let mut hello = [0u8; 272];
+    let Some(hlen) = put(&mut hello, 0, b"220 ") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(hlen) = put(&mut hello, hlen, &c.host[..c.host_len]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(hlen) = put(&mut hello, hlen, b" ESMTP\r\n") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    if !w.write_all(&hello[..hlen]) {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    let mut smtp = Smtp::new();
+    smtp.greeting_sent();
+    let mut buf = [0u8; LINE_LIMIT * 2];
+    let mut filled = 0;
+    let mut line = [0u8; LINE_LIMIT];
+    let mut helo = [0u8; 256];
+    let mut helo_len = 0;
+    let mut sender = [0u8; ADDR_MOST];
+    let mut sender_len = 0;
+    let mut sender_null = false;
+    let mut rcpts = [0u8; RCPTS_MOST * ADDR_MOST];
+    let mut ru = [0usize; RCPTS_MOST];
+    let mut ru_end = [0usize; RCPTS_MOST];
+    let mut rd = [0usize; RCPTS_MOST];
+    let mut rd_end = [0usize; RCPTS_MOST];
+    let mut rlocal = [false; RCPTS_MOST];
+    let mut rcpt_count = 0;
+    let mut authed = false;
+    'conn: loop {
+        let Some(llen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key) else {
+            break 'conn;
+        };
+        let Some((verb, a0, a1)) = parse_command(&line[..llen]) else {
+            if !w.write_all(b"500 Unrecognized command\r\n") {
+                break 'conn;
+            }
+            continue 'conn;
+        };
+        if a0 > a1 || a1 > llen {
+            if !w.write_all(b"500 Unrecognized command\r\n") {
+                break 'conn;
+            }
+            continue 'conn;
+        }
+        let code = smtp.check(verb);
+        if code != 0 {
+            let mut r = [0u8; 64];
+            let Some(rlen) = put(&mut r, 0, b"500 Bad sequence\r\n") else {
+                break 'conn;
+            };
+            if code == 554 {
+                let Some(rlen) = put(&mut r, 0, b"554 No recipients\r\n") else {
+                    break 'conn;
+                };
+                if !w.write_all(&r[..rlen]) {
+                    break 'conn;
+                }
+            } else if code == 503 {
+                let Some(rlen) = put(&mut r, 0, b"503 Bad sequence\r\n") else {
+                    break 'conn;
+                };
+                if !w.write_all(&r[..rlen]) {
+                    break 'conn;
+                }
+            } else if !w.write_all(&r[..rlen]) {
+                break 'conn;
+            }
+            continue 'conn;
+        }
+        if verb == V_QUIT {
+            smtp.quit();
+            w.write_all(b"221 Bye\r\n");
+            break 'conn;
+        } else if verb == V_EHLO || verb == V_HELO {
+            let Some(n) = put(&mut helo, 0, &line[a0..a1]) else {
+                if !w.write_all(b"501 Need a name\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if n == 0 {
+                if !w.write_all(b"501 Need a name\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            helo_len = n;
+            smtp.hello_done(verb);
+            sender_len = 0;
+            rcpt_count = 0;
+            authed = false;
+            if verb == V_HELO {
+                if !w.write_all(b"250 Hello\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let mut r = [0u8; 512];
+            let Some(mut rlen) = put(&mut r, 0, b"250-") else {
+                break 'conn;
+            };
+            let Some(n) = put(&mut r, rlen, &c.host[..c.host_len]) else {
+                break 'conn;
+            };
+            rlen = n;
+            let Some(n) = put(&mut r, rlen, b"\r\n250-SIZE 10485760\r\n250-8BITMIME\r\n") else {
+                break 'conn;
+            };
+            rlen = n;
+            if !w.tls {
+                let Some(n) = put(&mut r, rlen, b"250-STARTTLS\r\n") else {
+                    break 'conn;
+                };
+                rlen = n;
+            }
+            let Some(n) = put(&mut r, rlen, b"250 AUTH PLAIN LOGIN\r\n") else {
+                break 'conn;
+            };
+            rlen = n;
+            if !w.write_all(&r[..rlen]) {
+                break 'conn;
+            }
+        } else if verb == V_STARTTLS {
+            if w.tls {
+                if !w.write_all(b"503 Already using TLS\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            if !w.write_all(b"220 Ready to start TLS\r\n") {
+                break 'conn;
+            }
+            if !start_tls(&mut w, chain, key) {
+                break 'conn;
+            }
+            smtp.tls_done();
+            sender_len = 0;
+            rcpt_count = 0;
+            authed = false;
+            helo_len = 0;
+            // RFC 3207 section 4.2: no greeting here; the client sends EHLO first after the handshake.
+        } else if verb == V_AUTH {
+            // Only PLAIN and LOGIN, with or without an initial response.
+            let arg = &line[a0..a1];
+            if arg.len() >= 5 && (arg_is(&arg[..5], b"PLAIN") || arg_is(&arg[..5], b"plain")) {
+                let rest = if arg.len() > 5 && arg[5] == b' ' { &arg[6..] } else { &arg[5..] };
+                if !rest.is_empty() && rest != b"=" {
+                    let mut raw = [0u8; 1024];
+                    let Some(rlen) = b64_decode(rest, &mut raw, 0) else {
+                        if !w.write_all(b"535 Authentication failed\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    };
+                    let Some((_, _, u0, u1, p0, p1)) = plain_parts(&raw[..rlen]) else {
+                        if !w.write_all(b"535 Authentication failed\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    };
+                    if u0 > u1 || p0 > p1 || u1 > rlen || p1 > rlen || !check_user(users, &raw[u0..u1], &raw[p0..p1]) {
+                        if !w.write_all(b"535 Authentication failed\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    }
+                    authed = true;
+                    if !w.write_all(b"235 Authenticated\r\n") {
+                        break 'conn;
+                    }
+                } else if rest == b"=" {
+                    if !w.write_all(b"535 Authentication failed\r\n") {
+                        break 'conn;
+                    }
+                } else {
+                    // No initial response: one 334 round-trip. The next line is handled below.
+                    smtp.auth_begin();
+                    if !w.write_all(b"334 \r\n") {
+                        break 'conn;
+                    }
+                    let Some(llen2) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                    else {
+                        break 'conn;
+                    };
+                    smtp.auth_done();
+                    if llen2 == 1 && line[0] == b'*' {
+                        if !w.write_all(b"501 Authentication aborted\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    }
+                    let mut raw = [0u8; 1024];
+                    let Some(rlen) = b64_decode(&line[..llen2], &mut raw, 0) else {
+                        if !w.write_all(b"535 Authentication failed\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    };
+                    let Some((_, _, u0, u1, p0, p1)) = plain_parts(&raw[..rlen]) else {
+                        if !w.write_all(b"535 Authentication failed\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    };
+                    if u0 > u1 || p0 > p1 || u1 > rlen || p1 > rlen || !check_user(users, &raw[u0..u1], &raw[p0..p1]) {
+                        if !w.write_all(b"535 Authentication failed\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    }
+                    authed = true;
+                    if !w.write_all(b"235 Authenticated\r\n") {
+                        break 'conn;
+                    }
+                }
+            } else if arg.len() >= 5 && (arg_is(&arg[..5], b"LOGIN") || arg_is(&arg[..5], b"login"))
+            {
+                smtp.auth_begin();
+                if !w.write_all(b"334 VXNlcm5hbWU6\r\n") {
+                    break 'conn;
+                }
+                let Some(ulen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                else {
+                    break 'conn;
+                };
+                if ulen == 1 && line[0] == b'*' {
+                    smtp.auth_done();
+                    if !w.write_all(b"501 Authentication aborted\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let mut user = [0u8; 256];
+                let Some(user_len) = b64_decode(&line[..ulen], &mut user, 0) else {
+                    smtp.auth_done();
+                    if !w.write_all(b"535 Authentication failed\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                };
+                if !w.write_all(b"334 UGFzc3dvcmQ6\r\n") {
+                    break 'conn;
+                }
+                let Some(plen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                else {
+                    break 'conn;
+                };
+                smtp.auth_done();
+                if plen == 1 && line[0] == b'*' {
+                    if !w.write_all(b"501 Authentication aborted\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let mut pass = [0u8; 256];
+                let Some(pass_len) = b64_decode(&line[..plen], &mut pass, 0) else {
+                    if !w.write_all(b"535 Authentication failed\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                };
+                if !check_user(users, &user[..user_len], &pass[..pass_len]) {
+                    if !w.write_all(b"535 Authentication failed\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                authed = true;
+                if !w.write_all(b"235 Authenticated\r\n") {
+                    break 'conn;
+                }
+            } else {
+                if !w.write_all(b"504 Unknown mechanism\r\n") {
+                    break 'conn;
+                }
+            }
+        } else if verb == V_MAIL {
+            let Some((l0, l1, d0, d1, flags, _)) = parse_reverse(&line[a0..a1]) else {
+                if !w.write_all(b"501 Bad address\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if l0 > l1 || d0 > d1 || l1 > a1 - a0 || d1 > a1 - a0 {
+                if !w.write_all(b"501 Bad address\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            sender_null = flags & PATH_NULL != 0;
+            if sender_null {
+                sender_len = 0;
+            } else {
+                let ulen = l1 - l0;
+                let dlen = d1 - d0;
+                if ulen + 1 + dlen > sender.len() {
+                    if !w.write_all(b"501 Address too long\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let Some(n) = put(&mut sender, 0, &line[a0 + l0..a0 + l1]) else {
+                    break 'conn;
+                };
+                sender[n] = b'@';
+                let Some(m) = put(&mut sender, n + 1, &line[a0 + d0..a0 + d1]) else {
+                    break 'conn;
+                };
+                sender_len = m;
+            }
+            smtp.mail_accepted();
+            rcpt_count = 0;
+            if !w.write_all(b"250 Sender ok\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_RCPT {
+            let Some((l0, l1, d0, d1, _flags, _)) = parse_forward(&line[a0..a1]) else {
+                if !w.write_all(b"501 Bad address\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if l0 > l1 || d0 > d1 || l1 > a1 - a0 || d1 > a1 - a0 || rcpt_count >= RCPTS_MOST {
+                if !w.write_all(b"452 Too many recipients\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let ulen = l1 - l0;
+            let dlen = d1 - d0;
+            if ulen + 1 + dlen > ADDR_MOST {
+                if !w.write_all(b"501 Address too long\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let base = rcpt_count * ADDR_MOST;
+            if base > rcpts.len() || ulen + 1 + dlen > rcpts.len() - base {
+                break 'conn;
+            }
+            let Some(n) = put(&mut rcpts, base, &line[a0 + l0..a0 + l1]) else {
+                break 'conn;
+            };
+            rcpts[n] = b'@';
+            let Some(m) = put(&mut rcpts, n + 1, &line[a0 + d0..a0 + d1]) else {
+                break 'conn;
+            };
+            ru[rcpt_count] = base;
+            ru_end[rcpt_count] = n;
+            rd[rcpt_count] = n + 1;
+            rd_end[rcpt_count] = m;
+            let dom = &rcpts[n + 1..m];
+            let usr = &rcpts[base..n];
+            let dom_local = domain_is_local(&c.domains[..c.domains_len], dom);
+            if dom_local && find_user(users, usr).is_none() {
+                if !w.write_all(b"550 No such user\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let local = dom_local;
+            if !local && !authed {
+                if !w.write_all(b"530 Authentication required\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            rlocal[rcpt_count] = local;
+            rcpt_count += 1;
+            smtp.rcpt_accepted();
+            if !w.write_all(b"250 Recipient ok\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_DATA {
+            smtp.data_begin();
+            if !w.write_all(b"354 End with a dot\r\n") {
+                break 'conn;
+            }
+            let mut body = std::vec::Vec::new();
+            let mut ok = true;
+            let mut done = false;
+            // What `body` holds; the cap below is `blen + (llen - start) + 2 > SIZE_LIMIT`, split so
+            // that no addition can overflow.
+            let mut blen = 0;
+            'lines: while !done {
+                let Some(llen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                else {
+                    ok = false;
+                    break;
+                };
+                if llen == 1 && line[0] == b'.' {
+                    done = true;
+                    break;
+                }
+                let start = if llen > 0 && line[0] == b'.' { 1 } else { 0 };
+                if blen + 2 > SIZE_LIMIT || llen - start > SIZE_LIMIT - blen - 2 {
+                    ok = false;
+                    break;
+                }
+                push_lit(&mut body, &line[start..llen]);
+                body.push(b'\r');
+                body.push(b'\n');
+                blen += llen - start + 2;
+            }
+            if !ok || !done {
+                if !w.write_all(b"552 Message too long\r\n") {
+                    break 'conn;
+                }
+                smtp.data_end();
+                sender_len = 0;
+                rcpt_count = 0;
+                continue 'conn;
+            }
+            // Prepend Received: over the body.
+            let date = format_date(now_secs());
+            let mut msg = std::vec::Vec::new();
+            push_lit(&mut msg, b"Received: from ");
+            push_lit(&mut msg, &helo[..helo_len]);
+            push_lit(&mut msg, b" by ");
+            push_lit(&mut msg, &c.host[..c.host_len]);
+            push_lit(&mut msg, b"; ");
+            push_lit(&mut msg, &date[..]);
+            push_lit(&mut msg, b"\r\n");
+            push_lit(&mut msg, body.as_slice());
+            let mslice = msg.as_slice();
+            let mut failed = false;
+            let mut r = 0;
+            'rcpt: while r < rcpt_count {
+                let a = ru[r];
+                let b = ru_end[r];
+                let e = rd_end[r];
+                if a > b || b > e || e > rcpts.len() {
+                    failed = true;
+                } else if rlocal[r] {
+                    if !deliver_local(c, &rcpts[a..b], mslice) {
+                        failed = true;
+                    }
+                } else if sender_null {
+                    if !deliver_queue(c, b"", &rcpts[a..e], mslice) {
+                        failed = true;
+                    }
+                } else if !deliver_queue(c, &sender[..sender_len], &rcpts[a..e], mslice) {
+                    failed = true;
+                }
+                r += 1;
+            }
+            smtp.data_end();
+            sender_len = 0;
+            rcpt_count = 0;
+            if failed {
+                if !w.write_all(b"451 Local error\r\n") {
+                    break 'conn;
+                }
+            } else if !w.write_all(b"250 Message accepted\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_RSET {
+            smtp.rset();
+            sender_len = 0;
+            rcpt_count = 0;
+            if !w.write_all(b"250 Reset\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_NOOP {
+            if !w.write_all(b"250 Ok\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_VRFY {
+            if !w.write_all(b"252 Try it\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_HELP {
+            if !w.write_all(b"214 EHLO HELO STARTTLS AUTH MAIL RCPT DATA RSET NOOP QUIT VRFY HELP\r\n") {
+                break 'conn;
+            }
+        } else if !w.write_all(b"502 Not implemented\r\n") {
+            break 'conn;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+}
+
+/// Whether `user` with `pass` stands in the users file.
+#[unconfined]
+fn check_user(users: &[u8], user: &[u8], pass: &[u8]) -> bool {
+    let Some((ps, pe)) = find_user(users, user) else {
+        return false;
+    };
+    if pe > users.len() || pe - ps != pass.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < pass.len() {
+        if users[ps + k] != pass[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Loads the chain, the key and the users for one connection, then serves it.
+#[unconfined]
+fn serve_conn(fd: u32, implicit_tls: bool, c: Config) {
+    if c.store_len > 512 || c.cert_len >= 512 || c.key_len >= 512 {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    let mut chain = [0u8; CHAIN_MOST];
+    let Some(clen) = load_file(&c.cert[..c.cert_len + 1], &mut chain) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let mut key_der = [0u8; KEY_MOST];
+    let Some(klen) = load_file(&c.key_path[..c.key_len + 1], &mut key_der) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(key) = private_key(&key_der[..klen]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let mut users = [0u8; USERS_MOST];
+    let mut upath = [0u8; MAX_PATH];
+    let Some(at0) = start(&mut upath, &c.store[..c.store_len]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(at1) = push(&mut upath, at0, b"users") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    if at1 + 1 > upath.len() {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    upath[at1] = 0;
+    let ulen = load_file(&upath[..at1 + 1], &mut users).unwrap_or(0);
+    serve(fd, &c, &chain[..clen], &key, &users[..ulen], implicit_tls);
+}
+
+/// Accepts forever on one socket; each connection gets a thread.
+#[unconfined]
+fn accept_loop(fd: u32, implicit_tls: bool, c: Config) {
+    let timeout = [30u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    loop {
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        let conn = sys::accept4(fd, &mut address, &mut length, SOCK_CLOEXEC);
+        if conn < 0 || conn > 0x7fff_ffff {
+            continue;
+        }
+        let conn = conn as u32;
+        sys::setsockopt_rcvtimeo(conn, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+        sys::setsockopt_sndtimeo(conn, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+        let spawned = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || serve_conn(conn, implicit_tls, c));
+        if spawned.is_err() {
+            unsafe {
+                sys::close(conn);
+            }
+        }
+    }
+}
+
+/// Binds the plain and the TLS port on loopback; the TLS accept loop runs on a thread.
+#[unconfined]
+fn main() {
+    let Some(c) = read_config() else {
+        return;
+    };
+    let Some(plain) = bind_loopback(c.plain) else {
+        return;
+    };
+    let Some(tls_fd) = bind_loopback(c.tls_port) else {
+        unsafe {
+            sys::close(plain);
+        }
+        return;
+    };
+    let held = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || accept_loop(tls_fd, true, c));
+    if held.is_err() {
+        unsafe {
+            sys::close(plain);
+            sys::close(tls_fd);
+        }
+        return;
+    }
+    accept_loop(plain, false, c);
+}
