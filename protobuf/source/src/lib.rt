@@ -1,0 +1,216 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A compiler for `.proto` files, which makes the same schema bytes as `protoc --include_imports --descriptor_set_out`.
+//!
+//! It takes the whole language as protoc 36.2 has it: proto2, proto3 and the editions, with oneofs, maps, groups,
+//! extensions, custom options and their values, services, and imports. What it makes is a `FileDescriptorSet`, for
+//! `//protobuf/text`, `//protobuf/json` and all else that reads such schemas.
+//!
+//! `Sources` does no IO. Give it a file by `add`, then ask `missing` for the name of each file that is still to come, and
+//! at the end call `compile`. The files that come with protoc, such as `google/protobuf/timestamp.proto`, are built in:
+//! `known` has them. `//cli/proto_files` does all this with files on disk.
+//!
+//! There is no fixed limit on how many files, messages, fields, values, methods or options there are. A file can have 64
+//! MiB, and messages can stand 100 deep in one another. If memory runs out, that is a `Fault`, as all that is wrong with a
+//! file is: `Fault` says what is wrong and where, and `line` finds the line.
+//!
+//! It differs from protoc in this:
+//! - What it says of a mistake has other words, and it stops at the first one.
+//! - It gives no warnings, such as for an import that isn't used.
+//! - protoc allows only 31 messages in one another.
+//! - It writes no source info, so comments are lost, as they are without protoc's `--include_source_info`.
+//!
+//! Proved: it ends and never panics, whatever the files are. That it makes the same bytes as protoc is tested and not
+//! proved: on about 300 small files here, half of which protoc refuses, and by `tools/protoc/source_compare.py` on files
+//! of Google's.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod check;
+mod known;
+mod lex;
+mod link;
+mod numbers;
+mod parse;
+mod tree;
+mod values;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::known::known;
+pub use crate::tree::Fault;
+
+use crate::tree::{Span, Tree, append};
+
+/// The largest file, in bytes.
+pub const FILE_MOST: usize = 1 << 26;
+
+const DESCRIPTOR: &[u8] = b"google/protobuf/descriptor.proto";
+
+/// Some `.proto` files that belong together.
+#[derive(Drop)]
+pub struct Sources {
+    tree: Tree,
+    is_compiled: bool,
+}
+
+impl Sources {
+    pub fn new() -> Sources {
+        Sources { tree: Tree::new(), is_compiled: false }
+    }
+
+    /// Reads a file. `name` is what other files import it by, such as `google/protobuf/any.proto`.
+    pub fn add(&mut self, name: &[u8], text: &[u8]) -> Result<(), Fault> {
+        self.read(name, text, false)
+    }
+
+    fn read(&mut self, name: &[u8], text: &[u8], is_hidden: bool) -> Result<(), Fault> {
+        let tree = &mut self.tree;
+        let file = tree.files.len();
+        if text.len() > FILE_MOST || tree.file_named(name) != crate::tree::NONE {
+            return Err(Fault { file, at: 0, why: b"the file has more than 64 MiB, or is there already" });
+        }
+        let from = tree.text.len();
+        append(&mut tree.text, name)?;
+        let middle = tree.text.len();
+        append(&mut tree.text, text)?;
+        let to = tree.text.len();
+        match tree.file(Span { from, to: middle }, Span { from: middle, to }, is_hidden) {
+            Ok(()) => {}
+            Err(it) => return Err(Fault { file, at: it.at.saturating_sub(middle), why: it.why }),
+        }
+        tree.name_file()
+    }
+
+    /// Whether there is a file with this name.
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.tree.file_named(name) != crate::tree::NONE
+    }
+
+    /// The name of a file that is imported and not there yet.
+    pub fn missing(&mut self) -> Option<&[u8]> {
+        for i in self.tree.found..self.tree.imports.len() {
+            let place = match self.tree.imports.get(i) {
+                Some(&place) => place,
+                None => break,
+            };
+            let name = self.tree.decl(place).name;
+            if self.tree.file_named(self.tree.part(name)) == crate::tree::NONE {
+                return Some(self.tree.part(name));
+            }
+            self.tree.found = i.saturating_add(1);
+        }
+        None
+    }
+
+    /// The name of a file by its place in the order of `add`, as a `Fault` has it.
+    pub fn name(&self, file: usize) -> &[u8] {
+        match self.tree.files.get(file) {
+            Some(&place) => self.tree.part(self.tree.decl(place).name),
+            None => b"",
+        }
+    }
+
+    /// The text of a file by its place, to show what a `Fault` is about.
+    pub fn text(&self, file: usize) -> &[u8] {
+        match self.tree.files.get(file) {
+            Some(&place) => self.tree.part(self.tree.decl(place).value),
+            None => b"",
+        }
+    }
+
+    /// The FileDescriptorSet of all files, in which each comes after those that it imports. It can be made once.
+    pub fn compile(&mut self) -> Result<Vec<u8>, Fault> {
+        if self.is_compiled {
+            return Err(Fault { file: 0, at: 0, why: b"these files are compiled already" });
+        }
+        self.is_compiled = true;
+        match self.run() {
+            Ok(out) => Ok(out),
+            Err(it) => Err(self.placed(it)),
+        }
+    }
+
+    fn run(&mut self) -> Result<Vec<u8>, Fault> {
+        if self.tree.file_named(DESCRIPTOR) == crate::tree::NONE {
+            if let Some(text) = known(DESCRIPTOR) {
+                self.read(DESCRIPTOR, text, true)?;
+            }
+        }
+        let tree = &mut self.tree;
+        tree.sort_files()?;
+        tree.name_all()?;
+        for i in 0..tree.files.len() {
+            let (from, to) = file_range(tree, i);
+            tree.link(from, to)?;
+        }
+        for i in 0..tree.files.len() {
+            let (from, to) = file_range(tree, i);
+            tree.settle(from, to)?;
+        }
+        let count = tree.decls.len();
+        for place in 0..count {
+            tree.note(place);
+        }
+        for place in 0..count {
+            tree.feature(place)?;
+            tree.stretch(place);
+        }
+        for place in 0..tree.nodes.len() {
+            tree.check_node(place)?;
+        }
+        for place in 0..count {
+            tree.check(place)?;
+        }
+        tree.check_extensions()?;
+        let nodes = tree.nodes.len();
+        for i in 0..nodes {
+            tree.make_node(nodes.saturating_sub(i).saturating_sub(1))?;
+        }
+        for i in 0..count {
+            tree.make(count.saturating_sub(i).saturating_sub(1))?;
+        }
+        tree.output()
+    }
+
+    /// Finds the file that a place is in.
+    fn placed(&self, it: Fault) -> Fault {
+        for i in 0..self.tree.files.len() {
+            if let Some(&place) = self.tree.files.get(i) {
+                let text = self.tree.decl(place).value;
+                if text.from <= it.at && it.at <= text.to {
+                    return Fault { file: i, at: it.at.saturating_sub(text.from), why: it.why };
+                }
+            }
+        }
+        it
+    }
+}
+
+/// Where the declarations of a file start and end.
+fn file_range(tree: &Tree, file: usize) -> (usize, usize) {
+    let from = match tree.files.get(file) {
+        Some(&place) => place,
+        None => 0,
+    };
+    let to = match tree.files.get(file.saturating_add(1)) {
+        Some(&place) => place,
+        None => tree.decls.len(),
+    };
+    (from, to)
+}
+
+/// The number of the line that a byte of a text is in.
+pub fn line(text: &[u8], at: usize) -> usize {
+    let mut count: usize = 1;
+    for i in 0..at {
+        if crate::lex::byte(text, i, text.len()) == b'\n' {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
