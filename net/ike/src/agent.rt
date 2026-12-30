@@ -1,0 +1,1248 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One end's part in the exchanges (RFC 7296, 1 and 2). All times are in milliseconds of a clock that doesn't run backwards.
+
+ghost { from native.List use drop };
+
+use crate::keys::{self, Keys, Nonces, Opening, Pair, Sealing, KEY};
+use crate::wire::{self, choose, gather, selects, Contents, Header, Message, Wanted};
+use sha256::Hmac;
+
+/// How many random bytes one step may take.
+pub const RANDOM: usize = 128;
+/// The longest name of an end.
+pub const NAME_MOST: usize = 64;
+/// The longest secret that both ends share, and the shortest.
+pub const SECRET_MOST: usize = 64;
+pub const SECRET_LEAST: usize = 32;
+
+/// How often a request is sent before the other end counts as gone: about four minutes in all (RFC 7296, 2.4).
+const TRIES: u32 = 12;
+/// After this many without an answer, the end that starts also tries to begin anew.
+const DOUBTS: u32 = 4;
+/// The time before a request is sent again: this, then twice as long each time, up to the longest.
+const PATIENCE: u64 = 500;
+const PATIENCE_MOST: u64 = 30_000;
+/// If nothing came for this long, it asks whether the other end is there.
+const SILENCE: u64 = 10_000;
+/// How long an exchange that is begun may take before it is forgotten.
+const HALF_OPEN: u64 = 30_000;
+/// How long to wait after a refusal, and after a TEMPORARY_FAILURE.
+const REFUSED: u64 = 10_000;
+/// How long after new ESP keys the old ones are closed, so that nothing under way gets lost.
+const LINGER: u64 = 1_000;
+/// How long a replaced IKE SA still answers.
+const KEPT: u64 = 60_000;
+/// The IKE SA itself gets new keys after this many times the ESP keys' time.
+const IKE_TIMES: u64 = 8;
+/// With numbers of 32 bits, new keys come when half of them are used.
+const HALF_THE_NUMBERS: u64 = 2_147_483_648;
+
+/// What an end needs to know.
+#[derive(Clone, Copy, Drop)]
+pub struct Identity {
+    /// The secret that both ends share, as it was turned into a key.
+    proving: [u8; 32],
+    /// The names as ID payloads have them.
+    own: [u8; 68],
+    own_size: usize,
+    other: [u8; 68],
+    other_size: usize,
+    /// Whether this end begins. One of the two has to, and not both.
+    pub starts: bool,
+    /// Whether ESP packets have numbers of 64 bits.
+    pub extended: bool,
+    /// Whether this end asks for reports on losses.
+    pub reports: bool,
+    /// The age at which keys are replaced.
+    pub renews: u64,
+    ghost fits: { (own_size ≤ 68) × (other_size ≤ 68) },
+}
+
+/// An ID payload's body for a name (ID_FQDN, RFC 7296, 3.5).
+fn id_of(name: &[u8]) -> ([u8; 68], usize)
+    requires { length name.now ≤ 64 }
+    ensures { result.1 ≤ 68 }
+{
+    let mut out = [0; 68];
+    out[0] = 2;
+    out[4..4 + name.len()].copy_from_slice(name);
+    (out, 4 + name.len())
+}
+
+impl Identity {
+    /// None if the secret isn't from 32 to 64 bytes long, or a name not from 1 to 64, or if the names are the same.
+    pub fn new(secret: &[u8], own: &[u8], other: &[u8], starts: bool, extended: bool, reports: bool, renews: u64) -> Option<Identity> {
+        if secret.len() < SECRET_LEAST || secret.len() > SECRET_MOST || own.is_empty() || own.len() > NAME_MOST
+            || other.is_empty() || other.len() > NAME_MOST || own == other
+        {
+            return None;
+        }
+        let (own, own_size) = id_of(own);
+        let (other, other_size) = id_of(other);
+        Some(Identity { proving: keys::proving_key(secret), own, own_size, other, other_size, starts, extended, reports, renews })
+    }
+
+    fn own(&self) -> &[u8] {
+        &self.own[..self.own_size]
+    }
+
+    fn other(&self) -> &[u8] {
+        &self.other[..self.other_size]
+    }
+}
+
+/// A pair of ESP SAs, one each way.
+#[derive(Clone, Copy, Drop)]
+pub struct Child {
+    pub send_spi: u32,
+    pub send_key: [u8; KEY],
+    pub receive_spi: u32,
+    pub receive_key: [u8; KEY],
+    /// Whether the other end can already receive. If not, nothing should be sent with these keys until something comes with
+    /// them, or `Event::Closing`, or a second or so has passed.
+    pub ready: bool,
+    /// Whether the other end takes only packets that aren't cut (RFC 9347, 6.1.4).
+    pub whole: bool,
+    /// Whether it asks for reports on losses.
+    pub reports: bool,
+}
+
+/// What a step led to, besides the message to send.
+#[derive(Clone, Copy, Drop)]
+pub enum Event {
+    Nothing,
+    /// New ESP keys. Those from before are still for receiving, until `Closing`. If nothing came with those yet, the other end
+    /// may not know them, and it is the ones before them that have to stay.
+    Keys(Child),
+    /// The ESP keys from before the newest are closed.
+    Closing,
+    /// There are no keys any more.
+    Closed,
+    /// The other end refused, with this number of a notification (RFC 7296, 3.10.1).
+    Refused(u16),
+    /// The other end isn't who it should be, or has another secret.
+    Stranger,
+}
+
+/// What a request asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Asked {
+    Proof,
+    Child,
+    Ike,
+    Alive,
+    CloseChild,
+    CloseIke,
+}
+
+/// What this end chose for an exchange that it began.
+#[derive(Clone, Copy, Drop)]
+struct Fresh {
+    private: [u8; 32],
+    nonce: [u8; 32],
+    spi: u32,
+    ike_spi: [u8; 8],
+}
+
+/// An IKE SA.
+#[derive(Drop)]
+struct Sa {
+    spi_i: [u8; 8],
+    spi_r: [u8; 8],
+    /// Whether this end began it.
+    begins: bool,
+    seals: Sealing,
+    opens: Opening,
+    d: [u8; 32],
+    prove_own: [u8; 32],
+    prove_other: [u8; 32],
+    /// The number of the next request, and of the next one from the other end.
+    next: u32,
+    expected: u32,
+    /// The answer to the last request, in case it got lost.
+    answer: Message,
+    /// The request that waits for its answer.
+    request: Message,
+    asked: Asked,
+    fresh: Fresh,
+    tries: u32,
+    again: u64,
+    /// When it was made.
+    born: u64,
+    /// When something came last.
+    heard: u64,
+}
+
+fn waits(tries: u32) -> u64 {
+    if tries > 6 { PATIENCE_MOST } else { PATIENCE << tries }
+}
+
+impl Sa {
+    fn new(keys: &Keys, spi_i: [u8; 8], spi_r: [u8; 8], begins: bool, now: u64) -> Sa {
+        let (seal, open, own, other) = if begins {
+            (&keys.encrypt_i, &keys.encrypt_r, keys.prove_i, keys.prove_r)
+        } else {
+            (&keys.encrypt_r, &keys.encrypt_i, keys.prove_r, keys.prove_i)
+        };
+        Sa {
+            spi_i,
+            spi_r,
+            begins,
+            seals: Sealing::new(seal),
+            opens: Opening::new(open),
+            d: keys.d,
+            prove_own: own,
+            prove_other: other,
+            next: 0,
+            expected: 0,
+            answer: Message::none(),
+            request: Message::none(),
+            asked: Asked::Alive,
+            fresh: Fresh { private: [0; 32], nonce: [0; 32], spi: 0, ike_spi: [0; 8] },
+            tries: 0,
+            again: 0,
+            born: now,
+            heard: now,
+        }
+    }
+
+    fn is_of(&self, header: &Header) -> bool {
+        self.spi_i == header.spi_i && self.spi_r == header.spi_r && self.begins != header.begins
+    }
+
+    fn idle(&self) -> bool {
+        self.request.is_none()
+    }
+
+    /// Begins a message: what `finish` needs to encrypt it, and the message.
+    fn begin(&self, exchange: u8, answers: bool, id: u32) -> (usize, Message) {
+        let header = Header { spi_i: self.spi_i, spi_r: self.spi_r, next: 0, exchange, begins: self.begins, answers, id };
+        let mut message = Message::new(&header);
+        let from = message.secure();
+        (from, message)
+    }
+
+    /// Encrypts an answer, keeps it, and gives it out.
+    fn answers(&mut self, from: usize, message: Message, out: &mut Message) {
+        let mut message = message;
+        if message.seal(from, &mut self.seals) {
+            self.answer = message;
+            self.expected = self.expected.wrapping_add(1);
+            *out = message;
+        }
+    }
+
+    /// Encrypts a request, and gives it out for the first time.
+    fn asks(&mut self, asked: Asked, from: usize, message: Message, now: u64, out: &mut Message) {
+        let mut message = message;
+        if message.seal(from, &mut self.seals) {
+            self.request = message;
+            self.asked = asked;
+            self.tries = 0;
+            self.again = now.saturating_add(waits(0));
+            *out = message;
+        }
+    }
+
+    /// Sends the request again if it is time. False if it was sent often enough.
+    fn retries(&mut self, now: u64, out: &mut Message) -> bool {
+        if self.request.is_none() || now < self.again {
+            return true;
+        }
+        if self.tries >= TRIES {
+            return false;
+        }
+        self.tries += 1;
+        self.again = now.saturating_add(waits(self.tries));
+        *out = self.request;
+        true
+    }
+
+    /// The other end's answer to the request is there.
+    fn answered(&mut self) {
+        self.request = Message::none();
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
+/// An IKE SA whose other end hasn't proved who it is.
+#[derive(Drop)]
+struct Half {
+    sa: Sa,
+    /// The first ESP keys.
+    pair: Pair,
+    /// What the two ends sign, up to their names.
+    own: Hmac,
+    other: Hmac,
+    until: u64,
+}
+
+/// The first message of an end that starts.
+#[derive(Drop)]
+struct First {
+    fresh: Fresh,
+    cookie: [u8; 64],
+    cookie_size: usize,
+    decoys: [u8; 40],
+    message: Message,
+    tries: u32,
+    again: u64,
+    /// Whether a refusal was told already. Anyone can send one.
+    told: bool,
+    ghost fits: { cookie_size ≤ 64 },
+}
+
+/// The two numbers of a pair of ESP SAs.
+#[derive(Clone, Copy, Drop)]
+struct Spis {
+    send: u32,
+    receive: u32,
+}
+
+/// One end.
+#[derive(Drop)]
+pub struct Agent {
+    who: Identity,
+    /// Random bytes that weren't used yet.
+    pool: [u8; RANDOM],
+    full: bool,
+    /// For cookies (RFC 7296, 2.6), once there were random bytes for it.
+    baker: Option<[u8; 32]>,
+    first: Option<First>,
+    half: Option<Half>,
+    sa: Option<Sa>,
+    /// The IKE SA before this one.
+    old: Option<Sa>,
+    child: Option<Spis>,
+    /// The ESP SAs that the newest replaced, until they are closed, and whether it is this end that closes them.
+    past: Option<Spis>,
+    closes: bool,
+    /// When the ESP SAs were made.
+    made: u64,
+    /// Not before this does it ask for anything new.
+    after: u64,
+}
+
+fn piece<const N: usize>(from: &[u8; RANDOM], at: usize) -> [u8; N] {
+    let mut out = [0; N];
+    for (to, b) in out.iter_mut().zip(from.iter().skip(at)) {
+        *to = *b;
+    }
+    out
+}
+
+/// A number for an ESP SA: those under 256 are reserved (RFC 4303, 2.1).
+fn esp_spi(random: &[u8; RANDOM], unlike: Option<Spis>) -> u32 {
+    let spi = u32::from_be_bytes(piece(random, 72));
+    let spi = if spi < 256 { spi + 256 } else { spi };
+    match unlike {
+        Some(one) if one.receive == spi => spi ^ 1,
+        _ => spi,
+    }
+}
+
+fn fresh(random: &[u8; RANDOM], unlike: Option<Spis>) -> Fresh {
+    // An IKE SA's number is never 0.
+    let mut ike_spi: [u8; 8] = piece(random, 64);
+    ike_spi[7] |= 1;
+    Fresh { private: piece(random, 0), nonce: piece(random, 32), spi: esp_spi(random, unlike), ike_spi }
+}
+
+/// What two X25519 keys make. None if the KE payload is of another group, or its key gives nothing away but zeros.
+fn exchanged(private: &[u8; 32], ke: &[u8]) -> Option<[u8; 32]> {
+    let &[high, low, _, _, ref public @ ..] = ke else { return None };
+    if high as u16 * 256 + low as u16 != wire::CURVE25519 || public.len() != 32 {
+        return None;
+    }
+    let mut key = [0; 32];
+    key.copy_from_slice(public);
+    let shared = x25519::x25519(private, &key);
+    if x25519::is_zero(&shared) { None } else { Some(shared) }
+}
+
+/// Whether an AUTH payload has this proof, for a shared secret (RFC 7296, 3.8).
+fn proves(auth: &[u8], right: &[u8; 32]) -> bool
+    ensures { result ≡ true → drop 4 auth.now ≡ right.now }
+{
+    let &[2, _, _, _, ref given @ ..] = auth else { return false };
+    if given.len() != 32 {
+        return false;
+    }
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(given);
+    sha256::same(&bytes, right)
+}
+
+/// The flags of USE_AGGFRAG that can be met: C and D (RFC 9347, 6.1.4).
+fn fine(aggfrag: Option<u8>) -> Option<u8> {
+    let flags = aggfrag?;
+    if flags > 3 { None } else { Some(flags) }
+}
+
+fn child_of(pair: &Pair, begins: bool, spis: Spis, flags: u8) -> Child {
+    let (send_key, receive_key) = if begins { (pair.from_i, pair.from_r) } else { (pair.from_r, pair.from_i) };
+    Child {
+        send_spi: spis.send,
+        send_key,
+        receive_spi: spis.receive,
+        receive_key,
+        ready: begins,
+        whole: flags % 2 == 1,
+        reports: flags / 2 == 1,
+    }
+}
+
+/// The numbers of an ESP proposal that was taken.
+fn esp_of(chosen: &wire::Chosen) -> u32 {
+    u32::from_be_bytes([chosen.spi[0], chosen.spi[1], chosen.spi[2], chosen.spi[3]])
+}
+
+/// Whether there are traffic selectors both ways, short enough to go into the answer as they are.
+fn both_select(found: &Contents) -> bool {
+    selects(found.ts_i) && selects(found.ts_r) && found.ts_i.len() <= 200 && found.ts_r.len() <= 200
+}
+
+impl Agent {
+    pub fn new(who: Identity) -> Agent {
+        Agent {
+            who,
+            pool: [0; RANDOM],
+            full: false,
+            baker: None,
+            first: None,
+            half: None,
+            sa: None,
+            old: None,
+            child: None,
+            past: None,
+            closes: false,
+            made: 0,
+            after: 0,
+        }
+    }
+
+    /// Whether it needs random bytes. Without them, it begins and answers nothing that needs some.
+    pub fn thirsty(&self) -> bool
+        ensures { result ≡ not self.now.full }
+    {
+        !self.full
+    }
+
+    /// Gives it random bytes, which nothing else may use.
+    pub fn feed(&mut self, random: &[u8; RANDOM])
+        ensures { (self.new.full ≡ true) × (self.new.pool ≡ random.now) }
+    {
+        self.pool = *random;
+        self.full = true;
+    }
+
+    /// Takes the random bytes, so that they are used once.
+    fn draw(&mut self) -> Option<[u8; RANDOM]>
+        ensures taken { (it : _) → result ≡ Some it → (self.old.full ≡ true) × (it ≡ self.old.pool) }
+        ensures gone { self.new.full ≡ false }
+    {
+        if !self.full {
+            return None;
+        }
+        let random = self.pool;
+        self.pool = [0; RANDOM];
+        self.full = false;
+        Some(random)
+    }
+
+    fn wanted(&self, exchange: bool) -> Wanted {
+        Wanted::Esp { extended: self.who.extended, exchange }
+    }
+
+    fn flags(&self) -> u8 {
+        if self.who.reports { 2 } else { 0 }
+    }
+
+    // ---- What comes
+
+    /// Takes a message that came, without the 4 zeros in front. `out` gets the message to send, if there is one.
+    pub fn receive(&mut self, now: u64, message: &mut [u8], out: &mut Message) -> Event {
+        *out = Message::none();
+        let Some(header) = Header::read(message) else { return Event::Nothing };
+        if header.exchange == wire::IKE_SA_INIT {
+            if header.answers {
+                return self.first_answered(now, &header, message, out);
+            }
+            return self.first_asked(now, &header, message, out);
+        }
+        if let Some(half) = &self.half {
+            if half.sa.is_of(&header) {
+                return self.proof(now, &header, message, out);
+            }
+        }
+        if let Some(sa) = &self.sa {
+            if sa.is_of(&header) {
+                return self.within(now, &header, message, out, false);
+            }
+        }
+        if let Some(old) = &self.old {
+            if old.is_of(&header) {
+                return self.within(now, &header, message, out, true);
+            }
+        }
+        Event::Nothing
+    }
+
+    /// The first message of an exchange that this end begins (RFC 7296, 1.2).
+    fn begin(&mut self, now: u64, out: &mut Message) {
+        let Some(random) = self.draw() else { return };
+        let first = First {
+            fresh: fresh(&random, None),
+            cookie: [0; 64],
+            cookie_size: 0,
+            decoys: piece(&random, 80),
+            message: Message::none(),
+            tries: 0,
+            again: now.saturating_add(PATIENCE),
+            told: false,
+        };
+        let mut first = first;
+        first.message = first_message(&first);
+        *out = first.message;
+        self.first = Some(first);
+    }
+
+    /// The answer to that.
+    fn first_answered(&mut self, now: u64, header: &Header, message: &[u8], out: &mut Message) -> Event {
+        let Some(first) = &mut self.first else { return Event::Nothing };
+        if header.spi_i != first.fresh.ike_spi || header.begins || header.id != 0 {
+            return Event::Nothing;
+        }
+        let Some(payloads) = message.get(wire::HEADER..) else { return Event::Nothing };
+        let Ok(found) = gather(header.next, payloads) else { return Event::Nothing };
+        if found.sa.is_empty() {
+            if !found.cookie.is_empty() && found.cookie.len() <= 64 {
+                // It wants to see that messages to this address arrive.
+                let mut cookie = [0; 64];
+                cookie[..found.cookie.len()].copy_from_slice(found.cookie);
+                first.cookie = cookie;
+                first.cookie_size = found.cookie.len();
+                first.message = first_message(first);
+                first.tries = 0;
+                first.again = now.saturating_add(PATIENCE);
+                *out = first.message;
+                return Event::Nothing;
+            }
+            // Anyone could have sent a refusal, so it goes on asking.
+            if let Some(why) = found.refusal {
+                if !first.told {
+                    first.told = true;
+                    return Event::Refused(why);
+                }
+            }
+            return Event::Nothing;
+        }
+        if choose(found.sa, Wanted::Ike).is_none() || header.spi_r == [0; 8] {
+            return Event::Nothing;
+        }
+        let Some(shared) = exchanged(&first.fresh.private, found.ke) else { return Event::Nothing };
+        let Some(nonces) = Nonces::new(&first.fresh.nonce, found.nonce) else { return Event::Nothing };
+        let made = Keys::first(&shared, &nonces, &header.spi_i, &header.spi_r);
+        let mut sa = Sa::new(&made, header.spi_i, header.spi_r, true, now);
+        let own = keys::begin_proof(&self.who.proving, first.message.plain(), found.nonce);
+        let other = keys::begin_proof(&self.who.proving, message, &first.fresh.nonce);
+        sa.fresh = first.fresh;
+        sa.next = 1;
+        let (from, mut asks) = sa.begin(wire::IKE_AUTH, false, 1);
+        asks.payload(wire::ID_I, self.who.own());
+        asks.payload(wire::ID_R, self.who.other());
+        let proof = keys::end_proof(own, &sa.prove_own, self.who.own());
+        prove(&mut asks, &proof);
+        asks.notify(wire::INITIAL_CONTACT, &[]);
+        asks.notify(wire::USE_AGGFRAG, &[self.flags()]);
+        asks.proposal(1, self.wanted(false), &wire::bytes_of(sa.fresh.spi));
+        asks.everything(wire::TS_I);
+        asks.everything(wire::TS_R);
+        sa.asks(Asked::Proof, from, asks, now, out);
+        self.half = Some(Half { pair: keys::first_pair(&sa.d, &nonces), sa, own, other, until: now.saturating_add(HALF_OPEN) });
+        self.first = None;
+        Event::Nothing
+    }
+
+    /// The first message of an exchange that the other end begins.
+    fn first_asked(&mut self, now: u64, header: &Header, message: &[u8], out: &mut Message) -> Event {
+        if !header.begins || header.id != 0 || header.spi_r != [0; 8] || header.spi_i == [0; 8] {
+            return Event::Nothing;
+        }
+        let mut busy = false;
+        if let Some(half) = &self.half {
+            if !half.sa.begins && half.sa.spi_i == header.spi_i {
+                // The same again: the answer got lost.
+                *out = half.sa.answer;
+                return Event::Nothing;
+            }
+            busy = now < half.until;
+        }
+        if let Some(sa) = &self.sa {
+            if sa.spi_i == header.spi_i {
+                return Event::Nothing;
+            }
+        }
+        let Some(payloads) = message.get(wire::HEADER..) else { return Event::Nothing };
+        let mut back = *header;
+        back.begins = false;
+        back.answers = true;
+        let found = match gather(header.next, payloads) {
+            Ok(found) => found,
+            Err((why, kind)) => {
+                *out = refusal(&back, why, &[kind][..if why == wire::UNSUPPORTED_CRITICAL_PAYLOAD { 1 } else { 0 }]);
+                return Event::Nothing;
+            }
+        };
+        if busy {
+            // Another exchange is under way. This one takes its place only if the other end gets what is sent there, or
+            // else anyone who fakes the address could keep the right one out (RFC 7296, 2.6).
+            let Some(baker) = self.baker else { return Event::Nothing };
+            let mut h = Hmac::new(&baker);
+            h.update(&header.spi_i);
+            h.update(found.nonce);
+            let cookie = h.finish();
+            let mut given = [0; 32];
+            if found.cookie.len() == 32 {
+                given.copy_from_slice(found.cookie);
+            }
+            if !sha256::same(&given, &cookie) {
+                *out = refusal(&back, wire::COOKIE, &cookie);
+                return Event::Nothing;
+            }
+        }
+        let Some(chosen) = choose(found.sa, Wanted::Ike) else {
+            *out = refusal(&back, wire::NO_PROPOSAL_CHOSEN, &[]);
+            return Event::Refused(wire::NO_PROPOSAL_CHOSEN);
+        };
+        if !of_our_group(found.ke) {
+            *out = refusal(&back, wire::INVALID_KE_PAYLOAD, &[0, wire::CURVE25519 as u8]);
+            return Event::Nothing;
+        }
+        let Some(random) = self.draw() else { return Event::Nothing };
+        let fresh = fresh(&random, self.child);
+        let Some(shared) = exchanged(&fresh.private, found.ke) else { return Event::Nothing };
+        let Some(nonces) = Nonces::new(found.nonce, &fresh.nonce) else { return Event::Nothing };
+        back.spi_r = fresh.ike_spi;
+        let mut answer = Message::new(&back);
+        answer.proposal(chosen.number, Wanted::Ike, &[]);
+        answer.key_exchange(&x25519::public_key(&fresh.private));
+        answer.payload(wire::NONCE, &fresh.nonce);
+        if found.nat {
+            let decoys: [u8; 40] = piece(&random, 80);
+            unlike_any(&mut answer, &decoys);
+        }
+        answer.finish();
+        let made = Keys::first(&shared, &nonces, &back.spi_i, &back.spi_r);
+        let mut sa = Sa::new(&made, back.spi_i, back.spi_r, false, now);
+        sa.fresh = fresh;
+        sa.expected = 1;
+        sa.answer = answer;
+        *out = answer;
+        self.half = Some(Half {
+            pair: keys::first_pair(&sa.d, &nonces),
+            sa,
+            own: keys::begin_proof(&self.who.proving, answer.plain(), found.nonce),
+            other: keys::begin_proof(&self.who.proving, message, &fresh.nonce),
+            until: now.saturating_add(HALF_OPEN),
+        });
+        Event::Nothing
+    }
+
+    /// The second exchange, in which both prove who they are.
+    fn proof(&mut self, now: u64, header: &Header, message: &mut [u8], out: &mut Message) -> Event {
+        let who = self.who;
+        let wanted = self.wanted(false);
+        let flags = self.flags();
+        let Some(half) = &mut self.half else { return Event::Nothing };
+        let Some((kind, from, to)) = half.sa.opens.open(message) else { return Event::Nothing };
+        if header.exchange != wire::IKE_AUTH || header.id != 1 || header.answers != half.sa.begins {
+            return Event::Nothing;
+        }
+        let Some(payloads) = message.get(from..to) else { return Event::Nothing };
+        let found = gather(kind, payloads);
+        let right = keys::end_proof(half.other, &half.sa.prove_other, who.other());
+        if half.sa.begins {
+            let Ok(found) = found else { return self.gives_up(now, wire::INVALID_SYNTAX, out, Event::Refused(wire::INVALID_SYNTAX)) };
+            if found.auth.is_empty() {
+                self.half = None;
+                self.after = now.saturating_add(REFUSED);
+                return Event::Refused(match found.refusal {
+                    Some(why) => why,
+                    None => wire::INVALID_SYNTAX,
+                });
+            }
+            if found.id_r != who.other() || !proves(found.auth, &right) {
+                return self.gives_up(now, wire::AUTHENTICATION_FAILED, out, Event::Stranger);
+            }
+            let (Some(chosen), Some(theirs)) = (choose(found.sa, wanted), fine(found.aggfrag)) else {
+                let why = match found.refusal {
+                    Some(why) => why,
+                    None => wire::NO_PROPOSAL_CHOSEN,
+                };
+                return self.gives_up(now, 0, out, Event::Refused(why));
+            };
+            let spis = Spis { send: esp_of(&chosen), receive: half.sa.fresh.spi };
+            if spis.send < 256 || !both_select(&found) {
+                return self.gives_up(now, 0, out, Event::Refused(wire::TS_UNACCEPTABLE));
+            }
+            let child = child_of(&half.pair, true, spis, theirs);
+            half.sa.answered();
+            return self.established(now, spis, child);
+        }
+        // This end answers.
+        let Ok(found) = found else { return self.turns_away(wire::INVALID_SYNTAX, false, out) };
+        if found.id_i != who.other() || !proves(found.auth, &right) {
+            self.turns_away(wire::AUTHENTICATION_FAILED, false, out);
+            return Event::Stranger;
+        }
+        let (Some(chosen), Some(theirs)) = (choose(found.sa, wanted), fine(found.aggfrag)) else {
+            return self.turns_away(wire::NO_PROPOSAL_CHOSEN, true, out);
+        };
+        let spis = Spis { send: esp_of(&chosen), receive: half.sa.fresh.spi };
+        if spis.send < 256 || !both_select(&found) {
+            return self.turns_away(wire::TS_UNACCEPTABLE, true, out);
+        }
+        let (from, mut answer) = half.sa.begin(wire::IKE_AUTH, true, 1);
+        answer.payload(wire::ID_R, who.own());
+        let proof = keys::end_proof(half.own, &half.sa.prove_own, who.own());
+        prove(&mut answer, &proof);
+        answer.notify(wire::USE_AGGFRAG, &[flags]);
+        answer.proposal(chosen.number, wanted, &wire::bytes_of(spis.receive));
+        answer.payload(wire::TS_I, found.ts_i);
+        answer.payload(wire::TS_R, found.ts_r);
+        half.sa.answers(from, answer, out);
+        let child = child_of(&half.pair, false, spis, theirs);
+        self.established(now, spis, child)
+    }
+
+    /// The other end has proved who it is. What there was before goes.
+    fn established(&mut self, now: u64, spis: Spis, child: Child) -> Event {
+        let Some(half) = self.half.take() else { return Event::Nothing };
+        let mut sa = half.sa;
+        sa.born = now;
+        sa.heard = now;
+        if let Some(mut before) = self.sa.take() {
+            before.born = now;
+            before.request = Message::none();
+            self.old = Some(before);
+        }
+        self.sa = Some(sa);
+        self.first = None;
+        self.child = Some(spis);
+        self.past = None;
+        self.closes = false;
+        self.made = now;
+        self.after = 0;
+        Event::Keys(child)
+    }
+
+    /// Tells the other end why, once, and forgets the exchange. `why` is 0 if it did prove who it is.
+    fn gives_up(&mut self, now: u64, why: u16, out: &mut Message, event: Event) -> Event {
+        if let Some(half) = &mut self.half {
+            let (from, mut tells) = half.sa.begin(wire::INFORMATIONAL, false, 2);
+            if why == 0 {
+                tells.payload(wire::DELETE, &[wire::FOR_IKE, 0, 0, 0]);
+            } else {
+                tells.notify(why, &[]);
+            }
+            half.sa.asks(Asked::CloseIke, from, tells, now, out);
+        }
+        self.half = None;
+        self.after = now.saturating_add(REFUSED);
+        event
+    }
+
+    /// Refuses the other end's second message. If it did prove who it is, it gets to know the reason too.
+    fn turns_away(&mut self, why: u16, known: bool, out: &mut Message) -> Event {
+        if let Some(half) = &mut self.half {
+            let (from, mut answer) = half.sa.begin(wire::IKE_AUTH, true, 1);
+            answer.notify(why, &[]);
+            if known {
+                answer.notify(wire::AUTHENTICATION_FAILED, &[]);
+            }
+            half.sa.answers(from, answer, out);
+        }
+        self.half = None;
+        Event::Refused(why)
+    }
+
+    /// A message within an IKE SA that is established: the present one, or the one before.
+    fn within(&mut self, now: u64, header: &Header, message: &mut [u8], out: &mut Message, before: bool) -> Event {
+        let slot = if before { &mut self.old } else { &mut self.sa };
+        let Some(sa) = slot else { return Event::Nothing };
+        let Some((kind, from, to)) = sa.opens.open(message) else { return Event::Nothing };
+        let Some(payloads) = message.get(from..to) else { return Event::Nothing };
+        if header.answers {
+            if sa.request.is_none() || header.id != sa.next {
+                return Event::Nothing;
+            }
+            let asked = sa.asked;
+            let fresh = sa.fresh;
+            sa.heard = now;
+            sa.answered();
+            let Ok(found) = gather(kind, payloads) else {
+                self.after = now.saturating_add(REFUSED);
+                return Event::Nothing;
+            };
+            return self.answered(now, asked, &fresh, &found, before);
+        }
+        if header.id != sa.expected {
+            if header.id == sa.expected.wrapping_sub(1) {
+                *out = sa.answer;
+            }
+            return Event::Nothing;
+        }
+        // Only what is new shows that the other end is there. Anyone can repeat an old message (RFC 7296, 2.4).
+        sa.heard = now;
+        let (at, mut answer) = sa.begin(header.exchange, true, header.id);
+        let found = match gather(kind, payloads) {
+            Ok(found) => found,
+            Err((why, kind)) => {
+                answer.notify(why, &[kind][..if why == wire::UNSUPPORTED_CRITICAL_PAYLOAD { 1 } else { 0 }]);
+                sa.answers(at, answer, out);
+                return Event::Nothing;
+            }
+        };
+        if header.exchange == wire::INFORMATIONAL {
+            return self.informed(now, &found, at, answer, out, before);
+        }
+        if header.exchange != wire::CREATE_CHILD_SA {
+            return Event::Nothing;
+        }
+        // Nothing new is made while this end is making new keys itself, or on an IKE SA that is replaced (RFC 7296, 2.25). Its other
+        // questions, such as whether the other end is there, are no reason to refuse.
+        if before || (!sa.idle() && (sa.asked == Asked::Child || sa.asked == Asked::Ike)) {
+            answer.notify(wire::TEMPORARY_FAILURE, &[]);
+            sa.answers(at, answer, out);
+            return Event::Nothing;
+        }
+        if found.ts_i.is_empty() && found.ts_r.is_empty() {
+            return self.renews_ike(now, &found, at, answer, out);
+        }
+        self.makes_child(now, &found, at, answer, out)
+    }
+
+    /// An INFORMATIONAL request (RFC 7296, 1.4): something ends, or the other end wants to know whether this one is there.
+    fn informed(&mut self, now: u64, found: &Contents, at: usize, answer: Message, out: &mut Message, before: bool) -> Event {
+        let mut answer = answer;
+        let mut event = Event::Nothing;
+        if let Some(&[a, b, c, d]) = found.deletes.get(..4) {
+            let spi = u32::from_be_bytes([a, b, c, d]);
+            if let Some(past) = self.past {
+                if past.send == spi {
+                    answer.payload(wire::DELETE, &deletion(past.receive));
+                    self.past = None;
+                    event = Event::Closing;
+                }
+            }
+            if let Some(child) = self.child {
+                if child.send == spi {
+                    answer.payload(wire::DELETE, &deletion(child.receive));
+                    self.child = None;
+                    self.past = None;
+                    self.after = now.saturating_add(PATIENCE);
+                    event = Event::Closed;
+                }
+            }
+        }
+        let slot = if before { &mut self.old } else { &mut self.sa };
+        if let Some(sa) = slot {
+            sa.answers(at, answer, out);
+        }
+        if found.deletes_ike || found.refusal == Some(wire::AUTHENTICATION_FAILED) {
+            if before {
+                self.old = None;
+            } else {
+                return self.lost(now);
+            }
+        }
+        event
+    }
+
+    /// The IKE SA is gone, and all that came from it.
+    fn lost(&mut self, now: u64) -> Event {
+        self.sa = None;
+        self.past = None;
+        self.after = now.saturating_add(PATIENCE);
+        match self.child.take() {
+            Some(_) => Event::Closed,
+            None => Event::Nothing,
+        }
+    }
+
+    /// The other end wants new keys for the IKE SA (RFC 7296, 1.3.2 and 2.18).
+    fn renews_ike(&mut self, now: u64, found: &Contents, at: usize, answer: Message, out: &mut Message) -> Event {
+        let mut answer = answer;
+        let Some(sa) = &self.sa else { return Event::Nothing };
+        let old_d = sa.d;
+        let why = match choose(found.sa, Wanted::Ike) {
+            Some(chosen) if chosen.spi_size == 8 && chosen.spi != [0; 8] => {
+                if of_our_group(found.ke) {
+                    let Some(random) = self.draw() else { return Event::Nothing };
+                    let fresh = fresh(&random, self.child);
+                    let (Some(shared), Some(nonces)) =
+                        (exchanged(&fresh.private, found.ke), Nonces::new(found.nonce, &fresh.nonce))
+                    else {
+                        return Event::Nothing;
+                    };
+                    let made = Keys::renewed(&old_d, &shared, &nonces, &chosen.spi, &fresh.ike_spi);
+                    answer.proposal(chosen.number, Wanted::Ike, &fresh.ike_spi);
+                    answer.payload(wire::NONCE, &fresh.nonce);
+                    answer.key_exchange(&x25519::public_key(&fresh.private));
+                    self.tells(at, answer, out);
+                    self.replaces(now, Sa::new(&made, chosen.spi, fresh.ike_spi, false, now));
+                    return Event::Nothing;
+                }
+                wire::INVALID_KE_PAYLOAD
+            }
+            _ => wire::NO_PROPOSAL_CHOSEN,
+        };
+        self.declines(why, at, answer, out)
+    }
+
+    /// The IKE SA that takes over, with all that the last one made.
+    fn replaces(&mut self, now: u64, sa: Sa) {
+        if let Some(mut before) = self.sa.take() {
+            before.born = now;
+            self.old = Some(before);
+        }
+        self.sa = Some(sa);
+    }
+
+    /// An answer on the present IKE SA.
+    fn tells(&mut self, at: usize, answer: Message, out: &mut Message) {
+        if let Some(sa) = &mut self.sa {
+            sa.answers(at, answer, out);
+        }
+    }
+
+    fn declines(&mut self, why: u16, at: usize, answer: Message, out: &mut Message) -> Event {
+        let mut answer = answer;
+        if why == wire::INVALID_KE_PAYLOAD {
+            answer.notify(why, &[0, wire::CURVE25519 as u8]);
+        } else {
+            answer.notify(why, &[]);
+        }
+        self.tells(at, answer, out);
+        Event::Refused(why)
+    }
+
+    /// The other end wants new ESP keys (RFC 7296, 1.3.3), or the first ones if there are none now.
+    fn makes_child(&mut self, now: u64, found: &Contents, at: usize, answer: Message, out: &mut Message) -> Event {
+        let mut answer = answer;
+        let wanted = self.wanted(true);
+        match (found.rekeys, self.child) {
+            (Some(spi), Some(child)) if child.send == spi => {}
+            (Some(spi), _) => {
+                answer.notify_of(wire::CHILD_SA_NOT_FOUND, spi);
+                self.tells(at, answer, out);
+                return Event::Nothing;
+            }
+            (None, Some(_)) => return self.declines(wire::NO_ADDITIONAL_SAS, at, answer, out),
+            (None, None) => {}
+        }
+        let (Some(chosen), Some(theirs)) = (choose(found.sa, wanted), fine(found.aggfrag)) else {
+            return self.declines(wire::NO_PROPOSAL_CHOSEN, at, answer, out);
+        };
+        if esp_of(&chosen) < 256 || !both_select(found) {
+            return self.declines(wire::TS_UNACCEPTABLE, at, answer, out);
+        }
+        if !of_our_group(found.ke) {
+            return self.declines(wire::INVALID_KE_PAYLOAD, at, answer, out);
+        }
+        let Some(random) = self.draw() else { return Event::Nothing };
+        let fresh = fresh(&random, self.child);
+        let (Some(shared), Some(nonces)) = (exchanged(&fresh.private, found.ke), Nonces::new(found.nonce, &fresh.nonce)) else {
+            return Event::Nothing;
+        };
+        let Some(sa) = &self.sa else { return Event::Nothing };
+        let pair = keys::next_pair(&sa.d, &shared, &nonces);
+        let spis = Spis { send: esp_of(&chosen), receive: fresh.spi };
+        answer.notify(wire::USE_AGGFRAG, &[self.flags()]);
+        answer.proposal(chosen.number, wanted, &wire::bytes_of(fresh.spi));
+        answer.payload(wire::NONCE, &fresh.nonce);
+        answer.key_exchange(&x25519::public_key(&fresh.private));
+        answer.payload(wire::TS_I, found.ts_i);
+        answer.payload(wire::TS_R, found.ts_r);
+        self.tells(at, answer, out);
+        self.past = self.child;
+        self.closes = false;
+        self.child = Some(spis);
+        self.made = now;
+        Event::Keys(child_of(&pair, false, spis, theirs))
+    }
+
+    /// The answer to one of this end's requests.
+    fn answered(&mut self, now: u64, asked: Asked, fresh: &Fresh, found: &Contents, before: bool) -> Event {
+        match asked {
+            Asked::Proof | Asked::Alive => Event::Nothing,
+            Asked::CloseIke => {
+                if before {
+                    self.old = None;
+                }
+                Event::Nothing
+            }
+            Asked::CloseChild => {
+                if !self.closes {
+                    // The other end made new keys meanwhile. So the ones that closed are gone already, and `past` are others.
+                    return Event::Nothing;
+                }
+                self.past = None;
+                Event::Closing
+            }
+            Asked::Ike => {
+                let Some(chosen) = choose(found.sa, Wanted::Ike) else { return self.later(now, found) };
+                let (Some(shared), Some(nonces), Some(sa)) =
+                    (exchanged(&fresh.private, found.ke), Nonces::new(&fresh.nonce, found.nonce), &self.sa)
+                else {
+                    return self.later(now, found);
+                };
+                if chosen.spi_size != 8 || chosen.spi == [0; 8] {
+                    return self.later(now, found);
+                }
+                let made = Keys::renewed(&sa.d, &shared, &nonces, &fresh.ike_spi, &chosen.spi);
+                self.replaces(now, Sa::new(&made, fresh.ike_spi, chosen.spi, true, now));
+                Event::Nothing
+            }
+            Asked::Child => {
+                if found.refusal == Some(wire::CHILD_SA_NOT_FOUND) && self.child.is_some() {
+                    self.child = None;
+                    self.past = None;
+                    return Event::Closed;
+                }
+                let wanted = self.wanted(true);
+                let (Some(chosen), Some(theirs)) = (choose(found.sa, wanted), fine(found.aggfrag)) else {
+                    return self.later(now, found);
+                };
+                let (Some(shared), Some(nonces), Some(sa)) =
+                    (exchanged(&fresh.private, found.ke), Nonces::new(&fresh.nonce, found.nonce), &self.sa)
+                else {
+                    return self.later(now, found);
+                };
+                let spis = Spis { send: esp_of(&chosen), receive: fresh.spi };
+                if spis.send < 256 || !both_select(found) {
+                    return self.later(now, found);
+                }
+                let pair = keys::next_pair(&sa.d, &shared, &nonces);
+                self.past = self.child;
+                self.closes = true;
+                self.child = Some(spis);
+                self.made = now;
+                self.after = now.saturating_add(LINGER);
+                Event::Keys(child_of(&pair, true, spis, theirs))
+            }
+        }
+    }
+
+    /// A request was refused, or its answer can't be used: it asks again after a while.
+    fn later(&mut self, now: u64, found: &Contents) -> Event {
+        // If both ends asked at once, both were told to wait. So one of them waits longer.
+        self.after = now.saturating_add(if self.who.starts { REFUSED } else { 2 * REFUSED });
+        match found.refusal {
+            Some(why) => Event::Refused(why),
+            None => Event::Nothing,
+        }
+    }
+
+    // ---- What time brings
+
+    /// To be called often, such as every 10 milliseconds. `packets` is how many went out with the newest ESP keys, and
+    /// `heard` when one came last that was right. `out` gets the message to send, if there is one. The first call only keeps
+    /// some random bytes, from which it makes its cookies.
+    pub fn tick(&mut self, now: u64, packets: u64, heard: u64, out: &mut Message) -> Event {
+        *out = Message::none();
+        if self.baker.is_none() {
+            if let Some(random) = self.draw() {
+                self.baker = Some(piece(&random, 0));
+            }
+            return Event::Nothing;
+        }
+        if let Some(half) = &mut self.half {
+            if now >= half.until || !half.sa.retries(now, out) {
+                self.half = None;
+            }
+        }
+        if !out.is_none() {
+            return Event::Nothing;
+        }
+        if let Some(old) = &mut self.old {
+            if now >= old.born.saturating_add(KEPT) || !old.retries(now, out) {
+                self.old = None;
+            } else if out.is_none() && old.idle() && old.begins_to_close(self.sa.as_ref()) {
+                let (from, mut asks) = old.begin(wire::INFORMATIONAL, false, old.next);
+                asks.payload(wire::DELETE, &[wire::FOR_IKE, 0, 0, 0]);
+                old.asks(Asked::CloseIke, from, asks, now, out);
+            }
+        }
+        if !out.is_none() {
+            return Event::Nothing;
+        }
+        if let Some(first) = &mut self.first {
+            if now >= first.again {
+                first.tries = first.tries.saturating_add(1);
+                first.again = now.saturating_add(waits(first.tries));
+                *out = first.message;
+                return Event::Nothing;
+            }
+        }
+        let mut doubts = false;
+        if let Some(sa) = &mut self.sa {
+            if !sa.retries(now, out) {
+                return self.lost(now);
+            }
+            if !out.is_none() {
+                return Event::Nothing;
+            }
+            // It doesn't answer, or it doesn't let the keys be renewed.
+            doubts = (!sa.idle() && sa.tries >= DOUBTS)
+                || (self.child.is_some() && now.saturating_sub(self.made) >= self.who.renews.saturating_mul(2));
+            if !doubts {
+                // It answers again, so there is no need for another.
+                self.first = None;
+            }
+        }
+        if self.who.starts && self.first.is_none() && self.half.is_none() && (doubts || self.sa.is_none()) && now >= self.after {
+            self.begin(now, out);
+            return Event::Nothing;
+        }
+        self.maintain(now, packets, heard, out);
+        Event::Nothing
+    }
+
+    /// What the present IKE SA has to ask for, if nothing is under way.
+    fn maintain(&mut self, now: u64, packets: u64, heard: u64, out: &mut Message) {
+        let Some(sa) = &self.sa else { return };
+        if !sa.idle() {
+            return;
+        }
+        let quiet = now >= sa.heard.saturating_add(SILENCE) && now >= heard.saturating_add(SILENCE);
+        let ike_age = now.saturating_sub(sa.born);
+        if now < self.after {
+            return;
+        }
+        // The end that starts also renews. The other one does it too, but later, in case the first doesn't.
+        let renews = if self.who.starts { self.who.renews } else { self.who.renews.saturating_add(self.who.renews / 4) };
+        let most = if self.who.starts { HALF_THE_NUMBERS } else { HALF_THE_NUMBERS + HALF_THE_NUMBERS / 4 };
+        if let (Some(past), true) = (self.past, self.closes) {
+            if let Some(sa) = &mut self.sa {
+                let (from, mut asks) = sa.begin(wire::INFORMATIONAL, false, sa.next);
+                asks.payload(wire::DELETE, &deletion(past.receive));
+                sa.asks(Asked::CloseChild, from, asks, now, out);
+            }
+            return;
+        }
+        let worn = now.saturating_sub(self.made) >= renews || (!self.who.extended && packets >= most);
+        if (self.child.is_none() && self.who.starts) || (self.child.is_some() && worn) {
+            self.asks_child(now, out);
+        } else if ike_age >= renews.saturating_mul(IKE_TIMES) {
+            self.asks_ike(now, out);
+        } else if quiet {
+            if let Some(sa) = &mut self.sa {
+                let (from, asks) = sa.begin(wire::INFORMATIONAL, false, sa.next);
+                sa.asks(Asked::Alive, from, asks, now, out);
+            }
+        }
+    }
+
+    fn asks_child(&mut self, now: u64, out: &mut Message) {
+        let Some(random) = self.draw() else { return };
+        let fresh = fresh(&random, self.child);
+        let wanted = self.wanted(true);
+        let flags = self.flags();
+        let child = self.child;
+        let Some(sa) = &mut self.sa else { return };
+        let (from, mut asks) = sa.begin(wire::CREATE_CHILD_SA, false, sa.next);
+        if let Some(child) = child {
+            asks.notify_of(wire::REKEY_SA, child.receive);
+        }
+        asks.notify(wire::USE_AGGFRAG, &[flags]);
+        asks.proposal(1, wanted, &wire::bytes_of(fresh.spi));
+        asks.payload(wire::NONCE, &fresh.nonce);
+        asks.key_exchange(&x25519::public_key(&fresh.private));
+        asks.everything(wire::TS_I);
+        asks.everything(wire::TS_R);
+        sa.fresh = fresh;
+        sa.asks(Asked::Child, from, asks, now, out);
+    }
+
+    fn asks_ike(&mut self, now: u64, out: &mut Message) {
+        let Some(random) = self.draw() else { return };
+        let fresh = fresh(&random, self.child);
+        let Some(sa) = &mut self.sa else { return };
+        let (from, mut asks) = sa.begin(wire::CREATE_CHILD_SA, false, sa.next);
+        asks.proposal(1, Wanted::Ike, &fresh.ike_spi);
+        asks.payload(wire::NONCE, &fresh.nonce);
+        asks.key_exchange(&x25519::public_key(&fresh.private));
+        sa.fresh = fresh;
+        sa.asks(Asked::Ike, from, asks, now, out);
+    }
+}
+
+impl Sa {
+    /// Whether this end has to close this IKE SA: it is the one that began to replace it.
+    fn begins_to_close(&self, by: Option<&Sa>) -> bool {
+        match by {
+            Some(by) => by.begins && by.spi_i == self.fresh.ike_spi,
+            None => false,
+        }
+    }
+}
+
+fn deletion(spi: u32) -> [u8; 8] {
+    let spi = wire::bytes_of(spi);
+    [wire::FOR_ESP, 4, 0, 1, spi[0], spi[1], spi[2], spi[3]]
+}
+
+fn of_our_group(ke: &[u8]) -> bool {
+    match ke.get(..2) {
+        Some(&[high, low]) => high as u16 * 256 + low as u16 == wire::CURVE25519,
+        _ => false,
+    }
+}
+
+/// An AUTH payload for a shared secret.
+fn prove(message: &mut Message, proof: &[u8; 32]) {
+    message.begin(wire::AUTH);
+    message.push(&[2, 0, 0, 0]);
+    message.push(proof);
+    message.end();
+}
+
+/// Hashes of addresses that fit none, as if an address were translated on the way, so that the other end puts its ESP
+/// packets in UDP (RFC 7296, 2.23). This end always does.
+fn unlike_any(message: &mut Message, decoys: &[u8; 40]) {
+    message.notify(wire::NAT_DETECTION_SOURCE_IP, &decoys[..20]);
+    message.notify(wire::NAT_DETECTION_DESTINATION_IP, &decoys[20..]);
+}
+
+/// An answer outside of any IKE SA with one notification.
+fn refusal(back: &Header, why: u16, data: &[u8]) -> Message {
+    let mut out = Message::new(back);
+    out.notify(why, data);
+    out.finish();
+    out
+}
+
+fn first_message(first: &First) -> Message {
+    let mut out = Message::new(&Header {
+        spi_i: first.fresh.ike_spi,
+        spi_r: [0; 8],
+        next: 0,
+        exchange: wire::IKE_SA_INIT,
+        begins: true,
+        answers: false,
+        id: 0,
+    });
+    if first.cookie_size > 0 {
+        out.notify(wire::COOKIE, &first.cookie[..first.cookie_size]);
+    }
+    out.proposal(1, Wanted::Ike, &[]);
+    out.key_exchange(&x25519::public_key(&first.fresh.private));
+    out.payload(wire::NONCE, &first.fresh.nonce);
+    unlike_any(&mut out, &first.decoys);
+    out.finish();
+    out
+}
