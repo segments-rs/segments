@@ -1,0 +1,634 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! SRTP and SRTCP (RFC 3711), with the AEAD AES-GCM profiles (RFC 7714), sans IO: the media protection that
+//! DTLS-SRTP (RFC 5764) keys. Four profiles: SRTP_AES128_CM_HMAC_SHA1_80, which WebRTC requires (RFC 8827), and
+//! _32, SRTP_AEAD_AES_128_GCM and SRTP_AEAD_AES_256_GCM.
+//!
+//! - `Keys::derive` makes the session keys from a master key and salt with RFC 3711's KDF (section 4.3, the
+//!   AES-CM PRF, a key derivation rate of 0), AES-256 for AEAD_AES_256_GCM (RFC 6188); the 12-byte salt of the
+//!   GCM profiles is taken as the KDF's 14-byte salt with two zero bytes after it, as libsrtp does.
+//! - A `Stream` is one SSRC's state in one direction: the rollover counter and highest sequence number (RFC 3711
+//!   section 3.3.1), and a 64-packet replay window, moved only after a packet authenticates. A `ControlStream` is
+//!   the same for SRTCP's 31-bit index.
+//! - `classify` tells the packets sharing a port apart by their first byte (RFC 7983 section 7) and RTCP from RTP
+//!   (RFC 5761 section 4).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use aes::{Aes, Gcm, TAG as GCM_TAG};
+use replay_window::ReplayWindow;
+use sha1::Hmac;
+
+pub const AES128_CM_SHA1_80: u16 = 0x0001;
+pub const AES128_CM_SHA1_32: u16 = 0x0002;
+pub const AEAD_AES_128_GCM: u16 = 0x0007;
+pub const AEAD_AES_256_GCM: u16 = 0x0008;
+
+/// What a profile uses: its master and session key and salt lengths, its authentication key length (HMAC-SHA1),
+/// and its tag lengths for RTP and RTCP.
+#[derive(Clone, Copy, Drop)]
+pub struct Profile {
+    pub id: u16,
+    pub key: usize,
+    pub salt: usize,
+    pub auth: usize,
+    pub rtp_tag: usize,
+    pub rtcp_tag: usize,
+    pub gcm: bool,
+}
+
+/// The profile with this code point (RFC 5764 section 4.1.2, RFC 7714 section 14.2).
+pub fn profile(id: u16) -> Option<Profile> {
+    if id == AES128_CM_SHA1_80 {
+        Some(Profile { id, key: 16, salt: 14, auth: 20, rtp_tag: 10, rtcp_tag: 10, gcm: false })
+    } else if id == AES128_CM_SHA1_32 {
+        Some(Profile { id, key: 16, salt: 14, auth: 20, rtp_tag: 4, rtcp_tag: 10, gcm: false })
+    } else if id == AEAD_AES_128_GCM {
+        Some(Profile { id, key: 16, salt: 12, auth: 0, rtp_tag: 16, rtcp_tag: 16, gcm: true })
+    } else if id == AEAD_AES_256_GCM {
+        Some(Profile { id, key: 32, salt: 12, auth: 0, rtp_tag: 16, rtcp_tag: 16, gcm: true })
+    } else {
+        None
+    }
+}
+
+/// The DTLS-SRTP keying material a profile takes from the exporter (RFC 5764 section 4.2): both master keys, then
+/// both master salts.
+pub fn keying_length(id: u16) -> Option<usize> {
+    let p = profile(id)?;
+    if p.key > 32 || p.salt > 14 {
+        return None;
+    }
+    Some(2 * (p.key + p.salt))
+}
+
+// ---- AES counter mode (RFC 3711 section 4.1.1).
+
+fn aes_of(key: &[u8; 32], len: usize) -> Aes {
+    if len == 32 {
+        Aes::new256(key)
+    } else {
+        let mut k = [0u8; 16];
+        for i in 0..16 {
+            k[i] = key[i];
+        }
+        Aes::new128(&k)
+    }
+}
+
+/// XORs `data` with the keystream E(k, IV) || E(k, IV + 1) || ...
+fn ctr(aes: &Aes, iv: &[u8; 16], data: &mut [u8]) {
+    let mut counter = *iv;
+    let mut at: usize = 0;
+    for _ in 0..4096 {
+        if at >= data.len() {
+            return;
+        }
+        let mut block = counter;
+        aes.encrypt(&mut block);
+        for k in 0..16 {
+            if at < data.len() {
+                data[at] ^= block[k];
+                at += 1;
+            }
+        }
+        // IV + 1, modulo 2^128.
+        for t in 0..16 {
+            let j = 15 - t;
+            counter[j] = counter[j].wrapping_add(1);
+            if counter[j] != 0 {
+                break;
+            }
+        }
+    }
+}
+
+// ---- Keys (RFC 3711 section 4.3).
+
+/// A session's encryption key made ready once, so that a packet doesn't pay for it.
+#[derive(Clone, Copy, Drop)]
+enum Ready {
+    Counter(Aes),
+    Gcm(Gcm),
+}
+
+fn ready(key: &[u8; 32], p: &Profile) -> Ready {
+    if !p.gcm {
+        return Ready::Counter(aes_of(key, p.key));
+    }
+    if p.key == 32 {
+        return Ready::Gcm(Gcm::new256(key));
+    }
+    let mut k = [0u8; 16];
+    for i in 0..16 {
+        k[i] = key[i];
+    }
+    Ready::Gcm(Gcm::new128(&k))
+}
+
+/// One direction's session keys for RTP or for RTCP.
+#[derive(Clone, Copy, Drop)]
+pub struct Session {
+    /// To read: packets go by what was made of it when the session was.
+    pub key: [u8; 32],
+    cipher: Ready,
+    pub salt: [u8; 14],
+    pub auth: [u8; 20],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Keys {
+    pub profile: Profile,
+    pub rtp: Session,
+    pub rtcp: Session,
+}
+
+/// The KDF's output for `label` (RFC 3711 section 4.3.1 and 4.3.3, r = 0): the AES-CM keystream under the master
+/// key from IV = x * 2^16, x = (label || 0^48) XOR master_salt, right-aligned.
+fn kdf(aes: &Aes, salt: &[u8; 14], label: u8, out: &mut [u8]) {
+    let mut iv = [0u8; 16];
+    for i in 0..14 {
+        iv[i] = salt[i];
+    }
+    iv[7] ^= label;
+    for i in 0..out.len() {
+        out[i] = 0;
+    }
+    ctr(aes, &iv, out);
+}
+
+impl Session {
+    /// The session keys whose labels start at `base`: 0 for RTP, 3 for RTCP.
+    fn derived(aes: &Aes, p: &Profile, master_salt: &[u8; 14], base: u8) -> Session {
+        let mut key = [0u8; 32];
+        let mut salt = [0u8; 14];
+        let mut auth = [0u8; 20];
+        if p.key <= 32 && p.auth <= 20 && p.salt <= 14 && base <= 3 {
+            kdf(aes, master_salt, base, &mut key[..p.key]);
+            kdf(aes, master_salt, base + 1, &mut auth[..p.auth]);
+            kdf(aes, master_salt, base + 2, &mut salt[..p.salt]);
+        }
+        Session { key, cipher: ready(&key, p), salt, auth }
+    }
+}
+
+impl Keys {
+    /// Session keys from a profile's master key and salt.
+    pub fn derive(id: u16, master_key: &[u8], master_salt: &[u8]) -> Option<Keys> {
+        let p = profile(id)?;
+        if master_key.len() != p.key || master_salt.len() != p.salt || p.key > 32 || p.salt > 14 || p.auth > 20 {
+            return None;
+        }
+        let mut k = [0u8; 32];
+        for i in 0..p.key {
+            k[i] = master_key[i];
+        }
+        let aes = aes_of(&k, p.key);
+        let mut salt = [0u8; 14];
+        for i in 0..p.salt {
+            salt[i] = master_salt[i];
+        }
+        Some(Keys { profile: p, rtp: Session::derived(&aes, &p, &salt, 0), rtcp: Session::derived(&aes, &p, &salt, 3) })
+    }
+
+    /// Keys given as session keys, as RFC 7714's examples give them: the same for RTP and RTCP.
+    pub fn session(id: u16, key: &[u8], salt: &[u8], auth: &[u8]) -> Option<Keys> {
+        let p = profile(id)?;
+        if key.len() != p.key || salt.len() != p.salt || auth.len() != p.auth || p.key > 32 || p.salt > 14 || p.auth > 20 {
+            return None;
+        }
+        let mut k = [0u8; 32];
+        for i in 0..p.key {
+            k[i] = key[i];
+        }
+        let mut s = Session { key: k, cipher: ready(&k, &p), salt: [0u8; 14], auth: [0u8; 20] };
+        for i in 0..p.salt {
+            s.salt[i] = salt[i];
+        }
+        for i in 0..p.auth {
+            s.auth[i] = auth[i];
+        }
+        Some(Keys { profile: p, rtp: s, rtcp: s })
+    }
+}
+
+// ---- Replay (RFC 3711 section 3.3.2): `replay_window` has the window, and proves that no index is fresh twice.
+
+/// One SSRC's SRTP state in one direction.
+#[derive(Clone, Copy, Drop)]
+pub struct Stream {
+    started: bool,
+    roc: u32,
+    s_l: u16,
+    window: ReplayWindow,
+}
+
+impl Stream {
+    pub fn new() -> Stream {
+        Stream { started: false, roc: 0, s_l: 0, window: ReplayWindow::new() }
+    }
+
+    /// The rollover counter.
+    pub fn roc(&self) -> u32 {
+        self.roc
+    }
+
+    /// The index of a packet with this SEQ, and the ROC guessed for it (RFC 3711 section 3.3.1, appendix A).
+    fn estimate(&self, seq: u16) -> (u64, u32) {
+        if !self.started {
+            return (seq as u64, 0);
+        }
+        let s_l = self.s_l as u32;
+        let seq32 = seq as u32;
+        let v = if s_l < 32768 {
+            if seq32 > s_l && seq32 - s_l > 32768 { self.roc.wrapping_sub(1) } else { self.roc }
+        } else if s_l - 32768 > seq32 {
+            self.roc.wrapping_add(1)
+        } else {
+            self.roc
+        };
+        (((v as u64) << 16) | seq as u64, v)
+    }
+
+    /// After a packet authenticated: s_l and ROC move on if it is ahead.
+    fn update(&mut self, seq: u16, v: u32, i: u64) {
+        if !self.started {
+            self.started = true;
+            self.roc = v;
+            self.s_l = seq;
+        } else if v == self.roc.wrapping_add(1) {
+            self.roc = v;
+            self.s_l = seq;
+        } else if v == self.roc && seq > self.s_l {
+            self.s_l = seq;
+        }
+        self.window.mark(i);
+    }
+}
+
+/// One SSRC's SRTCP state in one direction: the next index to send, and the replay window of those received.
+#[derive(Clone, Copy, Drop)]
+pub struct ControlStream {
+    next: u32,
+    window: ReplayWindow,
+}
+
+impl ControlStream {
+    pub fn new() -> ControlStream {
+        ControlStream { next: 0, window: ReplayWindow::new() }
+    }
+
+    /// A stream whose next SRTCP index is `index` (below 2^31).
+    pub fn starting_at(index: u32) -> ControlStream {
+        ControlStream { next: index & 0x7fff_ffff, window: ReplayWindow::new() }
+    }
+}
+
+// ---- Packets.
+
+fn word(p: &[u8], at: usize) -> u32 {
+    if at > p.len() || p.len() - at < 4 {
+        return 0;
+    }
+    ((p[at] as u32) << 24) | ((p[at + 1] as u32) << 16) | ((p[at + 2] as u32) << 8) | (p[at + 3] as u32)
+}
+
+/// The RTP header's length (RFC 3550 section 5.1): 12 bytes, the CSRCs, and the extension if X is set.
+fn header_len(p: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ (12 ≤ n) × (n ≤ length p.now) | None ↦ ⊤ ] }
+{
+    if p.len() < 12 || p[0] >> 6 != 2 {
+        return None;
+    }
+    let mut h = 12 + 4 * (p[0] & 0x0f) as usize;
+    if p[0] & 0x10 != 0 {
+        if h > p.len() || p.len() - h < 4 {
+            return None;
+        }
+        let words = ((p[h + 2] as usize) << 8) | (p[h + 3] as usize);
+        h = h.checked_add(4)?.checked_add(words.checked_mul(4)?)?;
+    }
+    if h > p.len() { None } else { Some(h) }
+}
+
+/// AES-CM's IV (RFC 3711 section 4.1.1): (k_s * 2^16) XOR (SSRC * 2^64) XOR (i * 2^16).
+fn cm_iv(salt: &[u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    for i in 0..14 {
+        iv[i] = salt[i];
+    }
+    let s = ssrc.to_be_bytes();
+    for i in 0..4 {
+        iv[4 + i] ^= s[i];
+    }
+    let x = index.to_be_bytes();
+    for i in 0..6 {
+        iv[8 + i] ^= x[2 + i];
+    }
+    iv
+}
+
+/// AES-GCM's IV (RFC 7714 sections 8.1 and 9.1): the salt XOR 00 00, the SSRC, then `tail` (ROC and SEQ for RTP;
+/// 00 00 and the index for RTCP).
+fn gcm_iv(salt: &[u8; 14], ssrc: u32, tail: [u8; 6]) -> [u8; 12] {
+    let mut iv = [0u8; 12];
+    let s = ssrc.to_be_bytes();
+    for i in 0..12 {
+        iv[i] = salt[i];
+    }
+    for i in 0..4 {
+        iv[2 + i] ^= s[i];
+    }
+    for i in 0..6 {
+        iv[6 + i] ^= tail[i];
+    }
+    iv
+}
+
+/// HMAC-SHA1 of `parts` under the session's authentication key.
+fn mac(s: &Session, a: &[u8], b: &[u8]) -> [u8; 20] {
+    let mut h = Hmac::new(&s.auth);
+    h.update(a);
+    h.update(b);
+    h.finish()
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Protects the RTP packet in `packet[..len]` in place, appending its tag: the length of the SRTP packet, or None
+/// if it isn't RTP or there is no room for the tag.
+pub fn protect_rtp(keys: &Keys, stream: &mut Stream, packet: &mut [u8], len: usize) -> Option<usize> {
+    let p = keys.profile;
+    if (p.gcm && p.rtp_tag != GCM_TAG) || p.key > 32 {
+        return None;
+    }
+    if len > packet.len() || packet.len() - len < p.rtp_tag {
+        return None;
+    }
+    let h = header_len(&packet[..len])?;
+    let seq = ((packet[2] as u16) << 8) | (packet[3] as u16);
+    let ssrc = word(packet, 8);
+    let (i, v) = stream.estimate(seq);
+    let s = &keys.rtp;
+    if let Ready::Gcm(gcm) = &s.cipher {
+        if p.rtp_tag != GCM_TAG {
+            return None;
+        }
+        let r = v.to_be_bytes();
+        let q = seq.to_be_bytes();
+        let iv = gcm_iv(&s.salt, ssrc, [r[0], r[1], r[2], r[3], q[0], q[1]]);
+        let mut aad = [0u8; 1024];
+        if h > aad.len() {
+            return None;
+        }
+        for k in 0..h {
+            aad[k] = packet[k];
+        }
+        let tag = gcm.seal(&iv, &aad[..h], &mut packet[h..len]);
+        for k in 0..GCM_TAG {
+            packet[len + k] = tag[k];
+        }
+    } else if let Ready::Counter(aes) = &s.cipher {
+        ctr(aes, &cm_iv(&s.salt, ssrc, i), &mut packet[h..len]);
+        let t = mac(s, &packet[..len], &v.to_be_bytes());
+        if p.rtp_tag > 20 {
+            return None;
+        }
+        for k in 0..p.rtp_tag {
+            packet[len + k] = t[k];
+        }
+    }
+    stream.update(seq, v, i);
+    Some(len + p.rtp_tag)
+}
+
+/// Checks and decrypts the SRTP packet `packet` in place: the length of the RTP packet, or None if it doesn't
+/// authenticate or was seen before (the stream is then as it was).
+pub fn unprotect_rtp(keys: &Keys, stream: &mut Stream, packet: &mut [u8]) -> Option<usize> {
+    let p = keys.profile;
+    if packet.len() < p.rtp_tag || p.rtp_tag > 20 && !p.gcm || p.key > 32 {
+        return None;
+    }
+    let len = packet.len() - p.rtp_tag;
+    let h = header_len(&packet[..len])?;
+    let seq = ((packet[2] as u16) << 8) | (packet[3] as u16);
+    let ssrc = word(packet, 8);
+    let (i, v) = stream.estimate(seq);
+    if !stream.window.fresh(i) {
+        return None;
+    }
+    let s = &keys.rtp;
+    if let Ready::Gcm(gcm) = &s.cipher {
+        if p.rtp_tag != GCM_TAG {
+            return None;
+        }
+        if p.rtp_tag != GCM_TAG {
+            return None;
+        }
+        let r = v.to_be_bytes();
+        let q = seq.to_be_bytes();
+        let iv = gcm_iv(&s.salt, ssrc, [r[0], r[1], r[2], r[3], q[0], q[1]]);
+        let mut aad = [0u8; 1024];
+        let mut tag = [0u8; GCM_TAG];
+        if h > aad.len() {
+            return None;
+        }
+        for k in 0..h {
+            aad[k] = packet[k];
+        }
+        for k in 0..GCM_TAG {
+            tag[k] = packet[len + k];
+        }
+        if !gcm.open(&iv, &aad[..h], &mut packet[h..len], &tag) {
+            return None;
+        }
+    } else if let Ready::Counter(aes) = &s.cipher {
+        let t = mac(s, &packet[..len], &v.to_be_bytes());
+        if p.rtp_tag > 20 || !same(&t[..p.rtp_tag], &packet[len..len + p.rtp_tag]) {
+            return None;
+        }
+        ctr(aes, &cm_iv(&s.salt, ssrc, i), &mut packet[h..len]);
+    }
+    stream.update(seq, v, i);
+    Some(len)
+}
+
+/// Protects the RTCP compound packet in `packet[..len]` in place (RFC 3711 section 3.4; RFC 7714 section 9):
+/// everything after the first 8 bytes encrypted, then the E flag and 31-bit SRTCP index, and the tag (for GCM,
+/// the tag before the index word). The length of the SRTCP packet, or None.
+pub fn protect_rtcp(keys: &Keys, stream: &mut ControlStream, packet: &mut [u8], len: usize) -> Option<usize> {
+    let p = keys.profile;
+    if p.rtcp_tag > 20 || p.key > 32 || (p.gcm && p.rtcp_tag != GCM_TAG) {
+        return None;
+    }
+    if len < 8 || len > packet.len() || packet.len() - len < 4 + p.rtcp_tag {
+        return None;
+    }
+    let ssrc = word(packet, 4);
+    let index = stream.next & 0x7fff_ffff;
+    let e = (0x8000_0000u32 | index).to_be_bytes();
+    let s = &keys.rtcp;
+    if let Ready::Gcm(gcm) = &s.cipher {
+        if p.rtcp_tag != GCM_TAG {
+            return None;
+        }
+        let x = index.to_be_bytes();
+        let iv = gcm_iv(&s.salt, ssrc, [0, 0, x[0], x[1], x[2], x[3]]);
+        let mut aad = [0u8; 12];
+        for k in 0..8 {
+            aad[k] = packet[k];
+        }
+        for k in 0..4 {
+            aad[8 + k] = e[k];
+        }
+        let tag = gcm.seal(&iv, &aad, &mut packet[8..len]);
+        for k in 0..GCM_TAG {
+            packet[len + k] = tag[k];
+        }
+        for k in 0..4 {
+            packet[len + GCM_TAG + k] = e[k];
+        }
+    } else if let Ready::Counter(aes) = &s.cipher {
+        ctr(aes, &cm_iv(&s.salt, ssrc, index as u64), &mut packet[8..len]);
+        for k in 0..4 {
+            packet[len + k] = e[k];
+        }
+        let t = mac(s, &packet[..len + 4], &[]);
+        for k in 0..p.rtcp_tag {
+            packet[len + 4 + k] = t[k];
+        }
+    }
+    stream.next = (index + 1) & 0x7fff_ffff;
+    Some(len + 4 + p.rtcp_tag)
+}
+
+/// Checks and decrypts the SRTCP packet `packet` in place: the length of the RTCP compound packet, or None.
+pub fn unprotect_rtcp(keys: &Keys, stream: &mut ControlStream, packet: &mut [u8]) -> Option<usize> {
+    let p = keys.profile;
+    if p.rtcp_tag > 20 || p.key > 32 {
+        return None;
+    }
+    if packet.len() < 8 + 4 + p.rtcp_tag {
+        return None;
+    }
+    let len = packet.len() - 4 - p.rtcp_tag;
+    let ssrc = word(packet, 4);
+    let s = &keys.rtcp;
+    if let Ready::Gcm(gcm) = &s.cipher {
+        if p.rtcp_tag != GCM_TAG {
+            return None;
+        }
+        if p.rtcp_tag != GCM_TAG {
+            return None;
+        }
+        let ew = word(packet, len + GCM_TAG);
+        let index = ew & 0x7fff_ffff;
+        if !stream.window.fresh(index as u64) {
+            return None;
+        }
+        let e = ew.to_be_bytes();
+        let mut tag = [0u8; GCM_TAG];
+        for k in 0..GCM_TAG {
+            tag[k] = packet[len + k];
+        }
+        let x = index.to_be_bytes();
+        let iv = gcm_iv(&s.salt, ssrc, [0, 0, x[0], x[1], x[2], x[3]]);
+        if ew & 0x8000_0000 != 0 {
+            let mut aad = [0u8; 12];
+            for k in 0..8 {
+                aad[k] = packet[k];
+            }
+            for k in 0..4 {
+                aad[8 + k] = e[k];
+            }
+            if !gcm.open(&iv, &aad, &mut packet[8..len], &tag) {
+                return None;
+            }
+        } else {
+            // Not encrypted: the whole packet and the index word are the associated data (RFC 7714 section 9.3).
+            let mut aad = [0u8; 2048];
+            if len + 4 > aad.len() {
+                return None;
+            }
+            for k in 0..len {
+                aad[k] = packet[k];
+            }
+            for k in 0..4 {
+                aad[len + k] = e[k];
+            }
+            if !gcm.open(&iv, &aad[..len + 4], &mut [], &tag) {
+                return None;
+            }
+        }
+        stream.window.mark(index as u64);
+        return Some(len);
+    }
+    let ew = word(packet, len);
+    let index = ew & 0x7fff_ffff;
+    if !stream.window.fresh(index as u64) {
+        return None;
+    }
+    let t = mac(s, &packet[..len + 4], &[]);
+    if !same(&t[..p.rtcp_tag], &packet[len + 4..len + 4 + p.rtcp_tag]) {
+        return None;
+    }
+    if ew & 0x8000_0000 != 0 {
+        if let Ready::Counter(aes) = &s.cipher {
+            ctr(aes, &cm_iv(&s.salt, ssrc, index as u64), &mut packet[8..len]);
+        }
+    }
+    stream.window.mark(index as u64);
+    Some(len)
+}
+
+// ---- One port for everything (RFC 7983 section 7, RFC 5761 section 4).
+
+#[derive(Clone, Copy, Drop)]
+pub enum Kind {
+    Stun,
+    Zrtp,
+    Dtls,
+    Turn,
+    Rtp,
+    Rtcp,
+    /// Drop it.
+    Other,
+}
+
+pub fn classify(packet: &[u8]) -> Kind {
+    let b = match packet.get(0) {
+        Some(b) => *b,
+        None => return Kind::Other,
+    };
+    if b <= 3 {
+        Kind::Stun
+    } else if b >= 16 && b <= 19 {
+        Kind::Zrtp
+    } else if b >= 20 && b <= 63 {
+        Kind::Dtls
+    } else if b >= 64 && b <= 79 {
+        Kind::Turn
+    } else if b >= 128 && b <= 191 {
+        // RTCP's packet types 192..223 sit where RTP's marker bit and payload types 64..95 would (RFC 5761).
+        match packet.get(1) {
+            Some(pt) => if *pt >= 192 && *pt <= 223 { Kind::Rtcp } else { Kind::Rtp },
+            None => Kind::Other,
+        }
+    } else {
+        Kind::Other
+    }
+}
