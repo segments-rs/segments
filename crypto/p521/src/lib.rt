@@ -1,0 +1,639 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ECDH and ECDSA on P-521 (FIPS 186-5, SP 800-56A). Public keys and shared secrets are for TLS 1.3's `secp521r1`
+//! group and the `SecP521r1MLKEM1024` hybrid. Verification (FIPS 186-5 section 6.4.2) is for ecdsa_secp521r1_sha512.
+//! Signing, with RFC 6979's deterministic nonces, is for documents.
+//!
+//! The arithmetic is crypto/p384's at nine limbs (R = 2^576): Montgomery form, CIOS multiplication with
+//! `carrying_mul_add`, projective points, and the complete formula of Renes, Costello and Batina (2016,
+//! Algorithm 4), which has no exceptional case on a prime-order curve with a = -3, as P-521 is. The scalar
+//! multiplication doubles and adds at every one of 521 bits and keeps the sum by a mask, so no branch and no index
+//! depends on the private key or on a signature's nonce. A peer's point is checked to be on the curve before it is
+//! used, and an infinite result is refused. Numbers are 66 bytes, big-endian.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use sha512::{hmac512, sha512, Hmac};
+
+/// A private key's and a shared secret's length, and an uncompressed public key's, 04 ‖ x ‖ y.
+pub const SCALAR: usize = 66;
+pub const PUBLIC: usize = 133;
+
+type Limbs = [u64; 9];
+
+/// p = 2^521 - 1, little-endian limbs.
+const P: Limbs = [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff];
+/// -p^-1 mod 2^64: p is -1 mod 2^64.
+const P_INV: u64 = 1;
+/// R² mod p, R = 2^576, to enter Montgomery form.
+const P_R2: Limbs = [0x0000000000000000, 0x0000400000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000];
+/// p - 2, the inverting exponent.
+const P_MINUS_2: Limbs = [0xfffffffffffffffd, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff];
+/// The group order n.
+const N: Limbs = [0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff];
+/// -n^-1 mod 2^64.
+const N_INV: u64 = 0x1d2f5ccd79a995c7;
+/// R² mod n, to enter Montgomery form modulo n.
+const N_R2: Limbs = [0x137cd04dcf15dd04, 0xf707badce5547ea3, 0x12a78d38794573ff, 0xd3721ef557f75e06, 0xdd6e23d82e49c7db, 0xcff3d142b7756e3e, 0x5bcc6d61a8e567bc, 0x2d8e03d1492d0d45, 0x000000000000003d];
+/// n - 2, the inverting exponent modulo n.
+const N_MINUS_2: Limbs = [0xbb6fb71e91386407, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff];
+/// 1 in Montgomery form, R mod p.
+const ONE: Limbs = [0x0080000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000];
+/// The curve's b, in Montgomery form.
+const B: Limbs = [0x8014654fae586387, 0x78f7a28fea35a81f, 0x839ab9efc41e961a, 0xbd8b29605e9dd8df, 0xf0ab0c9ca8f63f49, 0xf9dc5a44c8c77884, 0x77516d392dccd98a, 0x0fc94d10d05b42a0, 0x000000000000004d];
+/// The base point G, in Montgomery form.
+const GX: Limbs = [0xb331a16381adc101, 0x4dfcbf3f18e172de, 0x6f19a459e0c2b521, 0x947f0ee093d17fd4, 0xdd50a5af3bf7f3ac, 0x90fc1457b035a69e, 0x214e32409c829fda, 0xe6cf1f65b311cada, 0x0000000000000074];
+const GY: Limbs = [0x28460e4a5a9e268e, 0x20445f4a3b4fe8b3, 0xb09a9e3843513961, 0x2062a85c809fd683, 0x164bf7394caf7a13, 0x340bd7de8b939f33, 0xeccc7aa224abcda2, 0x022e452fda163e8d, 0x00000000000001e0];
+
+/// All ones when `bit` is 1, zero when it is 0.
+fn mask_of(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit & 1)
+}
+
+/// `a` where the mask is all ones, `b` where it is zero.
+fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
+    let mut r = [0u64; 9];
+    for i in 0..9 {
+        r[i] = (a[i] & mask) | (b[i] & !mask);
+    }
+    r
+}
+
+/// a - b and the borrow out, 1 or 0.
+fn subtract(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let mut r = [0u64; 9];
+    let mut borrow = false;
+    for i in 0..9 {
+        let (d, o) = a[i].borrowing_sub(b[i], borrow);
+        r[i] = d;
+        borrow = o;
+    }
+    (r, borrow as u64)
+}
+
+/// a + b and the carry out, 1 or 0.
+fn sum(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let mut r = [0u64; 9];
+    let mut carry = false;
+    for i in 0..9 {
+        let (s, o) = a[i].carrying_add(b[i], carry);
+        r[i] = s;
+        carry = o;
+    }
+    (r, carry as u64)
+}
+
+/// (a + b) mod p, for a and b below p.
+fn fadd(a: &Limbs, b: &Limbs) -> Limbs {
+    let (s, carry) = sum(a, b);
+    let (d, borrow) = subtract(&s, &P);
+    select(mask_of(carry | (borrow ^ 1)), &d, &s)
+}
+
+/// (a - b) mod p, for a and b below p.
+fn fsub(a: &Limbs, b: &Limbs) -> Limbs {
+    let (d, borrow) = subtract(a, b);
+    let (back, _) = sum(&d, &P);
+    select(mask_of(borrow), &back, &d)
+}
+
+/// a·b/R mod p, for a and b below p (Montgomery multiplication, CIOS).
+fn fmul(a: &Limbs, b: &Limbs) -> Limbs {
+    let mut t = [0u64; 11];
+    for i in 0..9 {
+        let mut c: u64 = 0;
+        for j in 0..9 {
+            let (lo, hi) = a[j].carrying_mul_add(b[i], c, t[j]);
+            t[j] = lo;
+            c = hi;
+        }
+        let (s9, o9) = t[9].carrying_add(c, false);
+        t[9] = s9;
+        t[10] = o9 as u64;
+        let q = t[0].wrapping_mul(P_INV);
+        let (_, first) = q.carrying_mul_add(P[0], 0, t[0]);
+        c = first;
+        for j in 1..9 {
+            let (lo, hi) = q.carrying_mul_add(P[j], c, t[j]);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (s8, o8) = t[9].carrying_add(c, false);
+        t[8] = s8;
+        t[9] = t[10].wrapping_add(o8 as u64);
+    }
+    let r = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]];
+    let (d, borrow) = subtract(&r, &P);
+    select(mask_of(t[9] | (borrow ^ 1)), &d, &r)
+}
+
+/// a^(p-2) = a^-1 in Montgomery form, by square and multiply over the public exponent.
+fn invert(a: &Limbs) -> Limbs {
+    let mut r = ONE;
+    for i in 0..521usize {
+        let bit = 520 - i;
+        r = fmul(&r, &r);
+        if (P_MINUS_2[bit / 64] >> (bit % 64) as u32) & 1 == 1 {
+            r = fmul(&r, a);
+        }
+    }
+    r
+}
+
+/// 66 big-endian bytes to limbs: byte b holds bits 8(65 - b) up.
+fn from_bytes(bytes: &[u8; 66]) -> Limbs {
+    let mut r = [0u64; 9];
+    for b in 0..66usize {
+        let pos = (65 - b) * 8;
+        r[pos / 64] |= (bytes[b] as u64) << (pos % 64) as u32;
+    }
+    r
+}
+
+/// Limbs to 66 big-endian bytes.
+fn to_bytes(a: &Limbs) -> [u8; 66] {
+    let mut out = [0u8; 66];
+    for b in 0..66usize {
+        let pos = (65 - b) * 8;
+        out[b] = ((a[pos / 64] >> (pos % 64) as u32) % 256) as u8;
+    }
+    out
+}
+
+/// A projective point (X : Y : Z), each coordinate in Montgomery form; Z = 0 is the point at infinity.
+#[derive(Clone, Copy, Drop)]
+struct Point {
+    x: Limbs,
+    y: Limbs,
+    z: Limbs,
+}
+
+/// P + Q by the complete formula, which also doubles and handles infinity.
+fn add(p: &Point, q: &Point) -> Point {
+    let mut t0 = fmul(&p.x, &q.x);
+    let mut t1 = fmul(&p.y, &q.y);
+    let mut t2 = fmul(&p.z, &q.z);
+    let mut t3 = fadd(&p.x, &p.y);
+    let mut t4 = fadd(&q.x, &q.y);
+    t3 = fmul(&t3, &t4);
+    t4 = fadd(&t0, &t1);
+    t3 = fsub(&t3, &t4);
+    t4 = fadd(&p.y, &p.z);
+    let mut x3 = fadd(&q.y, &q.z);
+    t4 = fmul(&t4, &x3);
+    x3 = fadd(&t1, &t2);
+    t4 = fsub(&t4, &x3);
+    x3 = fadd(&p.x, &p.z);
+    let mut y3 = fadd(&q.x, &q.z);
+    x3 = fmul(&x3, &y3);
+    y3 = fadd(&t0, &t2);
+    y3 = fsub(&x3, &y3);
+    let mut z3 = fmul(&B, &t2);
+    x3 = fsub(&y3, &z3);
+    z3 = fadd(&x3, &x3);
+    x3 = fadd(&x3, &z3);
+    z3 = fsub(&t1, &x3);
+    x3 = fadd(&t1, &x3);
+    y3 = fmul(&B, &y3);
+    t1 = fadd(&t2, &t2);
+    t2 = fadd(&t1, &t2);
+    y3 = fsub(&y3, &t2);
+    y3 = fsub(&y3, &t0);
+    t1 = fadd(&y3, &y3);
+    y3 = fadd(&t1, &y3);
+    t1 = fadd(&t0, &t0);
+    t0 = fadd(&t1, &t0);
+    t0 = fsub(&t0, &t2);
+    t1 = fmul(&t4, &y3);
+    t2 = fmul(&t0, &y3);
+    y3 = fmul(&x3, &z3);
+    y3 = fadd(&y3, &t2);
+    x3 = fmul(&t3, &x3);
+    x3 = fsub(&x3, &t1);
+    z3 = fmul(&t4, &z3);
+    t1 = fmul(&t3, &t0);
+    z3 = fadd(&z3, &t1);
+    Point { x: x3, y: y3, z: z3 }
+}
+
+/// k·P, doubling and adding at every bit and keeping the sum by a mask.
+fn times(g: &Point, k: &Limbs) -> Point {
+    let g = *g;
+    let mut r = Point { x: [0u64; 9], y: ONE, z: [0u64; 9] };
+    for i in 0..521usize {
+        let bit = 520 - i;
+        r = add(&r, &r);
+        let t = add(&r, &g);
+        let keep = mask_of(k[bit / 64] >> (bit % 64) as u32);
+        r = Point { x: select(keep, &t.x, &r.x), y: select(keep, &t.y, &r.y), z: select(keep, &t.z, &r.z) };
+    }
+    r
+}
+
+fn is_zero(a: &Limbs) -> bool {
+    (a[0] | a[1] | a[2] | a[3] | a[4] | a[5] | a[6] | a[7] | a[8]) == 0
+}
+
+/// Whether a < b.
+fn less(a: &Limbs, b: &Limbs) -> bool {
+    let (_, borrow) = subtract(a, b);
+    borrow == 1
+}
+
+/// Whether 1 ≤ a < n.
+fn is_scalar(a: &Limbs) -> bool {
+    less(a, &N) && !is_zero(a)
+}
+
+/// The affine coordinates of a point that isn't infinity, out of Montgomery form, as 04 ‖ x ‖ y.
+fn encode(p: &Point) -> [u8; PUBLIC] {
+    let z_inv = invert(&p.z);
+    let one = [1u64, 0, 0, 0, 0, 0, 0, 0, 0];
+    let x = to_bytes(&fmul(&fmul(&p.x, &z_inv), &one));
+    let y = to_bytes(&fmul(&fmul(&p.y, &z_inv), &one));
+    let mut out = [0u8; PUBLIC];
+    out[0] = 4;
+    for i in 0..66 {
+        out[1 + i] = x[i];
+        out[67 + i] = y[i];
+    }
+    out
+}
+
+/// The point of an uncompressed public key 04 ‖ x ‖ y, in Montgomery form, if it is on the curve.
+fn point_of(public: &[u8; PUBLIC]) -> Option<Point> {
+    if public[0] != 4 {
+        return None;
+    }
+    let mut xb = [0u8; 66];
+    let mut yb = [0u8; 66];
+    for i in 0..66 {
+        xb[i] = public[1 + i];
+        yb[i] = public[67 + i];
+    }
+    let x = from_bytes(&xb);
+    let y = from_bytes(&yb);
+    if !less(&x, &P) || !less(&y, &P) {
+        return None;
+    }
+    let xm = fmul(&x, &P_R2);
+    let ym = fmul(&y, &P_R2);
+    // y² = x³ - 3x + b
+    let left = fmul(&ym, &ym);
+    let x3 = fmul(&fmul(&xm, &xm), &xm);
+    let three_x = fadd(&fadd(&xm, &xm), &xm);
+    let right = fadd(&fsub(&x3, &three_x), &B);
+    if left != right {
+        return None;
+    }
+    Some(Point { x: xm, y: ym, z: ONE })
+}
+
+/// The uncompressed public key of a private key, if it is one (1 ≤ d < n). The caller draws the 66 bytes from
+/// `getrandom`, clears all but the lowest bit of the first, and draws again on None, which then happens with
+/// probability about 2^-260.
+pub fn public_key(private: &[u8; SCALAR]) -> Option<[u8; PUBLIC]> {
+    let d = from_bytes(private);
+    if !is_scalar(&d) {
+        return None;
+    }
+    let g = Point { x: GX, y: GY, z: ONE };
+    Some(encode(&times(&g, &d)))
+}
+
+/// The ECDH shared secret: the x coordinate of d·Q, big-endian (SP 800-56A section 5.7.1.2). None if the
+/// private key isn't one, the peer's key isn't a point on the curve, or the product is infinity.
+pub fn shared(private: &[u8; SCALAR], peer: &[u8; PUBLIC]) -> Option<[u8; SCALAR]> {
+    let d = from_bytes(private);
+    if !is_scalar(&d) {
+        return None;
+    }
+    let q = match point_of(peer) {
+        Some(q) => q,
+        None => return None,
+    };
+    let r = times(&q, &d);
+    if is_zero(&r.z) {
+        return None;
+    }
+    let point = encode(&r);
+    let mut x = [0u8; SCALAR];
+    for i in 0..66 {
+        x[i] = point[1 + i];
+    }
+    Some(x)
+}
+
+// ---- ECDSA verification, for a TLS client: every input here is public.
+
+/// The longest DER signature: a SEQUENCE, its length in long form, of two INTEGERs of up to 66 bytes. A
+/// 67-byte INTEGER would be 2^527 or more, above n.
+pub const DER_MOST: usize = 139;
+
+/// a·b/R mod n, for a and b below n (Montgomery multiplication, CIOS), as `fmul` is modulo p.
+fn nmul(a: &Limbs, b: &Limbs) -> Limbs {
+    let mut t = [0u64; 11];
+    for i in 0..9 {
+        let mut c: u64 = 0;
+        for j in 0..9 {
+            let (lo, hi) = a[j].carrying_mul_add(b[i], c, t[j]);
+            t[j] = lo;
+            c = hi;
+        }
+        let (s9, o9) = t[9].carrying_add(c, false);
+        t[9] = s9;
+        t[10] = o9 as u64;
+        let q = t[0].wrapping_mul(N_INV);
+        let (_, first) = q.carrying_mul_add(N[0], 0, t[0]);
+        c = first;
+        for j in 1..9 {
+            let (lo, hi) = q.carrying_mul_add(N[j], c, t[j]);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (s8, o8) = t[9].carrying_add(c, false);
+        t[8] = s8;
+        t[9] = t[10].wrapping_add(o8 as u64);
+    }
+    let r = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]];
+    let (d, borrow) = subtract(&r, &N);
+    select(mask_of(t[9] | (borrow ^ 1)), &d, &r)
+}
+
+/// a^-1 mod n in Montgomery form, as a^(n-2), by square and multiply over the public exponent; `one` is R mod n.
+fn ninvert(a: &Limbs, one: &Limbs) -> Limbs {
+    let mut r = *one;
+    for i in 0..521usize {
+        let bit = 520 - i;
+        r = nmul(&r, &r);
+        if (N_MINUS_2[bit / 64] >> (bit % 64) as u32) & 1 == 1 {
+            r = nmul(&r, a);
+        }
+    }
+    r
+}
+
+/// A number below 2n modulo n, which takes at most one subtraction.
+fn reduce_n(a: &Limbs) -> Limbs {
+    let (d, borrow) = subtract(a, &N);
+    select(mask_of(borrow), a, &d)
+}
+
+/// Whether (r, s) is an ECDSA signature of `hash` under an uncompressed public key (FIPS 186-5 section 6.4.2).
+/// `hash` is the digest as a 66-byte big-endian number: SHA-512's with two zero bytes before it, or a shorter
+/// digest with more. Its first two bytes are ignored, so e is below 2^512 and so below n; an x coordinate below p
+/// is below 2n.
+pub fn verify_digest(public: &[u8; PUBLIC], hash: &[u8; 66], r: &[u8; 66], s: &[u8; 66]) -> bool {
+    let q = match point_of(public) {
+        Some(q) => q,
+        None => return false,
+    };
+    let r_n = from_bytes(r);
+    let s_n = from_bytes(s);
+    if !is_scalar(&r_n) || !is_scalar(&s_n) {
+        return false;
+    }
+    let mut short = *hash;
+    short[0] = 0;
+    short[1] = 0;
+    let e = from_bytes(&short);
+    let one = [1u64, 0, 0, 0, 0, 0, 0, 0, 0];
+    let n_one = nmul(&one, &N_R2);
+    let w = ninvert(&nmul(&s_n, &N_R2), &n_one);
+    let u1 = nmul(&nmul(&nmul(&e, &N_R2), &w), &one);
+    let u2 = nmul(&nmul(&nmul(&r_n, &N_R2), &w), &one);
+    let g = Point { x: GX, y: GY, z: ONE };
+    let sum = add(&times(&g, &u1), &times(&q, &u2));
+    if is_zero(&sum.z) {
+        return false;
+    }
+    let point = encode(&sum);
+    let mut xb = [0u8; 66];
+    for i in 0..66 {
+        xb[i] = point[1 + i];
+    }
+    reduce_n(&from_bytes(&xb)) == r_n
+}
+
+/// One DER INTEGER of at most 66 bytes' value at `at`, in strict DER: no needless leading zero, not negative.
+/// Returns the value and where the INTEGER ends.
+fn der_unsigned(der: &[u8], at: usize) -> Option<([u8; 66], usize)> {
+    if at >= der.len() || at + 2 > der.len() || der[at] != 0x02 {
+        return None;
+    }
+    let len = der[at + 1] as usize;
+    let start = at + 2;
+    if len == 0 || len > 66 || start + len > der.len() {
+        return None;
+    }
+    let first = der[start];
+    if first >= 0x80 {
+        return None;
+    }
+    if len > 1 && first == 0 && der[start + 1] < 0x80 {
+        return None;
+    }
+    let mut out = [0u8; 66];
+    for i in 0..len {
+        let to = 66 + i;
+        if to >= len {
+            let k = to - len;
+            if k < 66 {
+                out[k] = der[start + i];
+            }
+        }
+    }
+    Some((out, start + len))
+}
+
+/// The (r, s) of a DER ECDSA signature, SEQUENCE { INTEGER r, INTEGER s }, exactly. The SEQUENCE's length is in
+/// short form below 128 and in long form, 0x81 then one byte, from 128 up, as DER requires.
+pub fn parse_signature(der: &[u8]) -> Option<([u8; 66], [u8; 66])> {
+    if der.len() < 8 || der.len() > DER_MOST || der[0] != 0x30 {
+        return None;
+    }
+    let mut body = 2usize;
+    if der[1] == 0x81 {
+        if der[2] < 128 || der[2] as usize != der.len() - 3 {
+            return None;
+        }
+        body = 3;
+    } else if der[1] >= 128 || der[1] as usize != der.len() - 2 {
+        return None;
+    }
+    let (r, after_r) = der_unsigned(der, body)?;
+    let (s, after_s) = der_unsigned(der, after_r)?;
+    if after_s != der.len() {
+        return None;
+    }
+    Some((r, s))
+}
+
+/// Whether a DER ECDSA signature is valid for `message` under `public`, with SHA-512: ecdsa_secp521r1_sha512, and
+/// ecdsa-with-SHA512 in certificates.
+pub fn verify(public: &[u8; PUBLIC], message: &[u8], signature: &[u8]) -> bool {
+    match parse_signature(signature) {
+        Some((r, s)) => {
+            let digest = sha512(message);
+            let mut h = [0u8; 66];
+            for i in 0..64 {
+                h[2 + i] = digest[i];
+            }
+            verify_digest(public, &h, &r, &s)
+        }
+        None => false,
+    }
+}
+
+// ---- ECDSA signing. No branch and no index depends on the private key or on the nonce.
+
+/// HMAC-SHA512 of four parts.
+fn hmac_of(key: &[u8; 64], a: &[u8], b: &[u8], c: &[u8], d: &[u8]) -> [u8; 64] {
+    let mut h = Hmac::new512(key);
+    h.update(a);
+    h.update(b);
+    h.update(c);
+    h.update(d);
+    h.finish()
+}
+
+/// How many nonces RFC 6979 may draw before giving up. A draw fails with a chance far below 2^-100.
+const DRAWS: usize = 8;
+
+/// The signature (r, s) of a digest, with the nonce of RFC 6979 section 3.2 under HMAC-SHA512. `hash` is as
+/// `verify_digest` takes it. `None` if the private key is not one, or if every draw fails, which doesn't happen in
+/// practice.
+pub fn sign_digest(private: &[u8; SCALAR], hash: &[u8; 66]) -> Option<([u8; 66], [u8; 66])> {
+    let d = from_bytes(private);
+    if !is_scalar(&d) {
+        return None;
+    }
+    let mut short = *hash;
+    short[0] = 0;
+    short[1] = 0;
+    let e = from_bytes(&short);
+    let h1 = to_bytes(&e);
+    let mut v = [1u8; 64];
+    let mut k = [0u8; 64];
+    k = hmac_of(&k, &v, &[0], private, &h1);
+    v = hmac_of(&k, &v, &[], &[], &[]);
+    k = hmac_of(&k, &v, &[1], private, &h1);
+    v = hmac_of(&k, &v, &[], &[], &[]);
+    for _ in 0..DRAWS {
+        // The nonce is the first 521 bits of two outputs.
+        let first = hmac512(&k, &v);
+        v = hmac512(&k, &first);
+        let mut drawn = [0u8; 66];
+        for i in 0..64usize {
+            drawn[i] = first[i];
+        }
+        drawn[64] = v[0];
+        drawn[65] = v[1];
+        let mut nonce = from_bytes(&drawn);
+        for i in 0..9usize {
+            let above = if i < 8 { nonce[i + 1] } else { 0 };
+            nonce[i] = (nonce[i] >> 7) | (above << 57);
+        }
+        if is_scalar(&nonce) {
+            let g = Point { x: GX, y: GY, z: ONE };
+            let point = encode(&times(&g, &nonce));
+            let mut xb = [0u8; 66];
+            for i in 0..66usize {
+                xb[i] = point[1 + i];
+            }
+            let r = reduce_n(&from_bytes(&xb));
+            if !is_zero(&r) {
+                // s = (e + r·d)/k mod n, in Montgomery form mod n.
+                let one = [1u64, 0, 0, 0, 0, 0, 0, 0, 0];
+                let n_one = nmul(&one, &N_R2);
+                let k_inv = ninvert(&nmul(&nonce, &N_R2), &n_one);
+                let rd = nmul(&nmul(&r, &N_R2), &nmul(&d, &N_R2));
+                let total = nadd(&nmul(&e, &N_R2), &rd);
+                let s = nmul(&nmul(&k_inv, &total), &one);
+                if !is_zero(&s) {
+                    return Some((to_bytes(&r), to_bytes(&s)));
+                }
+            }
+        }
+        k = hmac_of(&k, &v, &[0], &[], &[]);
+        v = hmac_of(&k, &v, &[], &[], &[]);
+    }
+    None
+}
+
+/// (a + b) mod n, for a and b below n.
+fn nadd(a: &Limbs, b: &Limbs) -> Limbs {
+    let (s, carry) = sum(a, b);
+    let (d, borrow) = subtract(&s, &N);
+    select(mask_of(carry | (borrow ^ 1)), &d, &s)
+}
+
+/// Writes a DER INTEGER of a 66-byte unsigned number at `at`: no leading zero bytes, but one if the top bit is
+/// set. Returns where it ends. The lengths depend only on the signature, which is public.
+fn der_integer(out: &mut [u8; 144], at: usize, value: &[u8; 66]) -> usize
+    requires { at ≤ 72 }
+    ensures { (at + 3 ≤ result) × (result ≤ at + 69) }
+{
+    let mut first: usize = 65;
+    for i in 0..65usize {
+        let j = 64 - i;
+        if value[j] != 0 {
+            first = j;
+        }
+    }
+    let first = if first > 65 { 65 } else { first };
+    let pad: usize = if value[first] >= 0x80 { 1 } else { 0 };
+    let len = 66 - first + pad;
+    out[at] = 0x02;
+    out[at + 1] = len as u8;
+    out[at + 2] = 0;
+    for i in 0..66usize {
+        if i >= first {
+            out[at + 2 + pad + (i - first)] = value[i];
+        }
+    }
+    at + 2 + len
+}
+
+/// The ECDSA signature of a message in DER, as certificates, signed files and TLS have it: SHA-512 of the message,
+/// signed. Returns the bytes and how many of them are used.
+pub fn sign(private: &[u8; SCALAR], message: &[u8]) -> Option<([u8; DER_MOST], usize)>
+    ensures { elim result [ Some v ↦ v.1 ≤ 139 | None ↦ ⊤ ] }
+{
+    let digest = sha512(message);
+    let mut h = [0u8; 66];
+    for i in 0..64usize {
+        h[2 + i] = digest[i];
+    }
+    let (r, s) = sign_digest(private, &h)?;
+    Some(der_signature(&r, &s))
+}
+
+/// The DER form of a signature (r, s), and how many bytes of it are used.
+pub fn der_signature(r: &[u8; 66], s: &[u8; 66]) -> ([u8; DER_MOST], usize)
+    ensures { result.1 ≤ 139 }
+{
+    // The two numbers go after the longest header, then move up if a shorter one does.
+    let mut whole = [0u8; 144];
+    let end_r = der_integer(&mut whole, 3, r);
+    let end = der_integer(&mut whole, end_r, s);
+    let body = end - 3;
+    let mut out = [0u8; DER_MOST];
+    out[0] = 0x30;
+    let start: usize = if body < 128 { 2 } else { 3 };
+    out[1] = 0x81;
+    out[start - 1] = body as u8;
+    for i in 0..136usize {
+        if i < body {
+            out[start + i] = whole[3 + i];
+        }
+    }
+    // Both numbers are below n, so each takes 66 bytes at most and the body 136.
+    let len = start + body;
+    (out, if len > DER_MOST { DER_MOST } else { len })
+}
