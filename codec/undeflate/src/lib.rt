@@ -1,0 +1,234 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reads data that zlib compressed (RFC 1950 and 1951).
+//!
+//! ```
+//! let (data, used) = undeflate::zlib(stream, 1 << 20)?;
+//! ```
+//!
+//! It never gives more than a limit, since a few bytes can stand for a thousand times as many. `used` says how many bytes of the
+//! input it took, so what follows them is the caller's to judge. The checksum at the end is compared.
+//!
+//! `codec/gzip` reads the same format, much faster and with a proof that it reads what the standard says. But it can't be called
+//! from a program that proves which system calls it makes, and this can. What is proved here is only that nothing in the input
+//! makes it panic or run on without an end. That the result is right is tested, against zlib itself.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod bits;
+mod codes;
+#[cfg(test)]
+mod tests;
+
+use bits::Bits;
+use codes::Codes;
+
+/// Why there is no data.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// It isn't zlib's format, or it was cut short or changed.
+    Invalid,
+    /// There is more data than the limit. The rest may be invalid too.
+    TooLong,
+    NoMemory,
+}
+
+/// The lengths and distances of copies: the least that each code stands for, and how many bits more are added to that.
+const LENGTHS: [(u16, u8); 29] = [
+    (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2), (27, 2),
+    (31, 2), (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5), (195, 5), (227, 5), (258, 0),
+];
+const DISTANCES: [(u16, u8); 30] = [
+    (1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (7, 1), (9, 2), (13, 2), (17, 3), (25, 3), (33, 4), (49, 4), (65, 5), (97, 5), (129, 6),
+    (193, 6), (257, 7), (385, 7), (513, 8), (769, 8), (1025, 9), (1537, 9), (2049, 10), (3073, 10), (4097, 11), (6145, 11), (8193, 12),
+    (12289, 12), (16385, 13), (24577, 13),
+];
+
+/// In which order the lengths of the codes for lengths come.
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// The data of a stream with zlib's header and checksum, at most `most` bytes, and how many bytes of the input the stream has.
+pub fn zlib(input: &[u8], most: usize) -> Result<(Vec<u8>, usize), Error> {
+    let [cmf, flg, rest @ ..] = input else { return Err(Error::Invalid) };
+    // DEFLATE, with a window of at most 32 KiB, a checksum over the header, and no dictionary that somebody else would have.
+    if cmf & 15 != 8 || cmf >> 4 > 7 || (*cmf as u32 * 256 + *flg as u32) % 31 != 0 || flg & 32 != 0 {
+        return Err(Error::Invalid);
+    }
+    let (data, used) = raw(rest, most)?;
+    let Some([a, b, c, d, ..]) = rest.get(used..) else { return Err(Error::Invalid) };
+    if u32::from_be_bytes([*a, *b, *c, *d]) != adler32(data.as_slice()) {
+        return Err(Error::Invalid);
+    }
+    Ok((data, used.saturating_add(6)))
+}
+
+/// The checksum of RFC 1950.
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for byte in data {
+        // Both are below 65521, so neither sum wraps.
+        a = a.wrapping_add(*byte as u32) % 65521;
+        b = b.wrapping_add(a) % 65521;
+    }
+    b << 16 | a
+}
+
+/// The same without header and checksum.
+pub fn raw(input: &[u8], most: usize) -> Result<(Vec<u8>, usize), Error> {
+    let mut bits = Bits::new(input);
+    let mut out = Vec::new();
+    // Every block has three bits at least.
+    for _ in 0..input.len().saturating_mul(3) {
+        let is_last = bits.take(1)? == 1;
+        match bits.take(2)? {
+            0 => stored(&mut bits, &mut out, most)?,
+            1 => {
+                let (literals, distances) = fixed()?;
+                symbols(&mut bits, &literals, &distances, &mut out, most)?;
+            }
+            2 => {
+                let (literals, distances) = described(&mut bits)?;
+                symbols(&mut bits, &literals, &distances, &mut out, most)?;
+            }
+            _ => return Err(Error::Invalid),
+        }
+        if is_last {
+            return Ok((out, bits.used()));
+        }
+    }
+    Err(Error::Invalid)
+}
+
+/// Bytes as they are.
+fn stored(bits: &mut Bits, out: &mut Vec<u8>, most: usize) -> Result<(), Error> {
+    let bytes = bits.stored()?;
+    if bytes.len() > most.saturating_sub(out.len()) {
+        return Err(Error::TooLong);
+    }
+    if out.try_reserve(bytes.len()).is_err() {
+        return Err(Error::NoMemory);
+    }
+    for byte in bytes {
+        if out.push_within_capacity(*byte).is_err() {
+            return Err(Error::NoMemory);
+        }
+    }
+    Ok(())
+}
+
+/// The codes that need no description.
+fn fixed() -> Result<(Codes, Codes), Error> {
+    let mut lengths = [8u8; 288];
+    for n in 144..256usize {
+        lengths[n] = 9;
+    }
+    for n in 256..280usize {
+        lengths[n] = 7;
+    }
+    match (Codes::new(&lengths, false), Codes::new(&[5; 32], false)) {
+        (Some(literals), Some(distances)) => Ok((literals, distances)),
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// The codes that a block describes before its data, themselves in a code.
+fn described(bits: &mut Bits) -> Result<(Codes, Codes), Error> {
+    let literals = bits.take(5)? as usize + 257;
+    let distances = bits.take(5)? as usize + 1;
+    let own = bits.take(4)? as usize + 4;
+    if literals > 286 || distances > 30 {
+        return Err(Error::Invalid);
+    }
+    let mut lengths = [0u8; 19];
+    for n in ORDER.iter().take(own) {
+        if let Some(length) = lengths.get_mut(*n) {
+            *length = (bits.take(3)? & 7) as u8;
+        }
+    }
+    let Some(codes) = Codes::new(&lengths, false) else { return Err(Error::Invalid) };
+    let mut all = [0u8; 320];
+    let whole = literals.saturating_add(distances);
+    let mut at = 0usize;
+    for _ in 0..whole {
+        if at >= whole {
+            break;
+        }
+        let symbol = bits.symbol(&codes)?;
+        let (value, times) = match symbol {
+            0..=15 => (symbol as u8, 1usize),
+            16 => {
+                // The one before, again.
+                let Some(before) = all.get(at.wrapping_sub(1)) else { return Err(Error::Invalid) };
+                (*before, bits.take(2)? as usize + 3)
+            }
+            17 => (0, bits.take(3)? as usize + 3),
+            _ => (0, bits.take(7)? as usize + 11),
+        };
+        let end = at.saturating_add(times);
+        if end > whole {
+            return Err(Error::Invalid);
+        }
+        for n in at..end {
+            if let Some(length) = all.get_mut(n) {
+                *length = value;
+            }
+        }
+        at = end;
+    }
+    let (Some(first), Some(second)) = (all.get(..literals), all.get(literals..whole)) else { return Err(Error::Invalid) };
+    // Without a code for the end of the block, there is no end.
+    if first.get(256) == Some(&0) {
+        return Err(Error::Invalid);
+    }
+    match (Codes::new(first, true), Codes::new(second, true)) {
+        (Some(literals), Some(distances)) => Ok((literals, distances)),
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// The data of a block: bytes, and copies of what came before.
+fn symbols(bits: &mut Bits, literals: &Codes, distances: &Codes, out: &mut Vec<u8>, most: usize) -> Result<(), Error> {
+    // Each round ends the block or adds a byte at least.
+    for _ in 0..most.saturating_add(1) {
+        let symbol = bits.symbol(literals)?;
+        if symbol == 256 {
+            return Ok(());
+        }
+        if symbol < 256 {
+            if out.len() >= most {
+                return Err(Error::TooLong);
+            }
+            if out.try_reserve(1).is_err() || out.push_within_capacity(symbol as u8).is_err() {
+                return Err(Error::NoMemory);
+            }
+            continue;
+        }
+        let Some((least, more)) = LENGTHS.get(symbol as usize - 257) else { return Err(Error::Invalid) };
+        let length = *least as usize + bits.take(*more as u32)? as usize;
+        let Some((least, more)) = DISTANCES.get(bits.symbol(distances)? as usize) else { return Err(Error::Invalid) };
+        let distance = *least as usize + bits.take(*more as u32)? as usize;
+        if distance > out.len() {
+            return Err(Error::Invalid);
+        }
+        if length > most.saturating_sub(out.len()) {
+            return Err(Error::TooLong);
+        }
+        if out.try_reserve(length).is_err() {
+            return Err(Error::NoMemory);
+        }
+        for _ in 0..length {
+            // The copy may reach into itself.
+            let byte = match out.get(out.len().wrapping_sub(distance)) {
+                Some(byte) => *byte,
+                None => return Err(Error::Invalid),
+            };
+            if out.push_within_capacity(byte).is_err() {
+                return Err(Error::NoMemory);
+            }
+        }
+    }
+    Err(Error::TooLong)
+}
