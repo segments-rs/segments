@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A probe of the ACME program's network path, all in Rattle: read the resolver from /etc/resolv.conf, look up
+//! the ACME server's address over UDP, connect over TCP, speak TLS 1.3 (`//tls/client`, the chain checked to a
+//! pinned GTS root), GET the ACME directory, and print its body.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it may not panic, spawn, map pages, or make a call
+//! the list leaves out.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use dns::{answers, query, Refusal, A};
+use http_client::{request, response, Body, Read};
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+const HOST: [u8; 24] = *b"dv.acme-v02.api.pki.goog";
+const PATH: [u8; 10] = *b"/directory";
+const AT_FDCWD: u32 = 4294967196;
+/// Linux's answer to a call that it doesn't have. Rosetta, which runs x86-64 programs in Docker on Apple silicon,
+/// has no `openat2`, and systemd hides it from a service with `DynamicUser=`. `openat` then does the same, as no
+/// `RESOLVE_` flag is asked for.
+const ENOSYS: isize = -38;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const RESPONSE_MOST: usize = 65536;
+
+fn say(message: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(2, message);
+}
+
+/// The first IPv4 `nameserver` in resolv.conf text.
+fn nameserver(text: &[u8]) -> Option<[u8; 4]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let key = b"nameserver";
+    let mut line_start = 0;
+    for i in 0..text.len() + 1 {
+        if i == text.len() || text[i] == b'\n' {
+            if line_start <= i && i - line_start > key.len() {
+                let mut ok = true;
+                for k in 0..key.len() {
+                    if text[line_start + k] != key[k] {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    if let Some(a) = ipv4(&text[line_start + key.len()..i]) {
+                        return Some(a);
+                    }
+                }
+            }
+            line_start = i + 1;
+        }
+    }
+    None
+}
+
+/// A dotted IPv4 address after spaces or tabs, with nothing after it but spaces or tabs.
+fn ipv4(field: &[u8]) -> Option<[u8; 4]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut out = [0u8; 4];
+    let mut part: usize = 0;
+    let mut value: usize = 0;
+    let mut digits: usize = 0;
+    let mut started = false;
+    let mut ended = false;
+    for i in 0..field.len() {
+        let c = field[i];
+        if c == b' ' || c == b'\t' {
+            if started {
+                ended = true;
+            }
+        } else if ended {
+            return None;
+        } else if c >= b'0' && c <= b'9' {
+            started = true;
+            if digits >= 3 || value > 255 {
+                return None;
+            }
+            value = value * 10 + (c - b'0') as usize;
+            digits += 1;
+        } else if c == b'.' && digits > 0 && part < 3 && value <= 255 {
+            out[part] = value as u8;
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else {
+            return None;
+        }
+    }
+    if part != 3 || digits == 0 || value > 255 {
+        return None;
+    }
+    out[3] = value as u8;
+    Some(out)
+}
+
+/// The resolver from /etc/resolv.conf.
+fn resolver() -> Option<[u8; 4]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, b"/etc/resolv.conf\0".as_slice(), &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, b"/etc/resolv.conf\0".as_slice(), 0x80100, 0);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut text = [0u8; 4096];
+    let n = sys::pread64(fd, &mut text, 0);
+    unsafe {
+        sys::close(fd);
+    }
+    if n <= 0 || n as usize > text.len() {
+        return None;
+    }
+    nameserver(&text[..n as usize])
+}
+
+/// A TCP (`stream`) or UDP socket connected to an IPv4 address and port, with timeouts.
+fn connected(stream: bool, address: &[u8; 4], port: u16) -> Option<u32>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // AF_INET, SOCK_STREAM or SOCK_DGRAM with SOCK_CLOEXEC, TCP or UDP.
+    let fd = if stream { sys::socket(2, 0x80001, 6) } else { sys::socket(2, 0x80002, 17) };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // SO_SNDTIMEO also bounds connect.
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    let p = port.to_be_bytes();
+    let sockaddr = [2u8, 0, p[0], p[1], address[0], address[1], address[2], address[3], 0, 0, 0, 0, 0, 0, 0, 0];
+    if sys::connect(fd, Some(&sockaddr), 16) != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+/// The host's first IPv4 address, asked of `server` over UDP.
+fn lookup(server: &[u8; 4], id: u16) -> Option<[u8; 4]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = connected(false, server, 53)?;
+    let mut q = [0u8; 300];
+    let found = match query(&mut q, id, &HOST, A) {
+        Some(n) => {
+            let mut a = [0u8; 1232];
+            if sys::write(fd, &q[..n]) == n as isize {
+                let got = sys::read(fd, &mut a);
+                if got > 0 && got as usize <= a.len() {
+                    match answers(&a[..got as usize], id, &HOST, A) {
+                        Ok(found) => {
+                            let b = found.bytes[0];
+                            Some([b[0], b[1], b[2], b[3]])
+                        }
+                        Err(Refusal::Truncated) => None,
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    unsafe {
+        sys::close(fd);
+    }
+    found
+}
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(fd, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(fd, &mut buf[got..]);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the server, header included.
+fn read_record(fd: u32, record: &mut [u8]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST || !read_exact(fd, &mut record[..5]) {
+        return None;
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 || !read_exact(fd, &mut record[5..5 + len]) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// Seconds since 1970 by the real-time clock.
+fn now() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+/// TLS to the server at `address`, then GET the directory into `body`. Returns the body's length.
+fn fetch(address: &[u8; 4], random: &[u8; RANDOM_LEN], body: &mut [u8; RESPONSE_MOST]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = connected(true, address, 443)?;
+    let mut tls = Client::new(random, now());
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let mut result = None;
+    'talk: loop {
+        let Some(n) = tls.start(&HOST, &mut out) else { break 'talk; };
+        if !write_all(fd, &out[..n]) {
+            break 'talk;
+        }
+        'handshake: while !tls.is_open() {
+            let Some(r) = read_record(fd, &mut record) else { break 'talk; };
+            if r > record.len() {
+                break 'talk;
+            }
+            match tls.receive(&record[..r], &mut out, &mut data) {
+                Step::Write(w) => {
+                    if w > out.len() || !write_all(fd, &out[..w]) {
+                        break 'talk;
+                    }
+                }
+                Step::Nothing => {}
+                _ => {
+                    say(b"acme_probe: TLS handshake refused\n");
+                    break 'talk;
+                }
+            }
+        }
+        let mut req = [0u8; 512];
+        let Some(q) = request(&mut req, b"GET", &HOST, &PATH, b"", b"") else { break 'talk; };
+        let Some(w) = tls.send(&req[..q], &mut out) else { break 'talk; };
+        if !write_all(fd, &out[..w]) {
+            break 'talk;
+        }
+        let mut got: usize = 0;
+        let mut closed = false;
+        'reading: for _ in 0..64 {
+            if got > RESPONSE_MOST {
+                break 'reading;
+            }
+            match response(&body[..got], closed) {
+                Read::Done(r) => {
+                    if let Body::Range(s, e) = r.body {
+                        if s <= e && e <= got {
+                            for i in 0..e - s {
+                                body[i] = body[s + i];
+                            }
+                            result = Some(e - s);
+                        }
+                    }
+                    break 'reading;
+                }
+                Read::Bad => break 'reading,
+                Read::More => {}
+            }
+            if closed {
+                break 'reading;
+            }
+            match read_record(fd, &mut record) {
+                Some(r) if r <= record.len() => match tls.receive(&record[..r], &mut out, &mut data) {
+                    Step::Data(n) => {
+                        if n > data.len() || n > RESPONSE_MOST - got {
+                            break 'reading;
+                        }
+                        for i in 0..n {
+                            body[got + i] = data[i];
+                        }
+                        got += n;
+                    }
+                    Step::Write(w) => {
+                        if w > out.len() || !write_all(fd, &out[..w]) {
+                            break 'reading;
+                        }
+                    }
+                    Step::Nothing => {}
+                    Step::Closed => closed = true,
+                    Step::Fatal(_) => break 'reading,
+                },
+                _ => closed = true,
+            }
+        }
+        break 'talk;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    result
+}
+
+/// Prints the ACME directory of dv.acme-v02.api.pki.goog, fetched by Rattle code end to end.
+fn main() -> u8
+    always io { ⊤ }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let Some(server) = resolver() else {
+        say(b"acme_probe: no IPv4 nameserver in /etc/resolv.conf\n");
+        return 1;
+    };
+    // TLS's randomness (the client random, x25519, ML-KEM's seeds); its first two bytes also make the DNS id.
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 128 {
+        return 1;
+    }
+    let id = ((random[0] as u16) << 8) | (random[1] as u16);
+    let Some(address) = lookup(&server, id) else {
+        say(b"acme_probe: lookup failed\n");
+        return 1;
+    };
+    let mut body = [0u8; RESPONSE_MOST];
+    let Some(n) = fetch(&address, &random, &mut body) else {
+        say(b"acme_probe: fetch failed\n");
+        return 1;
+    };
+    if n > body.len() || !write_all(1, &body[..n]) || !write_all(1, b"\n") {
+        return 1;
+    }
+    0
+}
