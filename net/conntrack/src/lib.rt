@@ -1,0 +1,361 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Connection tracking for a firewall: lets in what belongs to connections that were opened from inside, over TCP, UDP and ICMP
+//! echo, and nothing else. A program gives it each packet's addresses and ports, and the time; it does no IO.
+//!
+//! What is proved, whatever packets come in whatever order:
+//!
+//! - A packet that may not open a connection passes only if exactly its addresses and ports are in the table, and their time
+//!   hasn't run out. They are there only because a packet that was allowed to open a connection did.
+//! - A refused packet changes nothing, so nobody can use one to end, prolong or move a connection.
+//! - A live connection never makes room for a new one. If there is no room, the new one is refused.
+//! - A live connection is always found again, so none of its packets counts as unknown.
+//! - A TCP segment passes only if the crate `tcp_follow` says that it belongs to its connection.
+//!
+//! The caller gives the table as a slice, so its memory has a limit. It falls into groups of eight places, and SipHash under a
+//! secret says which group a connection is in, so that nobody can fill one on purpose. Give it at least twice as many places
+//! as connections: groups then hardly ever fill up.
+//!
+//! The times are those that RFC 5382 and RFC 7857 (TCP), RFC 4787 (UDP) and RFC 5508 (ICMP) ask of a NAT. It rewrites no
+//! addresses.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use tcp_follow::{Connection, Phase, Segment};
+
+ghost { from native.List use get_elem? };
+
+#[cfg(test)]
+mod tests;
+
+/// How many places a group has.
+const WAYS: usize = 8;
+
+/// The two ends of a connection. IPv4 addresses are there as IPv6 writes them (RFC 4291, 2.5.5.2).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Flow {
+    /// 6 for TCP, 17 for UDP, 1 for ICMP and 58 for ICMPv6.
+    pub protocol: u8,
+    /// The address inside.
+    pub inner: u128,
+    pub outer: u128,
+    /// For an echo, its identifier, and 0 as the other port.
+    pub inner_port: u16,
+    pub outer_port: u16,
+}
+
+impl Flow {
+    pub fn v4(protocol: u8, inner: [u8; 4], inner_port: u16, outer: [u8; 4], outer_port: u16) -> Flow
+        ensures {
+            (result.protocol ≡ protocol) × (result.inner_port ≡ inner_port) × (result.outer_port ≡ outer_port)
+                × (result.inner ≡ specs.mapped inner) × (result.outer ≡ specs.mapped outer)
+        }
+    {
+        Flow { protocol, inner: mapped(inner), outer: mapped(outer), inner_port, outer_port }
+    }
+
+    pub fn v6(protocol: u8, inner: [u8; 16], inner_port: u16, outer: [u8; 16], outer_port: u16) -> Flow
+        ensures {
+            (result.protocol ≡ protocol) × (result.inner_port ≡ inner_port) × (result.outer_port ≡ outer_port)
+                × (result.inner ≡ specs.number inner) × (result.outer ≡ specs.number outer)
+        }
+    {
+        Flow { protocol, inner: u128::from_be_bytes(inner), outer: u128::from_be_bytes(outer), inner_port, outer_port }
+    }
+
+    fn is(&self, other: &Flow) -> bool
+        ensures yes { result ≡ true → self.now ≡ other.now }
+        ensures no { result ≡ false → self.now ≢ other.now }
+    {
+        self.protocol == other.protocol && self.inner == other.inner && self.outer == other.outer
+            && self.inner_port == other.inner_port && self.outer_port == other.outer_port
+    }
+}
+
+fn mapped(address: [u8; 4]) -> u128
+    ensures { result ≡ specs.mapped address }
+{
+    0xffff_0000_0000 + u32::from_be_bytes(address) as u128
+}
+
+/// What a packet brings besides its addresses.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Packet {
+    Tcp(Segment),
+    /// UDP, and an echo: a request opens, and a reply never does, so say so in `may_open`.
+    Plain,
+}
+
+/// How long a connection stays without a packet, in the unit of the clock.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Limits {
+    pub opening: u64,
+    pub open: u64,
+    /// After both sides have sent all, or one has reset the connection.
+    pub over: u64,
+    pub datagrams: u64,
+    pub echo: u64,
+}
+
+/// In seconds: 4 minutes, 2 hours and 4 minutes, 4 minutes, 5 minutes, and 1 minute.
+pub const SECONDS: Limits = Limits { opening: 240, open: 7440, over: 240, datagrams: 300, echo: 60 };
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum State {
+    Free,
+    Stream(Connection),
+    Datagrams,
+}
+
+/// A place in the table.
+#[derive(Clone, Copy, Drop)]
+pub struct Entry {
+    pub flow: Flow,
+    pub state: State,
+    /// Whether the inner side opened it.
+    pub from_inside: bool,
+    /// The time from which on it is gone.
+    pub until: u64,
+}
+
+/// What a new table is full of.
+pub const EMPTY: Entry = Entry {
+    flow: Flow { protocol: 0, inner: 0, outer: 0, inner_port: 0, outer_port: 0 },
+    state: State::Free,
+    from_inside: false,
+    until: 0,
+};
+
+/// What to do with a packet. Only `Opened` and `Known` let it pass.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Verdict {
+    /// It opened a connection.
+    Opened,
+    /// It belongs to a connection.
+    Known,
+    /// There is no such connection, and it may not open one, or can't.
+    Unknown,
+    /// There is such a connection, but this isn't a packet of it.
+    Invalid,
+    /// It would open a connection, but there is no room.
+    Full,
+}
+
+fn live(entry: &Entry, now: u64) -> bool
+    ensures { result ≡ specs.live entry.now now }
+{
+    match entry.state {
+        State::Free => false,
+        _ => now < entry.until,
+    }
+}
+
+/// A connection's two ends as bytes, for the hash.
+fn bytes(flow: &Flow) -> [u8; 37]
+    ensures { result ≡ specs.bytes flow.now }
+{
+    let mut bytes = [0u8; 37];
+    let (inner, rest) = bytes.split_at_mut(16);
+    inner.copy_from_slice(&flow.inner.to_be_bytes());
+    let (outer, rest) = rest.split_at_mut(16);
+    outer.copy_from_slice(&flow.outer.to_be_bytes());
+    let (inner_port, rest) = rest.split_at_mut(2);
+    inner_port.copy_from_slice(&flow.inner_port.to_be_bytes());
+    let (outer_port, rest) = rest.split_at_mut(2);
+    outer_port.copy_from_slice(&flow.outer_port.to_be_bytes());
+    rest[0] = flow.protocol;
+    bytes
+}
+
+/// Where the group of a connection starts.
+fn home(len: usize, secret: &[u8; 16], flow: &Flow) -> usize
+    requires { 8 ≤ len }
+    ensures { result ≡ specs.home len secret.now flow.now }
+    ensures inside { result + 8 ≤ len }
+{
+    (siphash::siphash24(secret, &bytes(flow)) % (len / WAYS) as u64) as usize * WAYS
+}
+
+/// The place of a live connection in its group.
+fn find(table: &[Entry], start: usize, flow: &Flow, now: u64) -> Option<usize>
+    requires { start + 8 ≤ length table.now }
+    ensures {
+        elim result
+            [ Some i ↦ specs.Holds table.now i flow.now now
+            | None ↦ (i : ℕ) → start ≤ i → i < start + 8 → specs.Holds table.now i flow.now now → ⊥ ]
+    }
+    ensures inside { elim result [ Some i ↦ (start ≤ i) × (i < start + 8) | None ↦ ⊤ ] }
+{
+    let mut i = start;
+    while i < start + WAYS {
+        if live(&table[i], now) && table[i].flow.is(flow) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A place in the group that is free, or whose connection is gone.
+fn room(table: &[Entry], start: usize, now: u64) -> Option<usize>
+    requires { start + 8 ≤ length table.now }
+    ensures { elim result [ Some i ↦ (start ≤ i) × (i < start + 8) × (specs.Gone table.now i now) | None ↦ ⊤ ] }
+{
+    let mut i = start;
+    while i < start + WAYS {
+        if !live(&table[i], now) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// How long a connection stays after a packet.
+fn time(limits: &Limits, flow: &Flow, state: &State) -> u64
+    ensures { result ≡ specs.time limits.now flow.now.protocol state.now }
+{
+    match state {
+        State::Stream(it) => match it.phase() {
+            Phase::Opening => limits.opening,
+            Phase::Over => limits.over,
+            _ => limits.open,
+        },
+        _ => if flow.protocol == 1 || flow.protocol == 58 { limits.echo } else { limits.datagrams },
+    }
+}
+
+/// What a packet makes of a connection that is there. `None` if it isn't a packet of it.
+fn follow(entry: &Entry, limits: &Limits, inside: bool, packet: &Packet, now: u64) -> Option<Entry>
+    ensures {
+        elim result
+            [ Some it ↦ (it.flow ≡ entry.now.flow) × (specs.used it.state ≡ true)
+                × ((it.until ≡ entry.now.until) ⊎ (it.until ≤ now + specs.time limits.now it.flow.protocol it.state))
+            | None ↦ ⊤ ]
+    }
+    ensures belongs { result ≢ None → specs.Belongs entry.now inside packet.now }
+{
+    let opener = inside == entry.from_inside;
+    match (entry.state, packet) {
+        (State::Stream(it), Packet::Tcp(segment)) => {
+            let next = it.follow(opener, segment)?;
+            // A SYN or a reset that changes nothing doesn't make a connection live longer.
+            if next == it && segment.flags & 6 != 0 {
+                return Some(*entry);
+            }
+            let state = State::Stream(next);
+            Some(Entry { state, until: now.saturating_add(time(limits, &entry.flow, &state)), ..*entry })
+        }
+        // Only the side that opened it keeps it: the other one could else hold the way in open for ever (RFC 4787, 4.3).
+        (State::Datagrams, Packet::Plain) => {
+            if !opener {
+                return Some(*entry);
+            }
+            Some(Entry { until: now.saturating_add(time(limits, &entry.flow, &entry.state)), ..*entry })
+        }
+        _ => None,
+    }
+}
+
+/// The connection that a packet opens, if it can.
+fn open(limits: &Limits, flow: &Flow, inside: bool, packet: &Packet, now: u64) -> Option<Entry>
+    ensures {
+        elim result
+            [ Some it ↦ (it.flow ≡ flow.now) × (specs.used it.state ≡ true) × (it.from_inside ≡ inside)
+                × (it.until ≤ now + specs.time limits.now it.flow.protocol it.state)
+            | None ↦ ⊤ ]
+    }
+{
+    let state = match packet {
+        Packet::Tcp(segment) => State::Stream(Connection::open(segment)?),
+        Packet::Plain => State::Datagrams,
+    };
+    Some(Entry { flow: *flow, state, from_inside: inside, until: now.saturating_add(time(limits, flow, &state)) })
+}
+
+/// Whether a connection that is there may start anew with this packet: the old one is over, or was never answered.
+fn renews(entry: &Entry, inside: bool, packet: &Packet) -> bool {
+    match (entry.state, packet) {
+        (State::Stream(it), Packet::Tcp(segment)) => it.renews(inside == entry.from_inside, segment),
+        _ => false,
+    }
+}
+
+/// What to do with a packet that comes from `inside`, or else from outside. `may_open` says whether your rules let it open a
+/// connection: for most firewalls, that is all from inside, and from outside only what a server there is meant to get.
+///
+/// `table` has a multiple of eight places, at first all `EMPTY`, and `secret` is random and stays the same.
+pub fn judge(
+    table: &mut [Entry], secret: &[u8; 16], limits: &Limits, flow: &Flow, inside: bool, packet: &Packet, may_open: bool, now: u64,
+) -> Verdict
+    ensures sized { length table.new ≡ length table.old }
+    ensures known {
+        result ≡ types.Known
+        → (i : ℕ) × (entry : types.Entry) × (get_elem? table.old i ≡ Some entry) × (entry.flow ≡ flow.now)
+            × (specs.live entry now ≡ true) × (specs.Belongs entry inside packet.now)
+    }
+    ensures opened { result ≡ types.Opened → may_open ≡ true }
+    ensures refused { specs.passes result ≡ false → table.new ≡ table.old }
+    ensures one { specs.OneChanged table.old table.new flow.now limits.now now }
+    ensures kept { (i : ℕ) → (other : types.Flow) → specs.Holds table.old i other now → specs.Stays table.new i other }
+    ensures remembered {
+        (allowed : List types.Flow) → specs.Only table.old allowed
+        → specs.Only table.new (cond may_open (flow.now ∷ allowed) allowed)
+    }
+    ensures placed { specs.Placed table.old secret.now → specs.Placed table.new secret.now }
+    ensures finds {
+        specs.Placed table.old secret.now → (i : ℕ) → specs.Holds table.old i flow.now now
+        → (result ≢ types.Unknown) × (result ≢ types.Full)
+    }
+{
+    if table.len() < WAYS {
+        return if may_open { Verdict::Full } else { Verdict::Unknown };
+    }
+    let start = home(table.len(), secret, flow);
+    if let Some(i) = find(table, start, flow, now) {
+        let entry = table[i];
+        if may_open && renews(&entry, inside, packet) {
+            if let Some(new) = open(limits, flow, inside, packet, now) {
+                table[i] = new;
+                return Verdict::Opened;
+            }
+        }
+        let Some(next) = follow(&entry, limits, inside, packet, now) else {
+            return Verdict::Invalid;
+        };
+        table[i] = next;
+        return Verdict::Known;
+    }
+    if !may_open {
+        return Verdict::Unknown;
+    }
+    let Some(new) = open(limits, flow, inside, packet, now) else {
+        return Verdict::Unknown;
+    };
+    let Some(i) = room(table, start, now) else {
+        return Verdict::Full;
+    };
+    table[i] = new;
+    Verdict::Opened
+}
+
+/// Whether an ICMP error may pass that quotes a packet of `flow` which `inside`, or else the outer side, had sent. For TCP,
+/// `sequence` is the number in the quoted header. It changes nothing, and an error doesn't make a connection live longer.
+pub fn related(table: &[Entry], secret: &[u8; 16], flow: &Flow, inside: bool, sequence: u32, now: u64) -> bool
+    ensures { result ≡ true → (i : ℕ) × (specs.Holds table.now i flow.now now) }
+{
+    if table.len() < WAYS {
+        return false;
+    }
+    let start = home(table.len(), secret, flow);
+    let Some(i) = find(table, start, flow, now) else {
+        return false;
+    };
+    let entry = table[i];
+    match entry.state {
+        State::Stream(it) => it.sent(inside == entry.from_inside, sequence),
+        _ => true,
+    }
+}
