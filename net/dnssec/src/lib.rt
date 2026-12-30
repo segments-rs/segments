@@ -1,0 +1,967 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! DNSSEC checked: `judge` says whether a zone's keys signed a record set in a message (RFC 4035 section 5.3), `anchored`
+//! whether DS records vouch for the keys (section 5.2), and `no_name`, `no_type` and `no_closer` whether NSEC or NSEC3
+//! records prove that something doesn't exist (section 5.4, RFC 5155 section 8, RFC 6840 section 4).
+//!
+//! Algorithms: all that IANA has a number for. RSA from 1024 bits with SHA-1, SHA-256 or SHA-512 (5, 7, 8 and 10), ECDSA P-256
+//! and P-384 (13 and 14), Ed25519 and Ed448 (15 and 16), SM2 (17), ML-DSA-44 (18), the same with Merkle tree ladders (19) and
+//! GOST R 34.10-2012 (23). A right signature by RSA with MD5 (1), DSA (3 and 6) or GOST R 34.10-2001 (12) is `Fault::Retired`,
+//! since nobody may rely on it. Of the private ones (253 and 254) `private` tells the name. The rest are `Fault::Algorithm`,
+//! which says nothing of the signature. No IO and no heap: the caller gives the messages and the time.
+//!
+//! What a message holds decides how much work it asks for, so all of it together has a limit: `Work`. Each function has a form that
+//! ends in `_within`, for a caller whose limit is for several messages. Besides, a set may have `SET_MOST` records, `CHECKS_MOST`
+//! signatures are checked for one, and NSEC3 may ask for `ITERATIONS_MOST` rounds.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod algorithm;
+mod denial;
+mod name;
+mod work;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_examples;
+#[cfg(test)]
+mod tests_limits;
+#[cfg(test)]
+mod tests_rfc4034;
+
+pub use algorithm::{checks, is_retired, is_sha1, private, Private, OID_TEXT};
+pub use denial::{no_closer, no_closer_within, no_name, no_name_within, no_type, no_type_within, nsec3_hash, owner_hash, Hash, Lack, Proof, ITERATIONS_MOST};
+pub use name::{Name, LABELS_MOST};
+pub use work::{Work, WORK_MOST};
+
+use algorithm::{verify, Hasher, DIGEST_MOST};
+use work::{checking, hashing, reading};
+use dnswire::{Record, CLASS_IN, HEADER_LEN};
+use name::order;
+
+pub const TYPE_CNAME: u16 = 5;
+pub const TYPE_SOA: u16 = 6;
+pub const TYPE_DNAME: u16 = 39;
+pub const TYPE_DS: u16 = 43;
+pub const TYPE_RRSIG: u16 = 46;
+pub const TYPE_NSEC: u16 = 47;
+pub const TYPE_DNSKEY: u16 = 48;
+pub const TYPE_NSEC3: u16 = 50;
+/// Not a record's type: the question for all of them.
+pub const TYPE_ANY: u16 = 255;
+
+/// The most records in a set that `judge` puts in order. A larger one is `Fault::TooMany`.
+pub const SET_MOST: usize = 100;
+/// The most signatures checked for one set: keys may share a tag, and each check takes work (CVE-2023-50387).
+pub const CHECKS_MOST: usize = 16;
+/// Room for the data of a whole set, with its names written out: a message, and twice the longest name for each record.
+const ROOM: usize = 65535 + SET_MOST * 510;
+
+/// A section of a message.
+#[derive(Clone, Copy, Drop)]
+pub enum Part {
+    Answer,
+    Authority,
+    Additional,
+}
+
+/// The records of a section, one at a time. A record that can't be read ends them.
+#[derive(Clone, Copy, Drop)]
+pub struct Walk<'a> {
+    pub msg: &'a [u8],
+    at: usize,
+    left: usize,
+}
+
+pub fn walk(msg: &[u8], part: Part) -> Walk<'_>
+    ensures { result.msg.now ≡ msg.now }
+{
+    match section(msg, part) {
+        Some((at, left)) => Walk { msg, at, left },
+        None => Walk { msg, at: 0, left: 0 },
+    }
+}
+
+/// Where a section starts, and how many records it has.
+fn section(msg: &[u8], part: Part) -> Option<(usize, usize)> {
+    let h = dnswire::header(msg)?;
+    let mut p = HEADER_LEN;
+    for _ in 0..h.questions {
+        p = dnswire::question(msg, p)?.end;
+    }
+    if let Part::Answer = part {
+        return Some((p, h.answers));
+    }
+    for _ in 0..h.answers {
+        p = dnswire::record(msg, p)?.end;
+    }
+    if let Part::Authority = part {
+        return Some((p, h.authority));
+    }
+    for _ in 0..h.authority {
+        p = dnswire::record(msg, p)?.end;
+    }
+    Some((p, h.additional))
+}
+
+impl<'a> Walk<'a> {
+    pub fn next(&mut self) -> Option<Record>
+        ensures same { self.new.msg.now ≡ self.old.msg.now }
+        ensures { elim result [ Some r ↦ specs.Found self.old.msg.now r | None ↦ ⊤ ] }
+    {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let Some(r) = dnswire::record(self.msg, self.at) else {
+            self.left = 0;
+            return None;
+        };
+        self.at = r.end;
+        Some(r)
+    }
+}
+
+/// Whether the record belongs to the set of `owner` and `kind`, in class IN.
+pub fn is_of(msg: &[u8], r: &Record, owner: &Name, kind: u16) -> bool
+    ensures { result ≡ true → specs.Found msg.now r.now → specs.Is msg.now r.now owner.now kind }
+{
+    if r.kind != kind || r.class != CLASS_IN {
+        return false;
+    }
+    let Some((name, _)) = Name::read(msg, r.owner) else { return false };
+    name.same(owner)
+}
+
+/// How many records of the set the section has.
+pub fn count(msg: &[u8], part: Part, owner: &Name, kind: u16) -> usize {
+    let mut records = walk(msg, part);
+    let mut n: usize = 0;
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if is_of(msg, &r, owner, kind) {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+pub(crate) fn byte(b: &[u8], at: usize) -> Option<u8>
+    ensures { elim result [ Some v ↦ (v ≡ specs.byte_of b.now at) × (at < length b.now) | None ↦ ⊤ ] }
+    ensures missing { result ≡ None → length b.now ≤ at }
+{
+    match b.get(at) {
+        Some(v) => Some(*v),
+        None => None,
+    }
+}
+
+pub(crate) fn two(b: &[u8], at: usize) -> Option<u16>
+    ensures { elim result [ Some v ↦ (v ≡ specs.word b.now at) × (at + 1 < length b.now) | None ↦ ⊤ ] }
+    ensures missing { result ≡ None → length b.now ≤ at + 1 }
+{
+    Some(byte(b, at)? as u16 * 256 + byte(b, at.checked_add(1)?)? as u16)
+}
+
+fn four(b: &[u8], at: usize) -> Option<u32>
+    ensures { elim result [ Some v ↦ (v ≡ specs.long b.now at) × (at + 3 < length b.now) | None ↦ ⊤ ] }
+{
+    Some(two(b, at)? as u32 * 65536 + two(b, at.checked_add(2)?)? as u32)
+}
+
+/// Why a signature or a set of them doesn't do.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// The set has no signature.
+    Unsigned,
+    /// The record can't be read.
+    Malformed,
+    /// The signer isn't the zone.
+    Signer,
+    /// It says it covers a longer name than the set's, or a shorter one than the zone's.
+    Labels,
+    /// It ended at this time.
+    Expired(u32),
+    /// It starts at this time.
+    Early(u32),
+    /// No key of the zone has its tag and algorithm.
+    NoKey,
+    /// We can't check this algorithm.
+    Algorithm,
+    /// It is the key's signature of these records, by an algorithm that nobody may use any more (RFC 9904, RFC 9906).
+    Retired,
+    /// We can't use the key: an RSA key too short, too long or odd in shape, or a point not on the curve.
+    Key,
+    /// It isn't the key's signature of these records.
+    Wrong,
+    /// It is of algorithm 19 without its ladder, and no other signature of the message has one that it leads to.
+    Ladder,
+    /// Too many records, too many signatures to try, or more work than the message may ask for.
+    TooMany,
+}
+
+/// A signature's parts (RFC 4034 section 3.1).
+#[derive(Clone, Copy, Drop)]
+pub struct Signature {
+    pub covers: u16,
+    pub algorithm: u8,
+    pub labels: u8,
+    pub ttl: u32,
+    pub expires: u32,
+    pub starts: u32,
+    pub tag: u16,
+    pub signer: Name,
+    /// Where the signature itself starts and ends in the message.
+    value: usize,
+    end: usize,
+}
+
+pub fn signature_of(msg: &[u8], r: &Record) -> Option<Signature>
+    ensures { elim result [ Some s ↦ specs.Parts msg.now r.now.data s.covers s.algorithm s.labels s.expires s.starts s.tag s.signer | None ↦ ⊤ ] }
+{
+    let at = r.data;
+    let (signer, value) = Name::read(msg, at.checked_add(18)?)?;
+    if value >= r.end {
+        return None;
+    }
+    Some(Signature {
+        covers: two(msg, at)?,
+        algorithm: byte(msg, at.checked_add(2)?)?,
+        labels: byte(msg, at.checked_add(3)?)?,
+        ttl: four(msg, at.checked_add(4)?)?,
+        expires: four(msg, at.checked_add(8)?)?,
+        starts: four(msg, at.checked_add(12)?)?,
+        tag: two(msg, at.checked_add(16)?)?,
+        signer,
+        value,
+        end: r.end,
+    })
+}
+
+/// Whether the time `a` is after `b`, as serial numbers (RFC 1982, RFC 4034 section 3.1.5).
+pub fn after(a: u32, b: u32) -> bool
+    ensures { result ≡ true → specs.Later a b }
+    ensures not { result ≡ false → specs.Later a b → ⊥ }
+{
+    let ahead = a.wrapping_sub(b);
+    ahead != 0 && ahead < 0x8000_0000
+}
+
+/// A DNSKEY record's tag (RFC 4034 appendix B).
+pub fn tag_of(key: &[u8]) -> u16
+    ensures { result ≡ specs.tag key.now }
+{
+    if byte(key, 3) == Some(1) && key.len() >= 7 {
+        // RSA with MD5 has two of the modulus's last three bytes instead (appendix B.1, with erratum 193).
+        return two(key, key.len() - 3).unwrap_or(0);
+    }
+    let mut sum: u32 = 0;
+    for i in 0..key.len() {
+        let v = key[i] as u32;
+        sum = sum.wrapping_add(if i % 2 == 0 { v << 8 } else { v });
+    }
+    let folded = sum % 65536 + sum / 65536;
+    (folded % 65536) as u16
+}
+
+/// Whether a DNSKEY is a zone's key that may sign (RFC 4034 section 2.1): the zone flag, protocol 3, and not revoked
+/// (RFC 5011).
+pub fn is_zone_key(key: &[u8]) -> bool
+    ensures { result ≡ true → (2 < length key.now) × (specs.byte_of key.now 0 % 2 ≡ 1) × (specs.byte_of key.now 1 / 128 % 2 ≡ 0) × (specs.byte_of key.now 2 ≡ 3) }
+{
+    match (byte(key, 0), byte(key, 1), byte(key, 2)) {
+        (Some(high), Some(low), Some(protocol)) => high % 2 == 1 && low / 128 % 2 == 0 && protocol == 3,
+        _ => false,
+    }
+}
+
+/// Whether it has the SEP flag, as key-signing keys do.
+pub fn is_entry_point(key: &[u8]) -> bool {
+    match two(key, 0) {
+        Some(flags) => flags & 1 != 0,
+        None => false,
+    }
+}
+
+/// The data of a set's records in canonical form (RFC 4034 section 6), each once, and their order.
+#[derive(Drop)]
+struct Set {
+    data: [u8; ROOM],
+    /// Where the data of each starts, how long it is, and which comes first, second and so on.
+    starts: [usize; SET_MOST],
+    lens: [usize; SET_MOST],
+    order: [usize; SET_MOST],
+    count: usize,
+    used: usize,
+}
+
+impl Set {
+    fn get(&self, i: usize) -> Option<&[u8]> {
+        let (Some(start), Some(len)) = (self.starts.get(i), self.lens.get(i)) else { return None };
+        self.data.get(*start..start.checked_add(*len)?)
+    }
+
+    /// The `k`th in canonical order.
+    fn sorted(&self, k: usize) -> Option<&[u8]> {
+        match self.order.get(k) {
+            Some(i) => self.get(*i),
+            None => None,
+        }
+    }
+
+    /// Puts the data behind the last ones, of which there are `len` bytes, in its place. The same data counts once.
+    fn insert(&mut self, len: usize) {
+        let n = self.count;
+        if n >= SET_MOST {
+            return;
+        }
+        self.starts[n] = self.used;
+        self.lens[n] = len;
+        let (mut low, mut high) = (0, n);
+        for _ in 0..8 {
+            if low >= high {
+                break;
+            }
+            let middle = low + (high - low) / 2;
+            let (Some(new), Some(old)) = (self.get(n), self.sorted(middle)) else { return };
+            let o = order(new, old);
+            if o == 0 {
+                return;
+            }
+            if o < 0 {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        let mut k = n;
+        for _ in 0..SET_MOST {
+            if k <= low || k >= SET_MOST {
+                break;
+            }
+            self.order[k] = self.order[k - 1];
+            k -= 1;
+        }
+        if k < SET_MOST {
+            self.order[k] = n;
+        }
+        self.count = n + 1;
+        self.used = self.used.saturating_add(len);
+    }
+
+    /// The set of `owner` and `kind`.
+    fn fill(&mut self, msg: &[u8], part: Part, owner: &Name, kind: u16, work: &mut Work) -> Result<(), Fault> {
+        work.pay(reading(msg))?;
+        let mut records = walk(msg, part);
+        let mut seen: usize = 0;
+        for _ in 0..65536 {
+            let Some(one) = records.next() else { break };
+            if one.kind != kind {
+                continue;
+            }
+            work.pay(NAME_COST)?;
+            if !is_of(msg, &one, owner, kind) {
+                continue;
+            }
+            if seen >= SET_MOST {
+                return Err(Fault::TooMany);
+            }
+            seen += 1;
+            // It is held against at most seven others.
+            work.pay(1 + (one.length / 64 % 65536) as u32)?;
+            let Some(room) = self.data.get_mut(self.used..) else { return Err(Fault::Malformed) };
+            let Some(len) = dnswire::canonical_data(msg, &one, room) else { return Err(Fault::Malformed) };
+            self.insert(len);
+        }
+        Ok(())
+    }
+}
+
+/// What it costs to see whether a signature of algorithm 19 leads to a ladder.
+const CLIMB_COST: u32 = 30;
+
+/// What it costs to read a name that takes the longest way through its message.
+const NAME_COST: u32 = 2;
+
+/// The digest of what a signature covers (RFC 4034 section 3.1.8.1): its own record without the signature, then each
+/// record of the set once, in canonical form and order, with the TTL that it was signed with. Some algorithms hash the key
+/// before that, and some the start of the signature: `Hasher::new`.
+fn digest(msg: &[u8], set: &Set, owner: &Name, sig: &Signature, r: &Record, key: &[u8], value: &[u8]) -> Result<[u8; DIGEST_MOST], Fault> {
+    let mut hash = Hasher::new(sig.algorithm, key, value)?;
+    let Some(head) = msg.get(r.data..r.data.saturating_add(18)) else { return Err(Fault::Malformed) };
+    hash.update(head);
+    hash.update(sig.signer.wire());
+    // A wildcard's records are signed under its name.
+    let labels = owner.labels();
+    let signed = sig.labels as usize;
+    let written = if signed < labels {
+        match owner.parent(labels - signed).child(b"*") {
+            Some(name) => name,
+            None => return Err(Fault::Labels),
+        }
+    } else {
+        *owner
+    };
+    for k in 0..SET_MOST {
+        if k >= set.count {
+            break;
+        }
+        let Some(d) = set.sorted(k) else { return Err(Fault::Malformed) };
+        let kind = sig.covers.to_be_bytes();
+        let ttl = sig.ttl.to_be_bytes();
+        let len = ((d.len() % 65536) as u16).to_be_bytes();
+        hash.update(written.wire());
+        hash.update(&[kind[0], kind[1], 0, 1, ttl[0], ttl[1], ttl[2], ttl[3], len[0], len[1]]);
+        hash.update(d);
+    }
+    Ok(hash.finish())
+}
+
+/// What the signatures over a set come to.
+#[derive(Clone, Copy, Drop)]
+pub struct Judged {
+    /// How many there are, how many verify now, and how many are by an algorithm that we can't check or
+    /// that is retired.
+    pub signatures: usize,
+    pub good: usize,
+    pub unknown: usize,
+    /// The first that fails: why, its key's tag, and its algorithm.
+    pub fault: Option<Fault>,
+    pub tag: u16,
+    pub algorithm: u8,
+    /// When the first of the good ones ends.
+    pub expires: u32,
+    /// How many labels the good signature covers, fewer than the owner has if a wildcard made the records.
+    pub labels: usize,
+    pub wildcard: bool,
+}
+
+/// Judges the signatures over the set of `owner` and `kind` in a section, by the keys of `zone` in the answer section of
+/// `keys`. With `only`, no other key counts than the record that starts there.
+pub fn judge(msg: &[u8], part: Part, owner: &Name, kind: u16, keys: &[u8], zone: &Name, only: Option<usize>, now: u32) -> Judged
+    ensures { 0 < result.good → specs.Signed msg.now owner.now kind keys.now zone.now only now result.labels }
+    ensures whole { 0 < result.good → result.wildcard ≡ ltb result.labels (specs.plain owner.now) }
+{
+    let mut work = Work::new();
+    judge_within(msg, part, owner, kind, keys, zone, only, now, &mut work)
+}
+
+/// `judge`, with the work that is left. A signature that there is no work left for is `Fault::TooMany`.
+pub fn judge_within(
+    msg: &[u8],
+    part: Part,
+    owner: &Name,
+    kind: u16,
+    keys: &[u8],
+    zone: &Name,
+    only: Option<usize>,
+    now: u32,
+    work: &mut Work,
+) -> Judged
+    ensures { 0 < result.good → specs.Signed msg.now owner.now kind keys.now zone.now only now result.labels }
+    ensures whole { 0 < result.good → result.wildcard ≡ ltb result.labels (specs.plain owner.now) }
+{
+    let mut out = Judged { signatures: 0, good: 0, unknown: 0, fault: None, tag: 0, algorithm: 0, expires: 0, labels: 0, wildcard: false };
+    let mut set = Set { data: [0; ROOM], starts: [0; SET_MOST], lens: [0; SET_MOST], order: [0; SET_MOST], count: 0, used: 0 };
+    let mut filled = false;
+    if work.pay(reading(msg)).is_err() {
+        out.fault = Some(Fault::TooMany);
+        return out;
+    }
+    let mut records = walk(msg, part);
+    let mut budget = CHECKS_MOST;
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if r.kind != TYPE_RRSIG {
+            continue;
+        }
+        if work.pay(NAME_COST).is_err() {
+            if out.fault.is_none() {
+                out.fault = Some(Fault::TooMany);
+            }
+            break;
+        }
+        if !is_of(msg, &r, owner, TYPE_RRSIG) {
+            continue;
+        }
+        let Some(sig) = signature_of(msg, &r) else {
+            if out.fault.is_none() {
+                out.fault = Some(Fault::Malformed);
+            }
+            continue;
+        };
+        if sig.covers != kind {
+            continue;
+        }
+        out.signatures = out.signatures.saturating_add(1);
+        match check(msg, part, owner, &sig, &r, keys, zone, only, now, &mut set, &mut filled, &mut budget, work) {
+            Ok(()) => {
+                if out.good == 0 || after(out.expires, sig.expires) {
+                    out.expires = sig.expires;
+                }
+                out.good = out.good.saturating_add(1);
+                out.labels = sig.labels as usize;
+                out.wildcard = (sig.labels as usize) < plain_labels(owner);
+            }
+            Err(fault) => {
+                if let Fault::Algorithm | Fault::Retired = fault {
+                    out.unknown = out.unknown.saturating_add(1);
+                }
+                if out.fault.is_none() {
+                    out.fault = Some(fault);
+                    out.tag = sig.tag;
+                    out.algorithm = sig.algorithm;
+                }
+            }
+        }
+    }
+    if out.signatures == 0 && out.fault.is_none() {
+        out.fault = Some(Fault::Unsigned);
+    }
+    out
+}
+
+/// The labels that a signature counts: not the root's, nor a leading `*` (RFC 4034 section 3.1.3).
+fn plain_labels(owner: &Name) -> usize
+    ensures { result ≡ specs.plain owner.now }
+{
+    let n = owner.labels();
+    if owner.is_wildcard() { n.saturating_sub(1) } else { n }
+}
+
+/// One signature (RFC 4035 section 5.3.1).
+fn check(
+    msg: &[u8],
+    part: Part,
+    owner: &Name,
+    sig: &Signature,
+    r: &Record,
+    keys: &[u8],
+    zone: &Name,
+    only: Option<usize>,
+    now: u32,
+    set: &mut Set,
+    filled: &mut bool,
+    budget: &mut usize,
+    work: &mut Work,
+) -> Result<(), Fault>
+    requires of { specs.Is msg.now r.now owner.now 46 }
+    requires parts { specs.Parts msg.now r.now.data sig.now.covers sig.now.algorithm sig.now.labels sig.now.expires sig.now.starts sig.now.tag sig.now.signer }
+    ensures { elim result [ Ok _ ↦ specs.Signed msg.now owner.now sig.now.covers keys.now zone.now only now sig.now.labels | Err _ ↦ ⊤ ] }
+{
+    if !sig.signer.same(zone) || !owner.within(zone) {
+        return Err(Fault::Signer);
+    }
+    // Fewer than the zone has would make its records those of a wildcard above it.
+    if sig.labels as usize > plain_labels(owner) || (sig.labels as usize) < zone.labels() {
+        return Err(Fault::Labels);
+    }
+    if after(now, sig.expires) {
+        return Err(Fault::Expired(sig.expires));
+    }
+    if after(sig.starts, now) {
+        return Err(Fault::Early(sig.starts));
+    }
+    let retired = algorithm::is_retired(sig.algorithm);
+    if !retired && !checks(sig.algorithm) {
+        return Err(Fault::Algorithm);
+    }
+    let Some(value) = msg.get(sig.value..sig.end) else { return Err(Fault::Malformed) };
+    let mut fault = Fault::NoKey;
+    let mut hashed: Option<[u8; DIGEST_MOST]> = None;
+    work.pay(reading(keys))?;
+    let mut records = walk(keys, Part::Answer);
+    for _ in 0..65536 {
+        let Some(k) = records.next() else { break };
+        if let Some(at) = only {
+            if k.owner != at {
+                continue;
+            }
+        }
+        if k.kind != TYPE_DNSKEY {
+            continue;
+        }
+        work.pay(NAME_COST + (k.length / 512 % 128) as u32)?;
+        if !is_of(keys, &k, zone, TYPE_DNSKEY) {
+            continue;
+        }
+        let Some(key) = dnswire::data(keys, &k) else { continue };
+        if !is_zone_key(key) || byte(key, 3) != Some(sig.algorithm) || tag_of(key) != sig.tag {
+            continue;
+        }
+        if *budget == 0 {
+            return Err(Fault::TooMany);
+        }
+        *budget -= 1;
+        if !*filled {
+            set.fill(msg, part, owner, sig.covers, work)?;
+            *filled = true;
+        }
+        work.pay(checking(key))?;
+        let d = match hashed {
+            Some(d) => d,
+            None => match hashed_set(msg, set, owner, sig, r, key, value, work) {
+                Ok(d) => d,
+                // Another key may have the same tag.
+                Err(Fault::Key) => {
+                    fault = Fault::Key;
+                    continue;
+                }
+                Err(why) => return Err(why),
+            },
+        };
+        hashed = if algorithm::hashes_key(sig.algorithm) { None } else { Some(d) };
+        let result = if algorithm::lacks_ladder(sig.algorithm, value) { borrowed(msg, sig, key, &d, value, budget, work) } else { verify(key, &d, value) };
+        match result {
+            Ok(()) => return if retired { Err(Fault::Retired) } else { Ok(()) },
+            Err(why) => fault = why,
+        }
+    }
+    Err(fault)
+}
+
+/// `digest`, paid for.
+fn hashed_set(msg: &[u8], set: &Set, owner: &Name, sig: &Signature, r: &Record, key: &[u8], value: &[u8], work: &mut Work) -> Result<[u8; DIGEST_MOST], Fault> {
+    // Each record has its owner's name before it, and some algorithms hash the key first.
+    let len = set.used.saturating_add(set.count.saturating_mul(owner.wire().len())).saturating_add(key.len());
+    work.pay(hashing(sig.algorithm, len))?;
+    digest(msg, set, owner, sig, r, key, value)
+}
+
+/// Checks a signature of algorithm 19 without its ladder by those of the same zone's other signatures, anywhere in the message.
+/// The first ladder that it leads to is free, as the caller counted the signature. Each further one takes from `budget`.
+fn borrowed(msg: &[u8], sig: &Signature, key: &[u8], digest: &[u8; DIGEST_MOST], value: &[u8], budget: &mut usize, work: &mut Work) -> Result<(), Fault> {
+    let mut fault = Fault::Ladder;
+    for part in [Part::Answer, Part::Authority, Part::Additional] {
+        work.pay(reading(msg))?;
+        let mut records = walk(msg, part);
+        for _ in 0..65536 {
+            let Some(r) = records.next() else { break };
+            if r.kind != TYPE_RRSIG || r.class != CLASS_IN {
+                continue;
+            }
+            work.pay(NAME_COST)?;
+            let Some(other) = signature_of(msg, &r) else { continue };
+            if other.algorithm != sig.algorithm || other.tag != sig.tag || !other.signer.same(&sig.signer) {
+                continue;
+            }
+            let Some(from) = msg.get(other.value..other.end) else { continue };
+            work.pay(CLIMB_COST)?;
+            if !algorithm::climbs(digest, value, from) {
+                continue;
+            }
+            if let Fault::Wrong = fault {
+                if *budget == 0 {
+                    return Err(Fault::TooMany);
+                }
+                *budget -= 1;
+                work.pay(checking(key))?;
+            }
+            if algorithm::signed_ladder(key, from) {
+                return Ok(());
+            }
+            fault = Fault::Wrong;
+        }
+    }
+    Err(fault)
+}
+
+/// What a DS record says of a DNSKEY (RFC 4034 section 5).
+#[derive(Clone, Copy, Drop)]
+pub enum Match {
+    /// Another tag or algorithm.
+    Other,
+    /// Its tag and algorithm, but not its digest.
+    Differs,
+    /// A digest type that we can't make.
+    Unknown,
+    /// Its digest, of GOST R 34.11-94, which nobody may use any more (RFC 9906).
+    Retired,
+    /// Its digest.
+    Same,
+}
+
+/// Whether a DS record with this type of digest counts: SHA-1, SHA-256, SHA-384, Streebog and SM3 (RFC 9558, RFC 9563). GOST R
+/// 34.11-94 (3) is retired (RFC 9906).
+pub fn digests(kind: u8) -> bool {
+    match kind {
+        1 | 2 | 4 | 5 | 6 => true,
+        _ => false,
+    }
+}
+
+/// The longest digest of a DS record: SHA-384's.
+pub const DS_DIGEST_MOST: usize = 48;
+
+/// The digest of this type of a DNSKEY's data, for a DS record: the first bytes, so many. `None` if we can't make the type.
+pub fn ds_digest(kind: u8, zone: &Name, key: &[u8]) -> Option<([u8; DS_DIGEST_MOST], usize)>
+    ensures { elim result [ Some r ↦ (r.1 ≤ length r.0) × ((kind ≢ 3) → specs.made kind (specs.owned zone.now key.now) ≡ Some (take r.1 r.0)) | None ↦ ⊤ ] }
+{
+    let mut out = [0u8; DS_DIGEST_MOST];
+    let mut len: usize = 32;
+    match kind {
+        1 => {
+            let mut h = sha1::Sha1::new();
+            h.update(zone.wire());
+            h.update(key);
+            algorithm::fill(&mut out, &h.finish());
+            len = 20;
+        }
+        2 => {
+            let mut h = sha256::Sha256::new();
+            h.update(zone.wire());
+            h.update(key);
+            algorithm::fill(&mut out, &h.finish());
+        }
+        3 => {
+            let mut h = gost34311::Gost34311::russia();
+            h.update(zone.wire());
+            h.update(key);
+            algorithm::fill(&mut out, &h.finish());
+        }
+        4 => {
+            let mut h = sha512::Sha512::new384();
+            h.update(zone.wire());
+            h.update(key);
+            algorithm::fill(&mut out, &h.finish384());
+            len = 48;
+        }
+        5 => {
+            let mut h = streebog::Streebog::new();
+            h.update(zone.wire());
+            h.update(key);
+            algorithm::fill(&mut out, &h.finish());
+        }
+        6 => {
+            let mut h = sm3::Sm3::new();
+            h.update(zone.wire());
+            h.update(key);
+            algorithm::fill(&mut out, &h.finish());
+        }
+        _ => return None,
+    }
+    Some((out, len))
+}
+
+/// Whether `value` is the signature of these bytes by the DNSKEY with the data `key`, of an algorithm that counts. For a signer to
+/// check what it made.
+pub fn signs(key: &[u8], bytes: &[u8], value: &[u8]) -> bool {
+    let Some(algorithm) = byte(key, 3) else { return false };
+    let Ok(mut hash) = Hasher::new(algorithm, key, value) else { return false };
+    hash.update(bytes);
+    checks(algorithm) && verify(key, &hash.finish(), value).is_ok()
+}
+
+/// What a DS record says of a DNSKEY of `zone`.
+pub fn matches(ds: &[u8], key: &[u8], zone: &Name) -> Match
+    ensures {
+        result ≡ types.Same → (2 < length ds.now) × (3 < length key.now) × (specs.byte_of ds.now 2 ≡ specs.byte_of key.now 3)
+          × (specs.word ds.now 0 ≡ specs.tag key.now)
+          × (specs.made (specs.byte_of ds.now 3) (specs.owned zone.now key.now) ≡ Some (drop 4 ds.now))
+    }
+{
+    let (Some(tag), Some(algorithm), Some(kind), Some(given)) = (two(ds, 0), byte(ds, 2), byte(ds, 3), ds.get(4..)) else { return Match::Other };
+    if tag != tag_of(key) || byte(key, 3) != Some(algorithm) {
+        return Match::Other;
+    }
+    let Some((digest, len)) = ds_digest(kind, zone, key) else { return Match::Unknown };
+    let same = match digest.get(..len) {
+        Some(made) => order(made, given) == 0,
+        None => false,
+    };
+    if kind == 3 {
+        return if same { Match::Retired } else { Match::Differs };
+    }
+    if same { Match::Same } else { Match::Differs }
+}
+
+/// What a zone's DS records and its keys make of each other.
+#[derive(Clone, Copy, Drop)]
+pub struct Anchored {
+    /// DS records, and those of each kind: with a key that has their digest, with a key of their tag and another digest,
+    /// without a key, of a digest type that we can't make, and of one that is retired.
+    pub records: usize,
+    pub same: usize,
+    pub differ: usize,
+    pub alone: usize,
+    pub unknown: usize,
+    pub retired: usize,
+    /// DS records whose key signs the key set, now: one is enough for the zone's keys to be trusted.
+    pub signed: usize,
+    /// Those with a key that lacks the SEP flag.
+    pub plain: usize,
+    /// Those of SHA-1.
+    pub old: usize,
+    /// The first DS record that has a fault: its tag. And what is wrong with its key's signature, if that is it.
+    pub tag: u16,
+    pub fault: Option<Fault>,
+    /// When the key set's signature by such a key ends.
+    pub expires: u32,
+}
+
+/// Holds the DS records of `zone` in `part` of the message `ds` against the DNSKEY records in the answer section of `keys`.
+pub fn anchored(ds: &[u8], part: Part, keys: &[u8], zone: &Name, now: u32) -> Anchored
+    ensures { 0 < result.signed → specs.Vouched ds.now zone.now keys.now now }
+{
+    let mut work = Work::new();
+    anchored_within(ds, part, keys, zone, now, &mut work)
+}
+
+/// `anchored`, with the work that is left.
+pub fn anchored_within(ds: &[u8], part: Part, keys: &[u8], zone: &Name, now: u32, work: &mut Work) -> Anchored
+    ensures { 0 < result.signed → specs.Vouched ds.now zone.now keys.now now }
+{
+    let mut out = none_anchored();
+    if work.pay(reading(ds)).is_err() {
+        out.fault = Some(Fault::TooMany);
+        return out;
+    }
+    let mut records = walk(ds, part);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if out.records >= CHECKS_MOST {
+            break;
+        }
+        if r.kind != TYPE_DS {
+            continue;
+        }
+        if work.pay(NAME_COST).is_err() {
+            break;
+        }
+        if !is_of(ds, &r, zone, TYPE_DS) {
+            continue;
+        }
+        out.records = out.records.saturating_add(1);
+        if vouch(&mut out, ds, &r, keys, zone, now, work) {
+            out.signed = out.signed.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// One DS record's part of `anchored`: whether its key signs the key set.
+fn vouch(out: &mut Anchored, msg: &[u8], r: &Record, keys: &[u8], zone: &Name, now: u32, work: &mut Work) -> bool
+    requires { specs.Is msg.now r.now zone.now 43 }
+    ensures { result ≡ true → specs.Vouched msg.now zone.now keys.now now }
+    ensures same { out.new.signed ≡ out.old.signed }
+{
+    let Some(ds) = dnswire::data(msg, r) else { return false };
+    let tag = two(ds, 0).unwrap_or(0);
+    if byte(ds, 3) == Some(1) {
+        out.old = out.old.saturating_add(1);
+    }
+    // GOST's hashes take long, however short the key.
+    let slow: u32 = match byte(ds, 3) {
+        Some(3 | 5) => 12,
+        _ => 0,
+    };
+    let mut found = Match::Other;
+    // The key that has the digest.
+    let mut same: Option<Record> = None;
+    let mut entry = false;
+    if work.pay(reading(keys)).is_err() {
+        if out.fault.is_none() {
+            out.fault = Some(Fault::TooMany);
+        }
+        return false;
+    }
+    let mut records = walk(keys, Part::Answer);
+    for _ in 0..65536 {
+        let Some(k) = records.next() else { break };
+        if k.kind != TYPE_DNSKEY {
+            continue;
+        }
+        // Its tag, and its digest.
+        if work.pay(NAME_COST + slow + (k.length / 32 % 2048) as u32).is_err() {
+            break;
+        }
+        if !is_of(keys, &k, zone, TYPE_DNSKEY) {
+            continue;
+        }
+        let Some(key) = dnswire::data(keys, &k) else { continue };
+        if !is_zone_key(key) {
+            continue;
+        }
+        match matches(ds, key, zone) {
+            Match::Other => {}
+            Match::Same => {
+                same = Some(k);
+                entry = is_entry_point(key);
+                break;
+            }
+            other => found = other,
+        }
+    }
+    let before = out.differ.saturating_add(out.alone);
+    let mut signed = false;
+    if let Some(k) = same {
+        out.same = out.same.saturating_add(1);
+        if !entry {
+            out.plain = out.plain.saturating_add(1);
+        }
+        let j = judge_within(keys, Part::Answer, zone, TYPE_DNSKEY, keys, zone, Some(k.owner), now, work);
+        if j.good > 0 {
+            if out.signed == 0 || after(out.expires, j.expires) {
+                out.expires = j.expires;
+            }
+            signed = true;
+        } else if out.fault.is_none() {
+            out.fault = by_key(keys, zone, tag, now, k.owner, work);
+            if before == 0 {
+                out.tag = tag;
+            }
+        }
+    } else {
+        match found {
+            Match::Differs => out.differ = out.differ.saturating_add(1),
+            Match::Unknown => out.unknown = out.unknown.saturating_add(1),
+            Match::Retired => out.retired = out.retired.saturating_add(1),
+            _ => out.alone = out.alone.saturating_add(1),
+        }
+    }
+    if before == 0 && out.differ.saturating_add(out.alone) > 0 {
+        out.tag = tag;
+    }
+    signed
+}
+
+/// Why the key set has no good signature by the key at `key_at`, whose tag is `tag`: of its own signature, if there is one.
+fn by_key(keys: &[u8], zone: &Name, tag: u16, now: u32, key_at: usize, work: &mut Work) -> Option<Fault> {
+    let mut set = Set { data: [0; ROOM], starts: [0; SET_MOST], lens: [0; SET_MOST], order: [0; SET_MOST], count: 0, used: 0 };
+    let mut filled = false;
+    let mut budget: usize = 1;
+    if work.pay(reading(keys)).is_err() {
+        return Some(Fault::TooMany);
+    }
+    let mut records = walk(keys, Part::Answer);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if r.kind != TYPE_RRSIG {
+            continue;
+        }
+        if work.pay(NAME_COST).is_err() {
+            return Some(Fault::TooMany);
+        }
+        if !is_of(keys, &r, zone, TYPE_RRSIG) {
+            continue;
+        }
+        let Some(sig) = signature_of(keys, &r) else { continue };
+        if sig.covers == TYPE_DNSKEY && sig.tag == tag {
+            return match check(keys, Part::Answer, zone, &sig, &r, keys, zone, Some(key_at), now, &mut set, &mut filled, &mut budget, work) {
+                Ok(()) => None,
+                Err(fault) => Some(fault),
+            };
+        }
+    }
+    Some(Fault::Unsigned)
+}
+
+/// An empty `Anchored`.
+pub fn none_anchored() -> Anchored
+    ensures { result.signed ≡ 0 }
+{
+    Anchored { records: 0, same: 0, differ: 0, alone: 0, unknown: 0, retired: 0, signed: 0, plain: 0, old: 0, tag: 0, fault: None, expires: 0 }
+}

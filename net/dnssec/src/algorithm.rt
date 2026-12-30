@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The signature algorithms of DNSSEC, by their numbers at IANA. Each hashes what is signed as it comes, so no set has to fit
+//! in memory, and then checks the signature over the hash.
+//!
+//! Some are retired: nobody may use them any more (RFC 9904, RFC 9906), and resolvers take a zone that has no others as unsigned. Their
+//! signatures are checked all the same, to say what they are, and never count.
+
+use crate::{byte, two, Fault, Name};
+use keccak::{CShake128, Shake256};
+
+/// The longest hash: Ed448's.
+pub const DIGEST_MOST: usize = 114;
+
+const RSAMD5: u8 = 1;
+const DSA: u8 = 3;
+const RSASHA1: u8 = 5;
+const DSA_NSEC3: u8 = 6;
+const RSASHA1_NSEC3: u8 = 7;
+const RSASHA256: u8 = 8;
+const RSASHA512: u8 = 10;
+const GOST2001: u8 = 12;
+const P256: u8 = 13;
+const P384: u8 = 14;
+const ED25519: u8 = 15;
+const ED448: u8 = 16;
+const SM2: u8 = 17;
+const MLDSA44: u8 = 18;
+const MTL: u8 = 19;
+const GOST2012: u8 = 23;
+const PRIVATE_NAME: u8 = 253;
+const PRIVATE_OID: u8 = 254;
+
+/// Whether the signature lacks its ladder, which algorithm 19 may leave to another signature of the same message
+/// (draft-kaizer-dnsop-ml-dsa-mtl-dnssec-07 section 5.4).
+pub fn lacks_ladder(algorithm: u8, value: &[u8]) -> bool {
+    algorithm == MTL && mtl::is_condensed(value)
+}
+
+/// Whether the hash of `Hasher` leads to the ladder in `other`, another signature of the algorithm. It takes little time.
+pub fn climbs(digest: &[u8; DIGEST_MOST], value: &[u8], other: &[u8]) -> bool {
+    match mtl::ladder_of(other) {
+        Some(ladder) => mtl::climbs(&first(digest), value, ladder),
+        None => false,
+    }
+}
+
+/// Whether the DNSKEY with the data `key`, of algorithm 19, signed the ladder in `other`.
+pub fn signed_ladder(key: &[u8], other: &[u8]) -> bool {
+    let Some(public) = key.get(4..) else { return false };
+    match (exactly(public), mtl::ladder_of(other)) {
+        (Some(bytes), Some(ladder)) => mtl::signed(&bytes, ladder),
+        _ => false,
+    }
+}
+
+/// Whether `judge` can check this algorithm, and its signatures count.
+pub fn checks(algorithm: u8) -> bool {
+    match algorithm {
+        RSASHA1 | RSASHA1_NSEC3 | RSASHA256 | RSASHA512 | P256 | P384 | ED25519 | ED448 | SM2 | MLDSA44 | MTL | GOST2012 => true,
+        _ => false,
+    }
+}
+
+/// Whether nobody may sign or validate with the algorithm any more (RFC 9904, RFC 9906): RSA with MD5, DSA, and the GOST signatures of 2001.
+pub fn is_retired(algorithm: u8) -> bool {
+    match algorithm {
+        RSAMD5 | DSA | DSA_NSEC3 | GOST2001 => true,
+        _ => false,
+    }
+}
+
+/// Which private algorithm a key or a signature is of, by its data after the algorithm's number (RFC 4034 appendix A.1.1).
+#[derive(Clone, Copy, Drop)]
+pub enum Private {
+    /// 253: the algorithm has this domain name.
+    Named(Name),
+    /// 254: it has the object identifier in the first bytes, so many, in dotted form.
+    Object([u8; OID_TEXT], usize),
+}
+
+/// The longest object identifier that `private` reads, as text.
+pub const OID_TEXT: usize = 128;
+
+/// `None` if the algorithm isn't 253 or 254, or the data doesn't start with a whole name or object identifier.
+pub fn private(algorithm: u8, data: &[u8]) -> Option<Private> {
+    if algorithm == PRIVATE_NAME {
+        // No pointer: the name has to be whole here.
+        let (name, end) = Name::read(data, 0)?;
+        return if end == name.wire().len() && name.labels() > 0 { Some(Private::Named(name)) } else { None };
+    }
+    if algorithm != PRIVATE_OID {
+        return None;
+    }
+    // A length, and so many bytes of BER: the tag 6, its own length and the identifier.
+    let len = byte(data, 0)? as usize;
+    if byte(data, 1)? != 6 || byte(data, 2)? as usize + 2 != len {
+        return None;
+    }
+    let oid = data.get(3..len + 1)?;
+    let mut out = [0u8; OID_TEXT];
+    let mut at: usize = 0;
+    let mut arc: u64 = 0;
+    let mut started = false;
+    let mut first = true;
+    for &b in oid {
+        if (!started && b == 0x80) || arc >= 1 << 57 {
+            return None;
+        }
+        arc = (arc << 7) | (b & 0x7f) as u64;
+        started = b & 0x80 != 0;
+        if !started {
+            if first {
+                let top = if arc < 80 { arc / 40 } else { 2 };
+                at = decimal(&mut out, at, top)?;
+                arc = arc.wrapping_sub(40 * top);
+            }
+            at = decimal(&mut out, at, arc)?;
+            first = false;
+            arc = 0;
+        }
+    }
+    if started || first { None } else { Some(Private::Object(out, at)) }
+}
+
+/// Writes a number at `at`, after a dot unless it is the first: where it ends. `None` if it doesn't fit.
+fn decimal(out: &mut [u8; OID_TEXT], at: usize, v: u64) -> Option<usize> {
+    let mut digits = [0u8; 20];
+    let mut n: usize = 20;
+    let mut left = v;
+    for _ in 0..20 {
+        if n > 0 {
+            n -= 1;
+            if n < 20 {
+                digits[n] = b'0' + (left % 10) as u8;
+            }
+        }
+        left = left / 10;
+        if left == 0 {
+            break;
+        }
+    }
+    let mut to = at;
+    if to > 0 {
+        *out.get_mut(to)? = b'.';
+        to = to.checked_add(1)?;
+    }
+    for &d in digits.get(n..)? {
+        *out.get_mut(to)? = d;
+        to = to.checked_add(1)?;
+    }
+    Some(to)
+}
+
+/// Whether the algorithm signs SHA-1 digests. Such signatures still count, and nobody should make new ones (RFC 9905).
+pub fn is_sha1(algorithm: u8) -> bool {
+    algorithm == RSASHA1 || algorithm == RSASHA1_NSEC3
+}
+
+/// Whether the algorithm's hash has the key in it, so that it is no other key's.
+pub fn hashes_key(algorithm: u8) -> bool {
+    algorithm == ED25519 || algorithm == ED448 || algorithm == SM2 || algorithm == MLDSA44
+}
+
+/// Whether the algorithm's hash is one of those that take much longer for each byte: GOST R 34.11 of 1994 and of 2012.
+pub fn hashes_slowly(algorithm: u8) -> bool {
+    algorithm == GOST2001 || algorithm == GOST2012
+}
+
+/// What it costs to check a signature, as `Work` counts (tools/dns/time_checks.py). An RSA key is `width` words of 64 bits long, and
+/// its exponent `exponent` bytes.
+pub fn cost(algorithm: u8, width: u32, exponent: u32) -> u32 {
+    match algorithm {
+        RSAMD5 | RSASHA1 | RSASHA1_NSEC3 | RSASHA256 | RSASHA512 => {
+            let w = width % 256;
+            400 + w * w * (14 + exponent % 256) / 20
+        }
+        ED25519 => 300,
+        MLDSA44 | MTL => 700,
+        P256 | SM2 => 1300,
+        DSA | DSA_NSEC3 => 1700,
+        ED448 => 1700,
+        GOST2001 | GOST2012 => 2600,
+        P384 => 4200,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Hasher {
+    Md5(md5::Md5),
+    Sha1(sha1::Sha1),
+    Sha256(sha256::Sha256),
+    Sha384(sha512::Sha512),
+    Sha512(sha512::Sha512),
+    Shake(Shake256),
+    Gost(gost34311::Gost34311),
+    Streebog(streebog::Streebog),
+    Sm3(sm3::Sm3),
+    Leaf(CShake128),
+}
+
+impl Hasher {
+    /// The hash of a signature `value` by the DNSKEY `key`, before what is signed. What is wrong if the key or
+    /// the signature can't be one of the algorithm, or we can't check it.
+    pub fn new(algorithm: u8, key: &[u8], value: &[u8]) -> Result<Hasher, Fault> {
+        let Some(public) = key.get(4..) else { return Err(Fault::Key) };
+        Ok(match algorithm {
+            RSAMD5 => Hasher::Md5(md5::Md5::new()),
+            GOST2001 => Hasher::Gost(gost34311::Gost34311::russia()),
+            GOST2012 => Hasher::Streebog(streebog::Streebog::new()),
+            DSA | DSA_NSEC3 | RSASHA1 | RSASHA1_NSEC3 => Hasher::Sha1(sha1::Sha1::new()),
+            RSASHA256 | P256 => Hasher::Sha256(sha256::Sha256::new()),
+            RSASHA512 => Hasher::Sha512(sha512::Sha512::new()),
+            P384 => Hasher::Sha384(sha512::Sha512::new384()),
+            // RFC 8032 section 5.1.7.
+            ED25519 => {
+                let Some(point) = value.get(..32) else { return Err(Fault::Wrong) };
+                let mut h = sha512::Sha512::new();
+                h.update(point);
+                h.update(public);
+                Hasher::Sha512(h)
+            }
+            // RFC 8032 section 5.2.7: no context.
+            ED448 => {
+                let Some(point) = value.get(..57) else { return Err(Fault::Wrong) };
+                let mut h = Shake256::new();
+                h.update(b"SigEd448\x00\x00");
+                h.update(point);
+                h.update(public);
+                Hasher::Shake(h)
+            }
+            // FIPS 204 algorithm 7, line 6: no context.
+            MLDSA44 => {
+                let mut tr = [0u8; 64];
+                keccak::shake256(public, &mut tr);
+                let mut h = Shake256::new();
+                h.update(&tr);
+                h.update(&[0, 0]);
+                Hasher::Shake(h)
+            }
+            // RFC 9563 doesn't say which identity the signer has. Its examples have the usual one.
+            SM2 => {
+                let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+                let Some(key) = sm2::PublicKey::new(&bytes) else { return Err(Fault::Key) };
+                match key.started(sm2::IDENTITY) {
+                    Some(h) => Hasher::Sm3(h),
+                    None => return Err(Fault::Key),
+                }
+            }
+            MTL => match mtl::leaf(value) {
+                Some(h) => Hasher::Leaf(h),
+                None => return Err(Fault::Wrong),
+            },
+            _ => return Err(Fault::Algorithm),
+        })
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        match self {
+            Hasher::Md5(h) => h.update(data),
+            Hasher::Sha1(h) => h.update(data),
+            Hasher::Sha256(h) => h.update(data),
+            Hasher::Sha384(h) => h.update(data),
+            Hasher::Sha512(h) => h.update(data),
+            Hasher::Shake(h) => h.update(data),
+            Hasher::Gost(h) => h.update(data),
+            Hasher::Streebog(h) => h.update(data),
+            Hasher::Sm3(h) => h.update(data),
+            Hasher::Leaf(h) => h.update(data),
+        }
+    }
+
+    /// The hash, in the first bytes. SHAKE256 and cSHAKE128 fill them all, and a shorter output of them is the start of a longer
+    /// one.
+    pub fn finish(self) -> [u8; DIGEST_MOST] {
+        let mut out = [0u8; DIGEST_MOST];
+        match self {
+            Hasher::Md5(h) => fill(&mut out, &h.finish()),
+            Hasher::Gost(h) => fill(&mut out, &h.finish()),
+            Hasher::Streebog(h) => fill(&mut out, &h.finish()),
+            Hasher::Sm3(h) => fill(&mut out, &h.finish()),
+            Hasher::Leaf(h) => {
+                let mut reader = h.finish();
+                reader.read(&mut out);
+            }
+            Hasher::Sha1(h) => fill(&mut out, &h.finish()),
+            Hasher::Sha256(h) => fill(&mut out, &h.finish()),
+            Hasher::Sha384(h) => fill(&mut out, &h.finish384()),
+            Hasher::Sha512(h) => fill(&mut out, &h.finish()),
+            Hasher::Shake(h) => {
+                let mut reader = h.finish();
+                reader.read(&mut out);
+            }
+        }
+        out
+    }
+}
+
+/// Puts the bytes at the start.
+pub fn fill(out: &mut [u8], from: &[u8])
+    ensures { length from.now ≤ length out.old → out.new ≡ from.now ++ drop (length from.now) out.old }
+{
+    for k in 0..from.len() {
+        if k < out.len() {
+            out[k] = from[k];
+        }
+    }
+}
+
+/// The first `N` bytes, with zeros after them if there are fewer.
+fn first<const N: usize>(from: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    fill(&mut out, from);
+    out
+}
+
+/// `N` bytes, if there are exactly as many.
+fn exactly<const N: usize>(from: &[u8]) -> Option<[u8; N]> {
+    if from.len() == N { Some(first(from)) } else { None }
+}
+
+/// Whether `value` is the signature by the DNSKEY `key` over what gave this hash.
+pub fn verify(key: &[u8], digest: &[u8; DIGEST_MOST], value: &[u8]) -> Result<(), Fault> {
+    let (Some(algorithm), Some(public)) = (byte(key, 3), key.get(4..)) else { return Err(Fault::Key) };
+    let good = match algorithm {
+        RSAMD5 | RSASHA1 | RSASHA1_NSEC3 | RSASHA256 | RSASHA512 => {
+            // RFC 3110 section 2: the exponent after its length, in one byte or in two after a zero, and the modulus.
+            let Some((exponent, modulus)) = rsa_parts(public) else { return Err(Fault::Key) };
+            if modulus.len() < rsa::SHORTEST || modulus.len() > rsa::MOST || modulus.len() % 8 != 0 || exponent.len() > 8 {
+                return Err(Fault::Key);
+            }
+            match algorithm {
+                RSAMD5 => rsa::verify_short_md5(modulus, exponent, &first(digest), value),
+                RSASHA256 => rsa::verify_short(modulus, exponent, rsa::Hash::Sha256, &first(digest), value),
+                RSASHA512 => rsa::verify_short(modulus, exponent, rsa::Hash::Sha512, &first(digest), value),
+                _ => rsa::verify_short_sha1(modulus, exponent, &first(digest), value),
+            }
+        }
+        P256 => {
+            let Some(point) = exactly::<64>(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly::<64>(value) else { return Err(Fault::Wrong) };
+            let mut whole = [4u8; 65];
+            for k in 0..64 {
+                whole[1 + k] = point[k];
+            }
+            p256::verify_digest(&whole, &first(digest), &first(&value), &first(&value[32..]))
+        }
+        P384 => {
+            let Some(point) = exactly::<96>(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly::<96>(value) else { return Err(Fault::Wrong) };
+            let mut whole = [4u8; 97];
+            for k in 0..96 {
+                whole[1 + k] = point[k];
+            }
+            p384::verify_digest(&whole, &first(digest), &first(&value), &first(&value[48..]))
+        }
+        ED25519 => {
+            let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly(value) else { return Err(Fault::Wrong) };
+            let Some(key) = ed25519::PublicKey::new(&bytes) else { return Err(Fault::Key) };
+            key.verify_hashed(&first(digest), &value)
+        }
+        ED448 => {
+            let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly(value) else { return Err(Fault::Wrong) };
+            let Some(key) = ed448::PublicKey::new(&bytes) else { return Err(Fault::Key) };
+            key.verify_hashed(digest, &value)
+        }
+        MLDSA44 => {
+            let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly(value) else { return Err(Fault::Wrong) };
+            mldsa::verify44_mu(&bytes, &first(digest), &value)
+        }
+        // RFC 2536: how much longer than 64 bytes the prime is, by eights; then the group, the prime, the base and the key.
+        DSA | DSA_NSEC3 => {
+            let Some(longer) = byte(public, 0) else { return Err(Fault::Key) };
+            if longer > 8 {
+                return Err(Fault::Key);
+            }
+            let len = 64 + 8 * longer as usize;
+            let (Some(q), Some(p), Some(g), Some(y)) = (public.get(1..21), public.get(21..21 + len), public.get(21 + len..21 + 2 * len), public.get(21 + 2 * len..)) else {
+                return Err(Fault::Key);
+            };
+            if y.len() != len {
+                return Err(Fault::Key);
+            }
+            let Some(value) = exactly::<41>(value) else { return Err(Fault::Wrong) };
+            value[0] == longer && dsa::verify(p, &first(q), g, y, &first(digest), &first(&value[1..21]), &first(&value[21..]))
+        }
+        GOST2001 | GOST2012 => {
+            let curve = if algorithm == GOST2012 { gost3410::curves::TC26_A } else { gost3410::curves::CRYPTOPRO_A };
+            let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly(value) else { return Err(Fault::Wrong) };
+            let Some(key) = gost3410::PublicKey::new(&curve, &bytes) else { return Err(Fault::Key) };
+            key.verify(&first(digest), &value)
+        }
+        SM2 => {
+            let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+            let Some(value) = exactly(value) else { return Err(Fault::Wrong) };
+            let Some(key) = sm2::PublicKey::new(&bytes) else { return Err(Fault::Key) };
+            key.verify_digest(&first(digest), &value)
+        }
+        MTL => {
+            let Some(bytes) = exactly(public) else { return Err(Fault::Key) };
+            mtl::verify(&bytes, &first(digest), value)
+        }
+        _ => return Err(Fault::Algorithm),
+    };
+    if good { Ok(()) } else { Err(Fault::Wrong) }
+}
+
+fn rsa_parts(public: &[u8]) -> Option<(&[u8], &[u8])> {
+    let short = byte(public, 0)? as usize;
+    let (start, len) = if short == 0 { (3, two(public, 1)? as usize) } else { (1, short) };
+    let end = len + start;
+    Some((public.get(start..end)?, public.get(end..)?))
+}

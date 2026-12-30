@@ -1,0 +1,665 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Proofs that a name or a type doesn't exist, from the signed NSEC or NSEC3 records in an answer's authority section.
+//!
+//! An NSEC record from the parent's side of a zone cut, or at a DNAME, says nothing of the names below it (RFC 6840
+//! section 4.1), and is passed over.
+
+use dnswire::Record;
+
+use crate::work::reading;
+use crate::{byte, judge_within, order, two, walk, Fault, Name, Part, TYPE_ANY, TYPE_CNAME, TYPE_DNAME, TYPE_DS, TYPE_NSEC, TYPE_NSEC3, TYPE_RRSIG, TYPE_SOA, Work};
+
+/// The most extra rounds of hashing that a proof may ask for. BIND and others refuse more, or treat the zone as unsigned
+/// (RFC 9276 section 3.2).
+pub const ITERATIONS_MOST: u16 = 150;
+/// The most NSEC or NSEC3 records looked at in an answer. A proof needs three.
+const RECORDS_MOST: usize = 8;
+const HASH_LEN: usize = 20;
+const TYPE_NS: u16 = 2;
+
+/// Why an answer proves nothing.
+#[derive(Clone, Copy, Drop)]
+pub enum Lack {
+    /// It has no NSEC or NSEC3 records.
+    Missing,
+    /// None of them has a good signature: what the first lacks, its key's tag and algorithm.
+    Unsigned(Fault, u16, u8),
+    /// The name exists by its own proof.
+    Exists,
+    /// No record covers the name.
+    Name,
+    /// No record rules out a wildcard.
+    Wildcard,
+    /// The type exists by the bitmap.
+    Type,
+    /// NSEC3 with this many iterations.
+    Iterations(u16),
+    /// It asks for too much work.
+    Work,
+    /// NSEC3 with a hash other than SHA-1, or parameters that differ between records.
+    Parameters,
+}
+
+/// How something was proved not to exist.
+#[derive(Clone, Copy, Drop)]
+pub struct Proof {
+    pub hashed: bool,
+    /// The proof rests on an opt-out span, in which there may be unsigned delegations.
+    pub opt_out: bool,
+    /// The name is a delegation, by its own types. If DS is what it lacks, then the zone below is unsigned.
+    pub cut: bool,
+    pub iterations: u16,
+    /// The salt's length.
+    pub salt: u8,
+}
+
+/// The records that may be used: signed by the zone, and none made by a wildcard.
+#[derive(Clone, Copy, Drop)]
+struct Usable<'m> {
+    kind: u16,
+    records: [Record; RECORDS_MOST],
+    owners: [Name; RECORDS_MOST],
+    count: usize,
+    iterations: u16,
+    salt: &'m [u8],
+}
+
+const NO_RECORD: Record = Record { owner: 0, kind: 0, class: 0, ttl: 0, data: 0, length: 0, end: 0 };
+
+fn usable<'m>(msg: &'m [u8], zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Result<Usable<'m>, Lack>
+    ensures {
+        elim result [
+          Ok u ↦ specs.Ready msg.now zone.now keys.now now u.kind u.records u.owners u.count × ((u.kind ≡ 47) ⊎ (u.kind ≡ 50))
+            × (u.kind ≡ 50 → specs.HashReady msg.now zone.now keys.now now u.iterations u.salt.now u.records u.owners u.count)
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut out = Usable { kind: TYPE_NSEC, records: [NO_RECORD; RECORDS_MOST], owners: [Name::root(); RECORDS_MOST], count: 0, iterations: 0, salt: &[] };
+    let mut lack = Lack::Missing;
+    let mut seen: usize = 0;
+    if work.pay(reading(msg)).is_err() {
+        return Err(Lack::Unsigned(Fault::TooMany, 0, 0));
+    }
+    let mut records = walk(msg, Part::Authority);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        // A signature is for the records of class IN, and says nothing of others beside them.
+        if r.class != 1 || (r.kind != TYPE_NSEC && r.kind != TYPE_NSEC3) {
+            continue;
+        }
+        if seen >= RECORDS_MOST {
+            break;
+        }
+        seen += 1;
+        // A hash that isn't SHA-1, or flags besides opt-out: such a record is ignored (RFC 5155 sections 8.1 and 8.2).
+        if r.kind == TYPE_NSEC3 && parameters(msg, &r).is_none() {
+            if let Lack::Missing = lack {
+                lack = Lack::Parameters;
+            }
+            continue;
+        }
+        let Some((owner, _)) = Name::read(msg, r.owner) else { continue };
+        let j = judge_within(msg, Part::Authority, &owner, r.kind, keys, zone, None, now, work);
+        if j.good == 0 || j.wildcard {
+            if let Lack::Missing = lack {
+                lack = Lack::Unsigned(j.fault.unwrap_or(Fault::Labels), j.tag, j.algorithm);
+            }
+            continue;
+        }
+        if out.count == 0 {
+            out.kind = r.kind;
+        } else if out.kind != r.kind {
+            return Err(Lack::Parameters);
+        }
+        if r.kind == TYPE_NSEC3 {
+            let Some((iterations, salt)) = parameters(msg, &r) else { return Err(Lack::Parameters) };
+            if out.count == 0 {
+                out.iterations = iterations;
+                out.salt = salt;
+            } else if iterations != out.iterations || order(out.salt, salt) != 0 {
+                return Err(Lack::Parameters);
+            }
+            if iterations > ITERATIONS_MOST {
+                return Err(Lack::Iterations(iterations));
+            }
+        }
+        let at = out.count;
+        if at < RECORDS_MOST {
+            out.records[at] = r;
+            out.owners[at] = owner;
+            out.count = at + 1;
+        }
+    }
+    if out.count == 0 { Err(lack) } else { Ok(out) }
+}
+
+/// An NSEC3 record's iterations and salt, if its hash is SHA-1 and it has no flag that we don't know.
+fn parameters<'m>(msg: &'m [u8], r: &Record) -> Option<(u16, &'m [u8])>
+    ensures { elim result [ Some p ↦ specs.Hashing (specs.body msg.now r.now) p.0 p.1.now | None ↦ ⊤ ] }
+{
+    let d = dnswire::data(msg, r)?;
+    if byte(d, 0)? != 1 || byte(d, 1)? > 1 {
+        return None;
+    }
+    let len = byte(d, 4)? as usize;
+    Some((two(d, 2)?, d.get(5..5 + len)?))
+}
+
+/// Whether the bitmap that starts at `from` in the data `d` has `kind` (RFC 4034 section 4.1.2).
+fn has(d: &[u8], from: usize, kind: u16) -> bool
+    ensures { result ≡ specs.has_type d.now from kind }
+{
+    let window = kind / 256;
+    let low = (kind % 256) as usize;
+    let mut p = from;
+    for _i in 0..256usize {
+        if p >= d.len() || d.len() - p < 2 {
+            return false;
+        }
+        let len = d[p + 1] as usize;
+        let start = p + 2;
+        if d[p] as u16 == window {
+            if low / 8 >= len {
+                return false;
+            }
+            let Some(at) = start.checked_add(low / 8) else { return false };
+            return at < d.len() && (d[at] >> (7 - (low % 8) as u32)) % 2 == 1;
+        }
+        let Some(after) = start.checked_add(len) else { return false };
+        p = after;
+    }
+    false
+}
+
+/// Whether the types of a name say that its zone doesn't hold what is below it: a delegation, seen from above, or a DNAME.
+fn cut(types: Bitmap<'_>) -> bool
+    ensures { result ≡ specs.cuts types.data.now types.from }
+{
+    (types.has(TYPE_NS) && !types.has(TYPE_SOA)) || types.has(TYPE_DNAME)
+}
+
+/// Whether the types of a name that has a record deny it `kind`, and if so whether the name is a delegation. DS is for the parent's side of a cut to deny, and any
+/// other type for the child's (RFC 6840 section 4.1). `TYPE_ANY` is denied by an empty bitmap only.
+fn denies(types: Bitmap<'_>, kind: u16) -> Result<bool, Lack>
+    ensures {
+        elim result [
+          Ok cut ↦ specs.Without types.data.now types.from kind × (cut ≡ true → specs.delegates types.data.now types.from ≡ true)
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if types.has(kind) || types.has(TYPE_CNAME) {
+        return Err(Lack::Type);
+    }
+    // A question for all types: any type at all answers it.
+    if kind == TYPE_ANY && types.from < types.data.len() {
+        return Err(Lack::Type);
+    }
+    let delegation = types.has(TYPE_NS) && !types.has(TYPE_SOA);
+    if (kind != TYPE_DS && delegation) || (kind == TYPE_DS && types.has(TYPE_SOA)) {
+        return Err(Lack::Name);
+    }
+    Ok(delegation)
+}
+
+/// The same for the types in an NSEC record. That it is there and signed proves an NSEC and an RRSIG record of its name, so its bits for these
+/// two count for nothing (RFC 4035 section 5.4).
+fn nsec_denies(types: Bitmap<'_>, kind: u16) -> Result<bool, Lack>
+    ensures {
+        elim result [
+          Ok cut ↦ (specs.Without types.data.now types.from kind × specs.Trusts_bit kind)
+            × (cut ≡ true → specs.delegates types.data.now types.from ≡ true)
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if kind == TYPE_RRSIG || kind == TYPE_NSEC {
+        return Err(Lack::Type);
+    }
+    denies(types, kind)
+}
+
+/// The bitmap of a record: its data, and where the bitmap starts.
+#[derive(Clone, Copy, Drop)]
+struct Bitmap<'a> {
+    pub data: &'a [u8],
+    pub from: usize,
+}
+
+impl<'a> Bitmap<'a> {
+    fn has(&self, kind: u16) -> bool
+        ensures { result ≡ specs.has_type self.now.data.now self.now.from kind }
+    {
+        has(self.data, self.from, kind)
+    }
+}
+
+// ---- NSEC
+
+/// The next name of the NSEC record, and its bitmap.
+fn nsec<'m>(msg: &'m [u8], r: &Record) -> Option<(Name, Bitmap<'m>)>
+    ensures {
+        elim result [
+          Some n ↦ (specs.name_at msg.now r.now.data ≡ Some n.0) × (n.1.data.now ≡ specs.body msg.now r.now)
+            × (r.now.data + n.1.from ≡ specs.end_at 256 msg.now r.now.data)
+        | None ↦ ⊤
+        ]
+    }
+{
+    let (next, end) = Name::read(msg, r.data)?;
+    Some((next, Bitmap { data: dnswire::data(msg, r)?, from: end.checked_sub(r.data)? }))
+}
+
+/// The NSEC record between whose names `name` lies, if it may be used for it: its next name.
+fn nsec_covers(msg: &[u8], u: &Usable<'_>, zone: &Name, name: &Name) -> Option<(Name, Name)>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.Ready msg.now zone.now keys now 47 u.now.records u.now.owners u.now.count
+          → elim result [ Some g ↦ specs.Gap msg.now zone.now keys now name.now g.0 g.1 | None ↦ ⊤ ]
+    }
+{
+    for i in 0..RECORDS_MOST {
+        if i >= u.count {
+            break;
+        }
+        let owner = u.owners[i];
+        let r = u.records[i];
+        let Some((next, types)) = nsec(msg, &r) else { continue };
+        // The last record of the zone comes round to its first name.
+        let last = next.same(zone) || owner.compare(&next) >= 0;
+        if owner.compare(name) < 0 && (last || name.compare(&next) < 0) && next.within(zone) {
+            if name.within(&owner) && cut(types) {
+                continue;
+            }
+            return Some((owner, next));
+        }
+    }
+    None
+}
+
+fn nsec_at<'m>(msg: &'m [u8], u: &Usable<'_>, name: &Name) -> Option<Bitmap<'m>>
+    ensures {
+        (zone : List (List ℕ)) (keys : List ℕ) (now : ℕ) → specs.Ready msg.now zone keys now 47 u.now.records u.now.owners u.now.count
+          → elim result [ Some t ↦ specs.Typed msg.now zone keys now name.now t.data.now t.from | None ↦ ⊤ ]
+    }
+{
+    for i in 0..RECORDS_MOST {
+        if i >= u.count {
+            break;
+        }
+        let owner = u.owners[i];
+        let r = u.records[i];
+        if owner.same(name) {
+            let (_, types) = nsec(msg, &r)?;
+            return Some(types);
+        }
+    }
+    None
+}
+
+/// The closest name above `name` that exists, by the record that covers it, or `name` if there are names below it.
+fn closest(name: &Name, owner: &Name, next: &Name) -> Name
+    ensures { specs.Closest name.now owner.now next.now result }
+{
+    let most = name.labels();
+    let mut k: usize = 0;
+    while k < most {
+        let up = name.parent(k);
+        if owner.within(&up) || next.within(&up) {
+            return up;
+        }
+        k += 1;
+    }
+    Name::root()
+}
+
+// ---- NSEC3
+
+pub type Hash = [u8; HASH_LEN];
+
+fn hash_of(u: &Usable<'_>, name: &Name, work: &mut Work) -> Result<Hash, Lack>
+    ensures { u.now.iterations ≤ 150 → elim result [ Ok h ↦ h ≡ specs.hashed name.now u.now.salt.now u.now.iterations | Err _ ↦ ⊤ ] }
+{
+    // Each round hashes the last one's 20 bytes and the salt.
+    let blocks = 1 + ((u.salt.len() % 256 + 29) / 64) as u32;
+    let rounds = 5 + if u.iterations < ITERATIONS_MOST { u.iterations as u32 } else { ITERATIONS_MOST as u32 };
+    if work.pay(blocks.saturating_mul(rounds)).is_err() {
+        return Err(Lack::Work);
+    }
+    Ok(nsec3_hash(name, u.iterations, u.salt))
+}
+
+/// A name's hash (RFC 5155 section 5), with at most `ITERATIONS_MOST` extra rounds.
+pub fn nsec3_hash(name: &Name, iterations: u16, salt: &[u8]) -> Hash
+    ensures { result ≡ specs.hashed name.now salt.now (cond (ltb iterations 150) iterations 150) }
+{
+    let mut h = sha1::Sha1::new();
+    h.update(name.wire());
+    h.update(salt);
+    let mut d = h.finish();
+    let rounds = (if iterations < ITERATIONS_MOST { iterations } else { ITERATIONS_MOST }) as usize;
+    for _i in 0..rounds {
+        let mut h = sha1::Sha1::new();
+        h.update(&d);
+        h.update(salt);
+        d = h.finish();
+    }
+    d
+}
+
+/// The hash in an NSEC3 record's owner: 32 digits of base32hex, then the zone.
+pub fn owner_hash(owner: &Name, zone: &Name) -> Option<Hash>
+    ensures { elim result [ Some h ↦ specs.Owns owner.now zone.now h | None ↦ ⊤ ] }
+{
+    if !owner.parent(1).same(zone) {
+        return None;
+    }
+    let w = owner.wire();
+    if byte(w, 0)? != 32 {
+        return None;
+    }
+    let (a, b, c, d) = (group(w, 0)?, group(w, 1)?, group(w, 2)?, group(w, 3)?);
+    Some([
+        a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], b[4], c[0], c[1], c[2], c[3], c[4], d[0], d[1], d[2], d[3], d[4],
+    ])
+}
+
+/// The 5 bytes that the eight digits of group `g` of the first label write.
+#[inline]
+fn group(w: &[u8], g: usize) -> Option<[u8; 5]>
+    requires { g < 4 }
+    ensures {
+        elim result [
+          Some v ↦ (v ≡ specs.big_endian 5 (specs.written (drop 1 w.now) (8 * g) 8))
+            × ((k : ℕ) → k < 8 → specs.is_digit (specs.byte_of (drop 1 w.now) (8 * g + k)) ≡ true) × (8 * g + 8 < length w.now)
+        | None ↦ ⊤
+        ]
+    }
+{
+    let mut v: u64 = 0;
+    for _k in 0..8usize {
+        let c = byte(w, 1 + 8 * g + _k)?;
+        let d = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 118 {
+            c - 87
+        } else {
+            return None;
+        };
+        v = v * 32 + d as u64;
+    }
+    let b = v.to_be_bytes();
+    Some([b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// The next hashed owner, the flags and the bitmap.
+fn nsec3<'m>(msg: &'m [u8], r: &Record) -> Option<(&'m [u8], u8, Bitmap<'m>)>
+    ensures {
+        elim result [
+          Some n ↦ specs.Next (specs.body msg.now r.now) n.0.now n.2.from × (n.1 ≡ specs.byte_of (specs.body msg.now r.now) 1)
+            × (n.2.data.now ≡ specs.body msg.now r.now)
+        | None ↦ ⊤
+        ]
+    }
+{
+    let data = dnswire::data(msg, r)?;
+    let salt = byte(data, 4)? as usize;
+    let len = byte(data, 5 + salt)? as usize;
+    let start = 6 + salt;
+    let end = start + HASH_LEN;
+    if len != HASH_LEN {
+        return None;
+    }
+    Some((data.get(start..end)?, byte(data, 1)?, Bitmap { data, from: end }))
+}
+
+/// The types of the name with the hash `h`.
+fn nsec3_at<'m>(msg: &'m [u8], u: &Usable<'_>, zone: &Name, h: &Hash) -> Option<Bitmap<'m>>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.HashReady msg.now zone.now keys now u.now.iterations u.now.salt.now u.now.records u.now.owners u.now.count
+          → elim result [ Some t ↦ specs.HashTyped msg.now zone.now keys now u.now.iterations u.now.salt.now h.now t.data.now t.from | None ↦ ⊤ ]
+    }
+{
+    for i in 0..RECORDS_MOST {
+        if i >= u.count {
+            break;
+        }
+        let r = u.records[i];
+        let owner = u.owners[i];
+        let Some(own) = owner_hash(&owner, zone) else { continue };
+        if order(&own, h) == 0 {
+            let (_, _, types) = nsec3(msg, &r)?;
+            return Some(types);
+        }
+    }
+    None
+}
+
+/// Whether a record covers the hash, and if so whether it has the opt-out flag.
+fn nsec3_covers(msg: &[u8], u: &Usable<'_>, zone: &Name, h: &Hash) -> Option<bool>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.HashReady msg.now zone.now keys now u.now.iterations u.now.salt.now u.now.records u.now.owners u.now.count
+          → elim result [ Some o ↦ specs.HashGap msg.now zone.now keys now u.now.iterations u.now.salt.now h.now o | None ↦ ⊤ ]
+    }
+{
+    for i in 0..RECORDS_MOST {
+        if i >= u.count {
+            break;
+        }
+        let r = u.records[i];
+        let owner = u.owners[i];
+        let Some(own) = owner_hash(&owner, zone) else { continue };
+        let Some((next, flags, _)) = nsec3(msg, &r) else { continue };
+        let (above, below) = (order(&own, h) < 0, order(h, next) < 0);
+        let last = order(&own, next) >= 0;
+        if (above && below) || (last && (above || below)) {
+            return Some(flags % 2 == 1);
+        }
+    }
+    None
+}
+
+/// The closest name above `name` that has a record, with the name below it covered (RFC 5155 section 8.3), and whether
+/// that is by opt-out.
+fn encloser(msg: &[u8], u: &Usable<'_>, zone: &Name, name: &Name, work: &mut Work) -> Result<(Name, bool), Lack>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.HashReady msg.now zone.now keys now u.now.iterations u.now.salt.now u.now.records u.now.owners u.now.count
+          → elim result [ Ok e ↦ specs.Encloser msg.now zone.now keys now u.now.iterations u.now.salt.now name.now e.0 e.1 | Err _ ↦ ⊤ ]
+    }
+{
+    let above = name.labels().saturating_sub(zone.labels());
+    for k in 0..crate::LABELS_MOST {
+        if k > above {
+            break;
+        }
+        let candidate = name.parent(k);
+        let h = hash_of(u, &candidate, work)?;
+        let Some(types) = nsec3_at(msg, u, zone, &h) else { continue };
+        if k == 0 {
+            return Err(Lack::Exists);
+        }
+        if cut(types) {
+            return Err(Lack::Name);
+        }
+        let below = hash_of(u, &name.parent(k - 1), work)?;
+        let Some(opt_out) = nsec3_covers(msg, u, zone, &below) else { return Err(Lack::Name) };
+        return Ok((candidate, opt_out));
+    }
+    Err(Lack::Name)
+}
+
+fn proof(u: &Usable<'_>, opt_out: bool, cut: bool) -> Proof
+    ensures { (result.hashed ≡ eqb u.now.kind 50) × (result.opt_out ≡ opt_out) × (result.cut ≡ cut) }
+{
+    Proof { hashed: u.kind == TYPE_NSEC3, opt_out, cut, iterations: u.iterations, salt: (u.salt.len() % 256) as u8 }
+}
+
+fn hashed_no_name(msg: &[u8], u: &Usable<'_>, name: &Name, zone: &Name, work: &mut Work) -> Result<Proof, Lack>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.HashReady msg.now zone.now keys now u.now.iterations u.now.salt.now u.now.records u.now.owners u.now.count
+          → elim result [ Ok p ↦ (p.hashed ≡ eqb u.now.kind 50) × specs.HashedNoName msg.now zone.now keys now name.now p.opt_out | Err _ ↦ ⊤ ]
+    }
+{
+    let (closest, opt_out) = encloser(msg, u, zone, name, work)?;
+    let Some(wildcard) = closest.child(b"*") else { return Ok(proof(u, opt_out, false)) };
+    let h = hash_of(u, &wildcard, work)?;
+    if nsec3_covers(msg, u, zone, &h).is_none() {
+        return Err(Lack::Wildcard);
+    }
+    Ok(proof(u, opt_out, false))
+}
+
+fn hashed_no_type(msg: &[u8], u: &Usable<'_>, name: &Name, kind: u16, zone: &Name, work: &mut Work) -> Result<Proof, Lack>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.HashReady msg.now zone.now keys now u.now.iterations u.now.salt.now u.now.records u.now.owners u.now.count
+          → elim result [ Ok p ↦ (p.hashed ≡ eqb u.now.kind 50) × specs.HashedNoType msg.now zone.now keys now name.now kind p.opt_out
+            × (p.cut ≡ true → specs.Delegated msg.now zone.now keys now name.now kind) | Err _ ↦ ⊤ ]
+    }
+{
+    let h = hash_of(u, name, work)?;
+    if let Some(types) = nsec3_at(msg, u, zone, &h) {
+        let cut = denies(types, kind)?;
+        return Ok(proof(u, false, cut));
+    }
+    let (closest, opt_out) = encloser(msg, u, zone, name, work)?;
+    // The name may be an unsigned delegation, or a name without records above one (RFC 5155 section 8.6, and erratum 3441 for 8.5).
+    if opt_out {
+        return Ok(proof(u, true, false));
+    }
+    let Some(wildcard) = closest.child(b"*") else { return Err(Lack::Wildcard) };
+    let h = hash_of(u, &wildcard, work)?;
+    let Some(types) = nsec3_at(msg, u, zone, &h) else { return Err(Lack::Wildcard) };
+    denies(types, kind)?;
+    Ok(proof(u, opt_out, false))
+}
+
+fn hashed_no_closer(msg: &[u8], u: &Usable<'_>, name: &Name, labels: usize, zone: &Name, work: &mut Work) -> Result<Proof, Lack>
+    ensures {
+        (keys : List ℕ) (now : ℕ) → specs.HashReady msg.now zone.now keys now u.now.iterations u.now.salt.now u.now.records u.now.owners u.now.count
+          → elim result [ Ok p ↦ (p.hashed ≡ eqb u.now.kind 50) × specs.HashedNoCloser msg.now zone.now keys now name.now labels p.opt_out | Err _ ↦ ⊤ ]
+    }
+{
+    let all = name.labels();
+    let up = if labels < all { all - labels - 1 } else { 0 };
+    let next = name.parent(up);
+    let h = hash_of(u, &next, work)?;
+    let Some(opt_out) = nsec3_covers(msg, u, zone, &h) else { return Err(Lack::Name) };
+    Ok(proof(u, opt_out, false))
+}
+
+// ---- What is asked
+
+/// Whether the answer `msg` proves that `name` doesn't exist in `zone`, and that no wildcard stands for it.
+pub fn no_name(msg: &[u8], name: &Name, zone: &Name, keys: &[u8], now: u32) -> Result<Proof, Lack>
+    ensures { elim result [ Ok p ↦ p.hashed ≡ false → specs.NoName msg.now zone.now keys.now now name.now | Err _ ↦ ⊤ ] }
+    ensures hashed { elim result [ Ok p ↦ p.hashed ≡ true → specs.HashedNoName msg.now zone.now keys.now now name.now p.opt_out | Err _ ↦ ⊤ ] }
+    ensures inside { elim result [ Ok _ ↦ specs.within name.now zone.now ≡ true | Err _ ↦ ⊤ ] }
+    ensures open { elim result [ Ok p ↦ p.opt_out ≡ true → p.hashed ≡ true | Err _ ↦ ⊤ ] }
+{
+    let mut work = Work::new();
+    no_name_within(msg, name, zone, keys, now, &mut work)
+}
+
+/// `no_name`, with the work that is left.
+pub fn no_name_within(msg: &[u8], name: &Name, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Result<Proof, Lack>
+    ensures { elim result [ Ok p ↦ p.hashed ≡ false → specs.NoName msg.now zone.now keys.now now name.now | Err _ ↦ ⊤ ] }
+    ensures hashed { elim result [ Ok p ↦ p.hashed ≡ true → specs.HashedNoName msg.now zone.now keys.now now name.now p.opt_out | Err _ ↦ ⊤ ] }
+    ensures inside { elim result [ Ok _ ↦ specs.within name.now zone.now ≡ true | Err _ ↦ ⊤ ] }
+    ensures open { elim result [ Ok p ↦ p.opt_out ≡ true → p.hashed ≡ true | Err _ ↦ ⊤ ] }
+{
+    if !name.within(zone) {
+        return Err(Lack::Name);
+    }
+    let u = usable(msg, zone, keys, now, work)?;
+    if u.kind == TYPE_NSEC3 {
+        return hashed_no_name(msg, &u, name, zone, work);
+    }
+    if nsec_at(msg, &u, name).is_some() {
+        return Err(Lack::Exists);
+    }
+    let Some((owner, next)) = nsec_covers(msg, &u, zone, name) else { return Err(Lack::Name) };
+    if next.within(name) {
+        return Err(Lack::Exists);
+    }
+    let Some(wildcard) = closest(name, &owner, &next).child(b"*") else { return Ok(proof(&u, false, false)) };
+    let Some((_, after)) = nsec_covers(msg, &u, zone, &wildcard) else { return Err(Lack::Wildcard) };
+    if after.within(&wildcard) {
+        // The wildcard has no records but exists, so it stands for the name (RFC 4592 section 2.2.2).
+        return Err(Lack::Wildcard);
+    }
+    Ok(proof(&u, false, false))
+}
+
+/// Whether the answer `msg` proves that `name` has no records of `kind`, nor a CNAME.
+pub fn no_type(msg: &[u8], name: &Name, kind: u16, zone: &Name, keys: &[u8], now: u32) -> Result<Proof, Lack>
+    ensures { elim result [ Ok p ↦ p.hashed ≡ false → specs.NoType msg.now zone.now keys.now now name.now kind | Err _ ↦ ⊤ ] }
+    ensures hashed { elim result [ Ok p ↦ p.hashed ≡ true → specs.HashedNoType msg.now zone.now keys.now now name.now kind p.opt_out | Err _ ↦ ⊤ ] }
+    ensures cut { elim result [ Ok p ↦ p.cut ≡ true → specs.Delegated msg.now zone.now keys.now now name.now kind | Err _ ↦ ⊤ ] }
+    ensures inside { elim result [ Ok _ ↦ specs.within name.now zone.now ≡ true | Err _ ↦ ⊤ ] }
+    ensures open { elim result [ Ok p ↦ p.opt_out ≡ true → p.hashed ≡ true | Err _ ↦ ⊤ ] }
+{
+    let mut work = Work::new();
+    no_type_within(msg, name, kind, zone, keys, now, &mut work)
+}
+
+/// `no_type`, with the work that is left.
+pub fn no_type_within(msg: &[u8], name: &Name, kind: u16, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Result<Proof, Lack>
+    ensures { elim result [ Ok p ↦ p.hashed ≡ false → specs.NoType msg.now zone.now keys.now now name.now kind | Err _ ↦ ⊤ ] }
+    ensures hashed { elim result [ Ok p ↦ p.hashed ≡ true → specs.HashedNoType msg.now zone.now keys.now now name.now kind p.opt_out | Err _ ↦ ⊤ ] }
+    ensures cut { elim result [ Ok p ↦ p.cut ≡ true → specs.Delegated msg.now zone.now keys.now now name.now kind | Err _ ↦ ⊤ ] }
+    ensures inside { elim result [ Ok _ ↦ specs.within name.now zone.now ≡ true | Err _ ↦ ⊤ ] }
+    ensures open { elim result [ Ok p ↦ p.opt_out ≡ true → p.hashed ≡ true | Err _ ↦ ⊤ ] }
+{
+    if !name.within(zone) {
+        return Err(Lack::Name);
+    }
+    let u = usable(msg, zone, keys, now, work)?;
+    if u.kind == TYPE_NSEC3 {
+        return hashed_no_type(msg, &u, name, kind, zone, work);
+    }
+    if let Some(types) = nsec_at(msg, &u, name) {
+        let cut = nsec_denies(types, kind)?;
+        return Ok(proof(&u, false, cut));
+    }
+    let Some((owner, next)) = nsec_covers(msg, &u, zone, name) else { return Err(Lack::Name) };
+    if next.within(name) {
+        // A name without records, above one that has some.
+        return Ok(proof(&u, false, false));
+    }
+    let Some(wildcard) = closest(name, &owner, &next).child(b"*") else { return Err(Lack::Wildcard) };
+    let Some(types) = nsec_at(msg, &u, &wildcard) else { return Err(Lack::Wildcard) };
+    nsec_denies(types, kind)?;
+    Ok(proof(&u, false, false))
+}
+
+/// Whether the answer `msg`, whose records a wildcard made, proves that no closer name exists: `labels` is how many its
+/// signature covers (RFC 4035 section 5.3.4).
+pub fn no_closer(msg: &[u8], name: &Name, labels: usize, zone: &Name, keys: &[u8], now: u32) -> Result<Proof, Lack>
+    ensures { elim result [ Ok p ↦ p.hashed ≡ false → specs.NoCloser msg.now zone.now keys.now now name.now labels | Err _ ↦ ⊤ ] }
+    ensures hashed { elim result [ Ok p ↦ p.hashed ≡ true → specs.HashedNoCloser msg.now zone.now keys.now now name.now labels p.opt_out | Err _ ↦ ⊤ ] }
+    ensures inside { elim result [ Ok _ ↦ specs.within name.now zone.now ≡ true | Err _ ↦ ⊤ ] }
+    ensures open { elim result [ Ok p ↦ p.opt_out ≡ true → p.hashed ≡ true | Err _ ↦ ⊤ ] }
+{
+    let mut work = Work::new();
+    no_closer_within(msg, name, labels, zone, keys, now, &mut work)
+}
+
+/// `no_closer`, with the work that is left.
+pub fn no_closer_within(msg: &[u8], name: &Name, labels: usize, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Result<Proof, Lack>
+    ensures { elim result [ Ok p ↦ p.hashed ≡ false → specs.NoCloser msg.now zone.now keys.now now name.now labels | Err _ ↦ ⊤ ] }
+    ensures hashed { elim result [ Ok p ↦ p.hashed ≡ true → specs.HashedNoCloser msg.now zone.now keys.now now name.now labels p.opt_out | Err _ ↦ ⊤ ] }
+    ensures inside { elim result [ Ok _ ↦ specs.within name.now zone.now ≡ true | Err _ ↦ ⊤ ] }
+    ensures open { elim result [ Ok p ↦ p.opt_out ≡ true → p.hashed ≡ true | Err _ ↦ ⊤ ] }
+{
+    if !name.within(zone) {
+        return Err(Lack::Name);
+    }
+    let u = usable(msg, zone, keys, now, work)?;
+    if u.kind == TYPE_NSEC3 {
+        return hashed_no_closer(msg, &u, name, labels, zone, work);
+    }
+    let Some((owner, next)) = nsec_covers(msg, &u, zone, name) else { return Err(Lack::Name) };
+    if next.within(name) || closest(name, &owner, &next).labels() != labels { Err(Lack::Exists) } else { Ok(proof(&u, false, false)) }
+}
