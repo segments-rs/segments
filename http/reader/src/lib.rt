@@ -1,0 +1,721 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reads an HTTP/1.1 response (RFC 9112) as it arrives, for a client. A `Reader` keeps the response's head, up to
+//! 64 KiB, and gives the body as pieces of the caller's own input. So a body can have any length, and nothing of it is
+//! copied or kept.
+//!
+//! The body ends where RFC 9112 section 6.3 says: with the head for a HEAD request and for the statuses 204 and 304,
+//! with the last chunk, after Content-Length bytes, or else with the connection. `closed` tells a response that is
+//! whole from one that was cut short. Interim responses (1xx) are skipped, and folded field lines are joined.
+//!
+//! What could be read in two ways is refused: a length beside a transfer coding, two lengths that differ, a coding
+//! other than chunked, a CR or LF alone, a space before a field's colon, and control characters.
+//!
+//! ```text
+//! let mut at = 0;
+//! loop {
+//!     match reader.read(input, at) {
+//!         Step::Head(n) => at = n,                                  // status() and header() answer from here on
+//!         Step::Body(from, to) => { use_it(&input[from..to]); at = to; }
+//!         Step::Done(_) => return,                                  // the response is whole
+//!         Step::More => { /* receive more input, and start at 0 */ }
+//!         Step::Bad(fault) => return,
+//!     }
+//! }
+//! ```
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The longest head taken: the status line and all fields.
+pub const HEAD_MOST: usize = 65536;
+/// The most interim responses skipped before the real one.
+const INTERIM_MOST: usize = 32;
+/// The longest line that gives a chunk's size, and the most bytes of fields after the last chunk.
+const CHUNK_LINE_MOST: usize = 4096;
+const TRAILER_MOST: usize = 65536;
+/// The most hex digits of a chunk's size, so that it stays below 2^60.
+const CHUNK_DIGITS: usize = 15;
+
+const HT: u8 = 0x09;
+const LF: u8 = 0x0a;
+const CR: u8 = 0x0d;
+const SP: u8 = 0x20;
+
+/// Why a response is refused.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// The status line or a field is malformed, or it is a status that no request here asks for (101).
+    Head,
+    /// The head is longer than `HEAD_MOST`, or too many interim responses came.
+    Long,
+    /// A Content-Length is no number, or two differ.
+    Length,
+    /// A Transfer-Encoding other than one `chunked`, one beside a Content-Length, or one from an HTTP/1.0 server.
+    Coding,
+    /// A chunk is malformed.
+    Chunk,
+    /// The fields after the last chunk are malformed or too long.
+    Trailer,
+    /// The connection ended before the response did.
+    Cut,
+}
+
+/// What `Reader::read` found.
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    /// All of the input is taken, and there is more to come.
+    More,
+    /// The head is whole. Read on at this place.
+    Head(usize),
+    /// The next piece of the body: from the first place to the second, where to read on.
+    Body(usize, usize),
+    /// The response is whole. It ends at this place.
+    Done(usize),
+    /// The response is refused, and stays so.
+    Bad(Fault),
+}
+
+/// Where in the response the next byte is.
+#[derive(Clone, Copy, Drop)]
+enum Stage {
+    Head,
+    /// The body, `left` bytes of it.
+    Length,
+    /// The body, up to the connection's end.
+    Close,
+    /// A chunk's size, the rest of its line, and the LF.
+    Size,
+    Extension,
+    SizeLf,
+    /// A chunk's bytes, `left` of them, and the CRLF after them.
+    Data,
+    DataCr,
+    DataLf,
+    /// After the last chunk: the start of a line, a field's name, the rest of its line, and the LF.
+    Trailer,
+    Name,
+    Value,
+    ValueLf,
+    /// The LF of the empty line that ends it all.
+    LastLf,
+    End,
+    Failed,
+}
+
+/// What a byte outside a body did.
+#[derive(Clone, Copy, Drop)]
+enum Taken {
+    Yes,
+    /// It ended the head.
+    Head,
+    Bad(Fault),
+}
+
+fn is_tchar(c: u8) -> bool {
+    (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+        || c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' || c == b'\'' || c == b'*' || c == b'+'
+        || c == b'-' || c == b'.' || c == b'^' || c == b'_' || c == b'`' || c == b'|' || c == b'~'
+}
+
+/// What a field's value, a reason phrase or a chunk's extension may hold.
+fn is_text(c: u8) -> bool {
+    c == HT || (c >= SP && c != 0x7f)
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 0x20 } else { c }
+}
+
+/// Whether `a` and `b` are the same but for the case of letters.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if lower(a[i]) != lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The value of a hex digit, or 16.
+fn hex(c: u8) -> u64
+    ensures { result ≤ 16 }
+{
+    if c >= b'0' && c <= b'9' {
+        (c - b'0') as u64
+    } else if c >= b'a' && c <= b'f' {
+        (c - b'a') as u64 + 10
+    } else if c >= b'A' && c <= b'F' {
+        (c - b'A') as u64 + 10
+    } else {
+        16
+    }
+}
+
+/// Where the line that starts at `at` ends: its CR, or the text's end.
+fn line_end(text: &[u8], at: usize) -> usize
+    ensures { at ≤ length text.now → (at ≤ result) × (result ≤ length text.now) }
+{
+    for i in at..text.len() {
+        if text[i] == CR {
+            return i;
+        }
+    }
+    text.len()
+}
+
+/// Where a field line's colon is: right after a name, which is a token.
+fn colon(line: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i < length line.now | None ↦ ⊤ ] }
+{
+    for i in 0..line.len() {
+        if line[i] == b':' {
+            return if i == 0 { None } else { Some(i) };
+        }
+        if !is_tchar(line[i]) {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_space(c: u8) -> bool {
+    c == SP || c == HT
+}
+
+/// `text` without the spaces and tabs at its ends.
+fn trimmed<'a>(text: &'a [u8]) -> &'a [u8] {
+    let mut from = text.len();
+    let mut to = 0;
+    for i in 0..text.len() {
+        if !is_space(text[i]) {
+            if from == text.len() {
+                from = i;
+            }
+            to = i + 1;
+        }
+    }
+    match text.get(from..to) {
+        Some(inner) => inner,
+        None => &[],
+    }
+}
+
+/// A decimal number of 1 to 19 digits, so below 2^64.
+fn decimal(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 19 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for i in 0..text.len() {
+        if text[i] < b'0' || text[i] > b'9' {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((text[i] - b'0') as u64)?;
+    }
+    Some(n)
+}
+
+/// The status line: whether it is HTTP/1.0's, and the status.
+fn status_line(line: &[u8]) -> Option<(bool, u16)> {
+    let start = b"HTTP/1.";
+    if line.len() < 12 {
+        return None;
+    }
+    for i in 0..start.len() {
+        if line[i] != start[i] {
+            return None;
+        }
+    }
+    if line[7] < b'0' || line[7] > b'9' || line[8] != SP || (line.len() > 12 && line[12] != SP) {
+        return None;
+    }
+    let mut status: u16 = 0;
+    for i in 9..12 {
+        if line[i] < b'0' || line[i] > b'9' {
+            return None;
+        }
+        status = status.checked_mul(10)?.checked_add((line[i] - b'0') as u16)?;
+    }
+    if status < 100 { None } else { Some((line[7] == b'0', status)) }
+}
+
+/// The value of the first field named `name` in a head's fields, which start at `at`.
+fn find<'a>(head: &'a [u8], at: usize, name: &[u8]) -> Option<&'a [u8]> {
+    let mut at = at;
+    for _ in 0..HEAD_MOST {
+        if at >= head.len() {
+            return None;
+        }
+        let end = line_end(head, at);
+        let line = &head[at..end];
+        if let Some(c) = colon(line) {
+            if same(&line[..c], name) {
+                return Some(trimmed(&line[c + 1..]));
+            }
+        }
+        at = end.checked_add(2)?;
+    }
+    None
+}
+
+/// What a head says of its response's body.
+#[derive(Clone, Copy, Drop)]
+struct Framing {
+    status: u16,
+    chunked: bool,
+    length: Option<u64>,
+}
+
+/// Reads a whole head, whose lines all end with CRLF and hold no other control characters.
+fn framing(head: &[u8]) -> Result<Framing, Fault> {
+    let first = line_end(head, 0);
+    let Some((old, status)) = status_line(&head[..first]) else { return Err(Fault::Head) };
+    let mut chunked = false;
+    let mut length: Option<u64> = None;
+    let mut at = match first.checked_add(2) {
+        Some(n) => n,
+        None => return Err(Fault::Head),
+    };
+    for _ in 0..HEAD_MOST {
+        if at >= head.len() {
+            break;
+        }
+        let end = line_end(head, at);
+        if end == at {
+            break;
+        }
+        let line = &head[at..end];
+        let Some(c) = colon(line) else { return Err(Fault::Head) };
+        let name = &line[..c];
+        let value = trimmed(&line[c + 1..]);
+        if same(name, b"content-length") {
+            let Some(n) = decimal(value) else { return Err(Fault::Length) };
+            if let Some(before) = length {
+                if before != n {
+                    return Err(Fault::Length);
+                }
+            }
+            length = Some(n);
+        } else if same(name, b"transfer-encoding") {
+            if old || chunked || !same(value, b"chunked") {
+                return Err(Fault::Coding);
+            }
+            chunked = true;
+        }
+        at = match end.checked_add(2) {
+            Some(n) => n,
+            None => return Err(Fault::Head),
+        };
+    }
+    if chunked && length.is_some() {
+        return Err(Fault::Coding);
+    }
+    Ok(Framing { status, chunked, length })
+}
+
+/// One response, read as it arrives.
+#[derive(Drop)]
+pub struct Reader {
+    stage: Stage,
+    fault: Fault,
+    /// Whether the request was HEAD, whose response has no body.
+    bodiless: bool,
+    status: u16,
+    head: [u8; HEAD_MOST],
+    used: usize,
+    /// Where the current line of the head starts, and how many interim responses were skipped.
+    line: usize,
+    interim: usize,
+    /// The body's length if the response gave it, how much of it is given, and what is left of it or of a chunk.
+    total: Option<u64>,
+    given: u64,
+    left: u64,
+    /// The digits read of a chunk's size, and the bytes read of its line or of the trailer.
+    digits: usize,
+    extra: usize,
+}
+
+impl Reader {
+    /// A reader for the response to one request. `bodiless` says that the request's method was HEAD.
+    pub fn new(bodiless: bool) -> Reader
+        ensures { specs.Counted result.total result.given result.left }
+    {
+        Reader {
+            stage: Stage::Head,
+            fault: Fault::Head,
+            bodiless,
+            status: 0,
+            head: [0u8; HEAD_MOST],
+            used: 0,
+            line: 0,
+            interim: 0,
+            total: None,
+            given: 0,
+            left: 0,
+            digits: 0,
+            extra: 0,
+        }
+    }
+
+    /// The status, or 0 before the head is whole.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The body's length if the head gave it, and `Some(0)` if there is no body.
+    pub fn length(&self) -> Option<u64>
+        ensures { result ≡ self.now.total }
+    {
+        self.total
+    }
+
+    /// How many bytes of the body `read` has given.
+    pub fn given(&self) -> u64
+        ensures { result ≡ self.now.given }
+    {
+        self.given
+    }
+
+    /// The head as it came, with the empty line that ends it, or nothing before it is whole. Folded lines are joined.
+    pub fn head(&self) -> &[u8] {
+        if self.status == 0 {
+            return &[];
+        }
+        match self.head.get(..self.used) {
+            Some(head) => head,
+            None => &[],
+        }
+    }
+
+    /// The value of the first field named `name`, in any case, without the spaces around it.
+    pub fn header<'a>(&'a self, name: &[u8]) -> Option<&'a [u8]> {
+        let head = self.head();
+        find(head, line_end(head, 0).checked_add(2)?, name)
+    }
+
+    /// Reads on in `input` at `at`. After `More`, call it again with the bytes that come next, from their start.
+    pub fn read(&mut self, input: &[u8], at: usize) -> Step
+        ensures within {
+            at ≤ length input.now → elim result [
+              types.Step.Head n ↦ (at ≤ n) × (n ≤ length input.now)
+            | types.Step.Body from to ↦ (at ≤ from) × (from < to) × (to ≤ length input.now)
+            | types.Step.Done n ↦ (at ≤ n) × (n ≤ length input.now)
+            | _ ↦ ⊤
+            ]
+        }
+        ensures counted {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+        ensures whole {
+            specs.Counted self.old.total self.old.given self.old.left
+              → elim result [ types.Step.Done _ ↦ specs.Whole self.new.total self.new.given | _ ↦ ⊤ ]
+        }
+    {
+        for i in at..input.len() {
+            if self.ended() {
+                return Step::Done(i);
+            }
+            match self.stage {
+                Stage::Length | Stage::Data | Stage::Close => return self.piece(i, input.len()),
+                Stage::Failed => return Step::Bad(self.fault),
+                _ => match self.byte(input[i]) {
+                    Taken::Yes => {}
+                    Taken::Head => return Step::Head(i + 1),
+                    Taken::Bad(fault) => return self.fail(fault),
+                },
+            }
+        }
+        if self.ended() {
+            return Step::Done(input.len());
+        }
+        match self.stage {
+            Stage::Failed => Step::Bad(self.fault),
+            _ => Step::More,
+        }
+    }
+
+    /// Says that the connection has ended. `clean` says that the server ended it on purpose: with TLS, that its
+    /// close_notify came. Returns whether the response is whole. If not, it was refused or cut short.
+    pub fn closed(&mut self, clean: bool) -> bool
+        ensures {
+            specs.Counted self.old.total self.old.given self.old.left → result ≡ true → specs.Whole self.new.total self.new.given
+        }
+    {
+        if self.ended() {
+            return true;
+        }
+        match self.stage {
+            Stage::Close if clean => {
+                self.total = None;
+                self.stage = Stage::End;
+                true
+            }
+            Stage::Failed => false,
+            _ => {
+                self.fail(Fault::Cut);
+                false
+            }
+        }
+    }
+
+    /// Why the response was refused, if it was.
+    pub fn fault(&self) -> Option<Fault> {
+        match self.stage {
+            Stage::Failed => Some(self.fault),
+            _ => None,
+        }
+    }
+
+    /// Whether the response is whole.
+    fn ended(&self) -> bool
+        ensures {
+            specs.Counted self.now.total self.now.given self.now.left → result ≡ true → specs.Whole self.now.total self.now.given
+        }
+    {
+        match self.stage {
+            Stage::End => self.left == 0,
+            _ => false,
+        }
+    }
+
+    fn fail(&mut self, fault: Fault) -> Step
+        ensures { result ≡ types.Step.Bad fault }
+        ensures counted { specs.Counted self.new.total self.new.given self.new.left }
+    {
+        self.stage = Stage::Failed;
+        self.fault = fault;
+        self.total = None;
+        Step::Bad(fault)
+    }
+
+    /// The body's bytes from `at` on, in an input of `len` bytes.
+    fn piece(&mut self, at: usize, len: usize) -> Step
+        requires { at < len }
+        ensures within {
+            elim result [
+              types.Step.Body from to ↦ (at ≤ from) × (from < to) × (to ≤ len)
+            | types.Step.Bad _ ↦ ⊤
+            | _ ↦ ⊥
+            ]
+        }
+        ensures counted {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+    {
+        let have = len - at;
+        let take = match self.stage {
+            Stage::Close => have,
+            _ => if self.left < have as u64 { self.left as usize } else { have },
+        };
+        if take == 0 {
+            return self.fail(Fault::Chunk);
+        }
+        let Some(given) = self.given.checked_add(take as u64) else { return self.fail(Fault::Long) };
+        self.given = given;
+        match self.stage {
+            Stage::Close => self.total = None,
+            Stage::Length => {
+                self.left -= take as u64;
+                if self.left == 0 {
+                    self.stage = Stage::End;
+                }
+            }
+            _ => {
+                self.total = None;
+                self.left -= take as u64;
+                if self.left == 0 {
+                    self.stage = Stage::DataCr;
+                }
+            }
+        }
+        Step::Body(at, at + take)
+    }
+
+    /// Takes a byte that isn't in a body.
+    fn byte(&mut self, c: u8) -> Taken
+        ensures {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+    {
+        match self.stage {
+            Stage::Head => self.head_byte(c),
+            Stage::Size | Stage::Extension | Stage::SizeLf => self.size_byte(c),
+            Stage::DataCr if c == CR => self.go(Stage::DataLf),
+            Stage::DataLf if c == LF => {
+                self.digits = 0;
+                self.extra = 0;
+                self.total = None;
+                self.left = 0;
+                self.go(Stage::Size)
+            }
+            Stage::DataCr | Stage::DataLf => Taken::Bad(Fault::Chunk),
+            _ => self.trailer_byte(c),
+        }
+    }
+
+    fn go(&mut self, stage: Stage) -> Taken
+        ensures { (self.new.total ≡ self.old.total) × (self.new.given ≡ self.old.given) × (self.new.left ≡ self.old.left) }
+    {
+        self.stage = stage;
+        Taken::Yes
+    }
+
+    /// Takes a byte of the line before a chunk: its size in hex, and extensions, which say nothing to this reader.
+    fn size_byte(&mut self, c: u8) -> Taken
+        ensures {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+    {
+        if self.extra >= CHUNK_LINE_MOST {
+            return Taken::Bad(Fault::Chunk);
+        }
+        self.extra += 1;
+        match self.stage {
+            Stage::Size => {
+                let digit = hex(c);
+                if digit < 16 {
+                    if self.digits >= CHUNK_DIGITS {
+                        return Taken::Bad(Fault::Chunk);
+                    }
+                    let Some(high) = self.left.checked_mul(16) else { return Taken::Bad(Fault::Chunk) };
+                    let Some(size) = high.checked_add(digit) else { return Taken::Bad(Fault::Chunk) };
+                    self.total = None;
+                    self.left = size;
+                    self.digits += 1;
+                    return Taken::Yes;
+                }
+                if self.digits == 0 {
+                    return Taken::Bad(Fault::Chunk);
+                }
+                if c == CR {
+                    return self.go(Stage::SizeLf);
+                }
+                if c == b';' || is_space(c) {
+                    return self.go(Stage::Extension);
+                }
+                Taken::Bad(Fault::Chunk)
+            }
+            Stage::Extension => {
+                if c == CR {
+                    return self.go(Stage::SizeLf);
+                }
+                if is_text(c) { Taken::Yes } else { Taken::Bad(Fault::Chunk) }
+            }
+            _ => {
+                if c != LF {
+                    return Taken::Bad(Fault::Chunk);
+                }
+                self.extra = 0;
+                if self.left == 0 { self.go(Stage::Trailer) } else { self.go(Stage::Data) }
+            }
+        }
+    }
+
+    /// Takes a byte after the last chunk: fields, which are left out, and an empty line.
+    fn trailer_byte(&mut self, c: u8) -> Taken
+        ensures {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+    {
+        if self.extra >= TRAILER_MOST {
+            return Taken::Bad(Fault::Trailer);
+        }
+        self.extra += 1;
+        match self.stage {
+            Stage::Trailer if c == CR => self.go(Stage::LastLf),
+            Stage::Trailer if is_tchar(c) => self.go(Stage::Name),
+            Stage::Name if c == b':' => self.go(Stage::Value),
+            Stage::Name if is_tchar(c) => Taken::Yes,
+            Stage::Value if c == CR => self.go(Stage::ValueLf),
+            Stage::Value if is_text(c) => Taken::Yes,
+            Stage::ValueLf if c == LF => self.go(Stage::Trailer),
+            Stage::LastLf if c == LF => self.go(Stage::End),
+            _ => Taken::Bad(Fault::Trailer),
+        }
+    }
+
+    /// Takes a byte of the head. The head ends with an empty line.
+    fn head_byte(&mut self, c: u8) -> Taken
+        ensures {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+    {
+        let at = self.used;
+        if at >= HEAD_MOST {
+            return Taken::Bad(Fault::Long);
+        }
+        let after_cr = at > self.line && self.head[at - 1] == CR;
+        if after_cr != (c == LF) || !(is_text(c) || c == CR || c == LF) {
+            return Taken::Bad(Fault::Head);
+        }
+        if at == self.line && at >= 2 && is_space(c) {
+            // The line before goes on here (RFC 9112 section 5.2). The status line can't.
+            if line_end(&self.head, 0) >= at - 2 {
+                return Taken::Bad(Fault::Head);
+            }
+            self.head[at - 2] = SP;
+            self.head[at - 1] = SP;
+        }
+        self.head[at] = c;
+        self.used = at + 1;
+        if c != LF {
+            return Taken::Yes;
+        }
+        let empty = at == self.line + 1;
+        self.line = at + 1;
+        if empty { self.head_ended() } else { Taken::Yes }
+    }
+
+    /// Reads the head, which is whole, and finds where the body will end.
+    fn head_ended(&mut self) -> Taken
+        ensures {
+            specs.Counted self.old.total self.old.given self.old.left → specs.Counted self.new.total self.new.given self.new.left
+        }
+    {
+        let Some(head) = self.head.get(..self.used) else { return Taken::Bad(Fault::Head) };
+        let found = match framing(head) {
+            Ok(found) => found,
+            Err(fault) => return Taken::Bad(fault),
+        };
+        self.given = 0;
+        self.left = 0;
+        self.total = None;
+        if found.status < 200 {
+            // An interim response. A 101 would change the protocol, which nobody asked for.
+            if found.status == 101 {
+                return Taken::Bad(Fault::Head);
+            }
+            if self.interim >= INTERIM_MOST {
+                return Taken::Bad(Fault::Long);
+            }
+            self.interim += 1;
+            self.used = 0;
+            self.line = 0;
+            return Taken::Yes;
+        }
+        self.status = found.status;
+        if self.bodiless || found.status == 204 || found.status == 304 {
+            self.total = Some(0);
+            self.stage = Stage::End;
+        } else if found.chunked {
+            self.digits = 0;
+            self.extra = 0;
+            self.stage = Stage::Size;
+        } else if let Some(n) = found.length {
+            self.total = Some(n);
+            self.left = n;
+            self.stage = if n == 0 { Stage::End } else { Stage::Length };
+        } else {
+            self.stage = Stage::Close;
+        }
+        Taken::Head
+    }
+}
