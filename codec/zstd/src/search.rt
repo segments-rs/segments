@@ -1,0 +1,836 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Finding what comes twice. Any answer is right, since a block is only used if it gives its data back.
+
+use crate::block::Near;
+use crate::index::{Index, eight, four, hash};
+use crate::sequences::Sequence;
+use crate::sink::at;
+use core::slice::chunk_at_mut;
+use std::vec::Vec;
+
+/// In a dictionary up to this size the fast levels try four places as well. That costs little while its index fits into the processor's
+/// caches, and saves some percent.
+const SMALL: usize = 1 << 20;
+
+/// The fast levels don't look for something better than a repeat of so many bytes.
+const GOOD: usize = 32;
+
+/// How hard to look.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Effort {
+    /// How many places to try for each byte. Levels 4 to 6 go by this only with a dictionary, and otherwise by `ways_log`.
+    tries: usize,
+    /// How many bytes later a repeat may start, if that one is better
+    waits: usize,
+    /// A repeat of so many bytes is good enough.
+    enough: usize,
+    hash_log: usize,
+    /// How far back to look, as a power of two
+    pub window_log: usize,
+    /// Whether to look for eight bytes first, and only then for four
+    has_longs: bool,
+    /// How many places to keep for each hash of four bytes where there is no dictionary, as a power of two. 0 keeps them all, each with a
+    /// link to the one before.
+    ways_log: usize,
+    /// How many places to keep in all of these rows, as a power of two
+    rows_log: usize,
+}
+
+impl Effort {
+    /// For a level from 1 to 9. A higher one counts as 9.
+    pub fn of(level: u8) -> Effort
+        ensures { (17 ≤ result.window_log) × (result.window_log ≤ 31) }
+    {
+        let (tries, waits, enough, hash_log, window_log) = match level {
+            0 | 1 => (1, 0, 32, 15, 19),
+            2 => (1, 0, 48, 16, 20),
+            3 => (1, 1, 48, 17, 21),
+            4 => (3, 1, 64, 17, 21),
+            5 => (6, 1, 96, 17, 21),
+            6 => (12, 1, 128, 18, 21),
+            7 => (16, 2, 256, 18, 22),
+            8 => (24, 2, 512, 19, 23),
+            _ => (32, 2, 1024, 19, 23),
+        };
+        let (ways_log, rows_log) = match level {
+            4 => (2, 19),
+            5 => (3, 20),
+            6 => (4, 20),
+            _ => (0, 0),
+        };
+        Effort { tries, waits, enough, hash_log, window_log, has_longs: level > 1, ways_log, rows_log }
+    }
+}
+
+/// How many bits it takes to count so many places
+fn log_for(len: usize) -> usize
+    ensures { result ≤ 64 }
+{
+    if len == 0 { 0 } else { len.ilog2() as usize % 64 + 1 }
+}
+
+/// Finds what came before, in the data and in the dictionary that stands in front of it.
+#[derive(Drop)]
+pub(crate) struct Finder {
+    data: Tables,
+    /// The dictionary's index, unless the caller lends one
+    own: Index,
+}
+
+/// Where four bytes came before in the data.
+#[derive(Drop)]
+struct Tables {
+    effort: Effort,
+    /// For each hash one more than the last place
+    heads: Vec<u32>,
+    /// The same for eight bytes, or nothing
+    longs: Vec<u32>,
+    /// For each place the one before with the same hash. Only the last ones are kept.
+    links: Vec<u32>,
+    /// The bits of a place that say where its link is
+    mask: usize,
+    /// Places before this one are in the tables.
+    next: usize,
+    /// How far back a repeat may start
+    window: usize,
+    /// How long the dictionary is that stands in front of the data, or 0 once it is out of reach
+    base: usize,
+    /// How many places to try there
+    lent_tries: usize,
+    /// How many sixteenths of a bit a literal of this block takes, more or less
+    price: usize,
+    /// Where the last repeat ended that came from there. Data that was put in between goes on there.
+    after: usize,
+    /// For levels 4 to 6 without a dictionary: a row of the last places for each hash, the latest first, and each one more than the place
+    rows: Vec<u32>,
+}
+
+/// A repeat, and how good it is.
+#[derive(Clone, Copy, Drop)]
+struct Found {
+    len: usize,
+    distance: usize,
+    gain: usize,
+}
+
+const NOTHING: Found = Found { len: 0, distance: 0, gain: 0 };
+
+/// How many bytes are the same from both places on. `a` is before `b`.
+#[inline]
+fn same(raw: &[u8], a: usize, b: usize) -> usize {
+    let len = raw.len();
+    if a >= b || b > len {
+        return 0;
+    }
+    let words = (len - b) / 8;
+    for i in 0..words {
+        let differs = eight(raw, a + 8 * i) ^ eight(raw, b + 8 * i);
+        if differs != 0 {
+            return 8 * i + differs.trailing_zeros() as usize / 8;
+        }
+    }
+    for n in 8 * words..len - b {
+        if raw[a + n] != raw[b + n] {
+            return n;
+        }
+    }
+    len - b
+}
+
+/// How many bytes before both places are the same too, `most` at most. `a` is before `b`.
+fn same_before(raw: &[u8], a: usize, b: usize, most: usize) -> usize {
+    if a >= b || b > raw.len() || most > a {
+        return 0;
+    }
+    for n in 0..most {
+        if raw[a - 1 - n] != raw[b - 1 - n] {
+            return n;
+        }
+    }
+    most
+}
+
+/// The logarithm to base 2, times 65536, of up to 2^25
+fn log(x: usize) -> usize {
+    let x = (x % 33554432) as u32;
+    if x < 2 {
+        return 0;
+    }
+    let whole = x.ilog2() % 32;
+    let part = ((x << (31 - whole)) as usize >> 15) % 65536;
+    whole as usize * 65536 + part + ((part * (65536 - part) >> 16) * 22485 >> 16)
+}
+
+/// x * log2(x), times 256
+fn weight(x: usize) -> usize {
+    (x % 33554432).wrapping_mul(log(x)) >> 8
+}
+
+/// How many sixteenths of a bit a literal of this block takes, more or less: by how often each byte comes in it, and with 10 bits for
+/// each byte that has a code. No code has less than 1 bit, and without codes a literal has 8. Of a long block it looks at every fifth
+/// byte or so.
+fn price(data: &[u8]) -> usize {
+    let step = data.len() / 65536 * 2 + 1;
+    let many = data.len() / step;
+    if data.is_empty() || many == 0 {
+        return 128;
+    }
+    let mut counts = [0u32; 256];
+    for k in 0..many {
+        let x = at(data, k.wrapping_mul(step)) % 256;
+        counts[x] = counts[x].wrapping_add(1);
+    }
+    let (mut bits, mut used) = (weight(many), 0usize);
+    for n in counts {
+        bits = bits.saturating_sub(weight(n as usize));
+        used = used.wrapping_add(if n > 0 { 1 } else { 0 });
+    }
+    let mean = (bits / 16 / many).saturating_add(used.wrapping_mul(160) / data.len());
+    if mean < 16 { 16 } else if mean < 128 { mean } else { 128 }
+}
+
+/// How many sixteenths of a bit a repeat saves, more or less: `price` for each byte, less the bits of its distance and 8 for the rest. A
+/// repeat of 4 bytes from far away mostly costs more than the bytes do, and in the digits of a hash there is always one. The last
+/// distances cost little, and count as 1.
+#[inline(always)]
+fn gain(len: usize, distance: usize, price: usize) -> usize {
+    let far = if distance == 0 { 0 } else { distance.ilog2() as usize };
+    (len % 1048576).wrapping_mul(price).saturating_sub(far * 16 + 128)
+}
+
+fn lower(places: &mut Vec<u32>, n: u32) {
+    for i in 0..places.len() {
+        if i < places.len() {
+            places[i] = places[i].saturating_sub(n);
+        }
+    }
+}
+
+/// Puts the place `i` into a table, and gives what was there: one more than the last place with this hash, or 0.
+#[inline(always)]
+fn enter(table: &mut [u32], hash: usize, i: usize) -> usize {
+    if hash >= table.len() {
+        return 0;
+    }
+    let before = table[hash] as usize;
+    table[hash] = (i.wrapping_add(1) % 4294967296) as u32;
+    before
+}
+
+/// Puts the place `i` in front of the others of a row, so that the oldest one falls out. Gives those that were there.
+#[inline(always)]
+fn push<const W: usize>(rows: &mut [u32], row: usize, i: usize) -> [u32; W] {
+    let from = row.wrapping_mul(W);
+    if W == 0 || W > rows.len() || from > rows.len() - W {
+        return [0; W];
+    }
+    let places: &mut [u32; W] = chunk_at_mut(rows, from);
+    let before = *places;
+    for k in 1..W {
+        places[k] = before[k - 1];
+    }
+    places[0] = (i.wrapping_add(1) % 4294967296) as u32;
+    before
+}
+
+/// The hash of the first four bytes of a word
+#[inline(always)]
+fn hash_four(word: u64, log: usize) -> usize {
+    hash(word << 32, log)
+}
+
+/// The hash of the first five
+#[inline(always)]
+fn hash_five(word: u64, log: usize) -> usize {
+    hash(word << 24, log)
+}
+
+/// The repeat at the place `i` of what stands from `from` on, if both have the same `least` bytes there, 3 or 4
+#[inline(always)]
+fn repeat_of(raw: &[u8], from: usize, i: usize, least: usize, price: usize) -> Found {
+    let differs = four(raw, from) ^ four(raw, i);
+    if from >= i || (if least < 4 { differs & 0xff_ffff } else { differs }) != 0 {
+        return NOTHING;
+    }
+    let len = same(raw, from, i);
+    let distance = i - from;
+    Found { len, distance, gain: gain(len, if least < 4 { 1 } else { distance }, price) }
+}
+
+/// The best repeat at the place `i`: of the last two distances, of the last place with the same eight bytes, or of the places in a row
+#[inline(always)]
+fn best_of<const W: usize>(
+    raw: &[u8], i: usize, near: [usize; 2], word: u64, long: usize, places: &[u32; W], reach: usize, enough: usize, price: usize,
+) -> Found {
+    let mut best = NOTHING;
+    for &distance in &near {
+        if distance > 0 && distance <= i && distance <= reach {
+            let found = repeat_of(raw, i - distance, i, 3, price);
+            if found.gain > best.gain {
+                best = found;
+            }
+        }
+    }
+    if best.len >= enough {
+        return best;
+    }
+    if long > 0 && long <= i && i - (long - 1) <= reach && eight(raw, long - 1) == word {
+        let found = repeat_of(raw, long - 1, i, 4, price);
+        if found.gain > best.gain {
+            best = found;
+        }
+        if best.len >= enough {
+            return best;
+        }
+    }
+    // A longer one has to be the same where the best one ends.
+    let mut ahead = best.len.saturating_sub(3);
+    let mut end = four(raw, i.wrapping_add(ahead));
+    'places: for &place in places {
+        let place = place as usize;
+        if place == 0 || place > i || i - (place - 1) > reach {
+            break 'places;
+        }
+        let from = place - 1;
+        if four(raw, from.wrapping_add(ahead)) == end {
+            let found = repeat_of(raw, from, i, 4, price);
+            if found.gain > best.gain {
+                best = found;
+                ahead = best.len.saturating_sub(3);
+                end = four(raw, i.wrapping_add(ahead));
+            }
+        }
+    }
+    best
+}
+
+/// The sequences and the literals so far.
+#[derive(Drop)]
+struct Made {
+    all: Vec<Sequence>,
+    literals: Vec<u8>,
+    /// How far back the last three repeats started, the latest first
+    near: [usize; 3],
+    /// What stands before this place is in them already.
+    done: usize,
+}
+
+impl Made {
+    /// None if there is no memory.
+    fn new(raw: &[u8], start: usize, near: Near) -> Option<Made> {
+        let mut all: Vec<Sequence> = Vec::new();
+        let mut literals: Vec<u8> = Vec::new();
+        let n = raw.len().saturating_sub(start);
+        if literals.try_reserve(n).is_err() || all.try_reserve(n / 16).is_err() {
+            return None;
+        }
+        let Near { one, two, three } = near;
+        Some(Made { all, literals, near: [one, two, three], done: start })
+    }
+
+    /// The two distances that cost little at the place `i`
+    #[inline(always)]
+    fn here(&self, i: usize) -> [usize; 2] {
+        if i > self.done { [self.near[0], self.near[1]] } else { [self.near[1], self.near[2]] }
+    }
+
+    /// Adds the repeat of `len` bytes at the place `from`, and those before it that are the same too. None if it can't be one, or if
+    /// there is no memory.
+    #[inline(always)]
+    fn add(&mut self, raw: &[u8], from: usize, len: usize, distance: usize) -> Option<()> {
+        let done = self.done;
+        if from < done || from > raw.len() || distance == 0 || distance > from || len > raw.len() - from {
+            return None;
+        }
+        let end = from + len;
+        let most = if from - done < from - distance { from - done } else { from - distance };
+        let more = same_before(raw, from - distance, from, most);
+        let taken = (from - done).saturating_sub(more);
+        let len = end - done - taken;
+        let near = self.near;
+        let value = if taken > 0 && distance == near[0] {
+            1
+        } else if distance == near[1] {
+            self.near = [near[1], near[0], near[2]];
+            if taken > 0 { 2 } else { 1 }
+        } else if distance == near[2] {
+            self.near = [near[2], near[0], near[1]];
+            if taken > 0 { 3 } else { 2 }
+        } else {
+            self.near = [distance, near[0], near[1]];
+            distance.wrapping_add(3)
+        };
+        let new = raw.split_at(done).1.split_at(taken).0;
+        if self.literals.try_extend_from_copies(new).is_err() || self.all.try_push(Sequence { taken, len, value }).is_err() {
+            return None;
+        }
+        self.done = end;
+        Some(())
+    }
+
+    /// What is left are literals.
+    fn close(self, raw: &[u8]) -> Option<(Vec<Sequence>, Vec<u8>)> {
+        let mut it = self;
+        if it.done > raw.len() || it.literals.try_extend_from_copies(raw.split_at(it.done).1).is_err() {
+            return None;
+        }
+        Some((it.all, it.literals))
+    }
+}
+
+impl Finder {
+    /// `own` is the index of the dictionary, unless `sequences` is given one, `base` is how long the dictionary is, and `most` how long
+    /// the data may get. Tables for little data are small.
+    pub fn new(effort: Effort, window: usize, own: Index, base: usize, most: usize) -> Option<Finder> {
+        let data = Tables::new(effort, window, base, most)?;
+        Some(Finder { data, own })
+    }
+
+    /// Forgets the data, but not the dictionary.
+    pub fn restart(&mut self) {
+        let it = &mut self.data;
+        lower(&mut it.heads, 0xffff_ffff);
+        lower(&mut it.longs, 0xffff_ffff);
+        it.next = it.base.saturating_sub(7);
+        it.after = 0;
+    }
+
+    /// The first `n` bytes of the data are gone, and the dictionary too.
+    pub fn forget(&mut self, n: usize) {
+        self.own = Index::none();
+        self.data.forget(n);
+    }
+
+    /// The sequences for the data from `start` on, and the literals. `lent` is the dictionary's index, if it isn't the finder's own.
+    /// None if there is no memory.
+    pub fn sequences(&mut self, raw: &[u8], start: usize, near: Near, lent: Option<&Index>) -> Option<(Vec<Sequence>, Vec<u8>)> {
+        let index = match lent {
+            Some(it) => it,
+            None => &self.own,
+        };
+        self.data.sequences(raw, start, near, index)
+    }
+}
+
+impl Tables {
+    fn new(effort: Effort, window: usize, base: usize, most: usize) -> Option<Tables> {
+        let mut effort = effort;
+        let places = log_for(most);
+        if places + 1 < effort.hash_log {
+            effort.hash_log = if places < 9 { 10 } else { places + 1 };
+        }
+        let mut heads: Vec<u32> = Vec::new();
+        let mut links: Vec<u32> = Vec::new();
+        let mut longs: Vec<u32> = Vec::new();
+        if effort.has_longs && longs.try_resize(1 << (effort.hash_log % 32), 0).is_err() {
+            return None;
+        }
+        let kept_log = if places < effort.window_log { places } else { effort.window_log };
+        let mut rows: Vec<u32> = Vec::new();
+        if base == 0 && effort.ways_log > 0 {
+            // Twice as many as there are places, but for long data.
+            let log = if places + 1 < effort.rows_log { places + 1 } else { effort.rows_log };
+            effort.rows_log = if log < 10 { 10 } else { log };
+            if rows.try_resize(1 << (effort.rows_log % 32), 0).is_err() {
+                return None;
+            }
+        } else {
+            let kept: usize = if effort.tries > 1 { 1 << (kept_log % 32) } else { 0 };
+            if heads.try_resize(1 << (effort.hash_log % 32), 0).is_err() || links.try_resize(kept, 0).is_err() {
+                return None;
+            }
+        }
+        let mask = links.len().saturating_sub(1);
+        // What starts at the end of the dictionary and goes on in the data isn't in the index.
+        let lent_tries = if base <= SMALL && effort.tries < 4 { 4 } else { effort.tries };
+        Some(Tables { effort, heads, longs, links, mask, next: base.saturating_sub(7), window, base, lent_tries, price: 128, after: 0, rows })
+    }
+
+    /// Whether a repeat at the place `i` may start so far back. One may start in the dictionary while there is less data in front of it
+    /// than the window holds. RFC 8878 allows as much data too, but the program zstd refuses such a file.
+    #[inline(always)]
+    fn reaches(&self, distance: usize, i: usize) -> bool {
+        distance <= self.window || (self.base > 0 && i.saturating_sub(self.base) < self.window)
+    }
+
+    /// The better one of `best` and a repeat of what stands at `from` in the dictionary
+    #[inline(always)]
+    fn from_lent(&self, raw: &[u8], from: usize, i: usize, best: Found) -> Found {
+        // A longer one has to be the same where the best one ends.
+        if from >= self.base || at(raw, from.wrapping_add(best.len % 1048576)) != at(raw, i.wrapping_add(best.len % 1048576)) {
+            return best;
+        }
+        let distance = i.saturating_sub(from);
+        let len = same(raw, from, i);
+        let gain = gain(len, distance, self.price);
+        if len >= 4 && gain > best.gain && self.reaches(distance, i) { Found { len, distance, gain } } else { best }
+    }
+
+    /// The first `n` bytes of the data are gone, and the dictionary too.
+    fn forget(&mut self, n: usize) {
+        self.base = 0;
+        self.next = self.next.saturating_sub(n);
+        let less = if n > 0xffff_ffff { 0xffff_ffff } else { n as u32 };
+        lower(&mut self.heads, less);
+        lower(&mut self.longs, less);
+        lower(&mut self.rows, less);
+        // Where a link stands depends on its place, so all links are dropped unless they stay where they are.
+        let stay = !self.links.is_empty() && n % self.links.len() == 0;
+        lower(&mut self.links, if stay { less } else { 0xffff_ffff });
+    }
+
+    #[inline(always)]
+    fn hash(&self, raw: &[u8], i: usize) -> usize {
+        hash(four(raw, i) as u64, self.effort.hash_log)
+    }
+
+    #[inline(always)]
+    fn long_hash(&self, raw: &[u8], i: usize) -> usize {
+        hash(eight(raw, i), self.effort.hash_log)
+    }
+
+    /// Puts the places up to `end` into the tables.
+    #[inline(always)]
+    fn learn(&mut self, raw: &[u8], end: usize) {
+        let most = raw.len().saturating_sub(3);
+        let end = if end < most { end } else { most };
+        for place in self.next..end {
+            let value = ((place + 1) % 4294967296) as u32;
+            let h = self.hash(raw, place);
+            if h < self.heads.len() {
+                let i = place & self.mask;
+                if i < self.links.len() {
+                    self.links[i] = self.heads[h];
+                }
+                self.heads[h] = value;
+            }
+            let h = self.long_hash(raw, place);
+            if h < self.longs.len() {
+                self.longs[h] = value;
+            }
+        }
+        if self.next < end {
+            self.next = end;
+        }
+    }
+
+    /// The best repeat for the place `i`. `near` are distances that cost little.
+    #[inline]
+    fn best(&mut self, raw: &[u8], i: usize, near: [usize; 2], index: &Index) -> Found {
+        let mut best = NOTHING;
+        if i > raw.len() {
+            return best;
+        }
+        for &distance in &near {
+            // Three bytes are enough here. The format has no shorter repeats.
+            if distance > 0 && distance <= i && (four(raw, i) ^ four(raw, i - distance)) & 0xff_ffff == 0 && self.reaches(distance, i) {
+                let len = same(raw, i - distance, i);
+                if len >= 3 && gain(len, 1, self.price) > best.gain {
+                    best = Found { len, distance, gain: gain(len, 1, self.price) };
+                }
+            }
+        }
+        if best.len >= self.effort.enough {
+            return best;
+        }
+        if self.base > 0 {
+            best = self.from_lent(raw, self.after, i, best);
+            let mut place = index.longs.last(raw, i);
+            'lent: for _ in 0..self.lent_tries {
+                if place == 0 || best.len >= self.effort.enough {
+                    break 'lent;
+                }
+                best = self.from_lent(raw, place - 1, i, best);
+                place = index.longs.before(place - 1);
+            }
+            if best.len >= self.effort.enough {
+                return best;
+            }
+        }
+        self.learn(raw, i);
+        let window = 1 << (self.effort.window_log % 32);
+        let place = at(&self.longs, self.long_hash(raw, i));
+        if place > 0 && place <= i && i - (place - 1) <= window && eight(raw, place - 1) == eight(raw, i) {
+            let from = place - 1;
+            let len = same(raw, from, i);
+            if gain(len, i - from, self.price) > best.gain {
+                best = Found { len, distance: i - from, gain: gain(len, i - from, self.price) };
+            }
+            if self.effort.tries < 2 || len >= self.effort.enough {
+                return best;
+            }
+        }
+        let mut place = at(&self.heads, self.hash(raw, i));
+        let word = four(raw, i);
+        'tries: for _ in 0..self.effort.tries {
+            if place == 0 || place > i || i - (place - 1) > window {
+                break 'tries;
+            }
+            let from = place - 1;
+            // A longer one has to be the same where the best one ends.
+            if four(raw, from) == word && at(raw, from + best.len % 1048576) == at(raw, i + best.len % 1048576) {
+                let len = same(raw, from, i);
+                let value = gain(len, i - from, self.price);
+                if len >= 4 && value > best.gain {
+                    best = Found { len, distance: i - from, gain: value };
+                    if len >= self.effort.enough {
+                        break 'tries;
+                    }
+                }
+            }
+            let before = at(&self.links, from & self.mask);
+            if before >= place {
+                break 'tries;
+            }
+            place = before;
+        }
+        // One of eight bytes was found above.
+        if self.base > 0 && best.len < 8 {
+            let mut place = index.shorts.last(raw, i);
+            'short: for _ in 0..self.lent_tries {
+                if place == 0 {
+                    break 'short;
+                }
+                best = self.from_lent(raw, place - 1, i, best);
+                place = index.shorts.before(place - 1);
+            }
+        }
+        best
+    }
+
+    /// How far back a repeat may start, without a dictionary
+    #[inline(always)]
+    fn reach(&self) -> usize {
+        let most = 1 << (self.effort.window_log % 32);
+        if most < self.window { most } else { self.window }
+    }
+
+    /// The sequences for the data from `start` on, and the literals. None if there is no memory.
+    fn sequences(&mut self, raw: &[u8], start: usize, near: Near, index: &Index) -> Option<(Vec<Sequence>, Vec<u8>)> {
+        if start > raw.len() || raw.len() >= 1 << 31 {
+            return None;
+        }
+        self.price = price(raw.split_at(start).1);
+        let mut made = Made::new(raw, start, near)?;
+        if !self.rows.is_empty() {
+            match self.effort.ways_log {
+                2 => self.with_rows::<4>(raw, start, &mut made)?,
+                3 => self.with_rows::<8>(raw, start, &mut made)?,
+                _ => self.with_rows::<16>(raw, start, &mut made)?,
+            }
+        } else if self.base > 0 || self.effort.tries > 1 {
+            self.with_care(raw, start, index, &mut made)?;
+        } else if self.effort.has_longs {
+            self.with_two(raw, start, &mut made)?;
+        } else {
+            self.with_one(raw, start, &mut made)?;
+        }
+        made.close(raw)
+    }
+
+    /// For the fastest level: for each place it tries the last two distances, or else the last place with the same five bytes. Only
+    /// places that it looks at go into the table.
+    fn with_one(&mut self, raw: &[u8], start: usize, made: &mut Made) -> Option<()> {
+        let (reach, log, price) = (self.reach(), self.effort.hash_log, self.price);
+        let heads = self.heads.as_mut_slice();
+        let mut i = start;
+        'steps: for _ in start..raw.len() {
+            if raw.len() < 8 || i > raw.len() - 8 {
+                break 'steps;
+            }
+            let word = eight(raw, i);
+            let place = enter(heads, hash_five(word, log), i);
+            let [near, second] = made.here(i);
+            let mut found = NOTHING;
+            if near > 0 && near <= i && near <= reach {
+                found = repeat_of(raw, i - near, i, 3, price);
+            }
+            if found.gain == 0 && second > 0 && second <= i && second <= reach {
+                found = repeat_of(raw, i - second, i, 4, price);
+            }
+            if found.gain == 0 && place > 0 && place <= i && i - (place - 1) <= reach {
+                found = repeat_of(raw, place - 1, i, 4, price);
+            }
+            if found.gain == 0 {
+                // The longer nothing was found, the faster it goes on.
+                i = i.wrapping_add(1 + i.saturating_sub(made.done) / 128);
+                continue 'steps;
+            }
+            made.add(raw, i, found.len, found.distance)?;
+            // Four places in what is repeated go into the table too.
+            let end = made.done;
+            for &place in &[i.wrapping_add(1), i.wrapping_add(3), end.saturating_sub(2), end.saturating_sub(1)] {
+                enter(heads, hash_five(eight(raw, place), log), place);
+            }
+            i = end;
+        }
+        Some(())
+    }
+
+    /// For the next levels: the last two distances, and the last place with the same eight bytes, or else the last one with the same four.
+    /// Level 3 also looks whether a repeat that starts one byte later is better.
+    fn with_two(&mut self, raw: &[u8], start: usize, made: &mut Made) -> Option<()> {
+        let (reach, log, price) = (self.reach(), self.effort.hash_log, self.price);
+        let is_patient = self.effort.waits > 0;
+        let heads = self.heads.as_mut_slice();
+        let longs = self.longs.as_mut_slice();
+        let mut i = start;
+        'steps: for _ in start..raw.len() {
+            // The next place needs eight bytes too.
+            if raw.len() < 9 || i > raw.len() - 9 {
+                break 'steps;
+            }
+            let word = eight(raw, i);
+            let place = enter(heads, hash_four(word, log), i);
+            let long = enter(longs, hash(word, log), i);
+            let [near, second] = made.here(i);
+            let mut found = NOTHING;
+            if near > 0 && near <= i && near <= reach {
+                found = repeat_of(raw, i - near, i, 3, price);
+            }
+            if second > 0 && second <= i && second <= reach {
+                let other = repeat_of(raw, i - second, i, 4, price);
+                if other.gain > found.gain {
+                    found = other;
+                }
+            }
+            if found.len < GOOD {
+                let is_long = long > 0 && long <= i && i - (long - 1) <= reach && eight(raw, long - 1) == word;
+                let place = if is_long { long } else { place };
+                if place > 0 && place <= i && i - (place - 1) <= reach {
+                    let other = repeat_of(raw, place - 1, i, 4, price);
+                    if other.gain > found.gain {
+                        found = other;
+                    }
+                }
+            }
+            if found.gain == 0 {
+                i = i.wrapping_add(1 + i.saturating_sub(made.done) / 256);
+                continue 'steps;
+            }
+            let mut from = i;
+            if is_patient && found.len < GOOD {
+                let next = i + 1;
+                let word = eight(raw, next);
+                let long = enter(longs, hash(word, log), next);
+                // A later repeat has to save what the byte in front of it costs.
+                let least = found.gain.saturating_add(40);
+                if long > 0 && long <= next && next - (long - 1) <= reach && eight(raw, long - 1) == word {
+                    let other = repeat_of(raw, long - 1, next, 4, price);
+                    if other.gain > least {
+                        found = other;
+                        from = next;
+                    }
+                }
+                let near = made.here(next)[0];
+                if near > 0 && near <= next && near <= reach {
+                    let other = repeat_of(raw, next - near, next, 3, price);
+                    if other.gain > found.gain && other.gain > least {
+                        found = other;
+                        from = next;
+                    }
+                }
+            }
+            made.add(raw, from, found.len, found.distance)?;
+            let end = made.done;
+            for &place in &[i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3), end.saturating_sub(2), end.saturating_sub(1)] {
+                let word = eight(raw, place);
+                enter(heads, hash_four(word, log), place);
+                enter(longs, hash(word, log), place);
+            }
+            i = end;
+        }
+        Some(())
+    }
+
+    /// For levels 4 to 6: the last two distances, the last place with the same eight bytes, and the last `W` places with the same four. It
+    /// also looks whether a repeat that starts one byte later is better. All places go into the tables.
+    fn with_rows<const W: usize>(&mut self, raw: &[u8], start: usize, made: &mut Made) -> Option<()> {
+        let (reach, enough, price) = (self.reach(), self.effort.enough, self.price);
+        let (log, rows_log) = (self.effort.hash_log, self.effort.rows_log.saturating_sub(self.effort.ways_log));
+        let longs = self.longs.as_mut_slice();
+        let rows = self.rows.as_mut_slice();
+        let mut i = start;
+        'steps: for _ in start..raw.len() {
+            // The next place needs eight bytes too.
+            if raw.len() < 9 || i > raw.len() - 9 {
+                break 'steps;
+            }
+            let word = eight(raw, i);
+            let long = enter(longs, hash(word, log), i);
+            let places = push::<W>(rows, hash_four(word, rows_log), i);
+            let mut found = best_of(raw, i, made.here(i), word, long, &places, reach, enough, price);
+            let mut next = i + 1;
+            if found.gain == 0 {
+                // The longer nothing was found, the faster it goes on.
+                i = i.wrapping_add(1 + i.saturating_sub(made.done) / 256);
+            } else {
+                let mut from = i;
+                if found.len < enough {
+                    let word = eight(raw, next);
+                    let long = enter(longs, hash(word, log), next);
+                    let places = push::<W>(rows, hash_four(word, rows_log), next);
+                    let later = best_of(raw, next, made.here(next), word, long, &places, reach, enough, price);
+                    // It has to save what the byte in front of it costs.
+                    if later.gain > found.gain.saturating_add(40) {
+                        found = later;
+                        from = next;
+                    }
+                    next += 1;
+                }
+                made.add(raw, from, found.len, found.distance)?;
+                i = made.done;
+            }
+            for place in next..(if i < raw.len() - 7 { i } else { raw.len() - 7 }) {
+                let word = eight(raw, place);
+                enter(longs, hash(word, log), place);
+                push::<W>(rows, hash_four(word, rows_log), place);
+            }
+        }
+        Some(())
+    }
+
+    /// For the slowest levels, and for all levels while there is a dictionary
+    fn with_care(&mut self, raw: &[u8], start: usize, index: &Index, made: &mut Made) -> Option<()> {
+        let mut i = start;
+        // Each step goes on by one byte at least.
+        'steps: for _ in start..raw.len() {
+            if raw.len() < 8 || i > raw.len() - 8 || made.done > i {
+                break 'steps;
+            }
+            let mut found = self.best(raw, i, made.here(i), index);
+            if found.len < 3 {
+                // The longer nothing was found, the faster it goes on.
+                i += 1 + (i - made.done) / 256;
+                continue 'steps;
+            }
+            let mut from = i;
+            'wait: for ahead in 1..self.effort.waits % 8 + 1 {
+                if found.len >= self.effort.enough || ahead > raw.len() - 8 - i {
+                    break 'wait;
+                }
+                let later = self.best(raw, i + ahead, made.here(i + ahead), index);
+                if later.gain > found.gain.saturating_add(40 * ahead) {
+                    found = later;
+                    from = i + ahead;
+                }
+            }
+            let Found { len, distance, .. } = found;
+            made.add(raw, from, len, distance)?;
+            let end = made.done;
+            if from.saturating_sub(distance) < self.base {
+                self.after = end.saturating_sub(distance);
+            }
+            i = end;
+            if self.effort.tries < 2 {
+                // The fast levels look at few of the bytes that are repeated.
+                self.learn(raw, if len > 2 { end.saturating_sub(len - 2) } else { end });
+                self.next = if end > 2 && end - 2 > self.next { end - 2 } else { self.next };
+            }
+        }
+        self.learn(raw, raw.len());
+        Some(())
+    }
+}

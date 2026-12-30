@@ -1,0 +1,439 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Writing files, whole or in pieces.
+
+use crate::Error;
+use crate::block::State;
+use crate::dictionary::{Dictionary, Kept, copy_of_code, copy_of_table};
+use crate::index::Index;
+use crate::read::{Head, block};
+use crate::search::{Effort, Finder};
+use crate::sequences::sequences;
+use crate::sink::Sink;
+use crate::tree::literals;
+use xxh64::Hasher;
+
+ghost { from native.List use get_or, length, replicate };
+ghost { from std.Option use some };
+
+/// The most data in one block.
+const MOST: usize = 131072;
+
+/// With a dictionary, a window holds so much at least, as a power of two: a reader has to take that much, and while the data still fits
+/// into the window, all of the dictionary is in reach.
+const LENT_LOG: usize = 23;
+
+/// The largest window that is asked for, as a power of two
+fn log_of(level: u8, has_dictionary: bool) -> usize
+    ensures { (17 ≤ result) × (result ≤ 31) }
+{
+    let log = Effort::of(level).window_log;
+    if has_dictionary && log < LENT_LOG { LENT_LOG } else { log }
+}
+
+/// Turns data into blocks.
+#[derive(Drop)]
+struct Packer {
+    finder: Option<Finder>,
+    window: usize,
+    /// What a reader has after the blocks so far
+    state: State,
+}
+
+/// A compressed block's bytes for the data behind the first `start` bytes. They still have to be checked. `kept` is what the dictionary
+/// keeps.
+fn body(finder: &mut Finder, state: &State, start: usize, kept: Option<&Kept>) -> Option<Vec<u8>> {
+    let (index, shapes) = match kept {
+        // After the first block a reader may have other tables.
+        Some(it) => (Some(&it.index), if start == state.lent { it.shapes.as_ref() } else { None }),
+        None => (None, None),
+    };
+    let (all, rest) = finder.sequences(&state.raw, start, state.near, index)?;
+    let mut sink = Sink::new(Vec::new());
+    literals(&rest, &state.code, &mut sink);
+    sequences(&all, [&state.literals, &state.offsets, &state.matches], shapes, &mut sink)?;
+    if sink.failed { None } else { Some(sink.out) }
+}
+
+fn put(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
+    ensures adds { result ≡ Ok tt → out.new ≡ out.old ++ bytes.now }
+    ensures keeps { (e : _) → result ≡ Err e → out.new ≡ out.old }
+    ensures errors { specs.NoRoom result }
+{
+    if out.try_extend_from_copies(bytes).is_err() { Err(Error::NoMemory) } else { Ok(()) }
+}
+
+/// A block's first three bytes, and what it has.
+fn put_block(is_last: bool, kind: usize, size: usize, body: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
+    requires { (kind < 4) × (size ≤ 131072) }
+    ensures adds { result ≡ Ok tt → out.new ≡ out.old ++ specs.block_text is_last kind size body.now }
+    ensures errors { specs.NoRoom result }
+{
+    let head = (if is_last { 1 } else { 0 }) + 2 * kind + 8 * size;
+    let bytes = (head as u32).to_le_bytes();
+    put(bytes.split_at(3).0, out)?;
+    put(body, out)
+}
+
+/// Whether this is one byte again and again.
+fn is_run(data: &[u8]) -> bool
+    ensures { result ≡ true → (0 < length data.now) × (data.now ≡ replicate (length data.now) (get_or data.now 0 0)) }
+{
+    if data.len() < 2 {
+        return false;
+    }
+    let first = data[0];
+    for &byte in data {
+        if byte != first {
+            return false;
+        }
+    }
+    true
+}
+
+/// The dictionary's index for a packer that isn't given what the dictionary keeps: a copy, or a new one.
+fn index_of(dictionary: &Dictionary) -> Option<Index> {
+    match &dictionary.kept {
+        Some(it) => it.index.copy(),
+        None => Index::of(&dictionary.text),
+    }
+}
+
+impl Packer {
+    /// `most` is how much data there may be, and `is_kept` whether each call of `add` gets what the dictionary keeps.
+    fn new(level: u8, window: usize, dictionary: &Dictionary, most: usize, is_kept: bool) -> Result<Packer, Error>
+        ensures starts {
+            (it : _) → result ≡ Ok it → (it.window ≡ window) × specs.Packs (specs.dictionary_seen dictionary.now) it [] []
+        }
+        ensures errors { specs.NoRoom result }
+    {
+        let finder = if level == 0 {
+            None
+        } else {
+            let Some(own) = (if is_kept { Some(Index::none()) } else { index_of(dictionary) }) else {
+                return Err(Error::NoMemory);
+            };
+            let Some(finder) = Finder::new(Effort::of(level), window, own, dictionary.text.len(), most) else {
+                return Err(Error::NoMemory);
+            };
+            Some(finder)
+        };
+        let mut state = dictionary.start()?;
+        // For the text and one block at once
+        if state.raw.try_reserve(dictionary.text.len().saturating_add(if most < MOST { most } else { MOST })).is_err() {
+            return Err(Error::NoMemory);
+        }
+        put(&dictionary.text, &mut state.raw)?;
+        Ok(Packer { finder, window, state })
+    }
+
+    /// Lets go of what no repeat can reach, once that is as much as what one can. The dictionary goes first.
+    fn forget(&mut self)
+        ensures same { self.new.window ≡ self.old.window }
+        ensures packs { (lent bytes made : _) → specs.Packs lent self.old bytes made → specs.Packs lent self.new bytes made }
+    {
+        let len = self.state.raw.len();
+        let kept = self.window.saturating_add(self.state.lent).saturating_add(1);
+        if self.window > 0 && len > kept && len - kept >= kept {
+            // The search keeps its places if they move by a power of two.
+            let gone = (len - kept) / self.window * self.window;
+            self.state.raw.copy_within(gone..len, 0);
+            self.state.raw.truncate(len - gone);
+            if let Some(finder) = &mut self.finder {
+                finder.forget(gone);
+            }
+        }
+    }
+
+    /// Adds a compressed block with this data, if there is one that is shorter, and says so.
+    fn packed(&mut self, data: &[u8], is_last: bool, kept: Option<&Kept>, out: &mut Vec<u8>) -> Result<bool, Error>
+        requires { length data.now ≤ 131072 }
+        ensures same { self.new.window ≡ self.old.window }
+        ensures lent { self.new.state.lent ≡ self.old.state.lent }
+        ensures adds {
+            result ≡ Ok true
+            → (body : _) × (out.new ≡ out.old ++ specs.block_text is_last 2 (length body) body) × (length body ≤ 131072)
+              × (specs.block self.old.window 2 (length body) (specs.state_seen self.old.state) body ≡ some (specs.state_seen self.new.state))
+              × (self.new.state.raw ≡ self.old.state.raw ++ data.now)
+        }
+        ensures keeps {
+            result ≡ Ok false → (out.new ≡ out.old) × (specs.state_seen self.new.state ≡ specs.state_seen self.old.state)
+        }
+        ensures errors { specs.NoRoom result }
+    {
+        let Some(finder) = &mut self.finder else {
+            return Ok(false);
+        };
+        let start = self.state.raw.len();
+        if self.state.raw.try_extend_from_copies(data).is_err() {
+            return Err(Error::NoMemory);
+        }
+        let body = body(finder, &self.state, start, kept);
+        self.state.raw.truncate(start);
+        let Some(body) = body else {
+            return Ok(false);
+        };
+        if body.len() >= data.len() {
+            return Ok(false);
+        }
+        // What a reader makes of it has to be the data, and otherwise it isn't used.
+        let code = copy_of_code(&self.state.code)?;
+        let literals = copy_of_table(&self.state.literals)?;
+        let offsets = copy_of_table(&self.state.offsets)?;
+        let matches = copy_of_table(&self.state.matches)?;
+        let near = self.state.near;
+        let head = Head { is_last, kind: 2, size: body.len(), len: body.len() };
+        let read = block(self.window, head, &mut self.state, &body);
+        if read.is_ok() && self.state.raw.split_at(start).1 == data {
+            put_block(is_last, 2, body.len(), &body, out)?;
+            return Ok(true);
+        }
+        self.state.raw.truncate(start);
+        self.state.code = code;
+        self.state.literals = literals;
+        self.state.offsets = offsets;
+        self.state.matches = matches;
+        self.state.near = near;
+        Ok(false)
+    }
+
+    /// Adds one block with this data. `kept` is what the dictionary keeps, if `new` was told of it.
+    fn add(&mut self, data: &[u8], is_last: bool, kept: Option<&Kept>, out: &mut Vec<u8>) -> Result<(), Error>
+        requires { length data.now ≤ specs.most_of self.old.window }
+        ensures same { self.new.window ≡ self.old.window }
+        ensures adds {
+            result ≡ Ok tt
+            → (block : _) × (out.new ≡ out.old ++ block)
+              × ((lent bytes made : _)
+                 → specs.Packs lent self.old bytes made
+                 → (is_last ≡ false → specs.Packs lent self.new (bytes ++ block) (made ++ data.now))
+                   × (is_last ≡ true → specs.Closes lent self.old.window (bytes ++ block) (made ++ data.now)))
+        }
+        ensures errors { specs.NoRoom result }
+    {
+        self.forget();
+        let run = self.finder.is_some() && is_run(data);
+        if !run && self.packed(data, is_last, kept, out)? {
+            return Ok(());
+        }
+        put(data, &mut self.state.raw)?;
+        if run {
+            put_block(is_last, 1, data.len(), data.split_at(1).0, out)
+        } else {
+            put_block(is_last, 0, data.len(), data, out)
+        }
+    }
+}
+
+/// What the first byte of a header says of the length of the dictionary's number
+fn name_kind(name: u32) -> u8
+    ensures { result ≡ specs.name_kind name }
+    ensures small { result ≤ 3 }
+{
+    if name == 0 {
+        0
+    } else if name < 256 {
+        1
+    } else if name < 65536 {
+        2
+    } else {
+        3
+    }
+}
+
+/// The dictionary's number, if it has one.
+fn put_name(name: u32, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures adds { result ≡ Ok tt → out.new ≡ out.old ++ specs.name_text name }
+    ensures errors { specs.NoRoom result }
+{
+    if name == 0 {
+        Ok(())
+    } else if name < 256 {
+        put(&[name as u8], out)
+    } else if name < 65536 {
+        put(&(name as u16).to_le_bytes(), out)
+    } else {
+        put(&name.to_le_bytes(), out)
+    }
+}
+
+/// The start of a file whose length is known.
+fn begin(name: u32, n: usize, log: usize, out: &mut Vec<u8>) -> Result<(), Error>
+    requires { (10 ≤ log) × (log ≤ 31) }
+    ensures adds { result ≡ Ok tt → out.new ≡ out.old ++ (specs.sign ++ specs.sized_header name n log) }
+    ensures errors { specs.NoRoom result }
+{
+    put(&[0x28, 0xb5, 0x2f, 0xfd], out)?;
+    let kind = name_kind(name);
+    if n > 1 << log {
+        put(&[0xc4 + kind, (8 * (log - 10)) as u8], out)?;
+        put_name(name, out)?;
+        put(&n.to_le_bytes(), out)
+    } else if n < 256 {
+        put(&[0x24 + kind], out)?;
+        put_name(name, out)?;
+        put(&(n as u8).to_le_bytes(), out)
+    } else if n < 65792 {
+        put(&[0x64 + kind], out)?;
+        put_name(name, out)?;
+        put(&((n - 256) as u16).to_le_bytes(), out)
+    } else {
+        put(&[0xa4 + kind], out)?;
+        put_name(name, out)?;
+        put(&(n as u32).to_le_bytes(), out)
+    }
+}
+
+/// Adds a Zstandard file with this data to `out`: one frame, which has the length of the data and its checksum.
+///
+/// The levels go from 0, which only stores, over 1, which is the fastest, and 3, the usual one, to 9, the slowest. A reader
+/// needs no more than 8 MiB for the window. The only error is `NoMemory`, and `out` may have some more bytes then.
+pub fn write(data: &[u8], level: u8, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures adds { result ≡ Ok tt → (file : _) × (out.new ≡ out.old ++ file) × (specs.decode file ≡ some data.now) }
+    ensures errors { specs.NoRoom result }
+{
+    write_with(data, &Dictionary::none(), level, out)
+}
+
+/// The same with a dictionary that the reader has too, such as an older version of this data. What stands in both takes hardly any
+/// room then.
+///
+/// ```
+/// zstd::write_with(&new, &zstd::Dictionary::raw(&old)?, 9, &mut out)?;
+/// ```
+///
+/// The file is read by `read_with` with the same dictionary, and by `zstd -d -D`, or `zstd -d --patch-from` for one that `raw` took. If
+/// the dictionary has a number, the file names it.
+///
+/// Up to 8 MiB of data can repeat anything from the dictionary. In longer data only the first 8 MiB can.
+///
+/// For more than a few files make the dictionary by `Dictionary::for_writing`. The files are the same then, but take far less time.
+pub fn write_with(data: &[u8], dictionary: &Dictionary, level: u8, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures adds {
+        result ≡ Ok tt
+        → (file : _) × (out.new ≡ out.old ++ file) × (specs.decode_with (specs.dictionary_seen dictionary.now) file ≡ some data.now)
+    }
+    ensures errors { specs.NoRoom result }
+{
+    let n = data.len();
+    let log = log_of(level, !dictionary.text.is_empty());
+    begin(dictionary.name, n, log, out)?;
+    let window = if n > 1 << log { 1 << log } else { n };
+    let kept = dictionary.kept.as_ref();
+    let mut packer = Packer::new(level, window, dictionary, n, kept.is_some())?;
+    let mut rest = data;
+    while rest.len() > MOST {
+        let (now, after) = rest.split_at(MOST);
+        packer.add(now, false, kept, out)?;
+        rest = after;
+    }
+    packer.add(rest, true, kept, out)?;
+    let sum = (xxh64::xxh64(0, data) % 4294967296) as u32;
+    put(&sum.to_le_bytes(), out)
+}
+
+/// Writes a Zstandard file whose data isn't in memory at once. It keeps some of the last data, which later data may repeat:
+/// for level 3 up to 4 MiB, and for level 9 up to 16 MiB, and tables for the search beside it.
+///
+/// ```
+/// let mut writer = zstd::Writer::new(3)?;
+/// writer.add(first, &mut out)?;
+/// writer.add(second, &mut out)?;
+/// writer.finish(&mut out)?;
+/// ```
+///
+/// What stands in `out` may be written away and cleared after each call.
+#[derive(Drop)]
+pub struct Writer {
+    packer: Packer,
+    window_log: usize,
+    /// The dictionary's number
+    name: u32,
+    sum: Hasher,
+    /// Whether the header was written
+    is_begun: bool,
+    /// Data that is in no block yet
+    pending: Vec<u8>,
+    ghost good: { (17 ≤ window_log) × (window_log ≤ 31) × (packer.window ≡ 2 ^ window_log) × (length pending ≤ 131072) },
+}
+
+impl Writer {
+    /// For no data yet. The levels are those of `write`. The only error is `NoMemory`.
+    pub fn new(level: u8) -> Result<Writer, Error>
+        ensures starts { (it : _) → result ≡ Ok it → specs.Wrote it [] [] }
+        ensures errors { specs.NoRoom result }
+    {
+        Writer::with_dictionary(level, &Dictionary::none())
+    }
+
+    /// The same with a dictionary, as for `write_with`. Data that is farther than 8 MiB from the start can't repeat it any more.
+    pub fn with_dictionary(level: u8, dictionary: &Dictionary) -> Result<Writer, Error>
+        ensures starts { (it : _) → result ≡ Ok it → specs.Wrote_with (specs.dictionary_seen dictionary.now) it [] [] }
+        ensures errors { specs.NoRoom result }
+    {
+        let window_log = log_of(level, !dictionary.text.is_empty());
+        let packer = Packer::new(level, 1 << window_log, dictionary, usize::MAX, false)?;
+        Ok(Writer { packer, window_log, name: dictionary.name, sum: Hasher::new(0), is_begun: false, pending: Vec::new() })
+    }
+
+    fn begin(&mut self, out: &mut Vec<u8>) -> Result<(), Error>
+        ensures adds {
+            result ≡ Ok tt
+            → (more : _) × (out.new ≡ out.old ++ more) × (self.new.is_begun ≡ true) × (self.new.sum ≡ self.old.sum)
+              × ((lent made all : _) → specs.Filled lent self.old made all → specs.Filled lent self.new (made ++ more) all)
+        }
+        ensures errors { specs.NoRoom result }
+    {
+        if self.is_begun {
+            return Ok(());
+        }
+        put(&[0x28, 0xb5, 0x2f, 0xfd, 0x04 + name_kind(self.name), (8 * (self.window_log - 10)) as u8], out)?;
+        put_name(self.name, out)?;
+        self.is_begun = true;
+        Ok(())
+    }
+
+    /// Takes more data, and adds to `out` the blocks that are full. The only error is `NoMemory`. The file can't go on after
+    /// it, and `out` may have some more bytes then.
+    pub fn add(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
+        ensures adds {
+            result ≡ Ok tt
+            → (more : _) × (out.new ≡ out.old ++ more)
+              × ((lent made all : _) → specs.Wrote_with lent self.old made all → specs.Wrote_with lent self.new (made ++ more) (all ++ data.now))
+        }
+        ensures errors { specs.NoRoom result }
+    {
+        self.begin(out)?;
+        self.sum.add(data);
+        let mut data = data;
+        while data.len() > MOST - self.pending.len() {
+            let (piece, rest) = data.split_at(MOST - self.pending.len());
+            if self.pending.is_empty() {
+                self.packer.add(piece, false, None, out)?;
+            } else {
+                put(piece, &mut self.pending)?;
+                self.packer.add(&self.pending, false, None, out)?;
+                self.pending.clear();
+            }
+            data = rest;
+        }
+        put(data, &mut self.pending)
+    }
+
+    /// Adds the last block, with the data that is left, and the checksum. The only error is `NoMemory`.
+    pub fn finish(self, out: &mut Vec<u8>) -> Result<(), Error>
+        ensures ends {
+            result ≡ Ok tt
+            → (more : _) × (out.new ≡ out.old ++ more)
+              × ((lent made all : _) → specs.Wrote_with lent self made all → specs.decode_with lent (made ++ more) ≡ some all)
+        }
+        ensures errors { specs.NoRoom result }
+    {
+        let mut it = self;
+        it.begin(out)?;
+        it.packer.add(&it.pending, true, None, out)?;
+        let sum = (it.sum.sum() % 4294967296) as u32;
+        put(&sum.to_le_bytes(), out)
+    }
+}

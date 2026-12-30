@@ -1,0 +1,736 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A file that isn't in memory, read piece by piece.
+
+use crate::Error;
+use crate::bits::number;
+use crate::block::{State, fresh};
+use crate::dictionary::Dictionary;
+use crate::read::{Header, block, block_head, header, header_len};
+use crate::view::{All, View};
+use byte_source::{Fault, Feed, Source};
+use core::mem;
+use xxh64::Hasher;
+
+ghost { use Rattle.byte_source.types as faults };
+ghost { from native.List use drop, length, take };
+
+/// What comes next in the file.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub(crate) enum Stage {
+    /// A frame, a part to skip, or the end if there was one before
+    Front,
+    Block,
+    /// The end of a frame, after its last block
+    Behind,
+    /// The file isn't Zstandard.
+    Broken,
+    /// There was no memory for a block, and what it left behind can't be used.
+    Stuck,
+}
+
+/// The data of a Zstandard file, piece by piece.
+///
+/// ```
+/// let mut reader = zstd::Reader::new(Disk::open(path)?, 8 << 20);
+/// let mut out = [0; 4096];
+/// loop {
+///     let n = reader.next(&mut out)?;
+///     if n == 0 {
+///         break;
+///     }
+///     ..
+/// }
+/// ```
+///
+/// **It keeps as much data as the file asks for,** which is its window, and up to twice that and 256 KiB at times. The
+/// second argument of `new` is the largest window that it takes, and a file that needs more gives `Error::Window`. RFC 8878
+/// tells writers not to need more than 8 MiB. `zstd` keeps to that up to level 19, and its own reader takes 128 MiB.
+///
+/// **The data comes before its checksum.** That stands at the end of a frame, so what was read may still turn out to be
+/// wrong. Only `Ok(0)` says that the whole file was right.
+///
+/// It is a `Feed` too, so a tar archive in a Zstandard file is `tar::open(&mut Forward::new(zstd::Reader::new(file, max)))`.
+#[derive(Drop)]
+pub struct Reader<S> {
+    pub source: S,
+    pub frames: Frames,
+    /// How many bytes were taken from it, or the most that a `usize` holds.
+    pub given: usize,
+}
+
+/// Where a `Reader` is in its file.
+///
+/// A program that can't give its source away uses this instead of a `Reader`, and lends the source to each call of `fill`.
+/// It has to be the same one each time, and so has the `View`, which says what part of it is the Zstandard file. `All` is all
+/// of it.
+#[derive(Drop)]
+pub struct Frames {
+    pub(crate) most_window: usize,
+    pub(crate) lent: Dictionary,
+    pub(crate) stage: Stage,
+    /// The place of what comes next
+    pub(crate) at: usize,
+    pub(crate) window: usize,
+    /// What the frame has to be long, if its header says so
+    pub(crate) size: Option<usize>,
+    pub(crate) has_sum: bool,
+    /// How long this frame's data is so far, without the dictionary
+    pub(crate) len: usize,
+    pub(crate) sum: Hasher,
+    pub(crate) state: State,
+    /// How much of `state.raw` was taken already
+    pub(crate) taken: usize,
+}
+
+/// The `n` bytes at `at`, which it goes past.
+fn bytes<S: Source, V: View<S>>(source: &mut S, view: &V, at: &mut usize, n: usize) -> Result<Vec<u8>, Error>
+    requires { S-Source.ready source.old }
+    ensures ready { S-Source.ready source.new }
+    ensures keeps {
+        (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+          → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+    }
+    ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+    ensures there { (it : _) → result ≡ Ok it → (at.new ≡ at.old + n) × (length it ≡ n) }
+    ensures reads {
+        (it : _)
+        → result ≡ Ok it
+        → (file : List ℕ)
+        → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file → (it ≡ take n (drop at.old file)) × (n ≤ length (drop at.old file))
+    }
+    ensures short {
+        result ≡ Err types.Error.Invalid
+        → (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file → length (drop at.old file) < n
+    }
+    ensures small {
+        (it : _) → result ≡ Ok it → 0 < n → (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file → length file < 2 ^ 64
+    }
+    ensures never { result ≡ Err types.Error.Window → ⊥ }
+    ensures errors { (e : _) → result ≡ Err e → specs.Missing S-Source.fails e }
+{
+    let there = match view.read(source, *at, n) {
+        Ok(there) => there,
+        Err(Fault::NoMemory) => return Err(Error::NoMemory),
+        Err(fault) => return Err(Error::Unread(fault)),
+    };
+    if there.len() < n {
+        return Err(Error::Invalid);
+    }
+    let Some(then) = at.checked_add(n) else {
+        return Err(Error::Invalid);
+    };
+    *at = then;
+    Ok(there)
+}
+
+impl Frames {
+    /// Reads nothing yet, and takes no memory. The largest window that it takes is `most_window`.
+    pub fn new(most_window: usize) -> Frames
+        ensures sound { specs.Sound (record { gone = []; lost = λ _. None }) result }
+        ensures starts {
+            (file : List ℕ) → specs.still (record { gone = []; lost = λ _. None }) result file ≡ specs.decode file
+        }
+        ensures most { result.most_window ≡ most_window }
+        ensures lent { specs.dictionary_seen result.lent ≡ specs.plain [] }
+        ensures taken { result.taken ≡ 0 }
+    {
+        Frames::with_dictionary(most_window, Dictionary::none())
+    }
+
+    /// For files that were made with this dictionary, as for `read_with`. It copies the dictionary's text once the first frame starts.
+    pub fn with_dictionary(most_window: usize, dictionary: Dictionary) -> Frames
+        ensures sound { specs.Sound (record { gone = dictionary.text; lost = λ _. None }) result }
+        ensures starts {
+            (file : List ℕ)
+            → specs.still (record { gone = dictionary.text; lost = λ _. None }) result file ≡ specs.decode_with (specs.dictionary_seen dictionary) file
+        }
+        ensures most { result.most_window ≡ most_window }
+        ensures lent { result.lent ≡ dictionary }
+        ensures taken { result.taken ≡ 0 }
+    {
+        let mut state = fresh(Vec::new());
+        state.lent = dictionary.text.len();
+        Frames {
+            most_window,
+            lent: dictionary,
+            stage: Stage::Front,
+            at: 0,
+            window: 0,
+            size: None,
+            has_sum: false,
+            len: 0,
+            sum: Hasher::new(0),
+            state,
+            taken: 0,
+        }
+    }
+
+    /// Goes past a frame's first bytes, or past a part to skip. It says whether there was one: if not, the file is over.
+    fn front<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<bool, Error>
+        requires ready { S-Source.ready source.old }
+        requires over { length self.old.state.raw ≤ self.old.taken }
+        requires stage { self.old.stage ≡ types.reader-Stage.Front }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures wide { result ≡ Err types.Error.Window → self.old.most_window < specs.most_given }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok true → specs.left self.new < specs.left self.old) }
+        ensures nothing { result ≡ Ok false → self.new ≡ self.old }
+        ensures ends {
+            result ≡ Ok false
+            → (h : _) → (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file → specs.still h self.new file ≡ Some []
+        }
+    {
+        let sign = match view.read(source, self.at, 4) {
+            Ok(sign) => sign,
+            Err(Fault::NoMemory) => return Err(Error::NoMemory),
+            Err(fault) => return Err(Error::Unread(fault)),
+        };
+        if sign.is_empty() && self.at > 0 {
+            return Ok(false);
+        }
+        if sign.len() < 4 {
+            return Err(Error::Invalid);
+        }
+        let Some(at) = self.at.checked_add(4) else {
+            return Err(Error::Invalid);
+        };
+        let is_frame = number(4, &sign) == 0xfd2fb528;
+        if is_frame { self.open(source, view, at)? } else { self.skip(source, view, at, number(4, &sign))? }
+        Ok(true)
+    }
+
+    /// Goes past a frame's header.
+    fn open<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V, from: usize) -> Result<(), Error>
+        requires ready { S-Source.ready source.old }
+        requires over { length self.old.state.raw ≤ self.old.taken }
+        requires stage { self.old.stage ≡ types.reader-Stage.Front }
+        requires there {
+            (from ≡ self.old.at + 4)
+            × ((file : List ℕ)
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+              → (4 ≤ length (drop self.old.at file)) × (specs.number 4 (drop self.old.at file) ≡ 4247762216))
+        }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures wide { result ≡ Err types.Error.Window → self.old.most_window < specs.most_given }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        let mut at = from;
+        let mut front = bytes(source, view, &mut at, 1)?;
+        let rest = bytes(source, view, &mut at, header_len(front[0]) - 1)?;
+        if front.try_extend_from_copies(&rest).is_err() {
+            return Err(Error::NoMemory);
+        }
+        let head = header(self.lent.name, &front)?;
+        if head.window > self.most_window {
+            return Err(Error::Window);
+        }
+        // The dictionary mostly still stands in front of the last frame's data. It is copied again only if that was longer, so many small
+        // frames don't take long.
+        let mut state = self.lent.start()?;
+        let len = self.state.raw.len();
+        let lent = self.lent.text.len();
+        let raw = if len >= lent && len - lent == self.len {
+            let mut raw = mem::replace(&mut self.state.raw, Vec::new());
+            raw.truncate(lent);
+            raw
+        } else {
+            let mut raw: Vec<u8> = Vec::new();
+            if raw.try_extend_from_copies(&self.lent.text).is_err() {
+                return Err(Error::NoMemory);
+            }
+            raw
+        };
+        self.window = head.window;
+        self.size = head.size;
+        self.has_sum = head.has_sum;
+        self.len = 0;
+        self.sum = Hasher::new(0);
+        self.taken = raw.len();
+        state.raw = raw;
+        self.state = state;
+        self.stage = Stage::Block;
+        self.at = at;
+        Ok(())
+    }
+
+    /// Goes past a part that isn't a frame.
+    fn skip<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V, from: usize, sign: usize) -> Result<(), Error>
+        requires ready { S-Source.ready source.old }
+        requires over { length self.old.state.raw ≤ self.old.taken }
+        requires stage { self.old.stage ≡ types.reader-Stage.Front }
+        requires there {
+            (from ≡ self.old.at + 4) × (sign ≢ 4247762216)
+            × ((file : List ℕ)
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+              → (4 ≤ length (drop self.old.at file)) × (specs.number 4 (drop self.old.at file) ≡ sign))
+        }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures never { result ≡ Err types.Error.Window → ⊥ }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        if sign / 16 != 0x184d2a5 {
+            return Err(Error::Invalid);
+        }
+        let mut at = from;
+        let len = number(4, &bytes(source, view, &mut at, 4)?);
+        if len > 0 {
+            // Its last byte has to be there.
+            let Some(last) = at.checked_add(len - 1) else {
+                return Err(Error::Invalid);
+            };
+            at = last;
+            bytes(source, view, &mut at, 1)?;
+        }
+        self.at = at;
+        Ok(())
+    }
+
+    /// Lets go of what no repeat can reach, once that is as much as what one can. The dictionary goes first.
+    fn forget(&mut self)
+        ensures same {
+            (self.new.most_window ≡ self.old.most_window) × (self.new.stage ≡ self.old.stage) × (self.new.at ≡ self.old.at)
+            × (self.new.has_sum ≡ self.old.has_sum) × (self.new.lent ≡ self.old.lent)
+        }
+        ensures over { length self.old.state.raw ≤ self.old.taken → length self.new.state.raw ≤ self.new.taken }
+        ensures moves {
+            (h : _)
+            → specs.Sound h self.old
+            → (h' : _) × specs.Sound h' self.new
+              × (length h'.gone + self.new.taken ≡ length h.gone + self.old.taken)
+              × ((file : List ℕ) → specs.still h' self.new file ≡ specs.still h self.old file)
+        }
+        ensures left { specs.left self.new ≡ specs.left self.old }
+    {
+        let len = self.state.raw.len();
+        let kept = self.window.saturating_add(self.state.lent).saturating_add(1);
+        if self.taken == len && len > kept && len - kept > kept.saturating_add(131072) {
+            self.state.raw.copy_within(len - kept..len, 0);
+            self.state.raw.truncate(kept);
+            self.taken = kept;
+        }
+    }
+
+    fn next_block<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<(), Error>
+        requires ready { S-Source.ready source.old }
+        requires over { length self.old.state.raw ≤ self.old.taken }
+        requires stage { self.old.stage ≡ types.reader-Stage.Block }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures never { result ≡ Err types.Error.Window → ⊥ }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        self.forget();
+        self.decode(source, view)
+    }
+
+    /// Adds the data of the block that comes next.
+    fn decode<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<(), Error>
+        requires ready { S-Source.ready source.old }
+        requires over { length self.old.state.raw ≤ self.old.taken }
+        requires stage { self.old.stage ≡ types.reader-Stage.Block }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures never { result ≡ Err types.Error.Window → ⊥ }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        let mut at = self.at;
+        let head = block_head(&bytes(source, view, &mut at, 3)?);
+        if head.size > 131072 {
+            return Err(Error::Invalid);
+        }
+        let body = bytes(source, view, &mut at, head.len)?;
+        if self.len > usize::MAX - 131072 {
+            return Err(Error::TooLong);
+        }
+        let before = self.state.raw.len();
+        if let Err(error) = block(self.window, head, &mut self.state, &body) {
+            self.state.raw.truncate(before);
+            self.stage = if let Error::NoMemory = error { Stage::Stuck } else { Stage::Broken };
+            return Err(error);
+        }
+        let new = self.state.raw.split_at(before).1;
+        self.len += new.len();
+        if self.has_sum {
+            self.sum.add(new);
+        }
+        self.at = at;
+        if head.is_last {
+            self.stage = Stage::Behind;
+        }
+        Ok(())
+    }
+
+    /// Checks a frame's data once it is all there.
+    fn behind<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<(), Error>
+        requires ready { S-Source.ready source.old }
+        requires over { length self.old.state.raw ≤ self.old.taken }
+        requires stage { self.old.stage ≡ types.reader-Stage.Behind }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures never { result ≡ Err types.Error.Window → ⊥ }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { (specs.left self.new ≤ specs.left self.old) × (result ≡ Ok tt → specs.left self.new < specs.left self.old) }
+    {
+        if let Some(size) = self.size {
+            if size != self.len {
+                return Err(Error::Invalid);
+            }
+        }
+        let mut at = self.at;
+        if self.has_sum {
+            let sum = bytes(source, view, &mut at, 4)?;
+            if number(4, &sum) != (self.sum.sum() % 4294967296) as usize {
+                return Err(Error::Invalid);
+            }
+        }
+        self.at = at;
+        self.stage = Stage::Front;
+        Ok(())
+    }
+
+    /// Sees to it that some of the data waits, if there is more, and says how many bytes that is.
+    pub fn fill<S: Source, V: View<S>>(&mut self, source: &mut S, view: &V) -> Result<usize, Error>
+        requires ready { S-Source.ready source.old }
+        requires sound { (h : _) × specs.Sound h self.old }
+        ensures ready { S-Source.ready source.new }
+        ensures keeps {
+            (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file
+              → specs.Seen S-Source.agrees (V-View.seen view.now) source.old file
+        }
+        ensures lends { (all : List ℕ) → S-Source.agrees source.new all → S-Source.agrees source.old all }
+        ensures most { self.new.most_window ≡ self.old.most_window }
+        ensures lent { self.new.lent ≡ self.old.lent }
+        ensures wide { result ≡ Err types.Error.Window → self.old.most_window < specs.most_given }
+        ensures moves {
+            (h : _) → specs.Sound h self.old → specs.Moved (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new h self.old self.new
+        }
+        ensures errors {
+            (h : _)
+            → specs.Sound h self.old
+            → (e : _)
+            → result ≡ Err e
+            → specs.Stops S-Source.fails (specs.Seen S-Source.agrees (V-View.seen view.now)) source.new self.old.most_window (specs.used_of h self.old)
+                (specs.still h self.old) e
+        }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+        ensures waits { (n : ℕ) → result ≡ Ok n → n ≡ length (specs.waits self.new) }
+        ensures ends {
+            result ≡ Ok 0
+            → (h : _) → (file : List ℕ) → specs.Seen S-Source.agrees (V-View.seen view.now) source.new file → specs.still h self.new file ≡ Some []
+        }
+    {
+        'steps: while self.taken >= self.state.raw.len() {
+            match self.stage {
+                Stage::Front => {
+                    if !self.front(source, view)? {
+                        return Ok(0);
+                    }
+                }
+                Stage::Block => self.next_block(source, view)?,
+                Stage::Behind => self.behind(source, view)?,
+                Stage::Broken => return Err(Error::Invalid),
+                Stage::Stuck => return Err(Error::NoMemory),
+            }
+        }
+        Ok(self.state.raw.len() - self.taken)
+    }
+
+    /// From now on it takes windows of up to `most` bytes.
+    pub fn allow(&mut self, most: usize)
+        ensures { self.new ≡ record self.old { most_window = most } }
+    {
+        self.most_window = most;
+    }
+
+    /// The data that waits.
+    pub fn waiting(&self) -> &[u8]
+        requires { self.now.taken ≤ length self.now.state.raw }
+        ensures { result.now ≡ specs.waits self.now }
+    {
+        self.state.raw.split_at(self.taken).1
+    }
+
+    /// Takes the first `n` bytes of the data that waits.
+    pub fn consume(&mut self, n: usize)
+        requires sound { (h : _) × specs.Sound h self.old }
+        requires there { n ≤ length (specs.waits self.old) }
+        ensures is { self.new ≡ record self.old { taken = self.old.taken + n } }
+        ensures sound { (h : _) → specs.Sound h self.old → specs.Sound h self.new }
+        ensures gives {
+            (h : _) → (file : List ℕ)
+            → specs.still h self.old file ≡ specs.in_front (take n (specs.waits self.old)) (specs.still h self.new file)
+        }
+        ensures left { specs.left self.new + n ≡ specs.left self.old }
+    {
+        self.taken += n;
+    }
+}
+
+impl<S: Source + Drop> Reader<S> {
+    /// Reads nothing yet.
+    pub fn new(source: S, most_window: usize) -> Reader<S>
+        requires { S-Source.ready source }
+        ensures good { specs.Good S-Source.ready S-Source.agrees result.source result.frames result.given }
+        ensures starts { (result.source ≡ source) × (result.frames.most_window ≡ most_window) × (result.given ≡ 0) }
+        ensures lent { specs.dictionary_seen result.frames.lent ≡ specs.plain [] }
+    {
+        Reader::with_dictionary(source, most_window, Dictionary::none())
+    }
+
+    /// The same for a file that was made with this dictionary, as for `read_with`. Beside the window it keeps the dictionary, twice.
+    pub fn with_dictionary(source: S, most_window: usize, dictionary: Dictionary) -> Reader<S>
+        requires { S-Source.ready source }
+        ensures good { specs.Good S-Source.ready S-Source.agrees result.source result.frames result.given }
+        ensures starts { (result.source ≡ source) × (result.frames.most_window ≡ most_window) × (result.given ≡ 0) }
+        ensures lent { result.frames.lent ≡ dictionary }
+    {
+        Reader { source, frames: Frames::with_dictionary(most_window, dictionary), given: 0 }
+    }
+
+    /// Sees to it that some of the data waits, and says how many bytes that is. It is 0 only at the end of the file.
+    pub fn fill(&mut self) -> Result<usize, Error>
+        requires { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.frames self.old.given }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.frames self.new.given }
+        ensures keeps {
+            (file : List ℕ) → S-Source.agrees self.new.source file → S-Source.agrees self.old.source file
+        }
+        ensures given { self.new.given ≡ self.old.given }
+        ensures most { self.new.frames.most_window ≡ self.old.frames.most_window }
+        ensures lent { self.new.frames.lent ≡ self.old.frames.lent }
+        ensures waits { (n : ℕ) → result ≡ Ok n → n ≡ length (specs.waits self.new.frames) }
+        ensures ends {
+            result ≡ Ok 0
+            → (file : List ℕ)
+            → S-Source.agrees self.new.source file
+            → (made : List ℕ) × (specs.decode_with (specs.dictionary_seen self.new.frames.lent) file ≡ Some made) × (length made < 2 ^ 64 → length made ≡ self.new.given)
+        }
+        ensures errors {
+            (e : _)
+            → result ≡ Err e
+            → specs.Fails S-Source.fails S-Source.agrees self.new.source self.old.frames.most_window
+                (specs.dictionary_seen self.old.frames.lent) e
+        }
+        ensures left { specs.left self.new.frames ≤ specs.left self.old.frames }
+    {
+        self.frames.fill(&mut self.source, &All)
+    }
+
+    /// The data that waits.
+    pub fn waiting(&self) -> &[u8]
+        requires { specs.Good S-Source.ready S-Source.agrees self.now.source self.now.frames self.now.given }
+        ensures { result.now ≡ specs.waits self.now.frames }
+        ensures reads {
+            (made : List ℕ)
+            → specs.Makes S-Source.agrees self.now.source (specs.dictionary_seen self.now.frames.lent) made
+            → result.now ≡ take (length result.now) (drop self.now.given made)
+        }
+    {
+        self.frames.waiting()
+    }
+
+    /// Takes the first `n` bytes of the data that waits.
+    pub fn consume(&mut self, n: usize)
+        requires good { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.frames self.old.given }
+        requires there { n ≤ length (specs.waits self.old.frames) }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.frames self.new.given }
+        ensures source { self.new.source ≡ self.old.source }
+        ensures most { self.new.frames.most_window ≡ self.old.frames.most_window }
+        ensures lent { self.new.frames.lent ≡ self.old.frames.lent }
+        ensures rest { specs.waits self.new.frames ≡ drop n (specs.waits self.old.frames) }
+        ensures given { self.old.given + n < 2 ^ 64 → self.new.given ≡ self.old.given + n }
+        ensures left { specs.left self.new.frames + n ≡ specs.left self.old.frames }
+    {
+        self.frames.consume(n);
+        self.given = self.given.saturating_add(n);
+    }
+
+    /// Fills the start of `out` with the data that comes next, and says how many bytes that was. It is 0 only if `out` is
+    /// empty or the file is over.
+    pub fn next(&mut self, out: &mut [u8]) -> Result<usize, Error>
+        requires { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.frames self.old.given }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.frames self.new.given }
+        ensures keeps {
+            (file : List ℕ) → S-Source.agrees self.new.source file → S-Source.agrees self.old.source file
+        }
+        ensures reads {
+            (n : ℕ)
+            → result ≡ Ok n
+            → (made : List ℕ)
+            → specs.Makes S-Source.agrees self.new.source (specs.dictionary_seen self.new.frames.lent) made
+            → (take n out.new ≡ take n (drop self.old.given made)) × (self.new.given ≡ self.old.given + n)
+        }
+        ensures ends {
+            result ≡ Ok 0
+            → 0 < length out.old
+            → (file : List ℕ)
+            → S-Source.agrees self.new.source file
+            → (made : List ℕ) × (specs.decode_with (specs.dictionary_seen self.new.frames.lent) file ≡ Some made) × (length made < 2 ^ 64 → length made ≡ self.new.given)
+        }
+        ensures at_most { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+        ensures same_length { length out.new ≡ length out.old }
+        ensures most { self.new.frames.most_window ≡ self.old.frames.most_window }
+        ensures lent { self.new.frames.lent ≡ self.old.frames.lent }
+        ensures errors {
+            (e : _)
+            → result ≡ Err e
+            → specs.Fails S-Source.fails S-Source.agrees self.new.source self.old.frames.most_window
+                (specs.dictionary_seen self.old.frames.lent) e
+        }
+        ensures left {
+            (specs.left self.new.frames ≤ specs.left self.old.frames)
+            × ((n : ℕ) → result ≡ Ok n → specs.left self.new.frames + n ≤ specs.left self.old.frames)
+        }
+    {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let there = self.fill()?;
+        let n = if there < out.len() { there } else { out.len() };
+        out.split_at_mut(n).0.copy_from_slice(self.waiting().split_at(n).0);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+/// This crate's error as that of a source.
+fn as_fault(error: Error) -> Fault
+    ensures {
+        (result ≡ faults.Invalid) ⊎ ((result ≡ faults.NoMemory) × (error ≡ types.Error.NoMemory))
+        ⊎ (error ≡ types.Error.Unread result)
+    }
+{
+    match error {
+        Error::Invalid | Error::Unsupported | Error::TooLong | Error::Window => Fault::Invalid,
+        Error::NoMemory => Fault::NoMemory,
+        Error::Unread(fault) => fault,
+    }
+}
+
+impl<S: Source + Drop> Feed for Reader<S> {
+    ghost ready = { λ it. specs.Good S-Source.ready S-Source.agrees it.source it.frames it.given };
+    ghost agrees = { λ it made. specs.Makes S-Source.agrees it.source (specs.dictionary_seen it.frames.lent) made };
+    ghost given = { λ it. it.given };
+    ghost fails = { λ fault. (fault ≡ faults.Invalid) ⊎ (fault ≡ faults.NoMemory) ⊎ S-Source.fails fault };
+
+    fn next_some(&mut self, out: &mut [u8]) -> Result<usize, Fault> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let there = match self.fill() {
+            Ok(n) => n,
+            Err(error) => return Err(as_fault(error)),
+        };
+        let n = if there < out.len() { there } else { out.len() };
+        if self.given.checked_add(n).is_none() {
+            return Err(Fault::Invalid);
+        }
+        out.split_at_mut(n).0.copy_from_slice(self.waiting().split_at(n).0);
+        self.consume(n);
+        Ok(n)
+    }
+}
