@@ -1,0 +1,349 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Writing encrypted messages. They are in DER but for the order of the recipients, which is that of the caller (RFC 5652 allows BER).
+
+use crate::{agreed_dstu, agreed_ec, crypt, shared_info, Cipher, Fault, AUTH_ENVELOPED_DATA, CONTENT_TYPE, DATA, EC_KEY, ENVELOPED_DATA, GOST_WRAP, KALYNA_WRAP, MGF1, MOST, NULL, RSA_OAEP};
+use aes::Aes;
+use certificate::Certificate;
+use ecdsa::Curve;
+use gost28147::{Gost28147, Sbox};
+use hashes::Hash;
+use refusals::{one, Id, Refusal};
+use rsa::Oaep;
+use signature::{PublicKey, RsaUse};
+
+/// 2.16.840.1.101.3.4.2.1, SHA-256, and 2.16.840.1.101.3.4.1.45, AES-256's key wrap.
+const SHA256: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x01";
+const AES256_WRAP: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x01\x2d";
+/// How often `add_curve` tries to make a key. On the worst curve nearly half of all numbers are too large.
+const TRIES: u8 = 200;
+
+/// Which algorithms a message is made with. The first two are for DSTU 4145 keys, and the others for RSA and elliptic curves.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Suite {
+    /// Kupyna and Kalyna, Ukraine's current ones.
+    Kupyna,
+    /// GOST 34.311 and GOST 28147, for programs that don't know the others yet.
+    Gost,
+    /// AES-256 in Galois/Counter Mode, the only one that shows whether the encrypted document was changed (AuthEnvelopedData).
+    Aes,
+    /// AES-256 in the chaining mode, for programs that don't know the other.
+    AesCbc,
+}
+
+impl Suite {
+    fn is_ukrainian(self) -> bool {
+        match self {
+            Suite::Kupyna | Suite::Gost => true,
+            Suite::Aes | Suite::AesCbc => false,
+        }
+    }
+}
+
+/// Somebody who shall be able to open the message.
+#[derive(Clone, Copy, Drop)]
+pub struct To<'a> {
+    /// **Look at whose certificate it is first,** with `certpath`: whoever has its key can read the document.
+    pub certificate: Certificate<'a>,
+    /// Bytes of the system's generator, others for each recipient and message.
+    pub random: [u8; 96],
+}
+
+/// 1.3.6.1.5.5.7.3.3, programs that somebody vouches for with a signature.
+const PROGRAMS: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x03\x03";
+
+/// Whether the certificate names what its key is for, and that is only something else than encryption for its owner. Purposes that aren't known
+/// here don't count: Ukrainian certificates have some of their maker's own, also as critical ones.
+fn is_for_something_else(c: &Certificate) -> bool {
+    let Some(mut rest) = c.extensions.purposes else { return false };
+    let mut found = false;
+    for _ in 0..certificate::MOST {
+        let Some((id, after)) = der::expect(rest, der::OBJECT_IDENTIFIER) else { break };
+        if id != certificate::SERVER && id != certificate::CLIENT && id != PROGRAMS && id != certificate::TIME_STAMPS && id != certificate::OCSP
+            && id != certificate::DOCUMENTS {
+            return false;
+        }
+        found = true;
+        rest = after;
+    }
+    found
+}
+
+/// What a certificate has to allow so that something can be encrypted for its owner, one of `certificate`'s numbers, and whether the key is a
+/// Ukrainian one. `seal` asks it too. An error if the key can't be used for that, or the certificate says that it isn't for that.
+pub fn usage(c: &Certificate) -> Result<(u16, bool), Fault> {
+    let (usage, is_ukrainian) = match PublicKey::read(c.key) {
+        Ok(PublicKey::Dstu4145(_, _)) => (certificate::KEY_AGREEMENT, true),
+        Ok(PublicKey::Ec(_, _)) => (certificate::KEY_AGREEMENT, false),
+        Ok(PublicKey::Rsa(_, RsaUse::Any)) => (certificate::KEY_ENCIPHERMENT, false),
+        Ok(_) => return Err(Fault::KeyKind),
+        Err(e) => return Err(Fault::Refused(e)),
+    };
+    // With encipherOnly the owner may only encrypt with what is agreed on, and not decrypt.
+    if !c.extensions.allows(usage) || c.extensions.usage.is_some() && c.extensions.allows(certificate::ENCIPHER_ONLY) {
+        return Err(Fault::Usage);
+    }
+    if is_for_something_else(c) {
+        return Err(Fault::Purpose);
+    }
+    Ok((usage, is_ukrainian))
+}
+
+fn done(right: bool) -> Result<(), Fault> {
+    if right { Ok(()) } else { Err(Fault::Refused(Refusal::NoMemory)) }
+}
+
+/// Encrypts `content` for everybody in `to`. `kind` says what it is: `DATA` or `SIGNED_DATA`. `random` are bytes of the system's
+/// generator, others for each message.
+pub fn seal(kind: &[u8], content: &[u8], to: &[To], suite: Suite, random: &[u8; 64]) -> Result<Vec<u8>, Fault> {
+    if to.is_empty() || to.len() > MOST {
+        return Err(Fault::Refused(Refusal::TooLarge));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&random[..32]);
+    let mut list = Vec::new();
+    let mut version = 0u8;
+    for one in to {
+        if add(&mut list, one, suite, &key)? {
+            version = 2;
+        }
+    }
+    done(der::enclose(&mut list, 0, der::SET))?;
+    let is_checked = suite == Suite::Aes;
+    let mut out = Vec::new();
+    done(der::write_small(&mut out, if is_checked { 0 } else { version as u64 }) && der::append(&mut out, &list))?;
+
+    let start = out.len();
+    done(der::write(&mut out, der::OBJECT_IDENTIFIER, kind))?;
+    let algorithm = out.len();
+    let mut data = Vec::new();
+    // The protected attributes, and the same as a SET, which is what the check is over (RFC 5083 section 2.2).
+    let mut attributes = Vec::new();
+    let mut protected = Vec::new();
+    let mut mac = [0u8; 16];
+    match suite {
+        Suite::Kupyna | Suite::Gost => {
+            let (cipher, length) = if suite == Suite::Kupyna { (Cipher::KalynaCfb, 32usize) } else { (Cipher::GostCfb, 8) };
+            let first = &random[32..32 + length];
+            done(der::write(&mut out, der::OBJECT_IDENTIFIER, cipher.id()))?;
+            let parameters = out.len();
+            done(der::write(&mut out, der::OCTET_STRING, first))?;
+            if suite == Suite::Gost {
+                done(der::write(&mut out, der::OCTET_STRING, &Sbox::ukraine().to_bytes()))?;
+            }
+            done(der::enclose(&mut out, parameters, der::SEQUENCE) && der::append(&mut data, content))?;
+            if !crypt(cipher, &key, first, &[], data.as_mut_slice(), false) {
+                return Err(Fault::Refused(Refusal::Malformed));
+            }
+        }
+        Suite::Aes => {
+            let first = &random[32..44];
+            done(der::write(&mut out, der::OBJECT_IDENTIFIER, Cipher::AesGcm(32).id()))?;
+            let parameters = out.len();
+            done(der::write(&mut out, der::OCTET_STRING, first) && der::write_small(&mut out, 16) && der::enclose(&mut out, parameters, der::SEQUENCE))?;
+            // Anything but plain data has to be named among what is protected too (RFC 5083 section 2.1).
+            if kind != DATA {
+                done(der::write(&mut attributes, der::OBJECT_IDENTIFIER, CONTENT_TYPE))?;
+                let value = attributes.len();
+                done(der::write(&mut attributes, der::OBJECT_IDENTIFIER, kind) && der::enclose(&mut attributes, value, der::SET)
+                    && der::enclose(&mut attributes, 0, der::SEQUENCE) && der::write(&mut protected, der::SET, &attributes))?;
+            }
+            done(der::append(&mut data, content))?;
+            let Some(cipher) = ciphers::Kind::Aes.key(&key) else { return Err(Fault::Refused(Refusal::Malformed)) };
+            if !cipher.seal_gcm(first, &protected, data.as_mut_slice(), &mut mac) {
+                return Err(Fault::Refused(Refusal::TooLarge));
+            }
+        }
+        Suite::AesCbc => {
+            let first = &random[32..48];
+            done(der::write(&mut out, der::OBJECT_IDENTIFIER, Cipher::AesCbc(32).id()) && der::write(&mut out, der::OCTET_STRING, first))?;
+            // Room for the padding, which is never longer than a block.
+            done(der::append(&mut data, content) && der::append(&mut data, &[0u8; 16]))?;
+            let Some(cipher) = ciphers::Kind::Aes.key(&key) else { return Err(Fault::Refused(Refusal::Malformed)) };
+            let Some(end) = cipher.encrypt_cbc_padded(first, data.as_mut_slice(), content.len()) else { return Err(Fault::Refused(Refusal::Malformed)) };
+            data.truncate(end);
+        }
+    }
+    done(der::enclose(&mut out, algorithm, der::SEQUENCE) && der::write(&mut out, der::context(0, false), &data) && der::enclose(&mut out, start, der::SEQUENCE))?;
+    if is_checked {
+        if !attributes.is_empty() {
+            done(der::write(&mut out, der::context(1, true), &attributes))?;
+        }
+        done(der::write(&mut out, der::OCTET_STRING, &mac))?;
+    }
+
+    done(der::enclose(&mut out, 0, der::SEQUENCE) && der::enclose(&mut out, 0, der::context(0, true)))?;
+    let mut whole = Vec::new();
+    done(der::write(&mut whole, der::OBJECT_IDENTIFIER, if is_checked { AUTH_ENVELOPED_DATA } else { ENVELOPED_DATA }) && der::append(&mut whole, &out)
+        && der::enclose(&mut whole, 0, der::SEQUENCE))?;
+    Ok(whole)
+}
+
+/// Adds the document's key for one recipient. The answer is whether that is one of the newer kinds of RecipientInfo.
+fn add(out: &mut Vec<u8>, to: &To, suite: Suite, key: &[u8; 32]) -> Result<bool, Fault> {
+    let c = &to.certificate;
+    let public = match PublicKey::read(c.key) {
+        Ok(public) => public,
+        Err(e) => return Err(Fault::Refused(e)),
+    };
+    let (_, is_ukrainian) = usage(c)?;
+    if is_ukrainian != suite.is_ukrainian() {
+        return Err(Fault::Mixed);
+    }
+    match &public {
+        PublicKey::Dstu4145(theirs, sbox) => add_dstu(out, to, theirs, sbox, suite, key)?,
+        PublicKey::Ec(curve, theirs) => add_curve(out, to, *curve, theirs, key)?,
+        PublicKey::Rsa(theirs, _) => {
+            add_rsa(out, to, theirs, key)?;
+            return Ok(false);
+        }
+        _ => return Err(Fault::KeyKind),
+    }
+    Ok(true)
+}
+
+/// An AlgorithmIdentifier of a hash, or of a mask, around whatever is behind `start`.
+fn sha256_named(out: &mut Vec<u8>, start: usize) -> bool {
+    let own = out.len();
+    der::write(out, der::OBJECT_IDENTIFIER, SHA256) && der::append(out, NULL) && der::enclose(out, own, der::SEQUENCE) && (start == own || der::enclose(out, start, der::SEQUENCE))
+}
+
+/// Adds a KeyTransRecipientInfo: the document's key, encrypted with the recipient's.
+fn add_rsa(out: &mut Vec<u8>, to: &To, theirs: &rsa::PublicKey, key: &[u8; 32]) -> Result<(), Fault> {
+    let c = &to.certificate;
+    let whole = out.len();
+    done(der::write_small(out, 0))?;
+    let start = out.len();
+    done(der::write(out, der::SEQUENCE, c.issuer) && der::write(out, der::INTEGER, c.serial) && der::enclose(out, start, der::SEQUENCE))?;
+
+    let how = out.len();
+    done(der::write(out, der::OBJECT_IDENTIFIER, RSA_OAEP))?;
+    let parameters = out.len();
+    done(sha256_named(out, parameters) && der::enclose(out, parameters, der::context(0, true)))?;
+    let mask = out.len();
+    done(der::write(out, der::OBJECT_IDENTIFIER, MGF1) && sha256_named(out, mask) && der::enclose(out, mask, der::context(1, true)))?;
+    done(der::enclose(out, parameters, der::SEQUENCE) && der::enclose(out, how, der::SEQUENCE))?;
+
+    let size = theirs.size();
+    let mut sealed = [0u8; rsa::LONGEST];
+    if size > rsa::LONGEST || !theirs.encrypt_oaep(&Oaep::new(Hash::Sha256), key, &to.random[..32], &mut sealed[..size]) {
+        return Err(Fault::KeyKind);
+    }
+    done(der::write(out, der::OCTET_STRING, &sealed[..size]) && der::enclose(out, whole, der::SEQUENCE))
+}
+
+/// Adds a KeyAgreeRecipientInfo for a key on one of the usual curves (RFC 5753).
+fn add_curve(out: &mut Vec<u8>, to: &To, curve: Curve, theirs: &[u8], key: &[u8; 32]) -> Result<(), Fault> {
+    // The hash is about as strong as the curve, and `how` names it: 1.3.132.1.11 and its number.
+    let (hash, number) = match curve.size() {
+        32 => (Hash::Sha256, 1u8),
+        48 => (Hash::Sha384, 2),
+        _ => (Hash::Sha512, 3),
+    };
+    let size = curve.size();
+    if size > 66 {
+        return Err(Fault::KeyKind);
+    }
+    let (mut own, mut point) = ([0u8; 66], [0u8; 133]);
+    let mut is_made = false;
+    for n in 0..TRIES {
+        let a = Hash::Sha512.hmac(&to.random[..64], &[n, 0]);
+        let b = Hash::Sha512.hmac(&to.random[..64], &[n, 1]);
+        for i in 0..size {
+            own[i] = if i < 64 { a.bytes().get(i).copied().unwrap_or(0) } else { b.bytes().get(i - 64).copied().unwrap_or(0) };
+        }
+        // P-521 has one bit in its first byte.
+        if size == 66 {
+            own[0] = own[0] & 1;
+        }
+        if curve.public_key(&own[..size], &mut point[..2 * size + 1]) {
+            is_made = true;
+            break;
+        }
+    }
+    if !is_made {
+        return Err(Fault::Refused(Refusal::Malformed));
+    }
+
+    let mut name = Vec::new();
+    done(der::write(&mut name, der::OBJECT_IDENTIFIER, AES256_WRAP) && der::enclose(&mut name, 0, der::SEQUENCE))?;
+    let Some(info) = shared_info(&name, 32, None) else { return Err(Fault::Refused(Refusal::NoMemory)) };
+    let Some(with) = agreed_ec(curve, &own[..size], theirs, hash, &info) else { return Err(Fault::Refused(Refusal::Mismatch)) };
+    let mut wrapped = [0u8; 40];
+    if !Aes::new256(&with).wrap(key, &mut wrapped) {
+        return Err(Fault::Refused(Refusal::Malformed));
+    }
+
+    let whole = out.len();
+    done(der::write_small(out, 3))?;
+    let start = out.len();
+    done(der::write(out, der::OBJECT_IDENTIFIER, EC_KEY) && der::enclose(out, start, der::SEQUENCE))?;
+    let bits = out.len();
+    done(der::append(out, &[0]) && der::append(out, &point[..2 * size + 1]) && der::enclose(out, bits, der::BIT_STRING))?;
+    done(der::enclose(out, start, der::context(1, true)) && der::enclose(out, start, der::context(0, true)))?;
+    let start = out.len();
+    done(der::write(out, der::OBJECT_IDENTIFIER, &[0x2b, 0x81, 0x04, 0x01, 0x0b, number]) && der::append(out, &name) && der::enclose(out, start, der::SEQUENCE))?;
+    finish(out, to, whole, &wrapped)
+}
+
+/// The end of a KeyAgreeRecipientInfo that starts at `whole`: one recipient in a list of their own.
+fn finish(out: &mut Vec<u8>, to: &To, whole: usize, wrapped: &[u8]) -> Result<(), Fault> {
+    let c = &to.certificate;
+    let start = out.len();
+    done(der::write(out, der::SEQUENCE, c.issuer) && der::write(out, der::INTEGER, c.serial) && der::enclose(out, start, der::SEQUENCE)
+        && der::write(out, der::OCTET_STRING, wrapped) && der::enclose(out, start, der::SEQUENCE) && der::enclose(out, start, der::SEQUENCE)
+        && der::enclose(out, whole, der::context(1, true)))
+}
+
+/// Adds a KeyAgreeRecipientInfo for a DSTU 4145 key, with a new key of the sender's.
+fn add_dstu(out: &mut Vec<u8>, to: &To, theirs: &dstu4145::PublicKey, sbox: &Sbox, suite: Suite, key: &[u8; 32]) -> Result<(), Fault> {
+    // The new key is on the same curve, and says so with the same parameters.
+    let (algorithm, _) = match one(to.certificate.key, der::SEQUENCE) {
+        Ok(v) => v,
+        Err(e) => return Err(Fault::Refused(e)),
+    };
+    match one(algorithm, der::OBJECT_IDENTIFIER) {
+        // A few certificates have keys with their highest byte first (1.2.804.2.1.1.1.1.3.1.1.1.1), which others don't expect here.
+        Ok((id, _)) => if id.len() == 13 { return Err(Fault::Refused(Refusal::Unsupported(Id::new(id)))) },
+        Err(e) => return Err(Fault::Refused(e)),
+    }
+    let curve = theirs.curve();
+    let mut secret = [0u8; 64];
+    secret.copy_from_slice(&to.random[..64]);
+    let Some(own) = curve.generate(&secret) else { return Err(Fault::Refused(Refusal::Malformed)) };
+    let mut point = [0u8; dstu4145::KEY];
+    let point = &mut point[..curve.size()];
+    if !own.public_key().write(point) {
+        return Err(Fault::Refused(Refusal::Malformed));
+    }
+    let is_new = suite == Suite::Kupyna;
+    let (hash, name, how) = if is_new {
+        (dstu4145::Hash::Kupyna256, KALYNA_WRAP, b"\x2a\x86\x24\x02\x01\x01\x01\x01\x03\x07")
+    } else {
+        (dstu4145::Hash::Gost34311, GOST_WRAP, b"\x2a\x86\x24\x02\x01\x01\x01\x01\x03\x04")
+    };
+    let mut wrap = Vec::new();
+    done(der::write(&mut wrap, der::OBJECT_IDENTIFIER, name) && der::append(&mut wrap, NULL) && der::enclose(&mut wrap, 0, der::SEQUENCE))?;
+    let Some(info) = shared_info(&wrap, 32, None) else { return Err(Fault::Refused(Refusal::NoMemory)) };
+    let Some(with) = agreed_dstu(&own, theirs, hash, true, &info) else { return Err(Fault::Refused(Refusal::Mismatch)) };
+
+    let whole = out.len();
+    done(der::write_small(out, 3))?;
+    let start = out.len();
+    done(der::write(out, der::SEQUENCE, algorithm))?;
+    let bits = out.len();
+    done(der::append(out, &[0]) && der::write(out, der::OCTET_STRING, point) && der::enclose(out, bits, der::BIT_STRING))?;
+    done(der::enclose(out, start, der::context(1, true)) && der::enclose(out, start, der::context(0, true)))?;
+    let start = out.len();
+    done(der::write(out, der::OBJECT_IDENTIFIER, how) && der::append(out, &wrap) && der::enclose(out, start, der::SEQUENCE))?;
+    if is_new {
+        let mut first = [0u8; 32];
+        first.copy_from_slice(&to.random[64..]);
+        finish(out, to, whole, &kalyna::wrap_key(&with, &first, key))
+    } else {
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&to.random[64..72]);
+        finish(out, to, whole, &Gost28147::new(&with, sbox).wrap(&first, key))
+    }
+}
