@@ -1,0 +1,861 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What `checkzone`, `compilezone` and `signzone` share: a zone file read (following `$INCLUDE`), loaded, checked, and
+//! reported as BIND 9.20's `named-checkzone` and `named-compilezone` report it, with their exit codes.
+//!
+//! - **Messages, in BIND's order:** what is found while reading (out-of-zone records, TTL defaults, a missing final
+//!   newline) and the findings BIND makes while reading (TTL warnings, check-names, wildcards) by line; then the
+//!   findings about the loaded zone; then `loaded serial N` and `OK`, or `not loaded due to errors.` and exit 1.
+//! - **Where BIND stops loading** (a read error, an SOA below the apex, a CNAME beside data, an RRset too big):
+//!   what came before that line, the error, then `loading from master file FILE failed: REASON`. BIND's further
+//!   lines after it stops (`file does not end with newline`, `unexpected end of input`) aren't written.
+//! - **compilezone** writes the zone in BIND's full style, to standard output (its messages then go to standard
+//!   error) or to a file.
+//!
+//! A file can also hold a zone transfer's messages, as `dig +save` keeps them (`Format::Transfer`). A transfer that isn't whole
+//! is refused with the message and record at fault (`zone::transfer`), and nothing is checked or written. In the other
+//! messages, a record's line is its place in the transfer.
+//!
+//! Files are read and written through `openat2` (or `openat`, where there is none), `pread64` and `write`. Messages about
+//! records in a `$INCLUDE` file carry the including file's name: the zone doesn't keep which file a record came
+//! from yet.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use zone::report::{self, Note};
+use zone::transfer::{self, Broken, Transfer};
+use zone::{check, Added, Code, Finding, ReadError, Reader, Severity, Step, TtlFrom, What, Zone, ZoneError};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+/// The most `$INCLUDE` files open at once.
+const INCLUDE_DEPTH: usize = 8;
+const LINE_MOST: usize = 1 << 17;
+/// The most of a word that an error quotes.
+const WORD_MOST: usize = 2048;
+
+/// What to do with a loaded zone.
+#[derive(Clone, Copy, Drop)]
+pub enum Mode<'a> {
+    Check,
+    /// Write it to this path, `-` for standard output.
+    Compile { output: &'a [u8] },
+}
+
+/// What a file holds.
+#[derive(Clone, Copy, Drop)]
+pub enum Format {
+    /// A zone file.
+    Text,
+    /// An AXFR's messages, each after its length.
+    Transfer,
+}
+
+/// Writes all of it, or false.
+pub fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent: usize = 0;
+    for _ in 0..1 << 20 {
+        if sent >= bytes.len() {
+            return true;
+        }
+        let Some(rest) = bytes.get(sent..) else { return false };
+        let n = sys::write(fd, rest);
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        sent += n as usize;
+    }
+    false
+}
+
+/// Whether `bytes` ends at its first zero, as Linux's paths do: `specs.linux`'s own definition, clause by clause.
+pub fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ linux.ends_at_first_zero bytes.now }
+{
+    match bytes.split_first() {
+        Some((first, rest)) => {
+            if *first == 0 { rest.is_empty() } else { ends_at_first_zero(rest) }
+        }
+        None => false,
+    }
+}
+
+/// `path` with its zero, in `buf`, if Linux can take it.
+fn terminated<'b>(path: &[u8], buf: &'b mut [u8; 4096]) -> Option<&'b [u8]> {
+    if path.len() >= buf.len() {
+        return None;
+    }
+    for k in 0..path.len() {
+        if k >= buf.len() {
+            return None;
+        }
+        buf[k] = path[k];
+    }
+    if path.len() >= buf.len() {
+        return None;
+    }
+    buf[path.len()] = 0;
+    buf.get(..path.len() + 1)
+}
+
+/// A file's bytes, read through `pread64` into a Vec that may run out of room without aborting.
+pub fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; 4096];
+    let string = terminated(path, &mut name)?;
+    if !(ends_at_first_zero(string) && string.len() <= 4096) {
+        return None;
+    }
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, string, &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, string, 0x80100, 0);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let mut failed = false;
+    for _ in 0..1 << 16 {
+        let n = sys::pread64(fd, &mut chunk, bytes.len());
+        if n == 0 {
+            break;
+        }
+        if n < 0 || n as usize > chunk.len() {
+            failed = true;
+            break;
+        }
+        let Some(got) = chunk.get(..n as usize) else {
+            failed = true;
+            break;
+        };
+        if append(&mut bytes, got).is_none() {
+            failed = true;
+            break;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    if failed { None } else { Some(bytes) }
+}
+
+/// Writes `bytes` to a file, created or emptied first.
+fn write_file(path: &[u8], bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; 4096];
+    let Some(string) = terminated(path, &mut name) else { return false };
+    if !(ends_at_first_zero(string) && string.len() <= 4096) {
+        return false;
+    }
+    // struct open_how: O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC, mode 0644.
+    let how = [0x41u8, 3, 8, 0, 0, 0, 0, 0, 0xa4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, string, &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, string, 0x80341, 0x1a4);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return false;
+    }
+    let fd = fd as u32;
+    let ok = write_all(fd, bytes);
+    unsafe {
+        sys::close(fd);
+    }
+    ok
+}
+
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// Linux's answer to a call that it doesn't have. Rosetta, which runs x86-64 programs in Docker on Apple silicon,
+/// has no `openat2`, and systemd hides it from a service with `DynamicUser=`. `openat` then does the same, as no
+/// `RESOLVE_` flag is asked for.
+const ENOSYS: isize = -38;
+
+/// One message line waiting to be written, by its line in the file.
+#[derive(Clone, Copy, Drop)]
+struct Pending {
+    line: usize,
+    seq: usize,
+    start: usize,
+    end: usize,
+}
+
+/// The messages found while reading, held until they can be written in order.
+#[derive(Drop)]
+struct Messages {
+    text: Vec<u8>,
+    lines: Vec<Pending>,
+}
+
+impl Messages {
+    fn add(&mut self, line: usize, bytes: &[u8]) -> bool {
+        let start = self.text.len();
+        if self.text.try_reserve(bytes.len()).is_err() {
+            return false;
+        }
+        for k in 0..bytes.len() {
+            if self.text.push_within_capacity(bytes[k]).is_err() {
+                return false;
+            }
+        }
+        let p = Pending { line, seq: self.lines.len(), start, end: self.text.len() };
+        if self.lines.try_reserve(1).is_err() {
+            return false;
+        }
+        self.lines.push_within_capacity(p).is_ok()
+    }
+
+    /// Sorted by line, then by the order they were added (an insertion sort: few messages, mostly in order).
+    fn sort(&mut self) {
+        let n = self.lines.len();
+        for i in 1..n {
+            let mut j = i;
+            for _ in 0..n {
+                if j == 0 || j >= self.lines.len() {
+                    break;
+                }
+                let (a, b) = (self.lines[j - 1], self.lines[j]);
+                if a.line < b.line || (a.line == b.line && a.seq <= b.seq) {
+                    break;
+                }
+                self.lines[j - 1] = b;
+                self.lines[j] = a;
+                j -= 1;
+            }
+        }
+    }
+
+    /// Writes those before `before` (a line), in order.
+    fn flush(&self, fd: u32, before: usize) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        for k in 0..self.lines.len() {
+            let Some(p) = self.lines.get(k) else { break };
+            if p.line >= before {
+                break;
+            }
+            let Some(t) = self.text.get(p.start..p.end) else { return false };
+            if !write_all(fd, t) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What reading the files ended with.
+#[derive(Clone, Copy, Drop)]
+enum Read {
+    Done,
+    Failed { error: ReadError, word: [u8; WORD_MOST], word_len: usize },
+    NoFile,
+    OverBudget,
+    NotWhole(Broken),
+}
+
+/// What reading keeps beside the zone: BIND's messages, and where each run of records starts (`Reader::run`).
+#[derive(Drop)]
+struct Notes {
+    messages: Messages,
+    /// By run: the line it starts on.
+    runs: Vec<usize>,
+    rfc1035_noted: bool,
+    /// The time to hold signatures against.
+    now: Option<u32>,
+    /// The line of the first signature that has expired: BIND notes no other.
+    expired: Option<usize>,
+}
+
+impl Notes {
+    /// Keeps the line of a signature that has expired, if it is the first.
+    fn hold_to_time(&mut self, line: usize, kind: u16, data: &[u8]) {
+        let Some(now) = self.now else { return };
+        if kind != 46 || self.expired.is_some() {
+            return;
+        }
+        let Some(e) = data.get(8..12) else { return };
+        let expiration = ((e[0] as u32) << 24) | ((e[1] as u32) << 16) | ((e[2] as u32) << 8) | (e[3] as u32);
+        // RFC 4034 §3.1.5: times compare as serial numbers.
+        let past = now.wrapping_sub(expiration);
+        if past != 0 && past < 0x8000_0000 {
+            self.expired = Some(line);
+        }
+    }
+
+    /// Keeps the line of the reader's run, if it is new. False if there is no memory for it.
+    fn keep_run(&mut self, reader: &Reader<'_>) -> bool {
+        let run = reader.run();
+        for _ in 0..3 {
+            if self.runs.len() > run {
+                return true;
+            }
+            if self.runs.try_reserve(1).is_err() || self.runs.push_within_capacity(reader.run_line()).is_err() {
+                return false;
+            }
+        }
+        self.runs.len() > run
+    }
+}
+
+/// Reads `text` (and its `$INCLUDE` files) into `zone`, noting what BIND notes while reading.
+fn read_into(
+    text: &[u8],
+    reader: &mut Reader<'_>,
+    zone: &mut Zone,
+    file: &[u8],
+    depth: usize,
+    notes: &mut Notes,
+) -> Read
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut buf = [0u8; LINE_MOST];
+    let mut data = [0u8; 65535];
+    let mut line_text = [0u8; 2048];
+    // Each step takes a line, or the next record of a `$GENERATE`: how many isn't the text's length to say.
+    for _ in 0..usize::MAX {
+        let step = reader.next(&mut buf, &mut data);
+        if !notes.keep_run(reader) {
+            return Read::OverBudget;
+        }
+        if let Some((line, owner)) = reader.outside() {
+            let n = report::note_line(file, line, Note::OutOfZone { owner }, &mut line_text);
+            let _ = notes.messages.add(line, &line_text[..n]);
+        }
+        if let Some(owner) = reader.inherited() {
+            let line = match &step {
+                Ok(Step::Record(r)) => r.line,
+                Err(e) => e.line,
+                _ => 0,
+            };
+            let n = report::note_line(file, line, Note::InheritedOwner { owner, origin: reader.origin() }, &mut line_text);
+            let _ = notes.messages.add(line, &line_text[..n]);
+        }
+        match step {
+            Ok(Step::End) => return Read::Done,
+            Ok(Step::Record(r)) => {
+                let Some(d) = data.get(..r.data_len) else { return Read::OverBudget };
+                match r.ttl_from {
+                    TtlFrom::SoaMinimum => {
+                        // BIND gives no RFC 1035 note after this one.
+                        notes.rfc1035_noted = true;
+                        let n = report::note_line(file, r.line, Note::SoaMinimum, &mut line_text);
+                        let _ = notes.messages.add(r.line, &line_text[..n]);
+                    }
+                    TtlFrom::Previous => {
+                        // BIND doesn't note it for `$GENERATE`.
+                        if !r.generated && !notes.rfc1035_noted {
+                            notes.rfc1035_noted = true;
+                            let n = report::note_line(file, r.line, Note::Rfc1035Ttl, &mut line_text);
+                            let _ = notes.messages.add(r.line, &line_text[..n]);
+                        }
+                    }
+                    _ => {}
+                }
+                if r.ttl_capped {
+                    let n = report::note_line(file, r.line, Note::TtlCapped { ttl: r.ttl_written }, &mut line_text);
+                    let _ = notes.messages.add(r.line, &line_text[..n]);
+                }
+                let added = zone.add(&r, d);
+                // BIND skips what is outside the zone, and what `$GENERATE` makes.
+                if let (Ok(Added::Kept), false) = (&added, r.generated) {
+                    notes.hold_to_time(r.line, r.kind, d);
+                }
+                match added {
+                    Ok(Added::Kept) => {
+                        if !r.generated && !reader.has_default_ttl() {
+                            if let Some(ttl) = zone.kept_ttl() {
+                                reader.settle_ttl(ttl);
+                            }
+                        }
+                    }
+                    // For the others, the reader said so when their owner was written.
+                    Ok(Added::OutOfZone) if !r.generated => {}
+                    Ok(Added::OutOfZone) => {
+                        let n = report::note_line(file, r.line, Note::OutOfZone { owner: r.owner() }, &mut line_text);
+                        let _ = notes.messages.add(r.line, &line_text[..n]);
+                    }
+                    Err(ZoneError::OverBudget) | Err(ZoneError::NoMemory) | Err(ZoneError::Unordered) => return Read::OverBudget,
+                }
+            }
+            Ok(Step::Include { line, path_start, path_end, origin, origin_len }) => {
+                if depth >= INCLUDE_DEPTH {
+                    return Read::Failed {
+                        error: ReadError { line, what: What::Directive, word_start: 0, word_end: 0 },
+                        word: [0u8; WORD_MOST],
+                        word_len: 0,
+                    };
+                }
+                let Some(path) = buf.get(path_start..path_end) else { return Read::NoFile };
+                let mut name = [0u8; 4096];
+                let mut name_len: usize = 0;
+                for k in 0..path.len() {
+                    if path[k] != b'"' && name_len < name.len() {
+                        name[name_len] = path[k];
+                        name_len += 1;
+                    }
+                }
+                let Some(name) = name.get(..name_len) else { return Read::NoFile };
+                let Some(sub) = read_file(name) else { return Read::NoFile };
+                let Some(o) = origin.get(..origin_len) else { return Read::NoFile };
+                let Some(mut nested) = reader.nested(sub.as_slice(), o) else { return Read::NoFile };
+                match read_into(sub.as_slice(), &mut nested, zone, file, depth + 1, notes) {
+                    Read::Done => reader.resume(&nested),
+                    other => return other,
+                }
+            }
+            Err(e) => {
+                let mut word = [0u8; WORD_MOST];
+                let mut word_len: usize = 0;
+                if let Some(w) = buf.get(e.word_start..e.word_end) {
+                    for k in 0..w.len() {
+                        if word_len < word.len() {
+                            word[word_len] = w[k];
+                            word_len += 1;
+                        }
+                    }
+                }
+                // BIND warns of a TTL as it reads it, before it gets to the error.
+                if let Some(ttl) = reader.over_ttl() {
+                    let n = report::note_line(file, e.line, Note::TtlCapped { ttl }, &mut line_text);
+                    let _ = notes.messages.add(e.line, &line_text[..n]);
+                }
+                return Read::Failed { error: e, word, word_len };
+            }
+        }
+    }
+    Read::OverBudget
+}
+
+/// Reads a transfer's messages into `zone`, noting what BIND would of the same records in a file.
+fn read_transfer(stream: &[u8], origin: &[u8], zone: &mut Zone, file: &[u8], notes: &mut Notes) -> Read {
+    let mut data = [0u8; 65535];
+    let mut line_text = [0u8; 2048];
+    let Some(mut t) = Transfer::new(stream, origin) else { return Read::NoFile };
+    for _ in 0..usize::MAX {
+        let r = match t.next(&mut data) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Read::Done,
+            Err(broken) => return Read::NotWhole(broken),
+        };
+        // Runs come one after the other.
+        if notes.runs.len() <= r.run && (notes.runs.try_reserve(1).is_err() || notes.runs.push_within_capacity(r.line).is_err()) {
+            return Read::OverBudget;
+        }
+        if r.ttl_capped {
+            let n = report::note_line(file, r.line, Note::TtlCapped { ttl: r.ttl_written }, &mut line_text);
+            let _ = notes.messages.add(r.line, &line_text[..n]);
+        }
+        let Some(d) = data.get(..r.data_len) else { return Read::OverBudget };
+        notes.hold_to_time(r.line, r.kind, d);
+        if zone.add(&r, d).is_err() {
+            return Read::OverBudget;
+        }
+    }
+    Read::OverBudget
+}
+
+/// Whether `named-compilezone` reports a finding: it doesn't check names (`-k ignore`) or warn of non-terminal
+/// wildcards (`-W ignore`).
+fn compile_reports(code: Code) -> bool {
+    match code {
+        Code::BadOwnerName | Code::BadTargetName | Code::NonTerminalWildcard => false,
+        _ => true,
+    }
+}
+
+/// Whether `named-compilezone` refuses a zone for a finding `named-checkzone` only warns of: an MX or SRV that
+/// points at a CNAME, or below a DNAME (`-M fail`, `-S fail`).
+fn compile_fails(code: Code) -> bool {
+    match code {
+        Code::MxTargetCname | Code::SrvTargetCname | Code::MxTargetDname | Code::SrvTargetDname => true,
+        _ => false,
+    }
+}
+
+/// The SOA serial at the apex, and whether BIND would call the zone signed: a DNSKEY at the apex, signed, and an
+/// NSEC or NSEC3PARAM there.
+fn serial_and_signed(zone: &Zone) -> (u32, bool) {
+    let (mut serial, mut dnskey, mut dnskey_signed, mut chain) = (0u32, false, false, false);
+    for k in 0..zone.len() {
+        let Some(rr) = zone.get(k) else { break };
+        if zone::compare_names(rr.owner, zone.origin()) != 0 {
+            break;
+        }
+        match rr.kind {
+            6 => {
+                let n = rr.data.len();
+                if n >= 20 {
+                    if let Some(b) = rr.data.get(n - 20..n - 16) {
+                        serial = ((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32);
+                    }
+                }
+            }
+            48 => dnskey = true,
+            47 | 51 => chain = true,
+            46 => {
+                if let (Some(h), Some(l)) = (rr.data.first(), rr.data.get(1)) {
+                    if ((*h as u16) << 8 | *l as u16) == 48 {
+                        dnskey_signed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (serial, dnskey && dnskey_signed && chain)
+}
+
+/// A finding that stops BIND.
+#[derive(Clone, Copy, Drop)]
+struct Stop {
+    /// When BIND meets it: its block, then which of one block's findings comes first.
+    order: (usize, usize),
+    /// The messages written before it are those of the lines before this one.
+    before: usize,
+    finding: usize,
+}
+
+fn stop_at(code: Code, block: usize, generated: bool, line: usize, runs: &Vec<usize>, finding: usize) -> Stop {
+    // BIND finds an SOA out of place as it reads it, and a generated record's faults as it makes it.
+    if let Code::SoaNotAtApex = code {
+        return Stop { order: (block.saturating_sub(1), 0), before: line.saturating_add(1), finding };
+    }
+    let rank = if let Code::SingletonMany = code { 0 } else { 1 };
+    let before = if generated {
+        line.saturating_add(1)
+    } else {
+        // Added when the next run starts, or the text ends.
+        match runs.get(Zone::run_of_block(block).saturating_add(1)) {
+            Some(next) => *next,
+            None => usize::MAX,
+        }
+    };
+    Stop { order: (block, rank), before, finding }
+}
+
+/// Loads `file` with `origin` (text, as given), reports as BIND does, and for `Compile` writes the zone. Returns the
+/// exit code. Signatures are held against `now`, in seconds since 1970 modulo 2^32, if it is given.
+pub fn run(origin_text: &[u8], file: &[u8], format: Format, mode: Mode<'_>, now: Option<u32>, quiet: bool, budget: usize) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let (fd, compile) = match mode {
+        Mode::Compile { output } => (messages_to(output), true),
+        Mode::Check => (1, false),
+    };
+    let Some(zone) = checked(origin_text, file, format, compile, fd, now, quiet, budget) else { return 1 };
+    if let Mode::Compile { output } = mode {
+        if !write_zone(&zone, output) {
+            return 1;
+        }
+        if messages_to(output) == 1 && !quiet {
+            let _ = write_all(fd, b"dump zone to ") && write_all(fd, output) && write_all(fd, b"...done\n");
+        }
+    }
+    if !quiet && !write_all(fd, b"OK\n") {
+        return 1;
+    }
+    0
+}
+
+/// Where the messages go when the zone goes to `output`: to standard error if that is `-`, standard output.
+pub fn messages_to(output: &[u8]) -> u32 {
+    if output.len() == 1 && output[0] == b'-' { 2 } else { 1 }
+}
+
+/// Writes the zone in BIND's full style, to a file or, for `-`, to standard output.
+pub fn write_zone(zone: &Zone, output: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(dump) = dump_zone(zone) else { return false };
+    if messages_to(output) == 2 { write_all(1, dump.as_slice()) } else { write_file(output, dump.as_slice()) }
+}
+
+/// Loads `file` with `origin` (text, as given) and reports as BIND does, to `fd`: with the checks of `named-compilezone` if
+/// `compile`, or of `named-checkzone`. `None` if they refuse the zone.
+pub fn checked(origin_text: &[u8], file: &[u8], format: Format, compile: bool, fd: u32, now: Option<u32>, quiet: bool, budget: usize) -> Option<Zone>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut origin = [0u8; 255];
+    let Ok(origin_len) = dnswire::name_from_text(origin_text, b"\0", 0, &mut origin, 0) else {
+        let _ = !quiet && write_all(2, b"bad zone name\n");
+        return None;
+    };
+    let Some(origin) = origin.get(..origin_len) else { return None };
+    let mut line_text = [0u8; 2048];
+    let Some(text) = read_file(file) else {
+        if !quiet {
+            let n = report::failed_lines(origin, file, Some(b"file not found"), &mut line_text);
+            let _ = write_all(fd, &line_text[..n]);
+        }
+        return None;
+    };
+    let Some(mut zone) = Zone::new(origin, budget) else { return None };
+    let mut notes = Notes { messages: Messages { text: Vec::new(), lines: Vec::new() }, runs: Vec::new(), rfc1035_noted: false, now, expired: None };
+    let read = match format {
+        Format::Text => {
+            let Some(mut reader) = Reader::new(text.as_slice(), origin, 1) else { return None };
+            read_into(text.as_slice(), &mut reader, &mut zone, file, 0, &mut notes)
+        }
+        Format::Transfer => read_transfer(text.as_slice(), origin, &mut zone, file, &mut notes),
+    };
+    if let Read::NotWhole(broken) = read {
+        if !quiet {
+            let n = transfer::broken_line(file, &broken, &mut line_text);
+            let _ = write_all(fd, &line_text[..n]);
+            let n = report::failed_lines(origin, file, Some(b"not a whole transfer"), &mut line_text);
+            let _ = write_all(fd, &line_text[..n]);
+        }
+        return None;
+    }
+    let last_run = notes.runs.len().saturating_sub(1);
+    let Notes { mut messages, runs, expired, .. } = notes;
+    // A last line without its newline.
+    let last_line = {
+        let mut lines: usize = 1;
+        for k in 0..text.len() {
+            if text[k] == b'\n' && k + 1 < text.len() {
+                lines = lines.saturating_add(1);
+            }
+        }
+        lines
+    };
+    if let (Read::Done, Format::Text) = (read, format) {
+        if let Some(last) = text.last() {
+            if *last != b'\n' {
+                let n = report::note_line(file, last_line, Note::NoFinalNewline, &mut line_text);
+                let _ = messages.add(last_line, &line_text[..n]);
+            }
+        }
+    }
+    zone.finish();
+    let mut findings = [Finding { code: Code::NoSoa, record: 0, target_at: 0, value: 0 }; 4096];
+    let (count, more) = check(&zone, &mut findings);
+    // The findings BIND makes while reading go with the notes, by line; the first that stops loading, stops it.
+    // BIND meets them block by block (`Rr::block`): one still open when an error ended the reading was never added.
+    let open = match read {
+        Read::Failed { .. } => Zone::block_of_run(last_run),
+        _ => usize::MAX,
+    };
+    let mut stop: Option<Stop> = None;
+    let mut out = [0u8; 8192];
+    for i in 0..4096 {
+        if i >= count {
+            break;
+        }
+        let f = findings[i];
+        if !report::is_line_finding(f.code) || (compile && !compile_reports(f.code)) {
+            continue;
+        }
+        let line = match zone.get(f.record) {
+            Some(rr) => rr.line,
+            None => 0,
+        };
+        let n = report::finding_line(&zone, file, &f, &mut out);
+        if report::stops_loading(f.code).is_some() {
+            let (block, generated) = match zone.get(f.record) {
+                Some(rr) => (rr.block, rr.generated),
+                None => (0, false),
+            };
+            let s = stop_at(f.code, block, generated, line, &runs, i);
+            let earlier = match stop {
+                Some(best) => s.order < best.order,
+                None => true,
+            };
+            if earlier && s.order.0 < open {
+                stop = Some(s);
+            }
+            continue;
+        }
+        let _ = messages.add(line, &out[..n]);
+    }
+    // The last that BIND says of its line.
+    if let Some(line) = expired {
+        let n = report::note_line(file, line, Note::SignatureExpired, &mut line_text);
+        let _ = messages.add(line, &line_text[..n]);
+    }
+    messages.sort();
+    // A read error stops loading at its line, if nothing did before.
+    let failed_first = stop.is_none();
+    if let (Read::Failed { error, word, word_len }, true) = (read, failed_first) {
+        if !quiet {
+            let _ = messages.flush(fd, error.line.saturating_add(1));
+            let w = word.get(..word_len).unwrap_or(b"");
+            let n = report::read_error_line(file, error.line, &error.what, w, &mut out);
+            let _ = write_all(fd, &out[..n]);
+            let n = report::failed_lines(origin, file, Some(report::failure_reason(&error.what, w)), &mut out);
+            let _ = write_all(fd, &out[..n]);
+        }
+        return None;
+    }
+    if let Read::NoFile | Read::OverBudget = read {
+        if !quiet {
+            let reason: &[u8] = if let Read::OverBudget = read { b"out of memory" } else { b"file not found" };
+            let n = report::failed_lines(origin, file, Some(reason), &mut out);
+            let _ = write_all(fd, &out[..n]);
+        }
+        return None;
+    }
+    if let Some(Stop { before, finding, .. }) = stop {
+        if !quiet {
+            let _ = messages.flush(fd, before);
+            let Some(f) = findings.get(finding) else { return None };
+            let n = report::finding_line(&zone, file, f, &mut out);
+            let _ = write_all(fd, &out[..n]);
+            let n = report::failed_lines(origin, file, report::stops_loading(f.code), &mut out);
+            let _ = write_all(fd, &out[..n]);
+        }
+        return None;
+    }
+    if !quiet && !messages.flush(fd, usize::MAX) {
+        return None;
+    }
+    // The findings about the loaded zone, and whether any is an error.
+    let mut failed = false;
+    let mut apex_failed = false;
+    for i in 0..4096 {
+        if i >= count {
+            break;
+        }
+        apex_failed = apex_failed || findings[i].code.ends_targets();
+    }
+    for i in 0..4096 {
+        if i >= count {
+            break;
+        }
+        let f = findings[i];
+        if report::is_line_finding(f.code) || (compile && !compile_reports(f.code)) || (apex_failed && f.code.is_target()) {
+            continue;
+        }
+        if let Severity::Error = f.code.severity() {
+            failed = true;
+        }
+        if compile && compile_fails(f.code) {
+            failed = true;
+        }
+        if !quiet {
+            let n = report::finding_line(&zone, file, &f, &mut out);
+            let _ = write_all(fd, &out[..n]);
+        }
+    }
+    if more && !quiet {
+        let _ = write_all(fd, b"more findings than can be listed\n");
+    }
+    if failed {
+        if !quiet {
+            let n = report::failed_lines(origin, file, None, &mut out);
+            let _ = write_all(fd, &out[..n]);
+        }
+        return None;
+    }
+    let (serial, signed) = serial_and_signed(&zone);
+    if !quiet {
+        let n = report::loaded_line(origin, serial, signed, &mut out);
+        let _ = write_all(fd, &out[..n]);
+    }
+    Some(zone)
+}
+
+/// Loads the zone file `file` with `origin` (text) for a server: finished, or `None` if it can't be read whole or
+/// `checkzone` would refuse it.
+pub fn load(origin_text: &[u8], file: &[u8], budget: usize) -> Option<Zone>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let text = read_file(file)?;
+    load_text(origin_text, text.as_slice(), file, budget)
+}
+
+/// As `load`, for a caller that has read the file: `text` is what is in it. Files that it includes are still read here.
+pub fn load_text(origin_text: &[u8], text: &[u8], file: &[u8], budget: usize) -> Option<Zone>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut origin = [0u8; 255];
+    let Ok(origin_len) = dnswire::name_from_text(origin_text, b"\0", 0, &mut origin, 0) else { return None };
+    let origin = origin.get(..origin_len)?;
+    let mut zone = Zone::new(origin, budget)?;
+    let mut notes = Notes { messages: Messages { text: Vec::new(), lines: Vec::new() }, runs: Vec::new(), rfc1035_noted: false, now: None, expired: None };
+    let mut reader = Reader::new(text, origin, 1)?;
+    let Read::Done = read_into(text, &mut reader, &mut zone, file, 0, &mut notes) else { return None };
+    zone.finish();
+    let mut findings = [Finding { code: Code::NoSoa, record: 0, target_at: 0, value: 0 }; 4096];
+    let (count, _) = check(&zone, &mut findings);
+    for i in 0..4096 {
+        if i >= count {
+            break;
+        }
+        let code = findings[i].code;
+        if let Severity::Error = code.severity() {
+            return None;
+        }
+        if report::stops_loading(code).is_some() {
+            return None;
+        }
+    }
+    Some(zone)
+}
+
+/// The zone in BIND's full style: each record, and after each RRSIG set its `; resign=` line.
+fn dump_zone(zone: &Zone) -> Option<Vec<u8>> {
+    let mut text: Vec<u8> = Vec::new();
+    let mut line = [0u8; LINE_MOST];
+    let mut earliest: u32 = u32::MAX;
+    for k in 0..zone.len() {
+        let rr = zone.get(k)?;
+        let n = report::record_line(rr.owner, rr.ttl, 1, rr.kind, rr.data, &mut line);
+        append(&mut text, line.get(..n)?)?;
+        if rr.kind == 46 {
+            let expiration = match rr.data.get(8..12) {
+                Some(b) => ((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32),
+                None => 0,
+            };
+            if expiration < earliest {
+                earliest = expiration;
+            }
+            // The set ends where the next record isn't an RRSIG of the same covered type at the same name.
+            let ends = match zone.get(k + 1) {
+                Some(next) => {
+                    let same_cover = match (next.data.get(0), next.data.get(1), rr.data.get(0), rr.data.get(1)) {
+                        (Some(a), Some(b), Some(c), Some(d)) => *a == *c && *b == *d,
+                        _ => false,
+                    };
+                    next.kind != 46 || zone::compare_names(next.owner, rr.owner) != 0 || !same_cover
+                }
+                None => true,
+            };
+            if ends {
+                let n = report::resign_line(earliest, &mut line);
+                append(&mut text, line.get(..n)?)?;
+                earliest = u32::MAX;
+            }
+        }
+    }
+    Some(text)
+}
+
+/// Adds bytes to a text, or `None` if there is no memory for them.
+pub fn append(text: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
+    text.try_reserve(bytes.len()).ok()?;
+    for k in 0..bytes.len() {
+        text.push_within_capacity(bytes[k]).ok()?;
+    }
+    Some(())
+}
