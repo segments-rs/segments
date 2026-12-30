@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The client's side of gRPC server reflection (https://github.com/grpc/grpc/blob/master/doc/server-reflection.md), sans
+//! IO: asks a server which services it has, and for the schema of a service or a message with all that it imports.
+//!
+//! ```rattle
+//! let mut files = Files::new();
+//! files.want_symbol(b"shop.Till");
+//! while let Some(request) = files.next_request()? {
+//!     // Send the request, and read one response.
+//!     files.take(&response)?;
+//! }
+//! let schema = files.set();
+//! ```
+//!
+//! `set` is then a FileDescriptorSet, as `protoc --include_imports` writes it. The method is `ServerReflectionInfo` of
+//! `METHOD`, or of `OLD_METHOD` on a server that doesn't know the first. The messages of both are the same bytes.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use protobuf::{Ranges, Reader, Next, LENGTH, VARINT};
+
+pub const METHOD: &[u8] = b"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+pub const OLD_METHOD: &[u8] = b"/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
+
+/// No more files than this are taken, and no more bytes of them.
+pub const FILES_MOST: usize = 4096;
+pub const BYTES_MOST: usize = 1 << 25;
+
+// The fields of reflection.proto.
+const BY_FILENAME: u32 = 3;
+const BY_SYMBOL: u32 = 4;
+const LIST_SERVICES: u32 = 7;
+const FILES: u32 = 4;
+const SERVICES: u32 = 6;
+const ERROR: u32 = 7;
+/// The field of a FileDescriptorResponse, ListServiceResponse and ServiceResponse that counts, and a file's name.
+const FIRST: u32 = 1;
+const ERROR_MESSAGE: u32 = 2;
+const FILE_IMPORT: u32 = 3;
+
+/// Why a response is of no use.
+#[derive(Drop)]
+pub enum Fault {
+    /// The server says so, with a status of gRPC and its own words.
+    Refused(i32, Vec<u8>),
+    /// It isn't what was asked for.
+    Malformed,
+    /// More than `FILES_MOST` files or `BYTES_MOST` bytes.
+    TooMuch,
+    /// The heap refused.
+    Memory,
+}
+
+/// The request for the names of all services.
+pub fn list_request() -> Option<Vec<u8>> {
+    request(LIST_SERVICES, b"*")
+}
+
+/// The full names of the services in the response.
+pub fn listed(response: &[u8]) -> Result<Vec<Vec<u8>>, Fault> {
+    let (start, end) = answer(response, SERVICES)?;
+    let mut names = Vec::new();
+    let mut services = Ranges::new(response, start, end, FIRST);
+    for _ in 0..response.len() {
+        let Some((start, end)) = services.next() else {
+            break;
+        };
+        if names.try_push(copied(text_of(response, start, end, FIRST))?).is_err() {
+            return Err(Fault::Memory);
+        }
+    }
+    Ok(names)
+}
+
+/// The files that came so far, and what is still to be asked for.
+#[derive(Drop)]
+pub struct Files {
+    set: Vec<u8>,
+    /// The names of files that are in the set, or were asked for.
+    seen: Vec<Vec<u8>>,
+    /// How many of them were asked for or came.
+    asked: usize,
+    symbols: Vec<Vec<u8>>,
+}
+
+impl Files {
+    pub fn new() -> Files {
+        Files { set: Vec::new(), seen: Vec::new(), asked: 0, symbols: Vec::new() }
+    }
+
+    /// Asks for the file that declares a service, method, message or enum. False if memory runs out.
+    pub fn want_symbol(&mut self, name: &[u8]) -> bool {
+        match copied(name) {
+            Ok(name) => self.symbols.try_push(name).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// The next request to send, or `None` once all files are here. The response has to go to `take` before the next.
+    pub fn next_request(&mut self) -> Result<Option<Vec<u8>>, Fault> {
+        if let Some(name) = self.symbols.pop() {
+            return match request(BY_SYMBOL, &name) {
+                Some(r) => Ok(Some(r)),
+                None => Err(Fault::Memory),
+            };
+        }
+        for _ in 0..FILES_MOST {
+            let Some(name) = self.seen.get(self.asked) else {
+                return Ok(None);
+            };
+            self.asked = self.asked.saturating_add(1);
+            if !has_file(&self.set, name) {
+                return match request(BY_FILENAME, name) {
+                    Some(r) => Ok(Some(r)),
+                    None => Err(Fault::Memory),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes the files of a response. A server may send more than the one that was asked for.
+    pub fn take(&mut self, response: &[u8]) -> Result<(), Fault> {
+        let (start, end) = answer(response, FILES)?;
+        let mut files = Ranges::new(response, start, end, FIRST);
+        let mut any = false;
+        for _ in 0..response.len() {
+            let Some((start, end)) = files.next() else {
+                break;
+            };
+            any = true;
+            self.add(protobuf::bytes_at(response, start, end))?;
+        }
+        if any { Ok(()) } else { Err(Fault::Malformed) }
+    }
+
+    fn add(&mut self, file: &[u8]) -> Result<(), Fault> {
+        let name = text_of(file, 0, file.len(), FIRST);
+        if name.is_empty() {
+            return Err(Fault::Malformed);
+        }
+        if has_file(&self.set, name) {
+            return Ok(());
+        }
+        if self.set.len() > BYTES_MOST || file.len() > BYTES_MOST {
+            return Err(Fault::TooMuch);
+        }
+        put_field(&mut self.set, FIRST, file)?;
+        self.see(name)?;
+        let mut imports = Ranges::new(file, 0, file.len(), FILE_IMPORT);
+        for _ in 0..file.len() {
+            let Some((start, end)) = imports.next() else {
+                break;
+            };
+            self.see(protobuf::bytes_at(file, start, end))?;
+        }
+        Ok(())
+    }
+
+    /// Notes a file's name, unless it is there.
+    fn see(&mut self, name: &[u8]) -> Result<(), Fault> {
+        for known in self.seen.as_slice() {
+            if known.as_slice() == name {
+                return Ok(());
+            }
+        }
+        if self.seen.len() >= FILES_MOST {
+            return Err(Fault::TooMuch);
+        }
+        if self.seen.try_push(copied(name)?).is_ok() { Ok(()) } else { Err(Fault::Memory) }
+    }
+
+    /// The files as a serialized FileDescriptorSet.
+    pub fn set(&self) -> &[u8] {
+        &self.set
+    }
+}
+
+fn copied(bytes: &[u8]) -> Result<Vec<u8>, Fault> {
+    let mut out = Vec::new();
+    if out.try_extend_from_copies(bytes).is_ok() { Ok(out) } else { Err(Fault::Memory) }
+}
+
+/// Adds a field with these bytes to a message.
+fn put_field(out: &mut Vec<u8>, number: u32, bytes: &[u8]) -> Result<(), Fault> {
+    let mut head = [0u8; 20];
+    let Some(at) = protobuf::put_length_prefix(&mut head, 0, number, bytes.len()) else {
+        return Err(Fault::Memory);
+    };
+    if out.try_extend_from_copies(protobuf::bytes_at(&head, 0, at)).is_err() || out.try_extend_from_copies(bytes).is_err() {
+        return Err(Fault::Memory);
+    }
+    Ok(())
+}
+
+fn request(number: u32, text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match put_field(&mut out, number, text) {
+        Ok(()) => Some(out),
+        Err(_) => None,
+    }
+}
+
+fn has_file(set: &[u8], name: &[u8]) -> bool {
+    let mut files = Ranges::new(set, 0, set.len(), FIRST);
+    for _ in 0..set.len() {
+        let Some((start, end)) = files.next() else {
+            return false;
+        };
+        if text_of(set, start, end, FIRST) == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// The string in field `number` of the message in `b[start..end]`; empty if it isn't there.
+fn text_of(b: &[u8], start: usize, end: usize, number: u32) -> &[u8] {
+    match Ranges::new(b, start, end, number).next() {
+        Some((start, end)) => protobuf::bytes_at(b, start, end),
+        None => &b[..0],
+    }
+}
+
+/// Where the answer of this kind is in a response, or the error that is there instead.
+fn answer(response: &[u8], kind: u32) -> Result<(usize, usize), Fault> {
+    let Some(mut r) = Reader::new(response, 0, response.len()) else {
+        return Err(Fault::Malformed);
+    };
+    let mut found = None;
+    for _ in 0..response.len() + 1 {
+        match r.next(response) {
+            Next::Field(f) => {
+                if f.wire == LENGTH && f.number == kind {
+                    found = Some((f.start, f.end));
+                } else if f.wire == LENGTH && f.number == ERROR {
+                    return Err(Fault::Refused(code_of(response, f.start, f.end), copied(text_of(response, f.start, f.end, ERROR_MESSAGE))?));
+                }
+            }
+            Next::End => {
+                return match found {
+                    Some(at) => Ok(at),
+                    None => Err(Fault::Malformed),
+                };
+            }
+            Next::Malformed => return Err(Fault::Malformed),
+        }
+    }
+    Err(Fault::Malformed)
+}
+
+fn code_of(b: &[u8], start: usize, end: usize) -> i32 {
+    let Some(mut r) = Reader::new(b, start, end) else {
+        return 0;
+    };
+    for _ in 0..b.len() {
+        let Next::Field(f) = r.next(b) else {
+            return 0;
+        };
+        if f.number == FIRST && f.wire == VARINT {
+            return protobuf::to_i32(f.value);
+        }
+    }
+    0
+}
