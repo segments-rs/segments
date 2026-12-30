@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Whether an SSH server's key is the right one: by `known_hosts`, by a host certificate, by a fingerprint that the user
+//! gives, or by SSHFP records in DNS (RFC 4255). Also the check of the key's signatures.
+//!
+//! `decide` puts together what the sources say. What is proved of it: a key that `known_hosts` revokes, or that is another
+//! than the one it lists, is always refused, whatever DNS or the settings say; and a key is accepted without a question only
+//! if `known_hosts` has it, an authority listed there certifies it, its fingerprint was given, or the settings trust DNS and
+//! DNSSEC proved a matching record. There is no setting that accepts just any key.
+//!
+//! | Key | Signatures |
+//! |---|---|
+//! | `ssh-ed25519` | `ssh-ed25519` |
+//! | `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521` | the same name |
+//! | `ssh-rsa`, from 2,048 to 8,192 bits | `rsa-sha2-256`, `rsa-sha2-512`; never SHA-1 |
+//!
+//! Host certificates of OpenSSH (`-cert-v01@openssh.com`) for all of them. SSHFP records count only with SHA-256.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub mod certificate;
+pub mod known_hosts;
+
+use ecdsa::Curve;
+use hashes::Hash;
+use ssh_wire::{mpint, put_mpint, put_string, string};
+use std::marker::Model;
+
+/// The longest key or certificate that is taken.
+pub const BLOB_MOST: usize = 8192;
+/// The length of a fingerprint's text: `SHA256:` and 43 characters.
+pub const FINGERPRINT: usize = 50;
+
+/// A kind of key.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kind {
+    Ed25519,
+    Ecdsa256,
+    Ecdsa384,
+    Ecdsa521,
+    Rsa,
+}
+
+impl Kind {
+    /// The kind of key with this name.
+    pub fn named(name: &[u8]) -> Option<Kind> {
+        if name == b"ssh-ed25519" {
+            Some(Kind::Ed25519)
+        } else if name == b"ecdsa-sha2-nistp256" {
+            Some(Kind::Ecdsa256)
+        } else if name == b"ecdsa-sha2-nistp384" {
+            Some(Kind::Ecdsa384)
+        } else if name == b"ecdsa-sha2-nistp521" {
+            Some(Kind::Ecdsa521)
+        } else if name == b"ssh-rsa" {
+            Some(Kind::Rsa)
+        } else {
+            None
+        }
+    }
+
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Kind::Ed25519 => b"ssh-ed25519",
+            Kind::Ecdsa256 => b"ecdsa-sha2-nistp256",
+            Kind::Ecdsa384 => b"ecdsa-sha2-nistp384",
+            Kind::Ecdsa521 => b"ecdsa-sha2-nistp521",
+            Kind::Rsa => b"ssh-rsa",
+        }
+    }
+
+    /// Its number in SSHFP records (RFC 4255, RFC 6594, RFC 7479).
+    fn sshfp(self) -> u8 {
+        match self {
+            Kind::Rsa => 1,
+            Kind::Ecdsa256 | Kind::Ecdsa384 | Kind::Ecdsa521 => 3,
+            Kind::Ed25519 => 4,
+        }
+    }
+
+    fn curve(self) -> Option<(Curve, &'static [u8], Hash)> {
+        match self {
+            Kind::Ecdsa256 => Some((Curve::P256, b"nistp256", Hash::Sha256)),
+            Kind::Ecdsa384 => Some((Curve::P384, b"nistp384", Hash::Sha384)),
+            Kind::Ecdsa521 => Some((Curve::P521, b"nistp521", Hash::Sha512)),
+            _ => None,
+        }
+    }
+}
+
+/// A public key.
+#[derive(Clone, Copy, Drop)]
+pub struct PublicKey<'a> {
+    kind: Kind,
+    /// Ed25519's key, the curve's point, or RSA's modulus.
+    main: &'a [u8],
+    /// RSA's exponent.
+    exponent: &'a [u8],
+}
+
+/// Reads a key's fields, which follow its name, and gives what follows them.
+fn fields<'a>(kind: Kind, bytes: &'a [u8]) -> Option<(PublicKey<'a>, &'a [u8])> {
+    if let Some((curve, name, _)) = kind.curve() {
+        let (named, rest) = string(bytes)?;
+        let (point, rest) = string(rest)?;
+        if named != name || point.len() != 2 * curve.size() + 1 {
+            return None;
+        }
+        return Some((PublicKey { kind, main: point, exponent: &bytes[..0] }, rest));
+    }
+    if kind == Kind::Rsa {
+        let (exponent, rest) = mpint(bytes)?;
+        let (modulus, rest) = mpint(rest)?;
+        return Some((PublicKey { kind, main: modulus, exponent }, rest));
+    }
+    let (key, rest) = string(bytes)?;
+    if key.len() != 32 {
+        return None;
+    }
+    Some((PublicKey { kind, main: key, exponent: &bytes[..0] }, rest))
+}
+
+/// Puts a number at the end of `out`, whose bytes before it stay. False if it doesn't fit.
+fn at_end(number: &[u8], out: &mut [u8]) -> bool
+    ensures { length out.new ≡ length out.old }
+{
+    if number.len() > out.len() {
+        return false;
+    }
+    let from = out.len() - number.len();
+    for i in 0..number.len() {
+        out[from + i] = number[i];
+    }
+    true
+}
+
+impl<'a> PublicKey<'a> {
+    /// Reads a key as SSH sends it. `None` if it is of another kind, or anything follows it.
+    pub fn read(blob: &'a [u8]) -> Option<PublicKey<'a>> {
+        let (name, rest) = string(blob)?;
+        let (key, rest) = fields(Kind::named(name)?, rest)?;
+        if rest.is_empty() { Some(key) } else { None }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Writes the key as SSH sends it, and says where it ends.
+    pub fn write(&self, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        let at = put_string(out, 0, self.kind.name())?;
+        if self.kind == Kind::Rsa {
+            let at = put_mpint(out, at, self.exponent)?;
+            return put_mpint(out, at, self.main);
+        }
+        let at = match self.kind.curve() {
+            Some((_, name, _)) => put_string(out, at, name)?,
+            None => at,
+        };
+        put_string(out, at, self.main)
+    }
+
+    /// Whether this is the key's signature of a message. `algorithm` is the only one that it may be of. A key signs with an
+    /// algorithm of its own name, or an RSA key with `rsa-sha2-256` or `rsa-sha2-512` (RFC 8332).
+    pub fn verify(&self, algorithm: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        let Some((name, rest)) = string(signature) else { return false };
+        let Some((value, rest)) = string(rest) else { return false };
+        if name != algorithm || !rest.is_empty() {
+            return false;
+        }
+        if self.kind == Kind::Rsa {
+            let hash = if name == b"rsa-sha2-512" {
+                Hash::Sha512
+            } else if name == b"rsa-sha2-256" {
+                Hash::Sha256
+            } else {
+                return false;
+            };
+            let Some(key) = rsa::PublicKey::new(self.main, self.exponent) else { return false };
+            // The crate takes a signature as long as the modulus. A shorter one has lost its leading zeros on the way.
+            let mut whole = [0u8; 1024];
+            let size = self.main.len();
+            if size > whole.len() {
+                return false;
+            }
+            return at_end(value, &mut whole[..size]) && key.verify_pkcs1(hash, hash.digest(message).bytes(), &whole[..size]);
+        }
+        if name != self.kind.name() {
+            return false;
+        }
+        if let Some((curve, _, hash)) = self.kind.curve() {
+            let Some((r, rest)) = mpint(value) else { return false };
+            let Some((s, rest)) = mpint(rest) else { return false };
+            let mut plain = [0u8; 132];
+            let size = curve.size();
+            if !rest.is_empty() || 2 * size > plain.len() {
+                return false;
+            }
+            if !at_end(r, &mut plain[..size]) || !at_end(s, &mut plain[size..2 * size]) {
+                return false;
+            }
+            let Some(signature) = curve.plain(&plain[..2 * size]) else { return false };
+            return curve.verify(hash, self.main, message, &signature);
+        }
+        if self.main.len() != 32 || value.len() != 64 {
+            return false;
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(self.main);
+        let mut bytes = [0u8; 64];
+        bytes.copy_from_slice(value);
+        match ed25519::PublicKey::new(&key) {
+            Some(key) => key.verify(message, &bytes),
+            None => false,
+        }
+    }
+}
+
+/// A key's signature of a message that was checked and is right. Nothing but `verified` makes one, so whoever asks for one as
+/// an argument can't be called without that check.
+#[derive(Clone, Copy, Drop)]
+pub struct Verified<'a> {
+    key: &'a [u8],
+    message: &'a [u8],
+}
+
+/// It is seen as the key, as SSH sends it, and the message.
+impl<'a> Model for Verified<'a> {
+    ghost Value = { List ℕ × List ℕ };
+    ghost Verified = { λ key message. (key.now, message.now) };
+}
+
+/// Checks a key's signature of a message, as `PublicKey::verify` does. `None` if it isn't right, or the key is none.
+pub fn verified<'a>(key: &'a [u8], algorithm: &[u8], message: &'a [u8], signature: &[u8]) -> Option<Verified<'a>>
+    ensures { elim result [ Some v ↦ v ≡ (key.now, message.now) | None ↦ ⊤ ] }
+{
+    if PublicKey::read(key)?.verify(algorithm, message, signature) { Some(Verified { key, message }) } else { None }
+}
+
+const ALPHABET: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Writes bytes in base64 (RFC 4648 section 4), with `=` at the end if `padded`, and says how long the text is.
+pub fn base64(bytes: &[u8], padded: bool, out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    ensures same_size { length out.new ≡ length out.old }
+{
+    let mut to = 0;
+    'groups: for g in 0..bytes.len() / 3 + 1 {
+        let left = bytes.len() - 3 * g;
+        if left == 0 {
+            break;
+        }
+        let b0 = bytes[3 * g] as usize;
+        let b1 = if left > 1 { bytes[3 * g + 1] as usize } else { 0 };
+        let b2 = if left > 2 { bytes[3 * g + 2] as usize } else { 0 };
+        let n = b0 * 65536 + b1 * 256 + b2;
+        let four = [
+            ALPHABET[n / 262144 % 64],
+            ALPHABET[n / 4096 % 64],
+            if left > 1 { ALPHABET[n / 64 % 64] } else { b'=' },
+            if left > 2 { ALPHABET[n % 64] } else { b'=' },
+        ];
+        let used = if left > 2 || padded { 4 } else { left + 1 };
+        if used > out.len() - to {
+            return None;
+        }
+        for i in 0..used {
+            out[to + i] = four[i];
+        }
+        to += used;
+    }
+    Some(to)
+}
+
+/// The text of a key's fingerprint, as OpenSSH shows it: `SHA256:` and the hash in base64.
+pub fn fingerprint(blob: &[u8]) -> [u8; FINGERPRINT] {
+    let mut out = [0u8; FINGERPRINT];
+    let mut text = [0u8; 44];
+    base64(&sha256::digest(blob), false, &mut text);
+    for i in 0..7 {
+        out[i] = b"SHA256:"[i];
+    }
+    for i in 0..43 {
+        out[7 + i] = text[i];
+    }
+    out
+}
+
+/// What the SSHFP records of a host say of its key.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Dns {
+    /// There is no record that says anything of a key of this kind, or none was looked up.
+    Nothing,
+    /// There may be records, but DNSSEC doesn't prove what they say, so they count for nothing.
+    Unproved,
+    /// DNSSEC proves a record with this key's fingerprint.
+    Match,
+    /// DNSSEC proves records for keys of this kind, and all have other fingerprints.
+    Mismatch,
+}
+
+/// Takes one more record's data into account, one that DNSSEC proved. Start with `Dns::Nothing`. Records of other kinds of
+/// keys, and those with SHA-1, say nothing.
+pub fn sshfp(so_far: Dns, kind: Kind, blob: &[u8], data: &[u8]) -> Dns {
+    if data.len() != 34 || data[0] != kind.sshfp() || data[1] != 2 || so_far == Dns::Match {
+        return so_far;
+    }
+    if data[2..] == sha256::digest(blob) { Dns::Match } else { Dns::Mismatch }
+}
+
+/// What `known_hosts` says of the key that a server showed.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Known {
+    /// It has no key of this host.
+    Nothing,
+    /// It has this key for this host.
+    Right,
+    /// The key has a certificate for this host, by an authority that the file lists for it.
+    Certified,
+    /// It has keys of this host, but none of this kind.
+    OtherKind,
+    /// It has another key of this kind for this host.
+    Changed,
+    /// It says that this key must not be used any more.
+    Revoked,
+}
+
+/// The key that a server showed, for `known_hosts`, fingerprints and SSHFP records: a certificate's is the key in it.
+#[derive(Clone, Copy, Drop)]
+pub struct Shown {
+    pub kind: Kind,
+    pub certified: bool,
+    blob: [u8; BLOB_MOST],
+    len: usize,
+    ghost fits: { len ≤ 8192 },
+}
+
+impl Shown {
+    /// The key as SSH sends it, without its certificate.
+    pub fn blob(&self) -> &[u8] {
+        &self.blob[..self.len]
+    }
+}
+
+/// Judges a key or certificate by the text of `known_hosts`. `name` is the host's name without a port, and `now` the time in
+/// seconds since 1970. A certificate counts if it holds for the name and `known_hosts` lists its authority for the host. If
+/// not, its key is judged like any other. `None` if it is no key that is known here.
+pub fn known(file: &[u8], host: &known_hosts::Host, name: &[u8], now: u64, shown: &[u8]) -> Option<(Known, Shown)> {
+    let mut blob = [0u8; BLOB_MOST];
+    let certificate = certificate::Certificate::read(shown);
+    let key = match certificate {
+        Some(c) => c.key,
+        None => PublicKey::read(shown)?,
+    };
+    let len = key.write(&mut blob)?;
+    let mut found = known_hosts::look(file, host, key.kind, &blob[..len]);
+    let mut certified = false;
+    if let Some(c) = certificate {
+        if found != Known::Revoked && c.holds(name, now) && known_hosts::authority(file, host, c.authority) {
+            found = Known::Certified;
+            certified = true;
+        }
+    }
+    Some((found, Shown { kind: key.kind, certified, blob, len }))
+}
+
+/// What to do with a key that nothing vouches for.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Unknown {
+    Refuse,
+    Ask,
+    /// Accept a host's first key and save it. Whoever sits in between on that day is believed.
+    AcceptNew,
+}
+
+/// How much SSHFP records count.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum DnsUse {
+    Off,
+    /// They are shown to the user, and one that doesn't match refuses a key that isn't known yet.
+    Advise,
+    /// The same, and one that matches is enough.
+    Trust,
+}
+
+/// Whether the key has the fingerprint that the user gave.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Pin {
+    NoneGiven,
+    Match,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Verdict {
+    Accept,
+    /// Accept it, and add it to `known_hosts`.
+    AcceptAndSave,
+    /// Ask the user, who sees the fingerprint.
+    Ask,
+    Refuse(Why),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Why {
+    Revoked,
+    Changed,
+    PinMismatch,
+    DnsMismatch,
+    OtherKind,
+    Unknown,
+}
+
+/// Whether to trust the key that a server showed and signed with.
+pub fn decide(known: Known, pin: Pin, dns: Dns, dns_use: DnsUse, unknown: Unknown) -> Verdict
+    ensures bad { (known ≡ types.Changed) ⊎ (known ≡ types.Revoked) → (why : _) × (result ≡ types.Refuse why) }
+    ensures pinned { pin ≡ types.Mismatch → (why : _) × (result ≡ types.Refuse why) }
+    ensures reason {
+        result ≡ types.Accept →
+          (known ≡ types.Right) ⊎ (known ≡ types.Certified) ⊎ (pin ≡ types.Match)
+            ⊎ ((dns_use ≡ types.Trust) × (dns ≡ types.Match))
+    }
+    ensures saved { result ≡ types.AcceptAndSave → (unknown ≡ types.AcceptNew) × (known ≡ types.Nothing) }
+{
+    match known {
+        Known::Revoked => return Verdict::Refuse(Why::Revoked),
+        Known::Changed => return Verdict::Refuse(Why::Changed),
+        _ => {}
+    }
+    match pin {
+        Pin::Mismatch => return Verdict::Refuse(Why::PinMismatch),
+        Pin::Match => return Verdict::Accept,
+        Pin::NoneGiven => {}
+    }
+    match known {
+        Known::Right | Known::Certified => return Verdict::Accept,
+        _ => {}
+    }
+    if dns_use != DnsUse::Off && dns == Dns::Mismatch {
+        return Verdict::Refuse(Why::DnsMismatch);
+    }
+    if dns_use == DnsUse::Trust && dns == Dns::Match {
+        return Verdict::Accept;
+    }
+    match unknown {
+        Unknown::Ask => Verdict::Ask,
+        Unknown::AcceptNew if known == Known::Nothing => Verdict::AcceptAndSave,
+        _ => Verdict::Refuse(if known == Known::Nothing { Why::Unknown } else { Why::OtherKind }),
+    }
+}
+
+/// Why a key is refused, for a person.
+pub fn words(why: Why) -> &'static [u8] {
+    match why {
+        Why::Revoked => b"known_hosts says that this key is revoked",
+        Why::Changed => b"the server's key isn't the one in known_hosts: somebody may be in between, or the server has a new key",
+        Why::PinMismatch => b"the server's key doesn't have the given fingerprint",
+        Why::DnsMismatch => b"the host's SSHFP records are for another key",
+        Why::OtherKind => b"known_hosts has keys of this host, but none of this kind",
+        Why::Unknown => b"nothing says that this is the server's key",
+    }
+}
