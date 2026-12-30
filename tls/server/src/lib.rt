@@ -1,0 +1,1996 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A TLS 1.3 server (RFC 8446), and TLS 1.2 (RFC 5246) for clients that don't speak TLS 1.3, sans IO: the caller
+//! reads one record at a time from the socket and hands it to `receive`, which says what to write back, what
+//! plaintext arrived, or that the connection is over.
+//!
+//! One profile: TLS_CHACHA20_POLY1305_SHA256, or TLS_AES_128_GCM_SHA256 for a client that offers only that, or
+//! TLS_AES_256_GCM_SHA384 (CNSA 2.0's suite, with the SHA-384 schedule) for a client that offers neither;
+//! X25519MLKEM768, SecP256r1MLKEM768, MLKEM1024 (CNSA 2.0's, ML-KEM alone), the ML-KEM-1024 hybrids
+//! SecP384r1MLKEM1024, MLKEM1024X448 and SecP521r1MLKEM1024, x25519 or secp256r1, in that order;
+//! an ecdsa_secp256r1_sha256 certificate, or (from `receive_with`) an mldsa87 one for a client that lists mldsa87
+//! and not ECDSA, as hermes serves its private CNSA chain; no resumption and no 0-RTT. With `require_client`, the
+//! server asks for a client certificate (RFC 8446 section 4.3.2) and takes only an ML-DSA-87 chain to the pinned
+//! root it was given, signed for with mldsa87, as CNSA 2.0's mutual TLS has it, of a client that the rules given to
+//! `receive_from` let in (`//tls/clients`: names, and revocation lists). Such a server negotiates CNSA 2.0
+//! alone: no TLS 1.2, which would ask for no certificate here, and only TLS_AES_256_GCM_SHA384, ML-KEM-1024 (alone or
+//! in a hybrid) and its own mldsa87 credential, which it therefore needs. The AES suite and secp256r1 are RFC 8446 section 9.1's mandatory ones; AES-GCM is
+//! the constant-time `aes` crate's. The server's randomness comes in as an argument, so the whole server is a function
+//! of its inputs and tests can predict every byte it sends.
+//!
+//! TLS 1.2 keeps to what TLS 1.3 kept of it: ECDHE over x25519 or secp256r1, the same certificate, and AEAD
+//! records, TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 or, for a client without it,
+//! TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256. The extended master secret (RFC 7627) is used when the client offers it,
+//! secure renegotiation (RFC 5746) is signalled and every renegotiation declined, and nothing is resumed: the
+//! ServerHello's session id is empty and no ticket is sent. The server random ends with RFC 8446's downgrade
+//! marker, and a client that sends TLS_FALLBACK_SCSV is refused (RFC 7507), so neither side can be pushed from
+//! TLS 1.3 to TLS 1.2.
+//!
+//! X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): the client's share is an ML-KEM-768 encapsulation key and an
+//! x25519 key; the server encapsulates to the first and answers with the ciphertext and its own x25519 key, and
+//! the shared secret is the ML-KEM secret followed by the x25519 one. SecP256r1MLKEM768 puts P-256 first in all
+//! three: the client's uncompressed point then its encapsulation key, the server's point then the ciphertext, and
+//! the ECDH secret then the ML-KEM one. SecP384r1MLKEM1024 and SecP521r1MLKEM1024 (RFC 10024's layout; the second at wolfSSL's
+//! codepoint, as no other is assigned) do the same with ML-KEM-1024, and MLKEM1024X448 puts ML-KEM first, as
+//! X25519MLKEM768 does. Their curve keys come from SHA-512 over the x25519 and P-256 private keys, which those
+//! groups leave unused, so the randomness stays 160 bytes.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_ntske;
+mod record;
+mod tls12;
+
+use chacha20poly1305::TAG;
+use p256::{shared as p256_shared, sign};
+use mldsa::{sign87, verify87, PK87, SIG87};
+use x509::{verify_client_cnsa, Chain, Leaf, Refusal};
+use tls_clients::{judge, which, Verdict};
+pub use tls_clients::Rules;
+pub use mldsa::SK87;
+use sha256::{digest, Sha256, LEN};
+use sha512::{sha384, Sha512};
+use record::RecordKey;
+use tls12::{key_block, master_secret, opened12, sealed12, verify_data12, MASTER, VERIFY};
+use tls_schedule::{application, expand_label, handshake, keys, next_secret, nonce, verify_data, Keys, export_in, exporter_master_in, TLS};
+use tls_schedule::sha384 as s384;
+use tls_wire::{
+    certificate, certificate12, certificate_verify, client_hello_cnsa, client_hello_ntske, client_hello_offer, client_key_exchange, ecdh_params,
+    encrypted_extensions, finished, hello_retry_request, server_hello, server_hello12, server_key_exchange,
+    signed_content, signed_content384, finished384, certificate_verify_mldsa87, HANDSHAKE_FAILURE, certificate_request,
+    client_certificate_verify, client_certificates, client_signed_content, client_signed_content384, MLDSA87_SCHEME, Accepted, Hello, Offer, AES_128_GCM_SHA256, AES_256_GCM_SHA384, ALPN_H2, ALPN_HTTP11, ALPN_NONE, ALPN_NTSKE, CLIENT_HELLO,
+    DECODE_ERROR, DOWNGRADE_TLS12, ECDHE_ECDSA_AES_128_GCM_SHA256, FINISHED, GROUP_SECP256R1, ILLEGAL_PARAMETER,
+    NO_APPLICATION_PROTOCOL, NO_RENEGOTIATION, P256_SHARE, PARAMS_MOST, PROTOCOL_VERSION, SERVER_HELLO_DONE, UNEXPECTED_MESSAGE,
+};
+
+/// What `protocol` says once ALPN chose `h2`.
+pub const PROTOCOL_H2: u8 = ALPN_H2;
+use x25519::{is_zero, public_key, x25519};
+use mlkem::{encaps1024, encaps768, CT1024, CT768, EK1024, EK768};
+use tls_wire::{
+    CHACHA20_POLY1305_SHA256, ECDHE_ECDSA_CHACHA20_POLY1305, GROUP_X25519,
+    GROUP_MLKEM1024, GROUP_MLKEM1024X448, GROUP_SECP256R1MLKEM768, GROUP_SECP384R1MLKEM1024, GROUP_SECP521R1MLKEM1024,
+    GROUP_X25519MLKEM768, HYBRID_REPLY, MLKEM1024_REPLY, P256_HYBRID_REPLY, P384_HYBRID_REPLY, P521_HYBRID_REPLY,
+    REPLY_MOST, X448_HYBRID_REPLY,
+};
+
+/// 64 bytes for a key of an ML-KEM-1024 hybrid's curve, from the x25519 and P-256 private keys, which that group
+/// leaves unused: SHA-512 over a label, `which`, and the two. One connection takes one group, so no key is used
+/// twice, and the server stays a function of its 160 random bytes.
+fn curve_key(which: u8, e: &[u8; 32], k: &[u8; 32]) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(b"rattle tls hybrid key");
+    h.update(&[which]);
+    h.update(e);
+    h.update(k);
+    h.finish()
+}
+
+/// The most plaintext a record carries.
+pub const PLAIN: usize = 16384;
+/// The longest record a client may send: a header and 2^14 + 256 bytes of ciphertext.
+pub const RECORD_MOST: usize = 5 + PLAIN + 256;
+/// The longest ServerHello: about 1,800 bytes with SecP521r1MLKEM1024's point and ciphertext.
+const SERVER_HELLO_MOST: usize = 2048;
+/// The longest encrypted part of the server's flight (EncryptedExtensions, Certificate, CertificateVerify and
+/// Finished): about 20 KB with an ML-DSA-87 leaf and intermediate, sent as two records.
+const FLIGHT_MOST: usize = 2 * PLAIN;
+/// What `out` must hold: a ServerHello, a compatibility record and the encrypted rest of the flight.
+pub const OUT_MOST: usize = SERVER_HELLO_MOST + 6 + 2 * (5 + PLAIN + 1 + TAG);
+/// The randomness a connection needs: the server random, the x25519 private key, ML-KEM's message m, the P-256
+/// private key for SecP256r1MLKEM768, and the randomness of a hedged ML-DSA-87 signature.
+pub const RANDOM_LEN: usize = 160;
+/// The longest pinned client root, and the most of the client's flight held before its Finished: an ML-DSA-87
+/// chain of up to three certificates, its CertificateVerify and Finished.
+const ANCHOR_MOST: usize = 8192;
+const INCOMING_MOST: usize = 2 * PLAIN;
+/// No ML-DSA-87 key, for `receive`.
+const NO_KEY87: [u8; SK87] = [0u8; SK87];
+
+/// A secret or transcript hash of either length: SHA-256's 32 bytes in the front of 48, or SHA-384's 48.
+const WIDE: usize = 48;
+
+/// The record ciphers of TLS 1.3.
+const CHACHA: u8 = 0;
+const AES128: u8 = 1;
+const AES256: u8 = 2;
+
+const CHANGE_CIPHER_SPEC: u8 = 20;
+const ALERT: u8 = 21;
+const HANDSHAKE: u8 = 22;
+const APPLICATION_DATA: u8 = 23;
+
+const BAD_RECORD_MAC: u8 = 20;
+const RECORD_OVERFLOW: u8 = 22;
+const DECRYPT_ERROR: u8 = 51;
+const INTERNAL_ERROR: u8 = 80;
+
+const KEY_UPDATE: u8 = 24;
+
+const BAD_CERTIFICATE: u8 = 42;
+const CERTIFICATE_REVOKED: u8 = 44;
+const CERTIFICATE_EXPIRED: u8 = 45;
+const CERTIFICATE_UNKNOWN: u8 = 46;
+const UNKNOWN_CA: u8 = 48;
+const ACCESS_DENIED: u8 = 49;
+const CERTIFICATE_REQUIRED: u8 = 116;
+
+/// Where the handshake stands.
+#[derive(Clone, Copy, Drop)]
+enum Phase {
+    /// Waiting for a ClientHello.
+    Hello,
+    /// A HelloRetryRequest was sent; waiting for the second ClientHello.
+    Retried,
+    /// The server's flight waits for its signature, which another program makes (`sign_apart`).
+    Sign,
+    /// The server's flight was sent; waiting for the client's Finished.
+    Finish,
+    /// TLS 1.2: the server's flight was sent; waiting for the ClientKeyExchange.
+    Key12,
+    /// TLS 1.2: waiting for the client's ChangeCipherSpec.
+    Change12,
+    /// TLS 1.2: waiting for the client's Finished, its first encrypted record.
+    Finish12,
+    /// Application data flows.
+    Open,
+    /// Closed after an alert, either way.
+    Closed,
+}
+
+/// What `receive` did with a record.
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    /// Nothing to send yet.
+    Nothing,
+    /// Send the first n bytes of `out`.
+    Write(usize),
+    /// The first n bytes of `data` are application data from the client.
+    Data(usize),
+    /// Send the first n bytes of `out`, an alert, then close.
+    Fatal(usize),
+    /// The client closed the connection.
+    Closed,
+}
+
+/// One connection's TLS state.
+#[derive(Drop)]
+pub struct Server {
+    phase: Phase,
+    transcript: Sha256,
+    /// The same transcript under SHA-384, for TLS_AES_256_GCM_SHA384.
+    transcript384: Sha512,
+    random: [u8; 32],
+    ephemeral: [u8; 32],
+    /// ML-KEM-768's encapsulation randomness m.
+    kem_seed: [u8; 32],
+    /// The P-256 private key, below 2^255 and so below n.
+    p256_key: [u8; 32],
+    /// The randomness of an ML-DSA-87 signature (FIPS 204's hedged variant).
+    sign_seed: [u8; 32],
+    /// The group and suite a HelloRetryRequest named, which the second ClientHello must then choose.
+    retry_group: u16,
+    retry_suite: u16,
+    /// Whether the records are AES-128-GCM's rather than ChaCha20-Poly1305's.
+    aes: bool,
+    /// Whether the suite is TLS_AES_256_GCM_SHA384: AES-256-GCM records and the SHA-384 schedule.
+    wide: bool,
+    /// The compatibility ChangeCipherSpec was sent.
+    sent_ccs: bool,
+    /// Handshake bytes received and not yet a whole message.
+    pending: [u8; PLAIN],
+    pending_len: usize,
+    read: RecordKey,
+    read_seq: u64,
+    read_secret: [u8; WIDE],
+    write: RecordKey,
+    write_seq: u64,
+    write_secret: [u8; WIDE],
+    /// What the client's Finished must hold.
+    expected_finished: [u8; WIDE],
+    /// The application traffic secrets, ready for when the client's Finished arrives.
+    client_application: [u8; WIDE],
+    server_application: [u8; WIDE],
+    /// Client authentication: whether it is required, the pinned root and the time to check the chain against, the
+    /// client's handshake traffic secret, its key once its chain is checked, which of Certificate (0),
+    /// CertificateVerify (1) and Finished (2) comes next, the handshake bytes received and not yet whole messages,
+    /// and whether the client proved its key.
+    client_auth: bool,
+    client_anchor: [u8; ANCHOR_MOST],
+    client_anchor_len: usize,
+    now: u64,
+    client_hs: [u8; WIDE],
+    client_key: [u8; PK87],
+    client_stage: u8,
+    /// The alert for a client that has a good certificate and isn't let in, or 0. It is sent once the client proved
+    /// its key, so that nobody else learns whom the rules let in.
+    client_refusal: u8,
+    incoming: [u8; INCOMING_MOST],
+    incoming_len: usize,
+    client_verified: bool,
+    client_rules: u64,
+    /// Whether this server speaks HTTP/2, and the protocol ALPN chose.
+    offer_h2: bool,
+    protocol: u8,
+    /// Whether this server speaks Network Time Security's key exchange, and nothing else.
+    ntske: bool,
+    /// The exporter master secret, once the server's Finished is out.
+    exporter: [u8; WIDE],
+    /// Whether TLS 1.2 was chosen; the key-exchange group, of either version; and for TLS 1.2 whether the master
+    /// secret is the extended one, the client's random, and the master secret, which both Finished messages come
+    /// from.
+    tls12: bool,
+    group: u16,
+    ems: bool,
+    client_random: [u8; 32],
+    master: [u8; MASTER],
+    /// The cipher suite that the ServerHello named, of either version, or 0 before there is one.
+    suite: u16,
+    /// Whether another program has the keys, and whether the signature that is waited for is ML-DSA-87's. Until it comes,
+    /// `incoming` has the flight so far, `write_secret` the handshake's write secret and `master` the master secret.
+    apart: bool,
+    apart_pq: bool,
+}
+
+/// The longest text that a handshake signs.
+pub const UNSIGNED_MOST: usize = 146;
+
+/// What a handshake needs signed, by the key of the chain that it shows.
+#[derive(Clone, Copy, Drop)]
+pub struct Unsigned {
+    pub text: [u8; UNSIGNED_MOST],
+    pub len: usize,
+    /// Whether ML-DSA-87 signs, with an empty context, and not ECDSA over P-256 with SHA-256, in DER.
+    pub mldsa87: bool,
+}
+
+/// What `Chosen::version` says for TLS 1.3 and for TLS 1.2.
+pub const VERSION_TLS13: u16 = 0x0304;
+pub const VERSION_TLS12: u16 = 0x0303;
+
+/// What a handshake settled on, by the numbers that the ServerHello carries.
+#[derive(Clone, Copy, Drop)]
+pub struct Chosen {
+    /// `VERSION_TLS13` or `VERSION_TLS12`.
+    pub version: u16,
+    /// The cipher suite, such as 0x1303.
+    pub suite: u16,
+    /// The key-exchange group, such as 0x001d.
+    pub group: u16,
+}
+
+impl Chosen {
+    /// `TLS 1.3` or `TLS 1.2`.
+    pub fn version_name(&self) -> &'static [u8] {
+        if self.version == VERSION_TLS12 {
+            return b"TLS 1.2";
+        }
+        b"TLS 1.3"
+    }
+
+    /// The suite's name in IANA's registry of TLS cipher suites, such as `TLS_CHACHA20_POLY1305_SHA256`, or
+    /// `unknown` for one that this server never chooses.
+    pub fn suite_name(&self) -> &'static [u8] {
+        if self.suite == CHACHA20_POLY1305_SHA256 {
+            return b"TLS_CHACHA20_POLY1305_SHA256";
+        }
+        if self.suite == AES_128_GCM_SHA256 {
+            return b"TLS_AES_128_GCM_SHA256";
+        }
+        if self.suite == AES_256_GCM_SHA384 {
+            return b"TLS_AES_256_GCM_SHA384";
+        }
+        if self.suite == ECDHE_ECDSA_CHACHA20_POLY1305 {
+            return b"TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256";
+        }
+        if self.suite == ECDHE_ECDSA_AES_128_GCM_SHA256 {
+            return b"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256";
+        }
+        b"unknown"
+    }
+
+    /// The group's name in IANA's registry of TLS supported groups, such as `x25519`, or `unknown` for one that
+    /// this server never chooses. SecP521r1MLKEM1024 isn't in the registry, and is named like its neighbours.
+    pub fn group_name(&self) -> &'static [u8] {
+        if self.group == GROUP_X25519 {
+            return b"x25519";
+        }
+        if self.group == GROUP_SECP256R1 {
+            return b"secp256r1";
+        }
+        if self.group == GROUP_X25519MLKEM768 {
+            return b"X25519MLKEM768";
+        }
+        if self.group == GROUP_SECP256R1MLKEM768 {
+            return b"SecP256r1MLKEM768";
+        }
+        if self.group == GROUP_MLKEM1024 {
+            return b"MLKEM1024";
+        }
+        if self.group == GROUP_SECP384R1MLKEM1024 {
+            return b"SecP384r1MLKEM1024";
+        }
+        if self.group == GROUP_MLKEM1024X448 {
+            return b"MLKEM1024X448";
+        }
+        if self.group == GROUP_SECP521R1MLKEM1024 {
+            return b"SecP521r1MLKEM1024";
+        }
+        b"unknown"
+    }
+}
+
+/// Writes bytes into `out` at `at`, returning where they end.
+pub(crate) fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(bytes.len())?;
+    if end > out.len() {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        out[at + i] = bytes[i];
+    }
+    Some(end)
+}
+
+pub(crate) fn length_bytes(n: usize) -> [u8; 2] {
+    let b = (n as u64).to_be_bytes();
+    [b[6], b[7]]
+}
+
+/// A plaintext record of `body` at `at`.
+fn plain_record(out: &mut [u8], at: usize, kind: u8, body: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if body.len() > PLAIN {
+        return None;
+    }
+    let l = length_bytes(body.len());
+    let at = put(out, at, &[kind, 0x03, 0x03, l[0], l[1]])?;
+    put(out, at, body)
+}
+
+/// A traffic secret's key and IV for the suite: ChaCha20-Poly1305's 32-byte key, or AES-128-GCM's 16 bytes in
+/// the first half of `key`. Each is HKDF-Expand-Label(secret, "key", "", its length), so the AES key is its own
+/// derivation and not a prefix of the other (RFC 8446 section 7.3).
+fn traffic(secret: &[u8; LEN], aes: bool) -> Keys {
+    let mut k = keys(secret);
+    if aes {
+        let mut key = [0u8; 32];
+        expand_label(secret, b"key", b"", &mut key[..16]);
+        k.key = key;
+    }
+    k
+}
+
+/// The AES-128 key in the first half of a `Keys` key.
+pub(crate) fn half(key: &[u8; 32]) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    for i in 0..16 {
+        k[i] = key[i];
+    }
+    k
+}
+
+/// A SHA-256 secret or hash in the front of a `WIDE` one.
+fn widen(x: &[u8; LEN]) -> [u8; WIDE] {
+    let mut out = [0u8; WIDE];
+    for i in 0..LEN {
+        out[i] = x[i];
+    }
+    out
+}
+
+/// The SHA-256 secret or hash in the front of a `WIDE` one.
+fn narrow(x: &[u8; WIDE]) -> [u8; LEN] {
+    let mut out = [0u8; LEN];
+    for i in 0..LEN {
+        out[i] = x[i];
+    }
+    out
+}
+
+/// An encrypted record at `at`: `body` with its type appended, sealed under `k` with the record number `seq`.
+fn sealed_record(out: &mut [u8], at: usize, k: &RecordKey, seq: u64, kind: u8, body: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if body.len() > PLAIN {
+        return None;
+    }
+    let mut inner = [0u8; PLAIN + 1];
+    for i in 0..body.len() {
+        inner[i] = body[i];
+    }
+    inner[body.len()] = kind;
+    let n = body.len() + 1;
+    let l = length_bytes(n + TAG);
+    let header = [APPLICATION_DATA, 0x03, 0x03, l[0], l[1]];
+    let tag = k.seal(&nonce(&k.iv, seq), &header, &mut inner[..n]);
+    let at = put(out, at, &header)?;
+    let at = put(out, at, &inner[..n])?;
+    put(out, at, &tag)
+}
+
+impl Server {
+    /// A new connection's state, from 160 random bytes: the server random, the x25519 private key, ML-KEM's
+    /// encapsulation randomness, the P-256 private key, then ML-DSA-87's signing randomness. The P-256 key's top bit
+    /// is cleared, which puts it below the group order n with no retry; it is zero, and refused, with probability
+    /// 2^-255.
+    pub fn new(random: &[u8; RANDOM_LEN]) -> Server {
+        let mut r = [0u8; 32];
+        let mut e = [0u8; 32];
+        let mut m = [0u8; 32];
+        let mut k = [0u8; 32];
+        let mut g = [0u8; 32];
+        for i in 0..32 {
+            r[i] = random[i];
+            e[i] = random[32 + i];
+            m[i] = random[64 + i];
+            k[i] = random[96 + i];
+            g[i] = random[128 + i];
+        }
+        k[0] = k[0] & 0x7f;
+        let none = RecordKey::new(&Keys { key: [0u8; 32], iv: [0u8; 12] }, CHACHA);
+        Server {
+            phase: Phase::Hello,
+            transcript: Sha256::new(),
+            transcript384: Sha512::new384(),
+            random: r,
+            ephemeral: e,
+            kem_seed: m,
+            p256_key: k,
+            sign_seed: g,
+            retry_group: 0,
+            retry_suite: 0,
+            aes: false,
+            wide: false,
+            sent_ccs: false,
+            pending: [0u8; PLAIN],
+            pending_len: 0,
+            read: none,
+            read_seq: 0,
+            read_secret: [0u8; WIDE],
+            write: none,
+            write_seq: 0,
+            write_secret: [0u8; WIDE],
+            expected_finished: [0u8; WIDE],
+            client_application: [0u8; WIDE],
+            server_application: [0u8; WIDE],
+            client_auth: false,
+            client_anchor: [0u8; ANCHOR_MOST],
+            client_anchor_len: 0,
+            now: 0,
+            client_hs: [0u8; WIDE],
+            client_key: [0u8; PK87],
+            client_stage: 0,
+            client_refusal: 0,
+            incoming: [0u8; INCOMING_MOST],
+            incoming_len: 0,
+            client_verified: false,
+            client_rules: 0,
+            offer_h2: false,
+            protocol: ALPN_NONE,
+            ntske: false,
+            exporter: [0u8; WIDE],
+            tls12: false,
+            group: 0,
+            ems: false,
+            client_random: [0u8; 32],
+            master: [0u8; MASTER],
+            suite: 0,
+            apart: false,
+            apart_pq: false,
+        }
+    }
+
+    /// A server that also speaks HTTP/2: ALPN chooses `h2` when the client offers it.
+    pub fn with_h2(random: &[u8; RANDOM_LEN]) -> Server {
+        let mut s = Server::new(random);
+        s.offer_h2 = true;
+        s
+    }
+
+    /// A server of Network Time Security's key exchange (RFC 8915 section 4): TLS 1.3 only, for clients that offer
+    /// `ntske/1` in ALPN. Every other client is refused.
+    pub fn for_ntske(random: &[u8; RANDOM_LEN]) -> Server {
+        let mut s = Server::new(random);
+        s.ntske = true;
+        s
+    }
+
+    /// Keying material for the protocol above, which the client can calculate too and nobody else (RFC 8446 section
+    /// 7.5). False, with nothing written, unless this is a TLS 1.3 connection that is open, the label has at most 32
+    /// bytes and `out` at most 255.
+    pub fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> bool {
+        if !self.is_open() || self.tls12 {
+            return false;
+        }
+        if self.wide {
+            s384::export(&self.exporter, label, context, out)
+        } else {
+            export_in(&TLS, &narrow(&self.exporter), label, context, out)
+        }
+    }
+
+    /// Requires a client certificate: an ML-DSA-87 chain to `anchor`, a root certificate in DER, valid at `now`
+    /// (seconds since 1970), of a client that the rules let in, which `receive_from` takes. The server then takes only CNSA 2.0's profile, so it must be given an ML-DSA-87
+    /// credential: TLS 1.2, and any weaker suite, group or signature, is refused. False, changing
+    /// nothing, if the root is empty or too long.
+    pub fn require_client(&mut self, anchor: &[u8], now: u64) -> bool {
+        if anchor.is_empty() || anchor.len() > ANCHOR_MOST {
+            return false;
+        }
+        for i in 0..anchor.len() {
+            self.client_anchor[i] = anchor[i];
+        }
+        self.client_anchor_len = anchor.len();
+        self.now = now;
+        self.client_auth = true;
+        true
+    }
+
+    /// Whether the client sent a certificate chain to the pinned root, is let in by the rules and proved its key.
+    pub fn client_verified(&self) -> bool {
+        self.client_verified
+    }
+
+    /// Which of the first 64 lines of `Rules::names` let this client in: bit 0 is for the first line. 0 unless `client_verified`.
+    pub fn client_rules(&self) -> u64 {
+        if self.client_verified { self.client_rules } else { 0 }
+    }
+
+    /// The protocol ALPN chose: `ALPN_NONE`, `ALPN_HTTP11`, `ALPN_H2` or `ALPN_NTSKE`.
+    pub fn protocol(&self) -> u8 {
+        self.protocol
+    }
+
+    /// What the handshake settled on: the version, the cipher suite and the key-exchange group, as the ServerHello
+    /// named them. None before the ServerHello is written.
+    pub fn chosen(&self) -> Option<Chosen> {
+        if self.suite == 0 {
+            return None;
+        }
+        let version = if self.tls12 { VERSION_TLS12 } else { VERSION_TLS13 };
+        Some(Chosen { version, suite: self.suite, group: self.group })
+    }
+
+    /// Whether application data can be sent.
+    pub fn is_open(&self) -> bool {
+        matches!(self.phase, Phase::Open)
+    }
+
+    /// The record cipher for the suite.
+    fn cipher(&self) -> u8 {
+        if self.wide {
+            AES256
+        } else if self.aes {
+            AES128
+        } else {
+            CHACHA
+        }
+    }
+
+    /// Adds handshake bytes to the transcript under both hashes; the suite decides which one is read.
+    fn absorb(&mut self, bytes: &[u8]) {
+        self.transcript.update(bytes);
+        self.transcript384.update(bytes);
+    }
+
+    /// The transcript hash under the suite's hash, SHA-256's in the front of `WIDE` bytes.
+    fn hash(&self) -> [u8; WIDE] {
+        if self.wide {
+            self.transcript384.finish384()
+        } else {
+            widen(&self.transcript.finish())
+        }
+    }
+
+    /// The suite's hash length: 48 for SHA-384, else 32.
+    fn hash_len(&self) -> usize
+        ensures { result ≤ 48 }
+    {
+        if self.wide { WIDE } else { LEN }
+    }
+
+    /// A traffic secret's key and IV for the suite.
+    fn traffic_of(&self, secret: &[u8; WIDE]) -> RecordKey {
+        let k = if self.wide { s384::keys(secret) } else { traffic(&narrow(secret), self.aes) };
+        RecordKey::new(&k, self.cipher())
+    }
+
+    /// The traffic secret after a KeyUpdate, under the suite's hash.
+    fn next_of(&self, secret: &[u8; WIDE]) -> [u8; WIDE] {
+        if self.wide {
+            s384::next_secret(secret)
+        } else {
+            widen(&next_secret(&narrow(secret)))
+        }
+    }
+
+    /// The verify_data of a Finished, under the suite's hash.
+    fn verify_of(&self, base: &[u8; WIDE], hash: &[u8; WIDE]) -> [u8; WIDE] {
+        if self.wide {
+            s384::verify_data(base, hash)
+        } else {
+            widen(&verify_data(&narrow(base), &narrow(hash)))
+        }
+    }
+
+    /// Whether the server's records are encrypted: in TLS 1.3 from the flight after the ServerHello, in TLS 1.2
+    /// only after its own ChangeCipherSpec, which comes with its Finished.
+    fn encrypting(&self) -> bool {
+        if self.tls12 {
+            matches!(self.phase, Phase::Open)
+        } else {
+            matches!(self.phase, Phase::Finish) || matches!(self.phase, Phase::Open) || matches!(self.phase, Phase::Sign)
+        }
+    }
+
+    /// Seals `body` as one record of content type `kind` under the write keys, TLS 1.2's or TLS 1.3's, with the
+    /// record number `seq`.
+    fn seal_write(&self, out: &mut [u8], at: usize, seq: u64, kind: u8, body: &[u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        let k = self.write;
+        if self.tls12 {
+            sealed12(out, at, &k, seq, kind, body)
+        } else {
+            sealed_record(out, at, &k, seq, kind, body)
+        }
+    }
+
+    /// Writes an alert, encrypted once the server's handshake keys are in use, and closes.
+    fn fail(&mut self, out: &mut [u8], at: usize, code: u8) -> Step {
+        let body = [2, code];
+        let written = if self.encrypting() {
+            let w = self.seal_write(out, at, self.write_seq, ALERT, &body);
+            self.write_seq = self.write_seq.wrapping_add(1);
+            w
+        } else {
+            plain_record(out, at, ALERT, &body)
+        };
+        self.phase = Phase::Closed;
+        match written {
+            Some(n) => Step::Fatal(n),
+            None => Step::Fatal(0),
+        }
+    }
+
+    /// Seals application data into one record. `None` once closed, or if `data` is longer than a record.
+    pub fn send(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.is_open() {
+            return None;
+        }
+        let n = self.seal_write(out, 0, self.write_seq, APPLICATION_DATA, data)?;
+        self.write_seq = self.write_seq.wrapping_add(1);
+        Some(n)
+    }
+
+    /// A close_notify alert, after which nothing more is sent.
+    pub fn close(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.is_open() {
+            return None;
+        }
+        let n = self.seal_write(out, 0, self.write_seq, ALERT, &[1, 0])?;
+        self.write_seq = self.write_seq.wrapping_add(1);
+        self.phase = Phase::Closed;
+        Some(n)
+    }
+
+    /// Handles one whole record, its 5-byte header included.
+    pub fn receive(&mut self, record: &[u8], chain: &[u8], key: &[u8; 32], out: &mut [u8], data: &mut [u8]) -> Step {
+        self.receive_with(record, chain, key, &[], &NO_KEY87, out, data)
+    }
+
+    /// As `receive`, with a second credential: an ML-DSA-87 chain and key, for a client that lists mldsa87 and not
+    /// ecdsa_secp256r1_sha256. An empty `pq_chain` means there is none. After `require_client`, no client gets in.
+    pub fn receive_with(
+        &mut self,
+        record: &[u8],
+        chain: &[u8],
+        key: &[u8; 32],
+        pq_chain: &[u8],
+        pq_key: &[u8; SK87],
+        out: &mut [u8],
+        data: &mut [u8],
+    ) -> Step {
+        self.receive_from(record, chain, key, pq_chain, pq_key, &Rules { names: &[], lists: &[] }, out, data)
+    }
+
+    /// As `receive_with`, from a client that `clients` has to let in after `require_client`. Without that, the rules
+    /// aren't looked at.
+    pub fn receive_from(
+        &mut self,
+        record: &[u8],
+        chain: &[u8],
+        key: &[u8; 32],
+        pq_chain: &[u8],
+        pq_key: &[u8; SK87],
+        clients: &Rules,
+        out: &mut [u8],
+        data: &mut [u8],
+    ) -> Step {
+        if matches!(self.phase, Phase::Closed) {
+            return Step::Closed;
+        }
+        if record.len() < 5 {
+            return self.fail(out, 0, DECODE_ERROR);
+        }
+        let kind = record[0];
+        let len = ((record[3] as usize) << 8) | (record[4] as usize);
+        if record[1] != 0x03 || len != record.len() - 5 {
+            return self.fail(out, 0, DECODE_ERROR);
+        }
+        if len > PLAIN + 256 {
+            return self.fail(out, 0, RECORD_OVERFLOW);
+        }
+        let body = &record[5..];
+        if kind == CHANGE_CIPHER_SPEC && self.tls12 {
+            // TLS 1.2's ChangeCipherSpec (RFC 5246 section 7.1): one byte, 1, after the ClientKeyExchange. The client's
+            // records are encrypted from the next one on, numbered from 0.
+            if len == 1 && body[0] == 1 && matches!(self.phase, Phase::Change12) {
+                self.phase = Phase::Finish12;
+                self.read_seq = 0;
+                return Step::Nothing;
+            }
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        if kind == CHANGE_CIPHER_SPEC {
+            // Compatibility mode (RFC 8446 appendix D.4): one byte, 1, between the ClientHello and the Finished.
+            let allowed = matches!(self.phase, Phase::Retried) || matches!(self.phase, Phase::Finish)
+                || (matches!(self.phase, Phase::Hello) && self.pending_len == 0 && self.sent_ccs);
+            if len == 1 && body[0] == 1 && allowed {
+                return Step::Nothing;
+            }
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        match self.phase {
+            Phase::Hello => self.hello(kind, body, chain, key, pq_chain, pq_key, out),
+            Phase::Retried => self.hello(kind, body, chain, key, pq_chain, pq_key, out),
+            // Nothing can be read before the signature is there.
+            Phase::Sign => self.fail(out, 0, INTERNAL_ERROR),
+            Phase::Finish => self.client_finished(kind, record, clients, out),
+            Phase::Key12 => self.client_key_exchange(kind, body, out),
+            Phase::Change12 => self.fail(out, 0, UNEXPECTED_MESSAGE),
+            Phase::Finish12 => self.client_finished12(kind, record, out),
+            Phase::Open => {
+                if self.tls12 {
+                    self.application12(kind, record, out, data)
+                } else {
+                    self.application(kind, record, out, data)
+                }
+            }
+            Phase::Closed => Step::Closed,
+        }
+    }
+
+    /// Adds a plaintext handshake record's body to the bytes that aren't yet a whole message. `Ok(Some(n))` once
+    /// `pending` holds one whole message, of n bytes, and nothing after it: a message the server answers must end
+    /// its record, since nothing may follow it before the keys change. `Ok(None)` while it is still short.
+    fn gather(&mut self, kind: u8, body: &[u8]) -> Result<Option<usize>, u8> {
+        if kind != HANDSHAKE || body.is_empty() {
+            return Err(UNEXPECTED_MESSAGE);
+        }
+        let total = match self.pending_len.checked_add(body.len()) {
+            Some(t) => t,
+            None => return Err(ILLEGAL_PARAMETER),
+        };
+        if total > PLAIN {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        for i in 0..body.len() {
+            self.pending[self.pending_len + i] = body[i];
+        }
+        self.pending_len += body.len();
+        if self.pending_len < 4 {
+            return Ok(None);
+        }
+        let body_len = ((self.pending[1] as usize) << 16) | ((self.pending[2] as usize) << 8) | (self.pending[3] as usize);
+        let need = match body_len.checked_add(4) {
+            Some(n) => n,
+            None => return Err(ILLEGAL_PARAMETER),
+        };
+        if self.pending_len < need {
+            return Ok(None);
+        }
+        if self.pending_len > need {
+            return Err(UNEXPECTED_MESSAGE);
+        }
+        Ok(Some(need))
+    }
+
+    /// Takes the whole message `gather` collected out of `pending`.
+    fn take(&mut self, n: usize, message: &mut [u8; PLAIN]) -> Option<usize> {
+        if n > PLAIN {
+            return None;
+        }
+        for i in 0..n {
+            message[i] = self.pending[i];
+        }
+        self.pending_len = 0;
+        Some(n)
+    }
+
+    /// Collects ClientHello bytes, and answers a whole ClientHello.
+    fn hello(
+        &mut self,
+        kind: u8,
+        body: &[u8],
+        chain: &[u8],
+        key: &[u8; 32],
+        pq_chain: &[u8],
+        pq_key: &[u8; SK87],
+        out: &mut [u8],
+    ) -> Step {
+        let whole = match self.gather(kind, body) {
+            Ok(Some(n)) => n,
+            Ok(None) => return Step::Nothing,
+            Err(alert) => return self.fail(out, 0, alert),
+        };
+        let mut message = [0u8; PLAIN];
+        let n = match self.take(whole, &mut message) {
+            Some(n) => n,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        if n > PLAIN {
+            return self.fail(out, 0, INTERNAL_ERROR);
+        }
+        // A server that requires a client certificate takes CNSA 2.0's profile and nothing weaker.
+        let hello = if self.client_auth {
+            client_hello_cnsa(&message[..n])
+        } else if self.ntske {
+            match client_hello_ntske(&message[..n]) {
+                Ok(accepted) => Ok(Offer::Tls13(accepted)),
+                Err(alert) => Err(alert),
+            }
+        } else {
+            client_hello_offer(&message[..n])
+        };
+        // ALPN (RFC 7301): `h2` if both sides speak it, else `http/1.1`; a client that offers only what this server
+        // doesn't speak is refused.
+        let h = match hello {
+            Ok(Offer::Tls13(Accepted::Retry(h))) => h,
+            Ok(Offer::Tls13(Accepted::Go(h))) => h,
+            Ok(Offer::Tls12(h)) => h,
+            Err(_) => Hello::empty(),
+        };
+        self.protocol = if !h.alpn {
+            ALPN_NONE
+        } else if self.ntske {
+            ALPN_NTSKE
+        } else if self.offer_h2 && h.h2 {
+            ALPN_H2
+        } else if h.http11 {
+            ALPN_HTTP11
+        } else if hello.is_ok() {
+            return self.fail(out, 0, NO_APPLICATION_PROTOCOL);
+        } else {
+            ALPN_NONE
+        };
+        match hello {
+            Err(alert) => self.fail(out, 0, alert),
+            Ok(Offer::Tls12(h)) => {
+                // A HelloRetryRequest is TLS 1.3's, so the ClientHello after one must offer TLS 1.3 too.
+                if matches!(self.phase, Phase::Retried) {
+                    return self.fail(out, 0, ILLEGAL_PARAMETER);
+                }
+                // TLS 1.2 here never asks for a client certificate. `client_hello_cnsa` doesn't return it; this
+                // keeps it out whatever the parser does.
+                if self.client_auth {
+                    return self.fail(out, 0, PROTOCOL_VERSION);
+                }
+                self.flight12(&message[..n], &h, chain, key, out)
+            }
+            Ok(Offer::Tls13(Accepted::Retry(h))) => {
+                if matches!(self.phase, Phase::Retried) {
+                    return self.fail(out, 0, ILLEGAL_PARAMETER);
+                }
+                // A client that lists only mldsa87 can be served only with an ML-DSA-87 credential.
+                if !h.offers_ecdsa && pq_chain.is_empty() {
+                    return self.fail(out, 0, HANDSHAKE_FAILURE);
+                }
+                self.retry(&message[..n], &h, out)
+            }
+            Ok(Offer::Tls13(Accepted::Go(h))) => {
+                // After a HelloRetryRequest the share must be for the group it asked for (RFC 8446 section 4.1.2),
+                // and the suite must be the one it named (section 4.1.4).
+                if matches!(self.phase, Phase::Retried) && (h.group != self.retry_group || h.suite != self.retry_suite) {
+                    return self.fail(out, 0, ILLEGAL_PARAMETER);
+                }
+                if !h.offers_ecdsa && pq_chain.is_empty() {
+                    return self.fail(out, 0, HANDSHAKE_FAILURE);
+                }
+                self.flight(&message[..n], &h, chain, key, pq_chain, pq_key, out)
+            }
+        }
+    }
+
+    /// Answers a ClientHello that has no x25519 share with a HelloRetryRequest. The transcript restarts from the
+    /// hash of the first ClientHello (RFC 8446 section 4.4.1).
+    fn retry(&mut self, first: &[u8], h: &Hello, out: &mut [u8]) -> Step {
+        let mut t = Sha256::new();
+        t.update(&[254, 0, 0, 32]);
+        t.update(&digest(first));
+        let mut hrr = [0u8; 128];
+        let n = match hello_retry_request(&mut hrr, h) {
+            Some(n) => n,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        t.update(&hrr[..n]);
+        self.transcript = t;
+        let mut t384 = Sha512::new384();
+        t384.update(&[254, 0, 0, 48]);
+        t384.update(&sha384(first));
+        t384.update(&hrr[..n]);
+        self.transcript384 = t384;
+        let mut at = match plain_record(out, 0, HANDSHAKE, &hrr[..n]) {
+            Some(a) => a,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        if h.session_id_len > 0 {
+            at = match plain_record(out, at, CHANGE_CIPHER_SPEC, &[1]) {
+                Some(a) => a,
+                None => return self.fail(out, 0, INTERNAL_ERROR),
+            };
+            self.sent_ccs = true;
+        }
+        self.phase = Phase::Retried;
+        self.retry_group = h.group;
+        self.retry_suite = h.suite;
+        Step::Write(at)
+    }
+
+    /// Answers a usable ClientHello with the whole server flight: ServerHello, then EncryptedExtensions,
+    /// Certificate, CertificateVerify and Finished in one encrypted record.
+    fn flight(
+        &mut self,
+        client: &[u8],
+        h: &Hello,
+        chain: &[u8],
+        key: &[u8; 32],
+        pq_chain: &[u8],
+        pq_key: &[u8; SK87],
+        out: &mut [u8],
+    ) -> Step {
+        // ML-DSA-87 for a client that lists mldsa87 and not ECDSA; `hello` refused it if there is no such key.
+        let pq = !h.offers_ecdsa;
+        // The shared secret and the server's share: 32 bytes each for x25519; for the hybrid, ML-KEM's secret and
+        // ciphertext, each followed by x25519's.
+        let mut shared = [0u8; 98];
+        let mut share = [0u8; REPLY_MOST];
+        let ours = public_key(&self.ephemeral);
+        let (shared_len, share_len) = if h.group == GROUP_SECP384R1MLKEM1024 || h.group == GROUP_SECP521R1MLKEM1024 {
+            // RFC 10024's P-curve layout: the client's point then its encapsulation key, the server's point then the
+            // ciphertext, and the ECDH x-coordinate then ML-KEM's secret. The P-384 key's top bit is cleared, and
+            // the P-521 key's first 9 bits, which puts each below the group order n.
+            let wide = h.group == GROUP_SECP521R1MLKEM1024;
+            let point_len = if wide { 133 } else { 97 };
+            let x_len = if wide { 66 } else { 48 };
+            let mut ek = [0u8; EK1024];
+            for i in 0..EK1024 {
+                ek[i] = if wide { h.p521_hybrid_share[133 + i] } else { h.p384_hybrid_share[97 + i] };
+            }
+            let a = curve_key(1, &self.ephemeral, &self.p256_key);
+            let b = curve_key(2, &self.ephemeral, &self.p256_key);
+            let mut point = [0u8; 133];
+            let mut dh = [0u8; 66];
+            if wide {
+                let mut d = [0u8; 66];
+                d[1] = b[0] & 0x7f;
+                for i in 0..64 {
+                    d[2 + i] = a[i];
+                }
+                let mut peer = [0u8; 133];
+                for i in 0..133 {
+                    peer[i] = h.p521_hybrid_share[i];
+                }
+                dh = match p521::shared(&d, &peer) {
+                    Some(s) => s,
+                    None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+                };
+                point = match p521::public_key(&d) {
+                    Some(p) => p,
+                    None => return self.fail(out, 0, INTERNAL_ERROR),
+                };
+            } else {
+                let mut d = [0u8; 48];
+                for i in 0..48 {
+                    d[i] = a[i];
+                }
+                d[0] = d[0] & 0x7f;
+                let mut peer = [0u8; 97];
+                for i in 0..97 {
+                    peer[i] = h.p384_hybrid_share[i];
+                }
+                let x = match p384::shared(&d, &peer) {
+                    Some(s) => s,
+                    None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+                };
+                let q = match p384::public_key(&d) {
+                    Some(p) => p,
+                    None => return self.fail(out, 0, INTERNAL_ERROR),
+                };
+                for i in 0..48 {
+                    dh[i] = x[i];
+                }
+                for i in 0..97 {
+                    point[i] = q[i];
+                }
+            }
+            let mut ct = [0u8; CT1024];
+            let secret = match encaps1024(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            for i in 0..66 {
+                if i < x_len {
+                    shared[i] = dh[i];
+                }
+            }
+            for i in 0..32 {
+                shared[(x_len + i) % 98] = secret[i];
+            }
+            for i in 0..133 {
+                if i < point_len {
+                    share[i] = point[i];
+                }
+            }
+            for i in 0..CT1024 {
+                share[(point_len + i) % REPLY_MOST] = ct[i];
+            }
+            if wide { (98, P521_HYBRID_REPLY) } else { (80, P384_HYBRID_REPLY) }
+        } else if h.group == GROUP_MLKEM1024X448 {
+            // draft-preussmattsson-tls-mlkem1024-x448: ML-KEM first in all three, as in X25519MLKEM768. x448 clamps
+            // the scalar itself (RFC 7748 section 5).
+            let a = curve_key(3, &self.ephemeral, &self.p256_key);
+            let mut d = [0u8; 56];
+            let mut ek = [0u8; EK1024];
+            let mut peer = [0u8; 56];
+            for i in 0..56 {
+                d[i] = a[i];
+                peer[i] = h.x448_hybrid_share[EK1024 + i];
+            }
+            for i in 0..EK1024 {
+                ek[i] = h.x448_hybrid_share[i];
+            }
+            let mut ct = [0u8; CT1024];
+            let secret = match encaps1024(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            let dh = x448::x448(&d, &peer);
+            if x448::is_zero(&dh) {
+                return self.fail(out, 0, ILLEGAL_PARAMETER);
+            }
+            let q = x448::public_key(&d);
+            for i in 0..32 {
+                shared[i] = secret[i];
+            }
+            for i in 0..56 {
+                shared[32 + i] = dh[i];
+                share[CT1024 + i] = q[i];
+            }
+            for i in 0..CT1024 {
+                share[i] = ct[i];
+            }
+            (88, X448_HYBRID_REPLY)
+        } else if h.group == GROUP_SECP256R1MLKEM768 {
+            let mut peer = [0u8; 65];
+            let mut ek = [0u8; EK768];
+            for i in 0..65 {
+                peer[i] = h.p256_hybrid_share[i];
+            }
+            for i in 0..EK768 {
+                ek[i] = h.p256_hybrid_share[65 + i];
+            }
+            let dh = match p256_shared(&self.p256_key, &peer) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            let point = match p256::public_key(&self.p256_key) {
+                Some(p) => p,
+                None => return self.fail(out, 0, INTERNAL_ERROR),
+            };
+            let mut ct = [0u8; CT768];
+            let secret = match encaps768(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            for i in 0..32 {
+                shared[i] = dh[i];
+                shared[32 + i] = secret[i];
+            }
+            for i in 0..65 {
+                share[i] = point[i];
+            }
+            for i in 0..CT768 {
+                share[65 + i] = ct[i];
+            }
+            (64, P256_HYBRID_REPLY)
+        } else if h.group == GROUP_MLKEM1024 {
+            // ML-KEM-1024 alone: the shared secret is ML-KEM's 32 bytes, and the server's share its ciphertext.
+            let mut ek = [0u8; EK1024];
+            for i in 0..EK1024 {
+                ek[i] = h.mlkem1024_share[i];
+            }
+            let mut ct = [0u8; CT1024];
+            let secret = match encaps1024(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            for i in 0..32 {
+                shared[i] = secret[i];
+            }
+            for i in 0..CT1024 {
+                share[i] = ct[i];
+            }
+            (32, MLKEM1024_REPLY)
+        } else if h.group == GROUP_X25519MLKEM768 {
+            let mut ek = [0u8; EK768];
+            let mut peer = [0u8; 32];
+            for i in 0..EK768 {
+                ek[i] = h.hybrid_share[i];
+            }
+            for i in 0..32 {
+                peer[i] = h.hybrid_share[EK768 + i];
+            }
+            let mut ct = [0u8; CT768];
+            let secret = match encaps768(&ek, &self.kem_seed, &mut ct) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            let dh = x25519(&self.ephemeral, &peer);
+            if is_zero(&dh) {
+                return self.fail(out, 0, ILLEGAL_PARAMETER);
+            }
+            for i in 0..32 {
+                shared[i] = secret[i];
+                shared[32 + i] = dh[i];
+                share[CT768 + i] = ours[i];
+            }
+            for i in 0..CT768 {
+                share[i] = ct[i];
+            }
+            (64, HYBRID_REPLY)
+        } else if h.group == GROUP_SECP256R1 {
+            // secp256r1 (RFC 8446 section 4.2.8.2): the shared secret is the x-coordinate, 32 bytes, and the shares
+            // are uncompressed points. `p256_shared` refuses a point that isn't on the curve.
+            let dh = match p256_shared(&self.p256_key, &h.p256_share) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+            let point = match p256::public_key(&self.p256_key) {
+                Some(p) => p,
+                None => return self.fail(out, 0, INTERNAL_ERROR),
+            };
+            for i in 0..32 {
+                shared[i] = dh[i];
+            }
+            for i in 0..P256_SHARE {
+                share[i] = point[i];
+            }
+            (32, P256_SHARE)
+        } else {
+            let dh = x25519(&self.ephemeral, &h.key_share);
+            if is_zero(&dh) {
+                return self.fail(out, 0, ILLEGAL_PARAMETER);
+            }
+            for i in 0..32 {
+                shared[i] = dh[i];
+                share[i] = ours[i];
+            }
+            (32, 32)
+        };
+        self.absorb(client);
+        let mut sh = [0u8; SERVER_HELLO_MOST];
+        self.aes = h.suite == AES_128_GCM_SHA256;
+        self.wide = h.suite == AES_256_GCM_SHA384;
+        self.suite = h.suite;
+        self.group = h.group;
+        let n = match server_hello(&mut sh, &self.random, h, h.suite, &share[..share_len]) {
+            Some(n) => n,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        self.absorb(&sh[..n]);
+        // The handshake secrets and the master secret, each `WIDE` bytes.
+        let (client_hs, server_hs, master) = if self.wide {
+            let s = s384::handshake(&shared[..shared_len], &self.transcript384.finish384());
+            (s.client_handshake, s.server_handshake, s.master)
+        } else {
+            let s = handshake(&shared[..shared_len], &self.transcript.finish());
+            (widen(&s.client_handshake), widen(&s.server_handshake), widen(&s.master))
+        };
+        let mut at = match plain_record(out, 0, HANDSHAKE, &sh[..n]) {
+            Some(a) => a,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        if h.session_id_len > 0 && !self.sent_ccs {
+            at = match plain_record(out, at, CHANGE_CIPHER_SPEC, &[1]) {
+                Some(a) => a,
+                None => return self.fail(out, 0, INTERNAL_ERROR),
+            };
+            self.sent_ccs = true;
+        }
+        self.write = self.traffic_of(&server_hs);
+        self.write_seq = 0;
+        self.read = self.traffic_of(&client_hs);
+        self.read_seq = 0;
+        self.phase = Phase::Sign;
+        let mut rest = [0u8; FLIGHT_MOST];
+        let mut used = match encrypted_extensions(&mut rest, self.protocol) {
+            Some(u) => u,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        self.absorb(&rest[..used]);
+        if self.client_auth {
+            let mut request = [0u8; 16];
+            let r = match certificate_request(&mut request) {
+                Some(r) => r,
+                None => return self.fail(out, at, INTERNAL_ERROR),
+            };
+            used = match put(&mut rest, used, &request[..r]) {
+                Some(u) => u,
+                None => return self.fail(out, at, INTERNAL_ERROR),
+            };
+            self.absorb(&request[..r]);
+        }
+        let mut part = [0u8; FLIGHT_MOST];
+        let c = match certificate(&mut part, if pq { pq_chain } else { chain }) {
+            Some(c) => c,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        used = match put(&mut rest, used, &part[..c]) {
+            Some(u) => u,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        self.absorb(&part[..c]);
+        if used > FLIGHT_MOST {
+            return self.fail(out, at, INTERNAL_ERROR);
+        }
+        for i in 0..used {
+            self.incoming[i] = rest[i];
+        }
+        self.incoming_len = used;
+        self.write_secret = server_hs;
+        self.client_hs = client_hs;
+        self.master = master;
+        self.apart_pq = pq;
+        if self.apart {
+            // The ServerHello can go already.
+            return Step::Write(at);
+        }
+        let (content, content_len) = self.content13();
+        if content_len > UNSIGNED_MOST {
+            return self.fail(out, at, INTERNAL_ERROR);
+        }
+        // ECDSA over P-256 (a DER signature of at most 72 bytes), or ML-DSA-87 over the same content with an empty
+        // context (4,627 bytes).
+        if pq {
+            let mut signature = [0u8; SIG87];
+            if !sign87(pq_key, &content[..content_len], &[], &self.sign_seed, &mut signature) {
+                return self.fail(out, at, INTERNAL_ERROR);
+            }
+            return self.certified(&signature, out, at);
+        }
+        let (signature, s_len) = match sign(key, &content[..content_len]) {
+            Some(s) => s,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        if s_len > signature.len() {
+            return self.fail(out, at, INTERNAL_ERROR);
+        }
+        self.certified(&signature[..s_len], out, at)
+    }
+
+    /// What the CertificateVerify of TLS 1.3 signs: the transcript through the Certificate.
+    fn content13(&self) -> ([u8; UNSIGNED_MOST], usize)
+        ensures { result.1 ≤ 146 }
+    {
+        let mut content = [0u8; UNSIGNED_MOST];
+        if self.wide {
+            return (signed_content384(&self.transcript384.finish384()), 146);
+        }
+        let full = signed_content(&self.transcript.finish());
+        for i in 0..130 {
+            content[i] = full[i];
+        }
+        (content, 130)
+    }
+
+    /// Another program has the keys: from now on the handshake stops where it needs a signature, and the keys that `receive` gets aren't used.
+    /// After each `receive`, look at `unsigned`.
+    pub fn sign_apart(&mut self) {
+        self.apart = true;
+    }
+
+    /// What has to be signed before the handshake goes on, if that is what it waits for. The answer goes to `signed`, before the next
+    /// `receive`.
+    pub fn unsigned(&self) -> Option<Unsigned> {
+        if !matches!(self.phase, Phase::Sign) {
+            return None;
+        }
+        if !self.tls12 {
+            let (text, len) = self.content13();
+            return Some(Unsigned { text, len, mldsa87: self.apart_pq });
+        }
+        let (params, params_len) = self.params12()?;
+        let (signed, len) = self.content12(&params, params_len)?;
+        let mut text = [0u8; UNSIGNED_MOST];
+        for i in 0..len {
+            text[i] = signed[i];
+        }
+        Some(Unsigned { text, len, mldsa87: false })
+    }
+
+    /// Goes on with the signature of what `unsigned` said: the rest of the server's flight. An empty one says that there is none, and
+    /// the handshake ends with an alert.
+    pub fn signed(&mut self, signature: &[u8], out: &mut [u8]) -> Step {
+        if !matches!(self.phase, Phase::Sign) || signature.is_empty() {
+            return self.fail(out, 0, INTERNAL_ERROR);
+        }
+        if self.tls12 { self.exchanged12(signature, out) } else { self.certified(signature, out, 0) }
+    }
+
+    /// The rest of the flight, from the CertificateVerify on, after what `flight` left in `incoming`.
+    fn certified(&mut self, signature: &[u8], out: &mut [u8], at: usize) -> Step {
+        let mut at = at;
+        let server_hs = self.write_secret;
+        let client_hs = self.client_hs;
+        let master = self.master;
+        let mut rest = self.incoming;
+        let mut used = self.incoming_len;
+        self.incoming_len = 0;
+        self.master = [0u8; MASTER];
+        self.phase = Phase::Finish;
+        let mut cv = [0u8; 8 + SIG87];
+        let v = if self.apart_pq {
+            if signature.len() != SIG87 {
+                return self.fail(out, at, INTERNAL_ERROR);
+            }
+            let mut whole = [0u8; SIG87];
+            for i in 0..SIG87 {
+                whole[i] = signature[i];
+            }
+            match certificate_verify_mldsa87(&mut cv, &whole) {
+                Some(v) => v,
+                None => return self.fail(out, at, INTERNAL_ERROR),
+            }
+        } else {
+            match certificate_verify(&mut cv, signature) {
+                Some(v) => v,
+                None => return self.fail(out, at, INTERNAL_ERROR),
+            }
+        };
+        if v > cv.len() {
+            return self.fail(out, at, INTERNAL_ERROR);
+        }
+        used = match put(&mut rest, used, &cv[..v]) {
+            Some(u) => u,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        self.absorb(&cv[..v]);
+        let mut fin = [0u8; 52];
+        let ours = self.verify_of(&server_hs, &self.hash());
+        let written = if self.wide { finished384(&mut fin, &ours) } else { finished(&mut fin, &narrow(&ours)) };
+        let f = match written {
+            Some(f) => f,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        used = match put(&mut rest, used, &fin[..f]) {
+            Some(u) => u,
+            None => return self.fail(out, at, INTERNAL_ERROR),
+        };
+        self.absorb(&fin[..f]);
+        let through_finished = self.hash();
+        let (c_app, s_app) = if self.wide {
+            s384::application(&master, &through_finished)
+        } else {
+            let (c, s) = application(&narrow(&master), &narrow(&through_finished));
+            (widen(&c), widen(&s))
+        };
+        self.exporter = if self.wide {
+            s384::exporter_master(&master, &through_finished)
+        } else {
+            widen(&exporter_master_in(&TLS, &narrow(&master), &narrow(&through_finished)))
+        };
+        self.client_application = c_app;
+        self.server_application = s_app;
+        self.expected_finished = self.verify_of(&client_hs, &through_finished);
+        // Sealed in records of at most 16 KiB, numbered from 0.
+        let k = self.write;
+        let mut seq: u64 = 0;
+        let mut start = 0;
+        for i in 0..2 {
+            if start >= used || used > rest.len() {
+                break;
+            }
+            let end = if used - start > PLAIN { start + PLAIN } else { used };
+            at = match sealed_record(out, at, &k, i as u64, HANDSHAKE, &rest[start..end]) {
+                Some(a) => a,
+                None => return self.fail(out, at, INTERNAL_ERROR),
+            };
+            seq = i as u64 + 1;
+            start = end;
+        }
+        if start < used || seq == 0 {
+            return self.fail(out, at, INTERNAL_ERROR);
+        }
+        // Having sent its Finished, the server sends under its application keys (RFC 8446 section 7.1): an alert
+        // about the client's flight, too, is sealed with them.
+        self.write_secret = self.server_application;
+        self.write = self.traffic_of(&self.write_secret);
+        self.write_seq = 0;
+        Step::Write(at)
+    }
+
+    /// Decrypts an application_data record under the read keys into `plain`, returning the inner content type
+    /// and the content's length.
+    fn unseal(&mut self, record: &[u8], plain: &mut [u8; PLAIN + 1 + 255]) -> Option<(u8, usize)> {
+        if record.len() < 5 + TAG + 1 || record[0] != APPLICATION_DATA {
+            return None;
+        }
+        let n = record.len() - 5 - TAG;
+        if n > PLAIN + 1 + 255 {
+            return None;
+        }
+        for i in 0..n {
+            plain[i] = record[5 + i];
+        }
+        let mut tag = [0u8; TAG];
+        for i in 0..TAG {
+            tag[i] = record[5 + n + i];
+        }
+        let header = [record[0], record[1], record[2], record[3], record[4]];
+        let record_nonce = nonce(&self.read.iv, self.read_seq);
+        let ok = self.read.open(&record_nonce, &header, &mut plain[..n], &tag);
+        if !ok {
+            return None;
+        }
+        self.read_seq = self.read_seq.wrapping_add(1);
+        // The content type is the last byte that isn't padding.
+        let mut end: usize = 0;
+        for i in 0..n {
+            if plain[i] != 0 {
+                end = i + 1;
+            }
+        }
+        if end == 0 || end > n {
+            return None;
+        }
+        Some((plain[end - 1], end - 1))
+    }
+
+    /// The client's second flight: its Finished, or with client authentication its Certificate, CertificateVerify
+    /// and Finished, which may span records and split across them. Then both directions switch to the
+    /// application keys.
+    fn client_finished(&mut self, kind: u8, record: &[u8], clients: &Rules, out: &mut [u8]) -> Step {
+        if kind != APPLICATION_DATA {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        let mut plain = [0u8; PLAIN + 1 + 255];
+        let (inner, n) = match self.unseal(record, &mut plain) {
+            Some(v) => v,
+            None => return self.fail(out, 0, BAD_RECORD_MAC),
+        };
+        if inner != HANDSHAKE || n > plain.len() {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        if !self.client_auth {
+            return self.check_finished(&plain[..n], out);
+        }
+        if self.incoming_len > INCOMING_MOST || n > INCOMING_MOST - self.incoming_len {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        for i in 0..n {
+            self.incoming[self.incoming_len + i] = plain[i];
+        }
+        self.incoming_len += n;
+        let mut message = [0u8; INCOMING_MOST];
+        for _ in 0..3 {
+            if self.incoming_len < 4 || self.incoming_len > INCOMING_MOST {
+                return Step::Nothing;
+            }
+            let body = ((self.incoming[1] as usize) << 16) | ((self.incoming[2] as usize) << 8) | (self.incoming[3] as usize);
+            let need = match body.checked_add(4) {
+                Some(v) => v,
+                None => return self.fail(out, 0, UNEXPECTED_MESSAGE),
+            };
+            if need > self.incoming_len {
+                return Step::Nothing;
+            }
+            for i in 0..need {
+                message[i] = self.incoming[i];
+            }
+            let left = self.incoming_len - need;
+            for i in 0..left {
+                self.incoming[i] = self.incoming[need + i];
+            }
+            self.incoming_len = left;
+            if self.client_stage == 0 {
+                if let Some(alert) = self.client_certificate(&message[..need], clients) {
+                    return self.fail(out, 0, alert);
+                }
+            } else if self.client_stage == 1 {
+                if let Some(alert) = self.client_proof(&message[..need]) {
+                    return self.fail(out, 0, alert);
+                }
+            } else {
+                // Nothing may follow the Finished before the keys change.
+                if left != 0 {
+                    return self.fail(out, 0, UNEXPECTED_MESSAGE);
+                }
+                let step = self.check_finished(&message[..need], out);
+                if self.is_open() {
+                    self.client_verified = true;
+                }
+                return step;
+            }
+        }
+        Step::Nothing
+    }
+
+    /// The client's Certificate: an ML-DSA-87 chain to the pinned root. `Some(alert)` if it isn't one. Whether the
+    /// rules let its holder in is kept for `client_proof`.
+    fn client_certificate(&mut self, message: &[u8], clients: &Rules) -> Option<u8> {
+        let (count, starts, ends) = match client_certificates(message) {
+            Some(v) => v,
+            None => return Some(DECODE_ERROR),
+        };
+        if count == 0 {
+            return Some(CERTIFICATE_REQUIRED);
+        }
+        if self.client_anchor_len > ANCHOR_MOST {
+            return Some(INTERNAL_ERROR);
+        }
+        let chain = Chain { count, starts, ends };
+        match verify_client_cnsa(message, &chain, self.now, &self.client_anchor[..self.client_anchor_len]) {
+            Ok(Leaf::MlDsa87(start, end)) => {
+                if end > message.len() || start > end || end - start != PK87 {
+                    return Some(BAD_CERTIFICATE);
+                }
+                for i in 0..PK87 {
+                    self.client_key[i] = message[start + i];
+                }
+            }
+            Ok(_) => return Some(BAD_CERTIFICATE),
+            Err(Refusal::Expired) => return Some(CERTIFICATE_EXPIRED),
+            Err(Refusal::Untrusted) => return Some(UNKNOWN_CA),
+            Err(_) => return Some(BAD_CERTIFICATE),
+        }
+        self.client_refusal = match judge(message, count, &starts, &ends, &self.client_anchor[..self.client_anchor_len], clients, self.now) {
+            Verdict::Welcome => 0,
+            Verdict::Stranger => ACCESS_DENIED,
+            Verdict::Revoked => CERTIFICATE_REVOKED,
+            Verdict::Unknown => CERTIFICATE_UNKNOWN,
+            Verdict::Malformed => BAD_CERTIFICATE,
+        };
+        if starts[0] <= ends[0] && ends[0] <= message.len() {
+            self.client_rules = which(&message[starts[0]..ends[0]], clients.names);
+        }
+        self.absorb(message);
+        self.client_stage = 1;
+        None
+    }
+
+    /// The client's CertificateVerify: an mldsa87 signature by the certificate's key over the transcript so far.
+    /// Then what its Finished must hold. `Some(alert)` if the signature is not good.
+    fn client_proof(&mut self, message: &[u8]) -> Option<u8> {
+        let (scheme, start, end) = match client_certificate_verify(message) {
+            Some(v) => v,
+            None => return Some(DECODE_ERROR),
+        };
+        if scheme != MLDSA87_SCHEME || end > message.len() || start > end || end - start != SIG87 {
+            return Some(ILLEGAL_PARAMETER);
+        }
+        let mut content = [0u8; 146];
+        let content_len = if self.wide {
+            let full = client_signed_content384(&self.transcript384.finish384());
+            for i in 0..146 {
+                content[i] = full[i];
+            }
+            146
+        } else {
+            let full = client_signed_content(&self.transcript.finish());
+            for i in 0..130 {
+                content[i] = full[i];
+            }
+            130
+        };
+        let mut signature = [0u8; SIG87];
+        for i in 0..SIG87 {
+            signature[i] = message[start + i];
+        }
+        if !verify87(&self.client_key, &content[..content_len], &[], &signature) {
+            return Some(DECRYPT_ERROR);
+        }
+        if self.client_refusal != 0 {
+            return Some(self.client_refusal);
+        }
+        self.absorb(message);
+        self.expected_finished = self.verify_of(&self.client_hs, &self.hash());
+        self.client_stage = 2;
+        None
+    }
+
+    /// Checks the client's Finished message, then switches both directions to the application keys.
+    fn check_finished(&mut self, plain: &[u8], out: &mut [u8]) -> Step {
+        let len = self.hash_len();
+        if plain.len() != 4 + len || plain[0] != 20 || plain[1] != 0 || plain[2] != 0 || plain[3] as usize != len {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        let mut diff = 0u8;
+        for i in 0..len {
+            diff |= plain[4 + i] ^ self.expected_finished[i];
+        }
+        if diff != 0 {
+            return self.fail(out, 0, DECRYPT_ERROR);
+        }
+        self.read_secret = self.client_application;
+        self.write_secret = self.server_application;
+        self.read = self.traffic_of(&self.read_secret);
+        self.read_seq = 0;
+        self.write = self.traffic_of(&self.write_secret);
+        self.write_seq = 0;
+        self.phase = Phase::Open;
+        Step::Nothing
+    }
+
+    /// Application data, alerts and KeyUpdate once the handshake is done.
+    fn application(&mut self, kind: u8, record: &[u8], out: &mut [u8], data: &mut [u8]) -> Step {
+        if kind != APPLICATION_DATA {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        let mut plain = [0u8; PLAIN + 1 + 255];
+        let (inner, n) = match self.unseal(record, &mut plain) {
+            Some(v) => v,
+            None => return self.fail(out, 0, BAD_RECORD_MAC),
+        };
+        if n > PLAIN {
+            return self.fail(out, 0, RECORD_OVERFLOW);
+        }
+        if inner == APPLICATION_DATA {
+            if n > data.len() {
+                return self.fail(out, 0, INTERNAL_ERROR);
+            }
+            for i in 0..n {
+                data[i] = plain[i];
+            }
+            return Step::Data(n);
+        }
+        if inner == ALERT {
+            // close_notify, or any other alert: either way the client is done.
+            self.phase = Phase::Closed;
+            return Step::Closed;
+        }
+        if inner == HANDSHAKE && n == 5 && plain[0] == KEY_UPDATE && plain[1] == 0 && plain[2] == 0 && plain[3] == 1
+            && plain[4] <= 1
+        {
+            self.read_secret = self.next_of(&self.read_secret);
+            self.read = self.traffic_of(&self.read_secret);
+            self.read_seq = 0;
+            if plain[4] == 1 {
+                // update_requested: answer with our own KeyUpdate, then move our side on.
+                let k = self.write;
+                let w = sealed_record(out, 0, &k, self.write_seq, HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 0]);
+                self.write_secret = self.next_of(&self.write_secret);
+                self.write = self.traffic_of(&self.write_secret);
+                self.write_seq = 0;
+                return match w {
+                    Some(n) => Step::Write(n),
+                    None => self.fail(out, 0, INTERNAL_ERROR),
+                };
+            }
+            return Step::Nothing;
+        }
+        self.fail(out, 0, UNEXPECTED_MESSAGE)
+    }
+
+    /// Answers a TLS 1.2 ClientHello (RFC 5246 section 7.3) with ServerHello, Certificate, ServerKeyExchange and
+    /// ServerHelloDone, in one record.
+    fn flight12(&mut self, client: &[u8], h: &Hello, chain: &[u8], key: &[u8; 32], out: &mut [u8]) -> Step {
+        self.tls12 = true;
+        self.aes = h.suite == ECDHE_ECDSA_AES_128_GCM_SHA256;
+        self.suite = h.suite;
+        self.group = h.group;
+        self.ems = h.ems;
+        self.client_random = h.random;
+        // A server that speaks TLS 1.3 says it chose TLS 1.2 in the last 8 bytes of its random (RFC 8446 section
+        // 4.1.3), which a client that speaks TLS 1.3 checks.
+        for i in 0..8 {
+            self.random[24 + i] = DOWNGRADE_TLS12[i];
+        }
+        let mut flight = [0u8; PLAIN];
+        let mut used = match server_hello12(&mut flight, &self.random, h, self.protocol) {
+            Some(u) => u,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        let mut part = [0u8; PLAIN];
+        let c = match certificate12(&mut part, chain) {
+            Some(c) => c,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        used = match put(&mut flight, used, &part[..c]) {
+            Some(u) => u,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        if used > PLAIN {
+            return self.fail(out, 0, INTERNAL_ERROR);
+        }
+        self.transcript.update(client);
+        for i in 0..used {
+            self.incoming[i] = flight[i];
+        }
+        self.incoming_len = used;
+        self.phase = Phase::Sign;
+        if self.apart {
+            return Step::Nothing;
+        }
+        let (params, params_len) = match self.params12() {
+            Some(p) => p,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        let (signed, signed_len) = match self.content12(&params, params_len) {
+            Some(s) => s,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        let (signature, s_len) = match sign(key, &signed[..signed_len]) {
+            Some(s) => s,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        if s_len > signature.len() {
+            return self.fail(out, 0, INTERNAL_ERROR);
+        }
+        self.exchanged12(&signature[..s_len], out)
+    }
+
+    /// TLS 1.2's ServerECDHParams with the server's public value: x25519's 32 bytes, or P-256's uncompressed point.
+    fn params12(&self) -> Option<([u8; PARAMS_MOST], usize)>
+        ensures { elim result [ Some it ↦ it.1 ≤ 69 | None ↦ ⊤ ] }
+    {
+        let mut public = [0u8; P256_SHARE];
+        let mut public_len: usize = 32;
+        if self.group == GROUP_SECP256R1 {
+            public = p256::public_key(&self.p256_key)?;
+            public_len = P256_SHARE;
+        } else {
+            let x = public_key(&self.ephemeral);
+            for i in 0..32 {
+                public[i] = x[i];
+            }
+        }
+        let (params, params_len) = ecdh_params(self.group, &public[..public_len])?;
+        if params_len > PARAMS_MOST { None } else { Some((params, params_len)) }
+    }
+
+    /// What TLS 1.2 signs: both randoms, then the parameters (RFC 8422 section 5.4).
+    fn content12(&self, params: &[u8; PARAMS_MOST], params_len: usize) -> Option<([u8; 64 + PARAMS_MOST], usize)>
+        ensures { elim result [ Some it ↦ it.1 ≤ 133 | None ↦ ⊤ ] }
+    {
+        if params_len > PARAMS_MOST {
+            return None;
+        }
+        let mut signed = [0u8; 64 + PARAMS_MOST];
+        for i in 0..32 {
+            signed[i] = self.client_random[i];
+            signed[32 + i] = self.random[i];
+        }
+        for i in 0..params_len {
+            signed[64 + i] = params[i];
+        }
+        Some((signed, 64 + params_len))
+    }
+
+    /// The rest of TLS 1.2's flight, from the ServerKeyExchange on, after what `flight12` left in `incoming`.
+    fn exchanged12(&mut self, signature: &[u8], out: &mut [u8]) -> Step {
+        let (params, params_len) = match self.params12() {
+            Some(p) => p,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        let mut flight = [0u8; PLAIN];
+        let mut used = self.incoming_len;
+        if used > PLAIN || params_len > PARAMS_MOST {
+            return self.fail(out, 0, INTERNAL_ERROR);
+        }
+        for i in 0..used {
+            flight[i] = self.incoming[i];
+        }
+        self.incoming_len = 0;
+        let mut exchange = [0u8; 256];
+        let e = match server_key_exchange(&mut exchange, &params[..params_len], signature) {
+            Some(e) => e,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        used = match put(&mut flight, used, &exchange[..e]) {
+            Some(u) => u,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        used = match put(&mut flight, used, &[SERVER_HELLO_DONE, 0, 0, 0]) {
+            Some(u) => u,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        self.transcript.update(&flight[..used]);
+        let at = match plain_record(out, 0, HANDSHAKE, &flight[..used]) {
+            Some(a) => a,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        self.phase = Phase::Key12;
+        Step::Write(at)
+    }
+
+    /// The ClientKeyExchange: the client's ECDHE public value, from which come the premaster secret, the master
+    /// secret, both directions' keys, and what the client's Finished must hold.
+    fn client_key_exchange(&mut self, kind: u8, body: &[u8], out: &mut [u8]) -> Step {
+        let whole = match self.gather(kind, body) {
+            Ok(Some(n)) => n,
+            Ok(None) => return Step::Nothing,
+            Err(alert) => return self.fail(out, 0, alert),
+        };
+        let mut message = [0u8; PLAIN];
+        let n = match self.take(whole, &mut message) {
+            Some(n) => n,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        if n > PLAIN {
+            return self.fail(out, 0, INTERNAL_ERROR);
+        }
+        let mut peer = [0u8; P256_SHARE];
+        let peer_len = match client_key_exchange(&message[..n], &mut peer) {
+            Ok(l) => l,
+            Err(alert) => return self.fail(out, 0, alert),
+        };
+        let mut premaster = [0u8; 32];
+        if self.group == GROUP_SECP256R1 {
+            // The x-coordinate of the shared point; `p256_shared` refuses a point that isn't on the curve.
+            if peer_len != P256_SHARE {
+                return self.fail(out, 0, ILLEGAL_PARAMETER);
+            }
+            premaster = match p256_shared(&self.p256_key, &peer) {
+                Some(s) => s,
+                None => return self.fail(out, 0, ILLEGAL_PARAMETER),
+            };
+        } else {
+            if peer_len != 32 {
+                return self.fail(out, 0, ILLEGAL_PARAMETER);
+            }
+            let mut u = [0u8; 32];
+            for i in 0..32 {
+                u[i] = peer[i];
+            }
+            // An all-zero x25519 result is refused (RFC 8422 section 5.11).
+            premaster = x25519(&self.ephemeral, &u);
+            if is_zero(&premaster) {
+                return self.fail(out, 0, ILLEGAL_PARAMETER);
+            }
+        }
+        self.transcript.update(&message[..n]);
+        let session_hash = self.transcript.finish();
+        self.master = master_secret(&premaster, self.ems, &session_hash, &self.client_random, &self.random);
+        let (client, server) = key_block(&self.master, &self.client_random, &self.random, self.aes);
+        self.read = RecordKey::new(&client, self.cipher());
+        self.read_seq = 0;
+        self.write = RecordKey::new(&server, self.cipher());
+        self.write_seq = 0;
+        let expected = verify_data12(&self.master, b"client finished", &session_hash);
+        for i in 0..VERIFY {
+            self.expected_finished[i] = expected[i];
+        }
+        self.phase = Phase::Change12;
+        Step::Nothing
+    }
+
+    /// The client's Finished, its first encrypted record. When it holds what it must, the server's
+    /// ChangeCipherSpec and Finished go back, and application data flows.
+    fn client_finished12(&mut self, kind: u8, record: &[u8], out: &mut [u8]) -> Step {
+        if kind != HANDSHAKE {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        let mut plain = [0u8; PLAIN];
+        let k = self.read;
+        let n = match opened12(record, &k, self.read_seq, &mut plain) {
+            Some(n) => n,
+            None => return self.fail(out, 0, BAD_RECORD_MAC),
+        };
+        self.read_seq = self.read_seq.wrapping_add(1);
+        if n != 4 + VERIFY || plain[0] != FINISHED || plain[1] != 0 || plain[2] != 0 || plain[3] != VERIFY as u8 {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        let mut diff = 0u8;
+        for i in 0..VERIFY {
+            diff |= plain[4 + i] ^ self.expected_finished[i];
+        }
+        if diff != 0 {
+            return self.fail(out, 0, DECRYPT_ERROR);
+        }
+        self.transcript.update(&plain[..4 + VERIFY]);
+        let v = verify_data12(&self.master, b"server finished", &self.transcript.finish());
+        let mut fin = [0u8; 4 + VERIFY];
+        fin[0] = FINISHED;
+        fin[3] = VERIFY as u8;
+        for i in 0..VERIFY {
+            fin[4 + i] = v[i];
+        }
+        let at = match plain_record(out, 0, CHANGE_CIPHER_SPEC, &[1]) {
+            Some(a) => a,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        let k = self.write;
+        let at = match sealed12(out, at, &k, 0, HANDSHAKE, &fin) {
+            Some(a) => a,
+            None => return self.fail(out, 0, INTERNAL_ERROR),
+        };
+        self.write_seq = 1;
+        self.phase = Phase::Open;
+        Step::Write(at)
+    }
+
+    /// TLS 1.2 once the handshake is done: application data, alerts, and a ClientHello asking to renegotiate,
+    /// which gets a no_renegotiation warning (RFC 5746 section 4.4), the connection going on as it was.
+    fn application12(&mut self, kind: u8, record: &[u8], out: &mut [u8], data: &mut [u8]) -> Step {
+        if kind != APPLICATION_DATA && kind != ALERT && kind != HANDSHAKE {
+            return self.fail(out, 0, UNEXPECTED_MESSAGE);
+        }
+        let mut plain = [0u8; PLAIN];
+        let k = self.read;
+        let n = match opened12(record, &k, self.read_seq, &mut plain) {
+            Some(n) => n,
+            None => return self.fail(out, 0, BAD_RECORD_MAC),
+        };
+        self.read_seq = self.read_seq.wrapping_add(1);
+        if n > PLAIN {
+            return self.fail(out, 0, RECORD_OVERFLOW);
+        }
+        if kind == APPLICATION_DATA {
+            if n > data.len() {
+                return self.fail(out, 0, INTERNAL_ERROR);
+            }
+            for i in 0..n {
+                data[i] = plain[i];
+            }
+            return Step::Data(n);
+        }
+        if kind == ALERT {
+            // close_notify, or any other alert: either way the client is done.
+            self.phase = Phase::Closed;
+            return Step::Closed;
+        }
+        if n > 0 && plain[0] == CLIENT_HELLO {
+            let w = self.seal_write(out, 0, self.write_seq, ALERT, &[1, NO_RENEGOTIATION]);
+            self.write_seq = self.write_seq.wrapping_add(1);
+            return match w {
+                Some(m) => Step::Write(m),
+                None => self.fail(out, 0, INTERNAL_ERROR),
+            };
+        }
+        self.fail(out, 0, UNEXPECTED_MESSAGE)
+    }
+}
