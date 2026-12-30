@@ -1,0 +1,714 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! HTTP/3 (RFC 9114) for a server, sans IO, over QPACK with no dynamic table (`qpack`).
+//!
+//! - **Requests:** a request stream is read whole (its bytes, then its FIN): one HEADERS frame, any DATA frames,
+//!   and optionally trailers in a second HEADERS frame; frames of unknown types are skipped (they may be GREASE,
+//!   RFC 9114 section 9), and HTTP/2's frame types and frames that belong on the control stream are
+//!   H3_FRAME_UNEXPECTED. The fields are checked as section 4.3 asks (pseudo-header fields first, known, once
+//!   each; lowercase names; no connection-specific fields), else H3_MESSAGE_ERROR.
+//! - **The client's unidirectional streams** (`Uni`), fed as their bytes arrive: the control stream, which must
+//!   start with SETTINGS and carry it once; QPACK's encoder stream, which may only set the table's capacity to 0;
+//!   QPACK's decoder stream, which may only cancel streams; push streams, which a client can't open; and other
+//!   types, which are ignored.
+//! - **Writers:** this server's control stream (SETTINGS: a dynamic table of capacity 0, no blocked streams, and
+//!   the largest field section it takes), HEADERS and DATA frames, GOAWAY.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub mod qpack;
+pub mod table;
+
+use hpack::Fields;
+use qpack::{decode, QPACK_DECODER_STREAM_ERROR, QPACK_ENCODER_STREAM_ERROR};
+use quic_packet::{read_varint, write_varint, write_varint_as};
+
+pub const DATA: u64 = 0x00;
+pub const HEADERS: u64 = 0x01;
+pub const CANCEL_PUSH: u64 = 0x03;
+pub const SETTINGS: u64 = 0x04;
+pub const PUSH_PROMISE: u64 = 0x05;
+pub const GOAWAY: u64 = 0x07;
+pub const MAX_PUSH_ID: u64 = 0x0d;
+
+pub const STREAM_CONTROL: u64 = 0x00;
+pub const STREAM_PUSH: u64 = 0x01;
+pub const STREAM_QPACK_ENCODER: u64 = 0x02;
+pub const STREAM_QPACK_DECODER: u64 = 0x03;
+
+pub const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+pub const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
+pub const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
+
+pub const H3_NO_ERROR: u64 = 0x100;
+pub const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x101;
+pub const H3_INTERNAL_ERROR: u64 = 0x102;
+pub const H3_STREAM_CREATION_ERROR: u64 = 0x103;
+pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
+pub const H3_FRAME_UNEXPECTED: u64 = 0x105;
+pub const H3_FRAME_ERROR: u64 = 0x106;
+pub const H3_EXCESSIVE_LOAD: u64 = 0x107;
+pub const H3_ID_ERROR: u64 = 0x108;
+pub const H3_SETTINGS_ERROR: u64 = 0x109;
+pub const H3_MISSING_SETTINGS: u64 = 0x10a;
+pub const H3_REQUEST_REJECTED: u64 = 0x10b;
+pub const H3_REQUEST_CANCELLED: u64 = 0x10c;
+pub const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
+pub const H3_MESSAGE_ERROR: u64 = 0x10e;
+
+/// The largest field section this server takes (its SETTINGS_MAX_FIELD_SECTION_SIZE), and the most a control
+/// frame it collects may hold.
+pub const FIELD_SECTION_MOST: u64 = 16384;
+pub const CONTROL_FRAME_MOST: usize = 256;
+/// "No field": a Request's index for a pseudo-header field it doesn't have.
+pub const NONE: usize = usize::MAX;
+
+/// HTTP/2's frame types, reserved in HTTP/3 (section 7.2.8).
+fn reserved(t: u64) -> bool {
+    t == 0x02 || t == 0x06 || t == 0x08 || t == 0x09
+}
+
+/// A frame's header at `at`, ending by `end`: its type, its length, and where its payload starts. None if the
+/// header isn't all there.
+pub fn frame_header(b: &[u8], at: usize, end: usize) -> Option<(u64, u64, usize)> {
+    let (t, p) = read_varint(b, at, end)?;
+    let (len, p) = read_varint(b, p, end)?;
+    Some((t, len, p))
+}
+
+/// What a request's head says: where in the fields its pseudo-header fields are (NONE if absent), how many fields
+/// the head has (the trailers follow), and how much DATA came.
+#[derive(Clone, Copy, Drop)]
+pub struct Request {
+    pub method: usize,
+    pub scheme: usize,
+    pub authority: usize,
+    pub path: usize,
+    pub head_fields: usize,
+    pub body: u64,
+    pub trailers: bool,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut ok = true;
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Whether a field name is one HTTP/3 forbids (section 4.2): connection-specific.
+fn connection_specific(name: &[u8]) -> bool {
+    same(name, b"connection") || same(name, b"keep-alive") || same(name, b"proxy-connection")
+        || same(name, b"transfer-encoding") || same(name, b"upgrade")
+}
+
+/// Checks the fields `from..to` as a request head (or, if `trailers`, as trailers): None if malformed.
+fn check(fields: &Fields, from: usize, to: usize, trailers: bool, r: &mut Request) -> Option<()> {
+    let mut regular = false;
+    for i in 0..hpack::LIST_FIELDS {
+        if i >= from && i < to {
+            let (name, value) = fields.field(i)?;
+            if name.is_empty() {
+                return None;
+            }
+            for k in 0..name.len() {
+                if name[k] >= b'A' && name[k] <= b'Z' {
+                    return None;
+                }
+            }
+            if name[0] == b':' {
+                if trailers || regular {
+                    return None;
+                }
+                let slot = if same(name, b":method") {
+                    &mut r.method
+                } else if same(name, b":scheme") {
+                    &mut r.scheme
+                } else if same(name, b":authority") {
+                    &mut r.authority
+                } else if same(name, b":path") {
+                    &mut r.path
+                } else {
+                    return None;
+                };
+                if *slot != NONE {
+                    return None;
+                }
+                *slot = i;
+            } else {
+                regular = true;
+                if connection_specific(name) || (same(name, b"te") && !same(value, b"trailers")) {
+                    return None;
+                }
+            }
+        }
+    }
+    if trailers {
+        return Some(());
+    }
+    if r.method == NONE {
+        return None;
+    }
+    let (_, method) = fields.field(r.method)?;
+    if same(method, b"CONNECT") {
+        // CONNECT (section 4.4): an authority, and neither scheme nor path.
+        if r.authority == NONE || r.scheme != NONE || r.path != NONE {
+            return None;
+        }
+    } else {
+        if r.scheme == NONE || r.path == NONE {
+            return None;
+        }
+        let (_, path) = fields.field(r.path)?;
+        if path.is_empty() {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Reads a whole request stream (`fin` if its end has come) into `fields`. Ok(None) if more is to come.
+pub fn request(stream: &[u8], fin: bool, fields: &mut Fields) -> Result<Option<Request>, u64> {
+    let mut r = Request { method: NONE, scheme: NONE, authority: NONE, path: NONE, head_fields: 0, body: 0, trailers: false };
+    let mut heads: u8 = 0;
+    let mut p: usize = 0;
+    for _ in 0..stream.len() {
+        if p < stream.len() {
+            let (t, len, start) = match frame_header(stream, p, stream.len()) {
+                Some(h) => h,
+                None => {
+                    return if fin { Err(H3_FRAME_ERROR) } else { Ok(None) };
+                }
+            };
+            if start > stream.len() || len > (stream.len() - start) as u64 {
+                return if fin { Err(H3_FRAME_ERROR) } else { Ok(None) };
+            }
+            let end = start + len as usize;
+            if t == HEADERS {
+                if heads >= 2 {
+                    return Err(H3_FRAME_UNEXPECTED);
+                }
+                if len > FIELD_SECTION_MOST {
+                    return Err(H3_EXCESSIVE_LOAD);
+                }
+                let from = fields.count;
+                decode(&stream[start..end], fields)?;
+                if check(fields, from, fields.count, heads == 1, &mut r).is_none() {
+                    return Err(H3_MESSAGE_ERROR);
+                }
+                if heads == 0 {
+                    r.head_fields = fields.count;
+                } else {
+                    r.trailers = true;
+                }
+                heads += 1;
+            } else if t == DATA {
+                if heads != 1 {
+                    return Err(H3_FRAME_UNEXPECTED);
+                }
+                r.body = r.body.saturating_add(len);
+            } else if t == SETTINGS || t == GOAWAY || t == MAX_PUSH_ID || t == CANCEL_PUSH || t == PUSH_PROMISE || reserved(t) {
+                return Err(H3_FRAME_UNEXPECTED);
+            }
+            // Other types are skipped.
+            p = end;
+        }
+    }
+    if !fin {
+        return Ok(None);
+    }
+    if heads == 0 {
+        return Err(H3_REQUEST_INCOMPLETE);
+    }
+    Ok(Some(r))
+}
+
+/// A request's head as soon as its HEADERS frame is whole, before the stream ends: a GET or HEAD can be answered
+/// then (a client may never end its stream). Frames of unknown types before it are skipped; Ok(None) if it isn't
+/// whole yet.
+pub fn request_head(stream: &[u8], fields: &mut Fields) -> Result<Option<Request>, u64> {
+    let mut r = Request { method: NONE, scheme: NONE, authority: NONE, path: NONE, head_fields: 0, body: 0, trailers: false };
+    let mut p: usize = 0;
+    for _ in 0..stream.len() {
+        if p < stream.len() {
+            let (t, len, start) = match frame_header(stream, p, stream.len()) {
+                Some(h) => h,
+                None => return Ok(None),
+            };
+            if start > stream.len() || len > (stream.len() - start) as u64 {
+                return Ok(None);
+            }
+            let end = start + len as usize;
+            if t == HEADERS {
+                if len > FIELD_SECTION_MOST {
+                    return Err(H3_EXCESSIVE_LOAD);
+                }
+                let from = fields.count;
+                decode(&stream[start..end], fields)?;
+                if check(fields, from, fields.count, false, &mut r).is_none() {
+                    return Err(H3_MESSAGE_ERROR);
+                }
+                r.head_fields = fields.count;
+                return Ok(Some(r));
+            }
+            if t == DATA || t == SETTINGS || t == GOAWAY || t == MAX_PUSH_ID || t == CANCEL_PUSH || t == PUSH_PROMISE || reserved(t) {
+                return Err(H3_FRAME_UNEXPECTED);
+            }
+            p = end;
+        }
+    }
+    Ok(None)
+}
+
+/// Copies a request stream's DATA payloads into `out`: how many bytes.
+pub fn body(stream: &[u8], out: &mut [u8]) -> usize {
+    let mut p: usize = 0;
+    let mut n: usize = 0;
+    for _ in 0..stream.len() {
+        if p < stream.len() {
+            let (t, len, start) = match frame_header(stream, p, stream.len()) {
+                Some(h) => h,
+                None => return n,
+            };
+            if start > stream.len() || len > (stream.len() - start) as u64 {
+                return n;
+            }
+            let end = start + len as usize;
+            if t == DATA {
+                for i in start..end {
+                    if n < out.len() {
+                        out[n] = stream[i];
+                        n += 1;
+                    }
+                }
+            }
+            p = end;
+        }
+    }
+    n
+}
+
+/// The client's SETTINGS.
+#[derive(Clone, Copy, Drop)]
+pub struct Settings {
+    pub table_capacity: u64,
+    pub max_field_section: u64,
+    pub blocked_streams: u64,
+}
+
+/// A SETTINGS payload: each identifier once; HTTP/2's settings are H3_SETTINGS_ERROR (section 7.2.4.1).
+pub fn read_settings(b: &[u8]) -> Result<Settings, u64> {
+    let mut s = Settings { table_capacity: 0, max_field_section: u64::MAX, blocked_streams: 0 };
+    let mut seen: u8 = 0;
+    let mut p: usize = 0;
+    for _ in 0..b.len() {
+        if p < b.len() {
+            let (id, q) = match read_varint(b, p, b.len()) {
+                Some(v) => v,
+                None => return Err(H3_FRAME_ERROR),
+            };
+            let (v, q) = match read_varint(b, q, b.len()) {
+                Some(v) => v,
+                None => return Err(H3_FRAME_ERROR),
+            };
+            if id == 0x02 || id == 0x03 || id == 0x04 || id == 0x05 {
+                return Err(H3_SETTINGS_ERROR);
+            }
+            let bit: u8 = if id == SETTINGS_QPACK_MAX_TABLE_CAPACITY {
+                1
+            } else if id == SETTINGS_MAX_FIELD_SECTION_SIZE {
+                2
+            } else if id == SETTINGS_QPACK_BLOCKED_STREAMS {
+                4
+            } else {
+                0
+            };
+            if bit != 0 {
+                if seen & bit != 0 {
+                    return Err(H3_SETTINGS_ERROR);
+                }
+                seen = seen | bit;
+            }
+            if id == SETTINGS_QPACK_MAX_TABLE_CAPACITY {
+                s.table_capacity = v;
+            } else if id == SETTINGS_MAX_FIELD_SECTION_SIZE {
+                s.max_field_section = v;
+            } else if id == SETTINGS_QPACK_BLOCKED_STREAMS {
+                s.blocked_streams = v;
+            }
+            p = q;
+        }
+    }
+    Ok(s)
+}
+
+const UNKNOWN: u8 = 0;
+const CONTROL: u8 = 1;
+const ENCODER: u8 = 2;
+const DECODER: u8 = 3;
+const IGNORED: u8 = 4;
+
+/// One of the client's unidirectional streams, read as its bytes come.
+#[derive(Clone, Copy, Drop)]
+pub struct Uni {
+    pub kind: u8,
+    /// Bytes of a varint, a frame header or an instruction not yet whole.
+    hdr: [u8; 24],
+    hdr_len: usize,
+    /// In a control frame's payload: its type, what is left of it, and what is kept of it.
+    in_frame: bool,
+    frame_type: u64,
+    left: u64,
+    payload: [u8; CONTROL_FRAME_MOST],
+    payload_len: usize,
+    pub settings: Option<Settings>,
+    pub goaway: Option<u64>,
+    /// The highest push ID the client allows, from its MAX_PUSH_ID frames.
+    max_push: Option<u64>,
+}
+
+/// What is left of a `Uni` between two frames or instructions (docs/QUIC_MEMORY.md, M4): its buffers say nothing then.
+#[derive(Clone, Copy, Drop)]
+pub struct UniRest {
+    kind: u8,
+    settings: Option<Settings>,
+    goaway: Option<u64>,
+    max_push: Option<u64>,
+}
+
+/// How many bytes a varint takes, from its first byte.
+fn varint_size(first: u8) -> usize
+    ensures { result ≤ 8 }
+{
+    if first < 0x40 {
+        1
+    } else if first < 0x80 {
+        2
+    } else if first < 0xc0 {
+        4
+    } else {
+        8
+    }
+}
+
+impl Uni {
+    pub fn new() -> Uni {
+        Uni {
+            kind: UNKNOWN,
+            hdr: [0u8; 24],
+            hdr_len: 0,
+            in_frame: false,
+            frame_type: 0,
+            left: 0,
+            payload: [0u8; CONTROL_FRAME_MOST],
+            payload_len: 0,
+            settings: None,
+            goaway: None,
+            max_push: None,
+        }
+    }
+
+    /// The stream between two frames, to be woken with the same `blank`; None in the middle of one.
+    pub fn rest(&self) -> Option<UniRest>
+        ensures { elim result [ Some r ↦ (blank : types.Uni) → specs.woken r blank ≡ specs.wiped self.now blank | None ↦ ⊤ ] }
+    {
+        if self.in_frame || self.hdr_len != 0 {
+            return None;
+        }
+        Some(UniRest { kind: self.kind, settings: self.settings, goaway: self.goaway, max_push: self.max_push })
+    }
+
+    /// The stream that `r` was, its buffers `blank`'s.
+    pub fn wake(r: &UniRest, blank: &Uni) -> Uni
+        ensures { result ≡ specs.woken r.now blank.now }
+    {
+        let mut u = *blank;
+        u.in_frame = false;
+        u.hdr_len = 0;
+        u.kind = r.kind;
+        u.settings = r.settings;
+        u.goaway = r.goaway;
+        u.max_push = r.max_push;
+        u
+    }
+
+    pub fn is_control(&self) -> bool {
+        self.kind == CONTROL
+    }
+
+    /// Whether this stream is one whose closing ends the connection: control, or QPACK's.
+    pub fn is_critical(&self) -> bool {
+        self.kind == CONTROL || self.kind == ENCODER || self.kind == DECODER
+    }
+
+    /// Whether the two are critical streams of one kind. A client may open only one of each: a second is an
+    /// H3_STREAM_CREATION_ERROR (section 6.2.1, and RFC 9204 section 4.2).
+    pub fn is_second(&self, other: &Uni) -> bool {
+        self.is_critical() && self.kind == other.kind
+    }
+
+    /// Takes the stream's next bytes. An error is the connection's.
+    pub fn feed(&mut self, data: &[u8]) -> Result<(), u64> {
+        for i in 0..data.len() {
+            self.one(data[i])?;
+        }
+        Ok(())
+    }
+
+    fn one(&mut self, b: u8) -> Result<(), u64> {
+        if self.kind == IGNORED {
+            return Ok(());
+        }
+        if self.kind == UNKNOWN {
+            return self.stream_type(b);
+        }
+        if self.kind == CONTROL {
+            return self.control(b);
+        }
+        self.instruction(b)
+    }
+
+    fn stream_type(&mut self, b: u8) -> Result<(), u64> {
+        if self.hdr_len >= 8 {
+            return Err(H3_INTERNAL_ERROR);
+        }
+        self.hdr[self.hdr_len] = b;
+        self.hdr_len += 1;
+        if self.hdr_len < varint_size(self.hdr[0]) {
+            return Ok(());
+        }
+        let (t, _) = match read_varint(&self.hdr, 0, self.hdr_len) {
+            Some(v) => v,
+            None => return Err(H3_INTERNAL_ERROR),
+        };
+        self.hdr_len = 0;
+        self.kind = if t == STREAM_CONTROL {
+            CONTROL
+        } else if t == STREAM_QPACK_ENCODER {
+            ENCODER
+        } else if t == STREAM_QPACK_DECODER {
+            DECODER
+        } else if t == STREAM_PUSH {
+            // Only a server pushes (section 6.2.2).
+            return Err(H3_STREAM_CREATION_ERROR);
+        } else {
+            IGNORED
+        };
+        Ok(())
+    }
+
+    /// A byte of the control stream.
+    fn control(&mut self, b: u8) -> Result<(), u64> {
+        if self.in_frame {
+            if self.payload_len < CONTROL_FRAME_MOST {
+                self.payload[self.payload_len] = b;
+                self.payload_len += 1;
+            }
+            if self.left > 0 {
+                self.left -= 1;
+            }
+            if self.left == 0 {
+                return self.frame_done();
+            }
+            return Ok(());
+        }
+        if self.hdr_len >= 16 {
+            return Err(H3_FRAME_ERROR);
+        }
+        self.hdr[self.hdr_len] = b;
+        self.hdr_len += 1;
+        let tsize = varint_size(self.hdr[0]);
+        if self.hdr_len <= tsize {
+            return Ok(());
+        }
+        let lsize = varint_size(self.hdr[tsize]);
+        if self.hdr_len < tsize + lsize {
+            return Ok(());
+        }
+        let (t, len, _) = match frame_header(&self.hdr, 0, self.hdr_len) {
+            Some(h) => h,
+            None => return Err(H3_FRAME_ERROR),
+        };
+        self.hdr_len = 0;
+        // The first frame must be SETTINGS (section 6.2.1); it comes once.
+        if self.settings.is_none() && t != SETTINGS {
+            return Err(H3_MISSING_SETTINGS);
+        }
+        if (t == SETTINGS && self.settings.is_some()) || t == DATA || t == HEADERS || t == PUSH_PROMISE || reserved(t) {
+            return Err(H3_FRAME_UNEXPECTED);
+        }
+        let collect = t == SETTINGS || t == GOAWAY || t == MAX_PUSH_ID || t == CANCEL_PUSH;
+        if collect && len > CONTROL_FRAME_MOST as u64 {
+            return Err(H3_EXCESSIVE_LOAD);
+        }
+        self.frame_type = t;
+        self.left = len;
+        self.payload_len = 0;
+        self.in_frame = true;
+        if len == 0 {
+            return self.frame_done();
+        }
+        Ok(())
+    }
+
+    /// A whole control frame.
+    fn frame_done(&mut self) -> Result<(), u64> {
+        self.in_frame = false;
+        let n = if self.payload_len > CONTROL_FRAME_MOST { CONTROL_FRAME_MOST } else { self.payload_len };
+        let t = self.frame_type;
+        if t == SETTINGS {
+            self.settings = Some(read_settings(&self.payload[..n])?);
+        } else if t == GOAWAY || t == MAX_PUSH_ID || t == CANCEL_PUSH {
+            // One varint, exactly.
+            let (v, q) = match read_varint(&self.payload, 0, n) {
+                Some(v) => v,
+                None => return Err(H3_FRAME_ERROR),
+            };
+            if q != n {
+                return Err(H3_FRAME_ERROR);
+            }
+            if t == CANCEL_PUSH {
+                // This server promises no push, so there is none to cancel (section 7.2.3).
+                return Err(H3_ID_ERROR);
+            }
+            if t == MAX_PUSH_ID {
+                // It may not go down (section 7.2.7).
+                if let Some(before) = self.max_push {
+                    if v < before {
+                        return Err(H3_ID_ERROR);
+                    }
+                }
+                self.max_push = Some(v);
+            }
+            if t == GOAWAY {
+                // A later one may not take back what an earlier one said (section 5.2).
+                if let Some(before) = self.goaway {
+                    if v > before {
+                        return Err(H3_ID_ERROR);
+                    }
+                }
+                self.goaway = Some(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// A byte of a QPACK encoder or decoder stream. With no dynamic table the encoder may only set the capacity to
+    /// 0, and the decoder may only cancel streams (RFC 9204 sections 4.3 and 4.4).
+    fn instruction(&mut self, b: u8) -> Result<(), u64> {
+        let error = if self.kind == ENCODER { QPACK_ENCODER_STREAM_ERROR } else { QPACK_DECODER_STREAM_ERROR };
+        if self.hdr_len >= 8 {
+            return Err(error);
+        }
+        self.hdr[self.hdr_len] = b;
+        self.hdr_len += 1;
+        // An integer ends at a byte without the high bit, after the first (whose prefix may end it at once).
+        let first = self.hdr[0];
+        let (prefix, allowed) = if self.kind == ENCODER {
+            (5u32, first & 0xe0 == 0x20)
+        } else {
+            (6u32, first & 0xc0 == 0x40)
+        };
+        if !allowed {
+            return Err(error);
+        }
+        let max: u8 = ((1u32 << prefix) - 1) as u8;
+        let whole = if self.hdr_len == 1 { first & max != max } else { b & 0x80 == 0 };
+        if !whole {
+            return Ok(());
+        }
+        let (v, _) = match hpack::integer(&self.hdr, 0, prefix) {
+            Some(v) => v,
+            None => return Err(error),
+        };
+        self.hdr_len = 0;
+        if self.kind == ENCODER && v != 0 {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// This server's control stream: its type, then SETTINGS (no dynamic table, no blocked streams, and the largest
+/// field section it takes).
+pub fn control_stream(out: &mut [u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut s = [0u8; 32];
+    let mut p = write_varint(&mut s, 0, SETTINGS_QPACK_MAX_TABLE_CAPACITY)?;
+    p = write_varint(&mut s, p, 0)?;
+    p = write_varint(&mut s, p, SETTINGS_QPACK_BLOCKED_STREAMS)?;
+    p = write_varint(&mut s, p, 0)?;
+    p = write_varint(&mut s, p, SETTINGS_MAX_FIELD_SECTION_SIZE)?;
+    p = write_varint(&mut s, p, FIELD_SECTION_MOST)?;
+    let q = write_varint(out, at, STREAM_CONTROL)?;
+    let q = write_varint(out, q, SETTINGS)?;
+    let q = write_varint(out, q, p as u64)?;
+    let end = q.checked_add(p)?;
+    if end > out.len() || p > s.len() {
+        return None;
+    }
+    for i in 0..p {
+        out[q + i] = s[i];
+    }
+    Some(end)
+}
+
+/// Starts a HEADERS frame at `at`: its type, a two-byte length to fill in by `end_headers`, and the field
+/// section's prefix. Returns where the field lines go.
+pub fn begin_headers(out: &mut [u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let p = write_varint(out, at, HEADERS)?;
+    let p = write_varint_as(out, p, 0, 2)?;
+    qpack::prefix(out, p)
+}
+
+/// Ends the HEADERS frame begun at `at`, whose field lines end at `end`: writes its length.
+pub fn end_headers(out: &mut [u8], at: usize, end: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let start = at.checked_add(3)?;
+    if end < start || end > out.len() {
+        return None;
+    }
+    write_varint_as(out, at + 1, (end - start) as u64, 2)?;
+    Some(end)
+}
+
+/// A DATA frame's header for `len` bytes of payload.
+pub fn data_header(out: &mut [u8], at: usize, len: u64) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let p = write_varint(out, at, DATA)?;
+    write_varint(out, p, len)
+}
+
+/// GOAWAY: requests on streams from `id` on won't be served.
+pub fn goaway(out: &mut [u8], at: usize, id: u64) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut v = [0u8; 8];
+    let n = write_varint(&mut v, 0, id)?;
+    let p = write_varint(out, at, GOAWAY)?;
+    let p = write_varint(out, p, n as u64)?;
+    let end = p.checked_add(n)?;
+    if end > out.len() || n > 8 {
+        return None;
+    }
+    for i in 0..n {
+        out[p + i] = v[i];
+    }
+    Some(end)
+}
