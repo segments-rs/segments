@@ -1,0 +1,656 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! QUIC version 1's streams (RFC 9000 sections 2 to 4), sans IO: reassembly of received data, retransmission of
+//! sent data, flow control, final sizes, resets, and stream IDs within their limits.
+//!
+//! Nothing here allocates. A stream's bytes live in a ring buffer the caller gives, with one bit per byte beside
+//! it: `Recv` marks which bytes have come, `Send` which have been sent and which acknowledged. Flow control keeps
+//! every byte inside the ring: a receiver never lets the peer send past the ring's end (its limit is at most the
+//! read position plus the ring's size), and a sender never writes more than the ring holds beyond what was
+//! acknowledged. So reassembly is exact whatever order, overlap or repetition the frames come in, and its memory is
+//! fixed.
+//!
+//! CRYPTO data uses `Recv` and `Send` too, without flow control: a receiver refuses data past its ring with
+//! CRYPTO_BUFFER_EXCEEDED instead of FLOW_CONTROL_ERROR (section 7.5).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use quic_packet::VARINT_MAX;
+
+pub const FLOW_CONTROL_ERROR: u64 = 0x03;
+pub const STREAM_LIMIT_ERROR: u64 = 0x04;
+pub const STREAM_STATE_ERROR: u64 = 0x05;
+pub const FINAL_SIZE_ERROR: u64 = 0x06;
+pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0x0d;
+
+/// How many bytes a ring holds: its buffer's length, or as many as its bitmaps have bits for.
+pub fn capacity(buf: &[u8], bits: &[u8]) -> usize {
+    let b = bits.len().saturating_mul(8);
+    if buf.len() < b { buf.len() } else { b }
+}
+
+fn bit(bits: &[u8], i: usize) -> bool {
+    match bits.get(i / 8) {
+        Some(v) => (*v >> (i % 8) as u8) & 1 != 0,
+        None => false,
+    }
+}
+
+fn set_bit(bits: &mut [u8], i: usize, on: bool) {
+    let k = i / 8;
+    if k < bits.len() {
+        let m = 1u8 << (i % 8) as u8;
+        bits[k] = if on { bits[k] | m } else { bits[k] & !m };
+    }
+}
+
+/// Where offset `o` sits in a ring of `cap` bytes.
+fn slot(o: u64, cap: usize) -> usize {
+    if cap == 0 { 0 } else { (o % cap as u64) as usize }
+}
+
+/// The place after `s` in a ring of `cap`.
+fn after(s: usize, cap: usize) -> usize {
+    let n = s.saturating_add(1);
+    if n < cap { n } else { 0 }
+}
+
+/// Sets the `n` bits from offset `o` on, round a ring of `cap`: eight at a time where they fill a byte.
+fn set_run(bits: &mut [u8], o: u64, n: usize, cap: usize, on: bool) {
+    let mut s = slot(o, cap);
+    let mut left = n;
+    for _ in 0..n {
+        if left == 0 {
+            break;
+        }
+        let k = s / 8;
+        if s % 8 == 0 && left >= 8 && cap - (if s < cap { s } else { cap }) >= 8 && k < bits.len() {
+            bits[k] = if on { 0xff } else { 0 };
+            left -= 8;
+            s = s.saturating_add(8);
+            if s >= cap {
+                s = 0;
+            }
+        } else {
+            set_bit(bits, s, on);
+            left -= 1;
+            s = after(s, cap);
+        }
+    }
+}
+
+/// The receiving part of a stream, or of a CRYPTO stream.
+#[derive(Clone, Copy, Drop)]
+pub struct Recv {
+    /// The next byte to read.
+    pub base: u64,
+    /// Every byte below this has come (at least `base`).
+    pub contiguous: u64,
+    /// One past the highest byte that has come: what counts against connection flow control.
+    pub highest: u64,
+    /// The limit the peer may send up to (MAX_STREAM_DATA, or for CRYPTO the ring's end).
+    pub limit: u64,
+    pub has_final: bool,
+    pub final_size: u64,
+    pub reset: bool,
+    pub reset_code: u64,
+    pub crypto: bool,
+}
+
+impl Recv {
+    /// A stream's receiving part allowing `limit` bytes (no more than its ring holds).
+    pub fn new(limit: u64) -> Recv {
+        Recv {
+            base: 0,
+            contiguous: 0,
+            highest: 0,
+            limit,
+            has_final: false,
+            final_size: 0,
+            reset: false,
+            reset_code: 0,
+            crypto: false,
+        }
+    }
+
+    /// A CRYPTO stream's receiving part, over a ring of `cap` bytes.
+    pub fn crypto(cap: usize) -> Recv {
+        let mut r = Recv::new(cap as u64);
+        r.crypto = true;
+        r
+    }
+
+    /// Takes `data` at `offset` (a STREAM or CRYPTO frame), with FIN if `fin`. Returns how far the highest offset
+    /// moved, for connection flow control, or the error to close with.
+    pub fn receive(&mut self, buf: &mut [u8], have: &mut [u8], offset: u64, data: &[u8], fin: bool) -> Result<u64, u64> {
+        let cap = capacity(buf, have);
+        let len = data.len() as u64;
+        if offset > VARINT_MAX || len > VARINT_MAX - offset {
+            return Err(if self.crypto { CRYPTO_BUFFER_EXCEEDED } else { FLOW_CONTROL_ERROR });
+        }
+        let end = offset + len;
+        if self.reset {
+            return Ok(0);
+        }
+        if !self.crypto {
+            if self.has_final && (end > self.final_size || (fin && end != self.final_size)) {
+                return Err(FINAL_SIZE_ERROR);
+            }
+            if fin && !self.has_final && end < self.highest {
+                return Err(FINAL_SIZE_ERROR);
+            }
+        }
+        if end > self.limit || self.limit > self.base.saturating_add(cap as u64) {
+            return Err(if self.crypto { CRYPTO_BUFFER_EXCEEDED } else { FLOW_CONTROL_ERROR });
+        }
+        if fin && !self.crypto {
+            self.has_final = true;
+            self.final_size = end;
+        }
+        let grew = if end > self.highest { end - self.highest } else { 0 };
+        if end > self.highest {
+            self.highest = end;
+        }
+        for i in 0..data.len() {
+            let o = offset + i as u64;
+            if o >= self.base && o < self.limit {
+                let s = slot(o, cap);
+                if s < buf.len() && !bit(have, s) {
+                    buf[s] = data[i];
+                    set_bit(have, s, true);
+                }
+            }
+        }
+        let mut going = true;
+        for _ in 0..cap {
+            if going && self.contiguous < self.highest && bit(have, slot(self.contiguous, cap)) {
+                self.contiguous += 1;
+            } else {
+                going = false;
+            }
+        }
+        Ok(grew)
+    }
+
+    /// How many bytes can be read now.
+    pub fn readable(&self) -> u64 {
+        if self.contiguous > self.base { self.contiguous - self.base } else { 0 }
+    }
+
+    /// Reads the next bytes in order into `out`: how many.
+    pub fn read(&mut self, buf: &[u8], have: &mut [u8], out: &mut [u8]) -> usize {
+        let cap = capacity(buf, have);
+        let ready = self.readable();
+        let n = if (out.len() as u64) < ready { out.len() } else { ready as usize };
+        for i in 0..n {
+            let s = slot(self.base.saturating_add(i as u64), cap);
+            if s < buf.len() {
+                out[i] = buf[s];
+                set_bit(have, s, false);
+            }
+        }
+        self.base = self.base.saturating_add(n as u64);
+        if self.crypto {
+            self.limit = self.base.saturating_add(cap as u64);
+        }
+        n
+    }
+
+    /// Whether every byte up to the final size has been read.
+    pub fn finished(&self) -> bool {
+        self.has_final && !self.reset && self.base == self.final_size
+    }
+
+    /// A new limit to send in MAX_STREAM_DATA, once reading has freed half the ring.
+    pub fn next_limit(&mut self, cap: usize) -> Option<u64> {
+        if self.crypto || self.has_final || self.reset {
+            return None;
+        }
+        let target = self.base.saturating_add(cap as u64);
+        if target > self.limit && target - self.limit >= (cap as u64) / 2 && target <= VARINT_MAX {
+            self.limit = target;
+            return Some(target);
+        }
+        None
+    }
+
+    /// RESET_STREAM: the peer abandons the stream at `final_size`. Returns how far the highest offset moved, or the
+    /// error.
+    pub fn on_reset(&mut self, final_size: u64, code: u64) -> Result<u64, u64> {
+        if self.crypto {
+            return Err(STREAM_STATE_ERROR);
+        }
+        if (self.has_final && final_size != self.final_size) || final_size < self.highest {
+            return Err(FINAL_SIZE_ERROR);
+        }
+        if final_size > self.limit {
+            return Err(FLOW_CONTROL_ERROR);
+        }
+        let grew = final_size - self.highest;
+        self.highest = final_size;
+        self.has_final = true;
+        self.final_size = final_size;
+        if !self.reset {
+            self.reset = true;
+            self.reset_code = code;
+        }
+        Ok(grew)
+    }
+}
+
+/// A piece of a stream to send: offset, length, and whether it carries FIN.
+#[derive(Clone, Copy, Drop)]
+pub struct Chunk {
+    pub offset: u64,
+    pub len: usize,
+    pub fin: bool,
+}
+
+/// The sending part of a stream, or of a CRYPTO stream.
+#[derive(Clone, Copy, Drop)]
+pub struct Send {
+    /// Every byte below this is acknowledged, and its place in the ring free.
+    pub acked: u64,
+    /// One past the last byte written.
+    pub end: u64,
+    /// One past the highest byte ever sent: what counts against the peer's connection limit.
+    pub highest_sent: u64,
+    /// Where to look for the next piece: every byte from `acked` up to here is sent or acknowledged. So finding a
+    /// piece costs its own length, not the whole window's.
+    pub from: u64,
+    /// The peer's MAX_STREAM_DATA.
+    pub limit: u64,
+    pub fin: bool,
+    pub fin_sent: bool,
+    pub fin_acked: bool,
+    pub reset: bool,
+}
+
+impl Send {
+    /// A stream's sending part, the peer allowing `limit` bytes (VARINT_MAX for CRYPTO).
+    pub fn new(limit: u64) -> Send {
+        Send { acked: 0, end: 0, highest_sent: 0, from: 0, limit, fin: false, fin_sent: false, fin_acked: false, reset: false }
+    }
+
+    /// Writes as much of `data` as the ring has room for: how much.
+    pub fn write(&mut self, buf: &mut [u8], sent: &mut [u8], ackd: &mut [u8], data: &[u8]) -> usize {
+        if self.fin || self.reset || self.end < self.acked {
+            return 0;
+        }
+        let cap = capacity(buf, sent);
+        let cap2 = capacity(buf, ackd);
+        let cap = if cap2 < cap { cap2 } else { cap };
+        let used = self.end - self.acked;
+        let room = if used < cap as u64 { cap - used as usize } else { 0 };
+        let n = if data.len() < room { data.len() } else { room };
+        if n as u64 > VARINT_MAX || self.end > VARINT_MAX - n as u64 {
+            return 0;
+        }
+        let mut s = slot(self.end, cap);
+        for i in 0..n {
+            if s < buf.len() {
+                buf[s] = data[i];
+            }
+            s = after(s, cap);
+        }
+        set_run(sent, self.end, n, cap, false);
+        set_run(ackd, self.end, n, cap, false);
+        self.end += n as u64;
+        n
+    }
+
+    /// Marks the end of the stream.
+    pub fn finish(&mut self) {
+        if !self.reset {
+            self.fin = true;
+        }
+    }
+
+    /// The MAX_STREAM_DATA the peer sent: limits only grow.
+    pub fn allow(&mut self, limit: u64) {
+        if limit > self.limit {
+            self.limit = limit;
+        }
+    }
+
+    /// The next piece to send: the first bytes not sent (or lost) and not acknowledged, at most `most` of them, not
+    /// past the stream's limit, and with at most `credit` bytes never sent before (the connection's limit). A piece
+    /// ending at the end carries FIN if FIN is due; a FIN alone is a piece of no bytes.
+    pub fn next(&self, buf: &[u8], sent: &[u8], ackd: &[u8], most: usize, credit: u64) -> Option<Chunk> {
+        if self.reset || self.end < self.acked {
+            return None;
+        }
+        let cap = capacity(buf, sent);
+        let cap2 = capacity(buf, ackd);
+        let cap = if cap2 < cap { cap2 } else { cap };
+        let pending = self.end - self.acked;
+        if pending > cap as u64 {
+            return None;
+        }
+        let mut start = self.end;
+        let mut found = false;
+        let first = if self.from > self.acked { self.from } else { self.acked };
+        for i in 0..pending as usize {
+            let o = first.saturating_add(i as u64);
+            if o >= self.end {
+                break;
+            }
+            let s = slot(o, cap);
+            if !bit(sent, s) && !bit(ackd, s) {
+                start = o;
+                found = true;
+                break;
+            }
+        }
+        let fin_due = self.fin && !self.fin_sent && !self.fin_acked;
+        if !found {
+            if fin_due {
+                return Some(Chunk { offset: self.end, len: 0, fin: true });
+            }
+            return None;
+        }
+        let mut len: usize = 0;
+        if start >= self.highest_sent {
+            // Nothing from here on was ever sent: as much as every limit allows.
+            let mut n = self.end - start;
+            let to_limit = self.limit.saturating_sub(start);
+            if to_limit < n {
+                n = to_limit;
+            }
+            let allowed = credit.saturating_sub(start - self.highest_sent);
+            if allowed < n {
+                n = allowed;
+            }
+            len = if n < most as u64 { n as usize } else { most };
+        } else {
+        for i in 0..most {
+            let o = start.saturating_add(i as u64);
+            let fresh = if o >= self.highest_sent { (o - self.highest_sent).saturating_add(1) } else { 0 };
+            if o >= self.end || o >= self.limit || fresh > credit {
+                break;
+            }
+            let s = slot(o, cap);
+            if bit(sent, s) || bit(ackd, s) {
+                break;
+            }
+            len = i + 1;
+        }
+        }
+        if len == 0 {
+            return None;
+        }
+        let fin = self.fin && !self.fin_acked && start.saturating_add(len as u64) == self.end;
+        Some(Chunk { offset: start, len, fin })
+    }
+
+    /// Copies a piece's bytes out of the ring.
+    pub fn bytes(&self, buf: &[u8], sent: &[u8], c: &Chunk, out: &mut [u8]) -> usize {
+        let cap = capacity(buf, sent);
+        let n = if c.len < out.len() { c.len } else { out.len() };
+        let mut s = slot(c.offset, cap);
+        for i in 0..n {
+            if s < buf.len() {
+                out[i] = buf[s];
+            }
+            s = after(s, cap);
+        }
+        n
+    }
+
+    /// The part of a piece still in the ring: where it starts, and its length.
+    fn within(&self, c: &Chunk) -> (u64, usize) {
+        let start = if c.offset > self.acked { c.offset } else { self.acked };
+        let stop = c.offset.saturating_add(c.len as u64);
+        let stop = if stop < self.end { stop } else { self.end };
+        let n = stop.saturating_sub(start);
+        (start, if n < c.len as u64 { n as usize } else { c.len })
+    }
+
+    /// A piece that `next` gave went out. Returns how many bytes were never sent before (for the connection's limit).
+    pub fn on_sent(&mut self, sent: &mut [u8], buf: &[u8], c: &Chunk) -> u64 {
+        let cap = capacity(buf, sent);
+        let (o, n) = self.within(c);
+        set_run(sent, o, n, cap, true);
+        if c.fin {
+            self.fin_sent = true;
+        }
+        let stop = c.offset.saturating_add(c.len as u64);
+        // `next` gives the first bytes neither sent nor acknowledged: up to this piece's end, all are now.
+        if stop > self.from {
+            self.from = stop;
+        }
+        if stop > self.highest_sent {
+            let grew = stop - self.highest_sent;
+            self.highest_sent = stop;
+            grew
+        } else {
+            0
+        }
+    }
+
+    /// A piece was acknowledged.
+    pub fn on_acked(&mut self, sent: &mut [u8], ackd: &mut [u8], buf: &[u8], c: &Chunk) {
+        let cap = capacity(buf, sent);
+        let cap2 = capacity(buf, ackd);
+        let cap = if cap2 < cap { cap2 } else { cap };
+        let (o, n) = self.within(c);
+        set_run(ackd, o, n, cap, true);
+        if c.fin {
+            self.fin_acked = true;
+        }
+        // The acknowledged bytes at the front leave the ring: counted first, eight at a time where a byte is full.
+        let from = self.acked;
+        let mut s = slot(from, cap);
+        for _ in 0..cap {
+            if self.acked >= self.end {
+                break;
+            }
+            let k = s / 8;
+            if s % 8 == 0 && self.end - self.acked >= 8 && cap - (if s < cap { s } else { cap }) >= 8 && k < ackd.len() && ackd[k] == 0xff {
+                self.acked = self.acked.saturating_add(8);
+                s = s.saturating_add(8);
+                if s >= cap {
+                    s = 0;
+                }
+            } else if bit(ackd, s) {
+                self.acked = self.acked.saturating_add(1);
+                s = after(s, cap);
+            } else {
+                break;
+            }
+        }
+        let gone = self.acked.saturating_sub(from);
+        if gone <= cap as u64 {
+            set_run(ackd, from, gone as usize, cap, false);
+            set_run(sent, from, gone as usize, cap, false);
+        }
+    }
+
+    /// A piece was lost: what of it isn't acknowledged goes again.
+    pub fn on_lost(&mut self, sent: &mut [u8], ackd: &[u8], buf: &[u8], c: &Chunk) {
+        let cap = capacity(buf, sent);
+        for i in 0..c.len {
+            let o = c.offset.saturating_add(i as u64);
+            if o >= self.acked && o < self.end {
+                let s = slot(o, cap);
+                if !bit(ackd, s) {
+                    set_bit(sent, s, false);
+                }
+            }
+        }
+        if c.offset < self.from {
+            self.from = c.offset;
+        }
+        if c.fin && !self.fin_acked {
+            self.fin_sent = false;
+        }
+    }
+
+    /// Whether everything, FIN included, is acknowledged.
+    pub fn done(&self) -> bool {
+        self.fin && self.fin_acked && self.acked == self.end
+    }
+
+    /// Abandons the stream (after STOP_SENDING, or by choice): the final size for RESET_STREAM.
+    pub fn abandon(&mut self) -> u64 {
+        self.reset = true;
+        self.end
+    }
+}
+
+/// Connection-level flow control for receiving (MAX_DATA): what the peer may send in all, counted by the highest
+/// offsets of its streams, and how much the application has read, which opens the window again.
+#[derive(Clone, Copy, Drop)]
+pub struct ConnRecv {
+    pub limit: u64,
+    pub received: u64,
+    pub consumed: u64,
+    pub window: u64,
+}
+
+impl ConnRecv {
+    pub fn new(window: u64) -> ConnRecv {
+        ConnRecv { limit: window, received: 0, consumed: 0, window }
+    }
+
+    /// A stream's highest offset moved by `grew`.
+    pub fn add(&mut self, grew: u64) -> Result<(), u64> {
+        if grew > self.limit || self.received > self.limit - grew {
+            return Err(FLOW_CONTROL_ERROR);
+        }
+        self.received += grew;
+        Ok(())
+    }
+
+    /// The application read `n` bytes (or a reset stream's unread bytes were let go).
+    pub fn consume(&mut self, n: u64) {
+        self.consumed = self.consumed.saturating_add(n);
+        if self.consumed > self.received {
+            self.consumed = self.received;
+        }
+    }
+
+    /// A new MAX_DATA once less than half the window is left.
+    pub fn next_limit(&mut self) -> Option<u64> {
+        let target = self.consumed.saturating_add(self.window);
+        if target > self.limit && target - self.limit >= self.window / 2 && target <= VARINT_MAX {
+            self.limit = target;
+            return Some(target);
+        }
+        None
+    }
+}
+
+/// Stream IDs: which side opened a stream, whether it is bidirectional, and how many of each kind each side may
+/// open (section 2.1 and 4.6).
+#[derive(Clone, Copy, Drop)]
+pub struct Streams {
+    pub server: bool,
+    /// How many of the peer's bidirectional and unidirectional streams this side allows (MAX_STREAMS sent).
+    pub max_remote: [u64; 2],
+    /// How many of the peer's streams of each kind have been opened (the highest index plus one).
+    pub opened_remote: [u64; 2],
+    /// How many of the peer's streams of each kind have finished, for raising the limit.
+    pub closed_remote: [u64; 2],
+    /// How many of its own streams this side may open (MAX_STREAMS received), and has opened.
+    pub max_local: [u64; 2],
+    pub opened_local: [u64; 2],
+}
+
+pub const BIDI: usize = 0;
+pub const UNI: usize = 1;
+pub const STREAMS_MOST: u64 = 1 << 60;
+
+/// Frames for a stream's receiving part: STREAM, RESET_STREAM, STREAM_DATA_BLOCKED.
+fn to_receiver(kind: u8) -> bool {
+    (kind >= 0x08 && kind <= 0x0f) || kind == 0x04 || kind == 0x15
+}
+
+impl Streams {
+    pub fn new(server: bool, max_bidi: u64, max_uni: u64) -> Streams {
+        Streams {
+            server,
+            max_remote: [max_bidi, max_uni],
+            opened_remote: [0, 0],
+            closed_remote: [0, 0],
+            max_local: [0, 0],
+            opened_local: [0, 0],
+        }
+    }
+
+    /// Whether this side opened stream `id`.
+    pub fn is_local(&self, id: u64) -> bool {
+        (id & 1 == 1) == self.server
+    }
+
+    /// Checks a frame of `kind` (STREAM, RESET_STREAM, STREAM_DATA_BLOCKED, MAX_STREAM_DATA or STOP_SENDING) for
+    /// stream `id`, opening the peer's streams up to it. Ok(true) if it opened the stream (and any below it).
+    pub fn check(&mut self, id: u64, kind: u8) -> Result<bool, u64> {
+        let t = if id & 2 == 0 { BIDI } else { UNI };
+        let index = id >> 2;
+        if self.is_local(id) {
+            if index >= self.opened_local[t] {
+                return Err(STREAM_STATE_ERROR);
+            }
+            // A unidirectional stream this side opened has no receiving part.
+            if t == UNI && to_receiver(kind) {
+                return Err(STREAM_STATE_ERROR);
+            }
+            return Ok(false);
+        }
+        // The peer's unidirectional stream has no sending part here.
+        if t == UNI && !to_receiver(kind) {
+            return Err(STREAM_STATE_ERROR);
+        }
+        if index >= self.max_remote[t] {
+            return Err(STREAM_LIMIT_ERROR);
+        }
+        if index >= self.opened_remote[t] {
+            self.opened_remote[t] = index + 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// MAX_STREAMS from the peer: limits only grow.
+    pub fn allow(&mut self, t: usize, n: u64) {
+        if t < 2 && n > self.max_local[t] && n <= STREAMS_MOST {
+            self.max_local[t] = n;
+        }
+    }
+
+    /// Opens this side's next stream of kind `t`: its ID, or None at the peer's limit.
+    pub fn open(&mut self, t: usize) -> Option<u64> {
+        if t >= 2 || self.opened_local[t] >= self.max_local[t] || self.opened_local[t] >= STREAMS_MOST {
+            return None;
+        }
+        let id = (self.opened_local[t] << 2) | ((t as u64) << 1) | if self.server { 1 } else { 0 };
+        self.opened_local[t] += 1;
+        Some(id)
+    }
+
+    /// One of the peer's streams of kind `t` finished.
+    pub fn closed(&mut self, t: usize) {
+        if t < 2 && self.closed_remote[t] < self.opened_remote[t] {
+            self.closed_remote[t] += 1;
+        }
+    }
+
+    /// A new MAX_STREAMS for kind `t`, keeping `window` streams open to the peer, once half of them have finished.
+    pub fn next_limit(&mut self, t: usize, window: u64) -> Option<u64> {
+        if t >= 2 {
+            return None;
+        }
+        let target = self.closed_remote[t].saturating_add(window);
+        if target > self.max_remote[t] && target - self.max_remote[t] >= window / 2 && target <= STREAMS_MOST {
+            self.max_remote[t] = target;
+            return Some(target);
+        }
+        None
+    }
+}
