@@ -1,0 +1,899 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! QUIC's frames (RFC 9000 section 19, and DATAGRAM of RFC 9221) and transport parameters (section 18), sans IO.
+//!
+//! `read_frame` reads one frame strictly into a `Frame`, whose fields mean what the frame's type says (listed at
+//! `Frame`), or gives the transport error to close with: FRAME_ENCODING_ERROR for an unknown type, a truncated or
+//! impossible field (an ACK range below zero, an offset past 2^62 - 1, an empty NEW_TOKEN, a connection ID of 0 or
+//! more than 20 bytes), and PROTOCOL_VIOLATION for a type in a longer encoding than it needs (section 12.4).
+//! Data (CRYPTO, STREAM, NEW_TOKEN, a close's reason) is left in the packet and given as a range. An ACK's ranges
+//! are checked as they are read and given as a range too; `ack_ranges` decodes as many as a caller keeps.
+//! `allowed` says whether a frame may come in a packet type (Table 3) from a side.
+//!
+//! The writers write the shortest varints. Transport parameters are read with defaults, refusing what section 18.2
+//! forbids (duplicates, values out of range, parameters only a server may send coming from a client), and unknown
+//! ones skipped; the writer writes those marked present, in order.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use quic_packet::{read_varint, write_varint, CID_MOST, VARINT_MAX};
+
+pub const FRAME_ENCODING_ERROR: u64 = 0x07;
+pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
+pub const PROTOCOL_VIOLATION: u64 = 0x0a;
+
+pub const PADDING: u8 = 0x00;
+pub const PING: u8 = 0x01;
+pub const ACK: u8 = 0x02;
+pub const ACK_ECN: u8 = 0x03;
+pub const RESET_STREAM: u8 = 0x04;
+pub const STOP_SENDING: u8 = 0x05;
+pub const CRYPTO: u8 = 0x06;
+pub const NEW_TOKEN: u8 = 0x07;
+/// STREAM is 0x08 to 0x0f: OFF (0x04), LEN (0x02) and FIN (0x01).
+pub const STREAM: u8 = 0x08;
+pub const MAX_DATA: u8 = 0x10;
+pub const MAX_STREAM_DATA: u8 = 0x11;
+pub const MAX_STREAMS_BIDI: u8 = 0x12;
+pub const MAX_STREAMS_UNI: u8 = 0x13;
+pub const DATA_BLOCKED: u8 = 0x14;
+pub const STREAM_DATA_BLOCKED: u8 = 0x15;
+pub const STREAMS_BLOCKED_BIDI: u8 = 0x16;
+pub const STREAMS_BLOCKED_UNI: u8 = 0x17;
+pub const NEW_CONNECTION_ID: u8 = 0x18;
+pub const RETIRE_CONNECTION_ID: u8 = 0x19;
+pub const PATH_CHALLENGE: u8 = 0x1a;
+pub const PATH_RESPONSE: u8 = 0x1b;
+pub const CONNECTION_CLOSE: u8 = 0x1c;
+pub const CONNECTION_CLOSE_APP: u8 = 0x1d;
+pub const HANDSHAKE_DONE: u8 = 0x1e;
+/// DATAGRAM (RFC 9221): to the packet's end, or with a length.
+pub const DATAGRAM: u8 = 0x30;
+pub const DATAGRAM_LEN: u8 = 0x31;
+
+/// Packet types, as encryption levels.
+pub const INITIAL: u8 = 0;
+pub const ZERO_RTT: u8 = 1;
+pub const HANDSHAKE: u8 = 2;
+pub const ONE_RTT: u8 = 3;
+
+/// The most streams of one type a peer may allow (section 4.6).
+pub const STREAMS_MOST: u64 = 1 << 60;
+
+/// One frame. Its fields by type:
+/// - PADDING: `a`, how many bytes (one frame takes a run of them).
+/// - ACK, ACK_ECN: `a` the largest acknowledged, `b` the ACK delay, `c` the count of further ranges, `d` the first
+///   range; `ecn` the three counts; `start..end` the further ranges, already checked.
+/// - RESET_STREAM: `a` the stream, `b` the error code, `c` the final size. STOP_SENDING: `a` the stream, `b` the
+///   code.
+/// - CRYPTO: `a` the offset, `start..end` the data. NEW_TOKEN: `start..end` the token.
+/// - STREAM: `a` the stream, `b` the offset, `fin`, `start..end` the data.
+/// - MAX_DATA, MAX_STREAMS, DATA_BLOCKED, STREAMS_BLOCKED, RETIRE_CONNECTION_ID: `a`.
+/// - MAX_STREAM_DATA, STREAM_DATA_BLOCKED: `a` the stream, `b` the limit.
+/// - NEW_CONNECTION_ID: `a` the sequence number, `b` retire prior to, `cid`, `token` the stateless reset token.
+/// - PATH_CHALLENGE, PATH_RESPONSE: `a` the 8 bytes, big-endian.
+/// - DATAGRAM, DATAGRAM_LEN: `start..end` the data.
+/// - CONNECTION_CLOSE: `a` the error code, `b` the frame type (0x1c only), `start..end` the reason.
+#[derive(Clone, Copy, Drop)]
+pub struct Frame {
+    pub kind: u8,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+    pub ecn: [u64; 3],
+    pub start: usize,
+    pub end: usize,
+    pub fin: bool,
+    pub cid: [u8; CID_MOST],
+    pub cid_len: usize,
+    pub token: [u8; 16],
+    /// Where the next frame starts.
+    pub next: usize,
+}
+
+impl Frame {
+    /// A frame of `kind` with every field zero.
+    pub fn new(kind: u8) -> Frame {
+        Frame {
+            kind,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            ecn: [0u64; 3],
+            start: 0,
+            end: 0,
+            fin: false,
+            cid: [0u8; CID_MOST],
+            cid_len: 0,
+            token: [0u8; 16],
+            next: 0,
+        }
+    }
+
+    pub fn cid(&self) -> &[u8] {
+        let n = if self.cid_len > CID_MOST { 0 } else { self.cid_len };
+        &self.cid[..n]
+    }
+}
+
+fn byte(b: &[u8], at: usize) -> Option<u64>
+    ensures { elim result [ Some v ↦ v < 2 ^ 8 | None ↦ ⊤ ] }
+{
+    match b.get(at) {
+        Some(v) => Some(*v as u64),
+        None => None,
+    }
+}
+
+/// Where `n` bytes from `p` end, if they end by `end`.
+fn span(p: usize, n: u64, end: usize) -> Option<usize>
+    ensures { elim result [ Some v ↦ v ≤ end | None ↦ ⊤ ] }
+{
+    if p > end || n > (end - p) as u64 {
+        return None;
+    }
+    Some(p + n as usize)
+}
+
+/// Reads the frame at `at`, which must end by `end` (the payload's end): the frame, or the transport error.
+pub fn read_frame(b: &[u8], at: usize, end: usize) -> Result<Frame, u64> {
+    if end > b.len() {
+        return Err(FRAME_ENCODING_ERROR);
+    }
+    let (kind, p) = match read_varint(b, at, end) {
+        Some(v) => v,
+        None => return Err(FRAME_ENCODING_ERROR),
+    };
+    if kind > HANDSHAKE_DONE as u64 && kind != DATAGRAM as u64 && kind != DATAGRAM_LEN as u64 {
+        return Err(FRAME_ENCODING_ERROR);
+    }
+    if at.checked_add(1) != Some(p) {
+        return Err(PROTOCOL_VIOLATION);
+    }
+    match fields(b, p, end, kind as u8) {
+        Some(f) => Ok(f),
+        None => Err(FRAME_ENCODING_ERROR),
+    }
+}
+
+/// The fields of a frame of `kind` from `p`.
+fn fields(b: &[u8], p: usize, end: usize, kind: u8) -> Option<Frame> {
+    let mut f = Frame::new(kind);
+    f.start = p;
+    f.end = p;
+    let mut p = p;
+    if kind == PADDING {
+        let mut n: u64 = 1;
+        for _ in 0..b.len() {
+            if p < end && byte(b, p)? == 0 {
+                p += 1;
+                n = n.saturating_add(1);
+            }
+        }
+        f.a = n;
+    } else if kind == ACK || kind == ACK_ECN {
+        let (a, q) = read_varint(b, p, end)?;
+        let (delay, q) = read_varint(b, q, end)?;
+        let (count, q) = read_varint(b, q, end)?;
+        let (first, q) = read_varint(b, q, end)?;
+        if first > a || count > ((end - q) / 2) as u64 {
+            return None;
+        }
+        f.a = a;
+        f.b = delay;
+        f.c = count;
+        f.d = first;
+        let mut smallest = a - first;
+        p = q;
+        f.start = p;
+        for _ in 0..count as usize {
+            let (gap, q) = read_varint(b, p, end)?;
+            let (n, q) = read_varint(b, q, end)?;
+            if smallest < 2 || gap > smallest - 2 {
+                return None;
+            }
+            let largest = smallest - 2 - gap;
+            if n > largest {
+                return None;
+            }
+            smallest = largest - n;
+            p = q;
+        }
+        f.end = p;
+        if kind == ACK_ECN {
+            let (e0, q) = read_varint(b, p, end)?;
+            let (e1, q) = read_varint(b, q, end)?;
+            let (e2, q) = read_varint(b, q, end)?;
+            f.ecn = [e0, e1, e2];
+            p = q;
+        }
+    } else if kind == RESET_STREAM {
+        let (a, q) = read_varint(b, p, end)?;
+        let (code, q) = read_varint(b, q, end)?;
+        let (size, q) = read_varint(b, q, end)?;
+        f.a = a;
+        f.b = code;
+        f.c = size;
+        p = q;
+    } else if kind == STOP_SENDING || kind == MAX_STREAM_DATA || kind == STREAM_DATA_BLOCKED {
+        let (a, q) = read_varint(b, p, end)?;
+        let (v, q) = read_varint(b, q, end)?;
+        f.a = a;
+        f.b = v;
+        p = q;
+    } else if kind == CRYPTO {
+        let (offset, q) = read_varint(b, p, end)?;
+        let (n, q) = read_varint(b, q, end)?;
+        let stop = span(q, n, end)?;
+        if n > VARINT_MAX || offset > VARINT_MAX - n {
+            return None;
+        }
+        f.a = offset;
+        f.start = q;
+        f.end = stop;
+        p = stop;
+    } else if kind == NEW_TOKEN {
+        let (n, q) = read_varint(b, p, end)?;
+        if n == 0 {
+            return None;
+        }
+        let stop = span(q, n, end)?;
+        f.start = q;
+        f.end = stop;
+        p = stop;
+    } else if kind >= STREAM && kind <= STREAM + 7 {
+        let (id, q) = read_varint(b, p, end)?;
+        let mut q = q;
+        let mut offset: u64 = 0;
+        if kind & 0x04 != 0 {
+            let (o, r) = read_varint(b, q, end)?;
+            offset = o;
+            q = r;
+        }
+        let n = if kind & 0x02 != 0 {
+            let (n, r) = read_varint(b, q, end)?;
+            q = r;
+            n
+        } else {
+            (end - q) as u64
+        };
+        let stop = span(q, n, end)?;
+        if n > VARINT_MAX || offset > VARINT_MAX - n {
+            return None;
+        }
+        f.a = id;
+        f.b = offset;
+        f.fin = kind & 0x01 != 0;
+        f.start = q;
+        f.end = stop;
+        p = stop;
+    } else if kind == MAX_DATA || kind == DATA_BLOCKED || kind == RETIRE_CONNECTION_ID {
+        let (a, q) = read_varint(b, p, end)?;
+        f.a = a;
+        p = q;
+    } else if kind == MAX_STREAMS_BIDI || kind == MAX_STREAMS_UNI || kind == STREAMS_BLOCKED_BIDI || kind == STREAMS_BLOCKED_UNI {
+        let (a, q) = read_varint(b, p, end)?;
+        if a > STREAMS_MOST {
+            return None;
+        }
+        f.a = a;
+        p = q;
+    } else if kind == NEW_CONNECTION_ID {
+        let (seq, q) = read_varint(b, p, end)?;
+        let (retire, q) = read_varint(b, q, end)?;
+        if q >= end {
+            return None;
+        }
+        let n = byte(b, q)? as usize;
+        if n < 1 || n > CID_MOST || retire > seq {
+            return None;
+        }
+        let q = q + 1;
+        let stop = span(q, n as u64, end)?;
+        for i in 0..CID_MOST {
+            if i < n {
+                f.cid[i] = byte(b, q.checked_add(i)?)? as u8;
+            }
+        }
+        let stop2 = span(stop, 16, end)?;
+        for i in 0..16usize {
+            f.token[i] = byte(b, stop.checked_add(i)?)? as u8;
+        }
+        f.a = seq;
+        f.b = retire;
+        f.cid_len = n;
+        p = stop2;
+    } else if kind == PATH_CHALLENGE || kind == PATH_RESPONSE {
+        let stop = span(p, 8, end)?;
+        let mut v: u64 = 0;
+        for i in 0..8usize {
+            v = (v << 8) | byte(b, p.checked_add(i)?)?;
+        }
+        f.a = v;
+        p = stop;
+    } else if kind == CONNECTION_CLOSE || kind == CONNECTION_CLOSE_APP {
+        let (code, q) = read_varint(b, p, end)?;
+        let mut q = q;
+        if kind == CONNECTION_CLOSE {
+            let (t, r) = read_varint(b, q, end)?;
+            f.b = t;
+            q = r;
+        }
+        let (n, q) = read_varint(b, q, end)?;
+        let stop = span(q, n, end)?;
+        f.a = code;
+        f.start = q;
+        f.end = stop;
+        p = stop;
+    } else if kind == DATAGRAM {
+        f.end = end;
+        p = end;
+    } else if kind == DATAGRAM_LEN {
+        let (n, q) = read_varint(b, p, end)?;
+        let stop = span(q, n, end)?;
+        f.start = q;
+        f.end = stop;
+        p = stop;
+    }
+    // PING and HANDSHAKE_DONE have no fields.
+    f.next = p;
+    Some(f)
+}
+
+/// 0 if a frame of `kind` may come in a packet of `level` from this side, or PROTOCOL_VIOLATION (Table 3; and
+/// section 19.7 and 19.20: a server never receives NEW_TOKEN or HANDSHAKE_DONE).
+pub fn allowed(kind: u8, level: u8, from_client: bool) -> u64 {
+    let ok = if level == INITIAL || level == HANDSHAKE {
+        kind == PADDING || kind == PING || kind == ACK || kind == ACK_ECN || kind == CRYPTO || kind == CONNECTION_CLOSE
+    } else if level == ZERO_RTT {
+        !(kind == ACK || kind == ACK_ECN || kind == CRYPTO || kind == HANDSHAKE_DONE || kind == NEW_TOKEN
+            || kind == PATH_RESPONSE || kind == RETIRE_CONNECTION_ID)
+    } else {
+        true
+    };
+    if !ok || (from_client && (kind == NEW_TOKEN || kind == HANDSHAKE_DONE)) {
+        PROTOCOL_VIOLATION
+    } else {
+        0
+    }
+}
+
+/// Decodes an ACK frame's ranges, highest first, as (smallest, largest) pairs into the two arrays, as many as they
+/// hold: the count decoded.
+pub fn ack_ranges(b: &[u8], f: &Frame, smallest: &mut [u64], largest: &mut [u64]) -> usize {
+    if smallest.is_empty() || largest.is_empty() || f.d > f.a || f.end > b.len() {
+        return 0;
+    }
+    let mut low = f.a - f.d;
+    smallest[0] = low;
+    largest[0] = f.a;
+    let mut n: usize = 1;
+    let mut p = f.start;
+    for _ in 0..f.c as usize {
+        if n >= smallest.len() || n >= largest.len() {
+            return n;
+        }
+        let (gap, q) = match read_varint(b, p, f.end) {
+            Some(v) => v,
+            None => return n,
+        };
+        let (len, q) = match read_varint(b, q, f.end) {
+            Some(v) => v,
+            None => return n,
+        };
+        if low < 2 || gap > low - 2 || len > low - 2 - gap {
+            return n;
+        }
+        let high = low - 2 - gap;
+        low = high - len;
+        smallest[n] = low;
+        largest[n] = high;
+        n += 1;
+        p = q;
+    }
+    n
+}
+
+fn put(out: &mut [u8], at: usize, v: u64) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    write_varint(out, at, v)
+}
+
+fn put_bytes(out: &mut [u8], at: usize, data: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(data.len())?;
+    if end > out.len() {
+        return None;
+    }
+    out[at..end].copy_from_slice(data);
+    Some(end)
+}
+
+fn put_byte(out: &mut [u8], at: usize, v: u8) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if at >= out.len() {
+        return None;
+    }
+    out[at] = v;
+    Some(at + 1)
+}
+
+/// Writes a frame at `at` from the fields `read_frame` gives (ACK frames have `write_ack`). `data` is a CRYPTO's,
+/// STREAM's or NEW_TOKEN's data or a close's reason. A STREAM frame has an offset and a length as its type's bits
+/// say; without a length it must end the packet.
+pub fn write_frame(out: &mut [u8], at: usize, f: &Frame, data: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let kind = f.kind;
+    if kind == PADDING {
+        if f.a > out.len() as u64 {
+            return None;
+        }
+        let end = at.checked_add(f.a as usize)?;
+        if end > out.len() {
+            return None;
+        }
+        for i in 0..f.a as usize {
+            out[at + i] = 0;
+        }
+        return Some(end);
+    }
+    if kind == ACK || kind == ACK_ECN || (kind > HANDSHAKE_DONE && kind != DATAGRAM && kind != DATAGRAM_LEN) {
+        return None;
+    }
+    let p = put_byte(out, at, kind)?;
+    if kind == PING || kind == HANDSHAKE_DONE {
+        Some(p)
+    } else if kind == RESET_STREAM {
+        let p = put(out, p, f.a)?;
+        let p = put(out, p, f.b)?;
+        put(out, p, f.c)
+    } else if kind == STOP_SENDING || kind == MAX_STREAM_DATA || kind == STREAM_DATA_BLOCKED {
+        let p = put(out, p, f.a)?;
+        put(out, p, f.b)
+    } else if kind == CRYPTO {
+        let p = put(out, p, f.a)?;
+        let p = put(out, p, data.len() as u64)?;
+        put_bytes(out, p, data)
+    } else if kind == NEW_TOKEN {
+        if data.is_empty() {
+            return None;
+        }
+        let p = put(out, p, data.len() as u64)?;
+        put_bytes(out, p, data)
+    } else if kind >= STREAM && kind <= STREAM + 7 {
+        let mut p = put(out, p, f.a)?;
+        if kind & 0x04 != 0 {
+            p = put(out, p, f.b)?;
+        }
+        if kind & 0x02 != 0 {
+            p = put(out, p, data.len() as u64)?;
+        }
+        put_bytes(out, p, data)
+    } else if kind == NEW_CONNECTION_ID {
+        if f.cid_len < 1 || f.cid_len > CID_MOST || f.b > f.a {
+            return None;
+        }
+        let p = put(out, p, f.a)?;
+        let p = put(out, p, f.b)?;
+        let p = put_byte(out, p, f.cid_len as u8)?;
+        let p = put_bytes(out, p, f.cid())?;
+        put_bytes(out, p, &f.token)
+    } else if kind == PATH_CHALLENGE || kind == PATH_RESPONSE {
+        put_bytes(out, p, &f.a.to_be_bytes())
+    } else if kind == DATAGRAM {
+        put_bytes(out, p, data)
+    } else if kind == DATAGRAM_LEN {
+        let p = put(out, p, data.len() as u64)?;
+        put_bytes(out, p, data)
+    } else if kind == CONNECTION_CLOSE || kind == CONNECTION_CLOSE_APP {
+        let mut p = put(out, p, f.a)?;
+        if kind == CONNECTION_CLOSE {
+            p = put(out, p, f.b)?;
+        }
+        let p = put(out, p, data.len() as u64)?;
+        put_bytes(out, p, data)
+    } else {
+        // MAX_DATA, MAX_STREAMS, DATA_BLOCKED, STREAMS_BLOCKED, RETIRE_CONNECTION_ID.
+        if (kind == MAX_STREAMS_BIDI || kind == MAX_STREAMS_UNI || kind == STREAMS_BLOCKED_BIDI || kind == STREAMS_BLOCKED_UNI)
+            && f.a > STREAMS_MOST
+        {
+            return None;
+        }
+        put(out, p, f.a)
+    }
+}
+
+/// Writes an ACK frame for the first `n` ranges of `smallest` and `largest` (highest first, each range's smallest
+/// at least two above the next one's largest), with the ACK delay already scaled by the exponent.
+pub fn write_ack(out: &mut [u8], at: usize, smallest: &[u64], largest: &[u64], n: usize, delay: u64) -> Option<usize>
+    ensures { elim result [ Some e ↦ e ≤ length out.new | None ↦ ⊤ ] }
+{
+    if n == 0 || n > smallest.len() || n > largest.len() || smallest[0] > largest[0] {
+        return None;
+    }
+    let p = put_byte(out, at, ACK)?;
+    let p = put(out, p, largest[0])?;
+    let p = put(out, p, delay)?;
+    let p = put(out, p, (n - 1) as u64)?;
+    let mut p = put(out, p, largest[0] - smallest[0])?;
+    let mut prev = smallest[0];
+    for i in 1..n {
+        let (s, l) = (smallest[i], largest[i]);
+        if s > l || l >= prev || prev - l < 2 {
+            return None;
+        }
+        p = put(out, p, prev - l - 2)?;
+        p = put(out, p, l - s)?;
+        prev = s;
+    }
+    if p > out.len() {
+        return None;
+    }
+    Some(p)
+}
+
+/// Transport parameter IDs (section 18.2).
+pub const ORIGINAL_DCID: usize = 0x00;
+pub const MAX_IDLE_TIMEOUT: usize = 0x01;
+pub const STATELESS_RESET_TOKEN: usize = 0x02;
+pub const MAX_UDP_PAYLOAD_SIZE: usize = 0x03;
+pub const INITIAL_MAX_DATA: usize = 0x04;
+pub const INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: usize = 0x05;
+pub const INITIAL_MAX_STREAM_DATA_BIDI_REMOTE: usize = 0x06;
+pub const INITIAL_MAX_STREAM_DATA_UNI: usize = 0x07;
+pub const INITIAL_MAX_STREAMS_BIDI: usize = 0x08;
+pub const INITIAL_MAX_STREAMS_UNI: usize = 0x09;
+pub const ACK_DELAY_EXPONENT: usize = 0x0a;
+pub const MAX_ACK_DELAY: usize = 0x0b;
+pub const DISABLE_ACTIVE_MIGRATION: usize = 0x0c;
+pub const PREFERRED_ADDRESS: usize = 0x0d;
+pub const ACTIVE_CONNECTION_ID_LIMIT: usize = 0x0e;
+pub const INITIAL_SCID: usize = 0x0f;
+pub const RETRY_SCID: usize = 0x10;
+const PARAMS: usize = 17;
+/// version_information (RFC 9368 section 3).
+pub const VERSION_INFORMATION: usize = 0x11;
+/// The most available versions kept of a peer's version_information; more are read and not kept.
+pub const VERSIONS: usize = 4;
+/// max_datagram_frame_size (RFC 9221 section 3).
+pub const MAX_DATAGRAM_FRAME_SIZE: usize = 0x20;
+
+/// One side's transport parameters. `present` has bit `id` set for each one sent; `ints` holds the integer ones by
+/// ID, with their defaults when absent.
+#[derive(Clone, Copy, Drop)]
+pub struct Params {
+    pub present: u32,
+    pub ints: [u64; PARAMS],
+    pub odcid: [u8; CID_MOST],
+    pub odcid_len: usize,
+    pub iscid: [u8; CID_MOST],
+    pub iscid_len: usize,
+    pub rscid: [u8; CID_MOST],
+    pub rscid_len: usize,
+    pub reset_token: [u8; 16],
+    /// version_information: the version of the connection, 0 when it wasn't sent, and those the side would also take.
+    pub chosen_version: u32,
+    pub versions: [u32; VERSIONS],
+    pub versions_len: usize,
+    /// Whether the list, however long, has version 1, and version 2 (`versions` keeps only its first).
+    pub lists: [bool; 2],
+    /// The longest DATAGRAM frame the side takes, its type and length included, if it was sent: without it, none.
+    pub max_datagram: Option<u64>,
+}
+
+fn is_int(id: usize) -> bool {
+    id == MAX_IDLE_TIMEOUT || (id >= MAX_UDP_PAYLOAD_SIZE && id <= MAX_ACK_DELAY) || id == ACTIVE_CONNECTION_ID_LIMIT
+}
+
+fn is_cid(id: usize) -> bool {
+    id == ORIGINAL_DCID || id == INITIAL_SCID || id == RETRY_SCID
+}
+
+impl Params {
+    /// No parameters sent: the defaults.
+    pub fn new() -> Params {
+        let mut ints = [0u64; PARAMS];
+        ints[MAX_UDP_PAYLOAD_SIZE] = 65527;
+        ints[ACK_DELAY_EXPONENT] = 3;
+        ints[MAX_ACK_DELAY] = 25;
+        ints[ACTIVE_CONNECTION_ID_LIMIT] = 2;
+        Params {
+            present: 0,
+            ints,
+            odcid: [0u8; CID_MOST],
+            odcid_len: 0,
+            iscid: [0u8; CID_MOST],
+            iscid_len: 0,
+            rscid: [0u8; CID_MOST],
+            rscid_len: 0,
+            reset_token: [0u8; 16],
+            chosen_version: 0,
+            versions: [0u32; VERSIONS],
+            versions_len: 0,
+            lists: [false, false],
+            max_datagram: None,
+        }
+    }
+
+    pub fn has(&self, id: usize) -> bool {
+        id < PARAMS && (self.present >> id as u32) & 1 != 0
+    }
+
+    /// Sets an integer parameter.
+    pub fn set(&mut self, id: usize, v: u64) {
+        if id < PARAMS && is_int(id) {
+            self.ints[id] = v;
+            self.present = self.present | (1 << id as u32);
+        }
+    }
+
+    /// Sets a connection ID parameter (ORIGINAL_DCID, INITIAL_SCID, RETRY_SCID).
+    pub fn set_cid(&mut self, id: usize, cid: &[u8]) {
+        if !is_cid(id) || id >= PARAMS || cid.len() > CID_MOST {
+            return;
+        }
+        let mut c = [0u8; CID_MOST];
+        for i in 0..cid.len() {
+            c[i] = cid[i];
+        }
+        if id == ORIGINAL_DCID {
+            self.odcid = c;
+            self.odcid_len = cid.len();
+        } else if id == INITIAL_SCID {
+            self.iscid = c;
+            self.iscid_len = cid.len();
+        } else {
+            self.rscid = c;
+            self.rscid_len = cid.len();
+        }
+        self.present = self.present | (1 << id as u32);
+    }
+
+    /// Sets the stateless reset token.
+    pub fn set_token(&mut self, token: &[u8; 16]) {
+        self.reset_token = *token;
+        self.present = self.present | (1 << STATELESS_RESET_TOKEN as u32);
+    }
+
+    /// Sets disable_active_migration.
+    pub fn disable_migration(&mut self) {
+        self.present = self.present | (1 << DISABLE_ACTIVE_MIGRATION as u32);
+    }
+
+    /// Sets version_information. A client's list must hold the chosen version too.
+    pub fn set_versions(&mut self, chosen: u32, available: &[u32]) {
+        self.chosen_version = chosen;
+        self.versions_len = 0;
+        for i in 0..VERSIONS {
+            if i < available.len() {
+                self.versions[i] = available[i];
+                self.versions_len = i + 1;
+            }
+        }
+    }
+
+    pub fn cid(&self, id: usize) -> &[u8] {
+        if id == ORIGINAL_DCID {
+            let n = if self.odcid_len > CID_MOST { 0 } else { self.odcid_len };
+            &self.odcid[..n]
+        } else if id == INITIAL_SCID {
+            let n = if self.iscid_len > CID_MOST { 0 } else { self.iscid_len };
+            &self.iscid[..n]
+        } else {
+            let n = if self.rscid_len > CID_MOST { 0 } else { self.rscid_len };
+            &self.rscid[..n]
+        }
+    }
+}
+
+/// The 32-bit number at `at`.
+fn word(b: &[u8], at: usize) -> Option<u32> {
+    let mut v: u32 = 0;
+    for i in 0..4usize {
+        v = (v << 8) | (byte(b, at.checked_add(i)?)? as u32);
+    }
+    Some(v)
+}
+
+/// Reads version_information from `b`: no zeros, whole versions, and a client's chosen one among its available ones
+/// (RFC 9368 section 4).
+fn read_versions(b: &[u8], from_server: bool, p: &mut Params) -> Option<()> {
+    if b.len() < 4 || b.len() % 4 != 0 {
+        return None;
+    }
+    let chosen = word(b, 0)?;
+    if chosen == 0 {
+        return None;
+    }
+    let mut found = from_server;
+    let mut n: usize = 0;
+    for i in 1..b.len() / 4 {
+        let v = word(b, i.checked_mul(4)?)?;
+        if v == 0 {
+            return None;
+        }
+        if v == chosen {
+            found = true;
+        }
+        if v == quic_packet::VERSION {
+            p.lists[0] = true;
+        }
+        if v == quic_packet::VERSION_2 {
+            p.lists[1] = true;
+        }
+        if n < VERSIONS {
+            p.versions[n] = v;
+            n += 1;
+        }
+    }
+    if !found {
+        return None;
+    }
+    p.chosen_version = chosen;
+    p.versions_len = n;
+    Some(())
+}
+
+/// Reads the peer's transport parameters (the quic_transport_parameters extension's body); `from_server` says
+/// which side sent them. None is a TRANSPORT_PARAMETER_ERROR.
+pub fn read_params(b: &[u8], from_server: bool) -> Option<Params> {
+    let mut p = Params::new();
+    let mut at: usize = 0;
+    for _ in 0..b.len() {
+        if at < b.len() {
+            let (id, q) = read_varint(b, at, b.len())?;
+            let (n, q) = read_varint(b, q, b.len())?;
+            let stop = span(q, n, b.len())?;
+            at = stop;
+            if stop < q {
+                return None;
+            }
+            if id == VERSION_INFORMATION as u64 {
+                if p.chosen_version != 0 {
+                    return None;
+                }
+                read_versions(&b[q..stop], from_server, &mut p)?;
+            }
+            if id == MAX_DATAGRAM_FRAME_SIZE as u64 {
+                let (v, r) = read_varint(b, q, stop)?;
+                if p.max_datagram.is_some() || r != stop {
+                    return None;
+                }
+                p.max_datagram = Some(v);
+            }
+            if id < PARAMS as u64 {
+                let id = id as usize;
+                let len = stop - q;
+                if p.has(id) {
+                    return None;
+                }
+                if !from_server && (id == ORIGINAL_DCID || id == STATELESS_RESET_TOKEN || id == PREFERRED_ADDRESS || id == RETRY_SCID) {
+                    return None;
+                }
+                p.present = p.present | (1 << id as u32);
+                if is_int(id) {
+                    let (v, r) = read_varint(b, q, stop)?;
+                    if r != stop {
+                        return None;
+                    }
+                    if (id == MAX_UDP_PAYLOAD_SIZE && v < 1200) || (id == ACK_DELAY_EXPONENT && v > 20)
+                        || (id == MAX_ACK_DELAY && v >= (1 << 14)) || (id == ACTIVE_CONNECTION_ID_LIMIT && v < 2)
+                        || ((id == INITIAL_MAX_STREAMS_BIDI || id == INITIAL_MAX_STREAMS_UNI) && v > STREAMS_MOST)
+                    {
+                        return None;
+                    }
+                    p.ints[id] = v;
+                } else if is_cid(id) {
+                    if len > CID_MOST {
+                        return None;
+                    }
+                    let mut c = [0u8; CID_MOST];
+                    for i in 0..CID_MOST {
+                        if i < len {
+                            c[i] = byte(b, q.checked_add(i)?)? as u8;
+                        }
+                    }
+                    if id == ORIGINAL_DCID {
+                        p.odcid = c;
+                        p.odcid_len = len;
+                    } else if id == INITIAL_SCID {
+                        p.iscid = c;
+                        p.iscid_len = len;
+                    } else {
+                        p.rscid = c;
+                        p.rscid_len = len;
+                    }
+                } else if id == STATELESS_RESET_TOKEN {
+                    if len != 16 {
+                        return None;
+                    }
+                    for i in 0..16usize {
+                        p.reset_token[i] = byte(b, q.checked_add(i)?)? as u8;
+                    }
+                } else if id == DISABLE_ACTIVE_MIGRATION {
+                    if len != 0 {
+                        return None;
+                    }
+                } else if id == PREFERRED_ADDRESS {
+                    // IPv4 address and port, IPv6 address and port, a connection ID with its length, a token.
+                    if len < 41 {
+                        return None;
+                    }
+                    let cl = byte(b, q.checked_add(24)?)? as usize;
+                    if cl < 1 || cl > CID_MOST || len != 41 + cl {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(p)
+}
+
+/// Writes the parameters marked present, in ID order (never preferred_address, which this server doesn't send).
+pub fn write_params(out: &mut [u8], at: usize, p: &Params) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut q = at;
+    if q > out.len() {
+        return None;
+    }
+    for id in 0..PARAMS {
+        if p.has(id) {
+            if is_int(id) {
+                let v = p.ints[id];
+                let n = quic_packet::varint_len(v);
+                if n == 0 {
+                    return None;
+                }
+                q = put(out, q, id as u64)?;
+                q = put(out, q, n as u64)?;
+                q = put(out, q, v)?;
+            } else if is_cid(id) {
+                let c = p.cid(id);
+                q = put(out, q, id as u64)?;
+                q = put(out, q, c.len() as u64)?;
+                q = put_bytes(out, q, c)?;
+            } else if id == STATELESS_RESET_TOKEN {
+                q = put(out, q, id as u64)?;
+                q = put(out, q, 16)?;
+                q = put_bytes(out, q, &p.reset_token)?;
+            } else if id == DISABLE_ACTIVE_MIGRATION {
+                q = put(out, q, id as u64)?;
+                q = put(out, q, 0)?;
+            } else {
+                return None;
+            }
+        }
+    }
+    if p.chosen_version != 0 && p.versions_len <= VERSIONS {
+        q = put(out, q, VERSION_INFORMATION as u64)?;
+        q = put(out, q, 4 + 4 * p.versions_len as u64)?;
+        q = put_bytes(out, q, &p.chosen_version.to_be_bytes())?;
+        for i in 0..VERSIONS {
+            if i < p.versions_len {
+                q = put_bytes(out, q, &p.versions[i].to_be_bytes())?;
+            }
+        }
+    }
+    if let Some(v) = p.max_datagram {
+        q = put(out, q, MAX_DATAGRAM_FRAME_SIZE as u64)?;
+        q = put(out, q, quic_packet::varint_len(v) as u64)?;
+        q = put(out, q, v)?;
+    }
+    if q > out.len() {
+        return None;
+    }
+    Some(q)
+}
