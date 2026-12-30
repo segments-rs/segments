@@ -1,0 +1,371 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! NTP packets with the extension fields of Network Time Security (RFC 8915 section 5): a random number that the answer
+//! repeats, a cookie, room for more cookies, and an authenticator over everything before it.
+
+use crate::cookie::{put_all, Jar, COOKIE_MOST, LEN};
+use crate::fields::{equal, padded, pair, put, some, two};
+use crate::Keys;
+use ntp::{answered, Header, HEADER};
+use siv::{Siv, TAG};
+
+/// The longest packet with these fields: a request with room for seven more cookies has 988 bytes with ours.
+pub const PACKET_MOST: usize = 2048;
+/// The length of a client's random number.
+pub const UNIQUE: usize = 32;
+/// How many more cookies a request may have room for.
+pub const ROOM_MOST: usize = 7;
+/// What a server answers when it can't open a cookie: the client has to do the key exchange again.
+pub const NAK: [u8; 4] = *b"NTSN";
+/// The most fields looked at in a packet.
+const FIELDS_MOST: usize = 128;
+
+const UNIQUE_FIELD: usize = 0x0104;
+const COOKIE_FIELD: usize = 0x0204;
+const ROOM_FIELD: usize = 0x0304;
+const SEALED_FIELD: usize = 0x0404;
+const NONCE: usize = 16;
+
+/// A field: its type, and where it and its body start and end.
+#[derive(Clone, Copy, Drop)]
+struct Field {
+    kind: usize,
+    at: usize,
+    start: usize,
+    end: usize,
+}
+
+/// The field at `at`, if there is one of at least `least` bytes (RFC 7822).
+fn field(b: &[u8], at: usize, least: usize) -> Option<Field>
+    ensures { elim result [ Some f ↦ (f.at ≡ at) × ((f.start ≡ at + 4) × ((f.start ≤ f.end) × (f.end ≤ length b.now))) | None ↦ ⊤ ] }
+{
+    let kind = two(b, at)?;
+    let len = two(b, at.checked_add(2)?)?;
+    let start = at.checked_add(4)?;
+    let end = at.checked_add(len)?;
+    if len < 4 || len < least || len % 4 != 0 || end > b.len() {
+        return None;
+    }
+    Some(Field { kind, at, start, end })
+}
+
+/// Where the parts of a packet are.
+#[derive(Clone, Copy, Drop)]
+struct Parts {
+    unique: Option<Field>,
+    cookie: Option<Field>,
+    /// How many fields there are with room for a cookie as long as the one that is sent.
+    room: usize,
+    sealed: Option<Field>,
+    /// Whether a field is there twice, or room has another length than the cookie.
+    wrong: bool,
+}
+
+/// Reads the fields up to the authenticator. Whatever comes after it isn't authenticated, so it isn't looked at.
+fn parts(packet: &[u8]) -> Parts
+    ensures {
+        specs.lies result.unique (length packet.now) × specs.lies result.cookie (length packet.now)
+            × specs.lies result.sealed (length packet.now)
+    }
+{
+    let mut p = Parts { unique: None, cookie: None, room: 0, sealed: None, wrong: false };
+    let mut at = HEADER;
+    let mut len: usize = 0;
+    'fields: for _ in 0..FIELDS_MOST {
+        let Some(f) = field(packet, at, 16) else { break };
+        at = f.end;
+        if f.kind == UNIQUE_FIELD {
+            p.wrong = p.wrong || p.unique.is_some();
+            p.unique = Some(f);
+        } else if f.kind == COOKIE_FIELD {
+            p.wrong = p.wrong || p.cookie.is_some() || (len != 0 && len != f.end - f.start);
+            len = f.end - f.start;
+            p.cookie = Some(f);
+        } else if f.kind == ROOM_FIELD {
+            p.wrong = p.wrong || (len != 0 && len != f.end - f.start) || p.room >= ROOM_MOST;
+            len = f.end - f.start;
+            p.room = if p.room < ROOM_MOST { p.room + 1 } else { ROOM_MOST };
+        } else if f.kind == SEALED_FIELD {
+            p.sealed = Some(f);
+            break;
+        }
+    }
+    p
+}
+
+/// What an authenticator holds: where its nonce starts and ends, and where the tag and the message after it do.
+#[derive(Clone, Copy, Drop)]
+struct Sealed {
+    nonce: usize,
+    nonce_end: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Reads an authenticator. A client whose nonce is shorter than 16 bytes has to make up for it with padding, so that the
+/// answer, whose nonce has 16, is no longer than the request (section 5.6).
+fn sealed(b: &[u8], f: &Field) -> Option<Sealed>
+    ensures {
+        elim result
+            [ Some s ↦ (s.nonce ≤ s.nonce_end) × ((s.nonce_end ≤ length b.now) × ((s.start + 16 ≤ s.end) × (s.end ≤ length b.now)))
+            | None ↦ ⊤ ]
+    }
+{
+    let nonce_len = two(b, f.start)?;
+    let len = two(b, f.start.checked_add(2)?)?;
+    let nonce = f.start.checked_add(4)?;
+    let nonce_end = nonce.checked_add(nonce_len)?;
+    let room = padded(nonce_len);
+    let start = nonce.checked_add(room)?;
+    let end = start.checked_add(len)?;
+    let more = if room < NONCE { NONCE - room } else { 0 };
+    let all = start.checked_add(padded(len))?.checked_add(more)?;
+    if nonce_len == 0 || len < TAG || all > f.end || end > f.end || nonce_end > f.end || f.end > b.len() {
+        return None;
+    }
+    Some(Sealed { nonce, nonce_end, start, end })
+}
+
+/// Checks the authenticator `f` of a packet under a key, and decrypts what is in it to `plain`. Returns its length.
+fn opened(key: &[u8; 32], packet: &[u8], f: &Field, plain: &mut [u8; PACKET_MOST]) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n ≤ 2048) × specs.Authentic key.now packet.now f.now.at | None ↦ ⊤ ] }
+{
+    let s = sealed(packet, f)?;
+    let from = s.start + TAG;
+    let len = s.end - from;
+    if len > PACKET_MOST || f.at > packet.len() {
+        return None;
+    }
+    for i in 0..len {
+        plain[i] = packet[from + i];
+    }
+    let siv = Siv::new(key);
+    let before = siv.with(&siv.with(&siv.parts(), &packet[..f.at]), &packet[s.nonce..s.nonce_end]);
+    if siv.open(&before, &mut plain[..len], &some::<TAG>(packet, s.start)) { Some(len) } else { None }
+}
+
+/// Seals a packet of which `at` bytes are written: adds the authenticator, with the `len` bytes of `inside` encrypted in
+/// it. Returns where the packet ends.
+fn seal(key: &[u8; 32], nonce: &[u8; NONCE], inside: &mut [u8; PACKET_MOST], len: usize, out: &mut [u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if len > PACKET_MOST || len % 4 != 0 || at > out.len() {
+        return None;
+    }
+    let siv = Siv::new(key);
+    let before = siv.with(&siv.with(&siv.parts(), &out[..at]), nonce);
+    let tag = siv.seal(&before, &mut inside[..len]);
+    let at = put(out, at, &pair(SEALED_FIELD, 8 + NONCE + TAG + len))?;
+    let at = put(out, at, &pair(NONCE, TAG + len))?;
+    let at = put(out, at, nonce)?;
+    let at = put(out, at, &tag)?;
+    put(out, at, &inside[..len])
+}
+
+// ---- The server
+
+/// A request with an authenticator, which hasn't been checked yet.
+#[derive(Clone, Copy, Drop)]
+pub struct Request {
+    unique: Field,
+    cookie: Field,
+    sealed: Field,
+    room: usize,
+}
+
+/// What a client's packet asks for.
+#[derive(Clone, Copy, Drop)]
+pub enum Asked {
+    /// The time, without Network Time Security.
+    Plain,
+    /// The time, with it.
+    Secured(Request),
+    /// Nothing that can be answered.
+    Nothing,
+}
+
+/// Sorts a packet by its fields. A packet with any field of Network Time Security has to have all that a request needs.
+pub fn asked(packet: &[u8]) -> Asked {
+    if packet.len() < HEADER {
+        return Asked::Nothing;
+    }
+    if packet.len() == HEADER {
+        return Asked::Plain;
+    }
+    let p = parts(packet);
+    match (p.unique, p.cookie, p.sealed) {
+        (Some(unique), Some(cookie), Some(sealed)) => {
+            if p.wrong || packet.len() > PACKET_MOST || unique.end - unique.start < UNIQUE {
+                Asked::Nothing
+            } else {
+                Asked::Secured(Request { unique, cookie, sealed, room: p.room })
+            }
+        }
+        (None, None, None) => if p.room == 0 { Asked::Plain } else { Asked::Nothing },
+        _ => Asked::Nothing,
+    }
+}
+
+impl Request {
+    /// The cookie in the request `packet`.
+    pub fn cookie<'a>(&self, packet: &'a [u8]) -> &'a [u8] {
+        if self.cookie.start <= self.cookie.end && self.cookie.end <= packet.len() {
+            &packet[self.cookie.start..self.cookie.end]
+        } else {
+            &packet[..0]
+        }
+    }
+
+    /// Whether the client's key sealed the request.
+    pub fn is_sealed(&self, packet: &[u8], keys: &Keys) -> bool
+        ensures { result ≡ true → specs.Authentic keys.now.to_server packet.now self.now.sealed.at }
+    {
+        let mut inside = [0u8; PACKET_MOST];
+        opened(&keys.to_server, packet, &self.sealed, &mut inside).is_some()
+    }
+
+    /// How many cookies the answer has room for, from 1 to 8.
+    pub fn cookies(&self) -> usize
+        ensures { (1 ≤ result) × (result ≤ 8) }
+    {
+        if self.room < ROOM_MOST { self.room + 1 } else { ROOM_MOST + 1 }
+    }
+
+    /// Starts an answer: the header, and the client's random number.
+    fn start(&self, packet: &[u8], header: &Header, out: &mut [u8]) -> Option<usize>
+        ensures { (length out.new ≡ length out.old) × elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        let at = put(out, 0, &header.bytes())?;
+        if self.unique.at > self.unique.end || self.unique.end > packet.len() {
+            return None;
+        }
+        put(out, at, &packet[self.unique.at..self.unique.end])
+    }
+
+    /// The answer: the header, sealed with new cookies for the client. `nonce` is random. `None` if it would be longer
+    /// than the request, which can't be with the cookies that `cookies` counts.
+    pub fn answer(
+        &self,
+        packet: &[u8],
+        header: &Header,
+        keys: &Keys,
+        cookies: &[[u8; LEN]],
+        nonce: &[u8; 16],
+        out: &mut [u8],
+    ) -> Option<usize>
+        ensures { elim result [ Some n ↦ (n ≤ length out.new) × (n ≤ length packet.now) | None ↦ ⊤ ] }
+    {
+        let at = self.start(packet, header, out)?;
+        let mut inside = [0u8; PACKET_MOST];
+        let len = put_all(cookies, &pair(COOKIE_FIELD, 4 + LEN), &mut inside, 0)?;
+        let end = seal(&keys.to_client, nonce, &mut inside, len, out, at)?;
+        if end > packet.len() { None } else { Some(end) }
+    }
+
+    /// The answer to a cookie that can't be opened. It isn't sealed, since the server has no key that the client knows.
+    pub fn refusal(&self, packet: &[u8], header: &Header, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ (n ≤ length out.new) × (n ≤ length packet.now) | None ↦ ⊤ ] }
+    {
+        let mut refused = *header;
+        refused.leap = 0;
+        refused.stratum = 0;
+        refused.reference_id = NAK;
+        let end = self.start(packet, &refused, out)?;
+        if end > packet.len() { None } else { Some(end) }
+    }
+}
+
+// ---- The client
+
+/// Writes a request: `unique` and `nonce` are random, and `room` is how many cookies are wanted beside the one that
+/// replaces `cookie`.
+pub fn request(
+    header: &Header,
+    unique: &[u8; UNIQUE],
+    cookie: &[u8],
+    room: usize,
+    keys: &Keys,
+    nonce: &[u8; 16],
+    out: &mut [u8],
+) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if cookie.is_empty() || cookie.len() > COOKIE_MOST || room > ROOM_MOST {
+        return None;
+    }
+    let mut body = [0u8; COOKIE_MOST];
+    for i in 0..cookie.len() {
+        body[i] = cookie[i];
+    }
+    // A field has at least 16 bytes, and a multiple of 4.
+    let len = if cookie.len() < 12 { 12 } else { padded(cookie.len()) };
+    if len > COOKIE_MOST {
+        return None;
+    }
+    let mut at = put(out, 0, &header.bytes())?;
+    at = put(out, at, &pair(UNIQUE_FIELD, 4 + UNIQUE))?;
+    at = put(out, at, unique)?;
+    at = put(out, at, &pair(COOKIE_FIELD, 4 + len))?;
+    at = put(out, at, &body[..len])?;
+    for _ in 0..room {
+        at = put(out, at, &pair(ROOM_FIELD, 4 + len))?;
+        at = put(out, at, &[0u8; COOKIE_MOST][..len])?;
+    }
+    seal(&keys.to_server, nonce, &mut [0u8; PACKET_MOST], 0, out, at)
+}
+
+/// Why an answer can't be used.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// It has no authenticator, or it isn't the server's, or somebody changed the packet.
+    Forged,
+    /// It answers another request.
+    Other,
+    /// The server can't open the cookie, and wants a new key exchange. Nobody signs this, so it may be a forgery too.
+    Cookie,
+    /// The packet is the server's, but the header can't be used.
+    Header(ntp::Fault),
+}
+
+/// The header of a server's answer to the request with this random number and transmit time stamp, if the server's key
+/// sealed it. The cookies in it go into the jar.
+///
+/// By the contract, the header is what the bytes say that the authenticator covers, and it repeats the request's time
+/// stamp. So no time is used that the server didn't seal for this request.
+pub fn answer(packet: &[u8], sent: u64, unique: &[u8; UNIQUE], keys: &Keys, jar: &mut Jar) -> Result<Header, Fault>
+    ensures {
+        elim result
+            [ Ok header ↦ (header.origin ≡ sent) × (48 ≤ length packet.now) × specs.Genuine keys.now.to_client packet.now header
+            | Err _ ↦ ⊤ ]
+    }
+{
+    let p = parts(packet);
+    let Some(u) = p.unique else { return Err(Fault::Forged) };
+    if p.wrong || u.start > u.end || u.end > packet.len() || !equal(&packet[u.start..u.end], unique) {
+        return Err(Fault::Other);
+    }
+    let Some(f) = p.sealed else {
+        return match Header::read(packet) {
+            Some(h) => {
+                if h.stratum == 0 && h.reference_id == NAK && h.origin == sent { Err(Fault::Cookie) } else { Err(Fault::Forged) }
+            }
+            None => Err(Fault::Forged),
+        };
+    };
+    let mut inside = [0u8; PACKET_MOST];
+    let Some(len) = opened(&keys.to_client, packet, &f, &mut inside) else { return Err(Fault::Forged) };
+    let header = match answered(packet, sent) {
+        Ok(h) => h,
+        Err(fault) => return Err(Fault::Header(fault)),
+    };
+    let mut at: usize = 0;
+    for _ in 0..FIELDS_MOST {
+        let Some(c) = field(&inside[..len], at, 4) else { break };
+        if c.kind == COOKIE_FIELD {
+            jar.add(&inside[c.start..c.end]);
+        }
+        at = c.end;
+    }
+    Ok(header)
+}
