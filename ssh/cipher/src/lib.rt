@@ -1,0 +1,363 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! SSH's binary packets (RFC 4253 section 6): one direction of a connection, which seals packets or opens them.
+//!
+//! | Cipher | From |
+//! |---|---|
+//! | `chacha20-poly1305@openssh.com` | OpenSSH |
+//! | `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` | RFC 5647, with OpenSSH's names |
+//! | `aes256-ctr` and `aes128-ctr`, with `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512-etm@openssh.com` | RFC 4344, RFC 6668, OpenSSH |
+//!
+//! Each of them checks a packet before any of it is decrypted, but for the length in front, which says how much to read.
+//! Older ciphers, which decrypt first or have no MAC of the encrypted text, aren't here: every server of the last ten years
+//! has one of these.
+//!
+//! `Way::plain` is a direction before the first key exchange, which protects nothing.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use aes::{Aes, Gcm};
+use chacha20poly1305::{poly1305, xor};
+use hashes::{same, Hash, Hmac};
+use ssh_wire::four;
+
+/// The longest packet on the wire, with its length and MAC (RFC 4253 section 6.1), and some more for the MAC.
+pub const PACKET_MOST: usize = 35072;
+/// The longest payload that `seal` takes: what fits any packet that a peer has to take.
+pub const PAYLOAD_MOST: usize = 32768 + 64;
+/// The most random bytes that a packet's padding takes.
+pub const PADDING_MOST: usize = 32;
+/// How many packets one key may seal: far fewer than the sequence number's 2^32.
+pub const PACKETS_MOST: u64 = 0x8000_0000;
+
+/// A cipher, with its MAC if it needs one.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kind {
+    ChaCha20Poly1305,
+    Aes256Gcm,
+    Aes128Gcm,
+    Aes256Ctr(Mac),
+    Aes128Ctr(Mac),
+}
+
+/// The MAC of a cipher that has none of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Mac {
+    Sha256,
+    Sha512,
+}
+
+impl Kind {
+    /// The length of its key, its first number and its MAC's key, which the key exchange makes.
+    pub fn sizes(self) -> (usize, usize, usize)
+        ensures { (result.0 ≤ 64) × (result.1 ≤ 64) × (result.2 ≤ 64) }
+    {
+        match self {
+            Kind::ChaCha20Poly1305 => (64, 0, 0),
+            Kind::Aes256Gcm => (32, 12, 0),
+            Kind::Aes128Gcm => (16, 12, 0),
+            Kind::Aes256Ctr(Mac::Sha256) => (32, 16, 32),
+            Kind::Aes256Ctr(Mac::Sha512) => (32, 16, 64),
+            Kind::Aes128Ctr(Mac::Sha256) => (16, 16, 32),
+            Kind::Aes128Ctr(Mac::Sha512) => (16, 16, 64),
+        }
+    }
+}
+
+/// What seals and opens.
+#[derive(Clone, Copy, Drop)]
+enum Lock {
+    Plain,
+    ChaCha { main: [u8; 32], length: [u8; 32] },
+    Gcm { key: Gcm, nonce: [u8; 12] },
+    Ctr { key: Aes, counter: [u8; 16], mac: Hmac, hash: Hash },
+}
+
+/// One direction of a connection.
+#[derive(Clone, Copy, Drop)]
+pub struct Way {
+    lock: Lock,
+    /// The number of the next packet.
+    number: u32,
+    /// How many packets this key has sealed or opened.
+    packets: u64,
+}
+
+/// The first N bytes, with zeros for those that aren't there.
+fn front<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        if i < bytes.len() {
+            out[i] = bytes[i];
+        }
+    }
+    out
+}
+
+/// ChaCha20's nonce for a packet: OpenSSH's has 64 bits, and so has its counter, whose upper half is always zero here.
+fn chacha_nonce(number: u32) -> [u8; 12] {
+    let n = four(number);
+    [0, 0, 0, 0, 0, 0, 0, 0, n[0], n[1], n[2], n[3]]
+}
+
+/// Adds one to a counter, whose highest byte is first. After the last number comes zero.
+fn count(counter: &mut [u8]) {
+    let mut carry = 1;
+    for i in 0..counter.len() {
+        let at = counter.len() - 1 - i;
+        let sum = counter[at] as usize + carry;
+        counter[at] = (sum % 256) as u8;
+        carry = sum / 256;
+    }
+}
+
+/// AES in counter mode over whole blocks. The counter moves on.
+fn ctr(key: &Aes, counter: &mut [u8; 16], data: &mut [u8]) {
+    let blocks = data.len() / 16;
+    for b in 0..blocks {
+        let mut stream = *counter;
+        key.encrypt(&mut stream);
+        for i in 0..16 {
+            data[16 * b + i] = data[16 * b + i] ^ stream[i];
+        }
+        count(counter);
+    }
+}
+
+/// The number that a packet's four first bytes are.
+fn length_of(b: &[u8; 4]) -> usize
+    ensures { result < 4294967296 }
+{
+    b[0] as usize * 16777216 + b[1] as usize * 65536 + b[2] as usize * 256 + b[3] as usize
+}
+
+impl Way {
+    /// A direction before the first key exchange.
+    pub fn plain() -> Way {
+        Way { lock: Lock::Plain, number: 0, packets: 0 }
+    }
+
+    /// A direction with a new key, which counts packets from zero. `None` if a part has the wrong length.
+    pub fn keyed(kind: Kind, key: &[u8], first: &[u8], mac_key: &[u8]) -> Option<Way> {
+        let sizes = kind.sizes();
+        if key.len() != sizes.0 || first.len() != sizes.1 || mac_key.len() != sizes.2 {
+            return None;
+        }
+        let lock = match kind {
+            Kind::ChaCha20Poly1305 => Lock::ChaCha { main: front::<32>(key), length: front::<32>(key.get(32..)?) },
+            Kind::Aes256Gcm => Lock::Gcm { key: Gcm::new256(&front::<32>(key)), nonce: front::<12>(first) },
+            Kind::Aes128Gcm => Lock::Gcm { key: Gcm::new128(&front::<16>(key)), nonce: front::<12>(first) },
+            Kind::Aes256Ctr(mac) | Kind::Aes128Ctr(mac) => {
+                let hash = match mac {
+                    Mac::Sha256 => Hash::Sha256,
+                    Mac::Sha512 => Hash::Sha512,
+                };
+                Lock::Ctr { key: Aes::new(key)?, counter: front::<16>(first), mac: Hmac::new(hash, mac_key), hash }
+            }
+        };
+        Some(Way { lock, number: 0, packets: 0 })
+    }
+
+    /// The same key, with the packets counted on from where another direction is. Without strict key exchange, that is what
+    /// NEWKEYS does: the number goes on, whatever the key.
+    pub fn after(self, before: &Way) -> Way {
+        Way { lock: self.lock, number: before.number, packets: self.packets }
+    }
+
+    /// Whether packets are sealed at all.
+    pub fn is_keyed(&self) -> bool {
+        !matches!(self.lock, Lock::Plain)
+    }
+
+    /// How many packets this key has sealed or opened.
+    pub fn packets(&self) -> u64 {
+        self.packets
+    }
+
+    /// The number of the last packet that was sealed or opened, which UNIMPLEMENTED names.
+    pub fn last(&self) -> u32 {
+        self.number.wrapping_sub(1)
+    }
+
+    /// The size of what a packet's length is a multiple of.
+    fn block(&self) -> usize
+        ensures { (8 ≤ result) × (result ≤ 16) }
+    {
+        match self.lock {
+            Lock::Plain | Lock::ChaCha { .. } => 8,
+            Lock::Gcm { .. } | Lock::Ctr { .. } => 16,
+        }
+    }
+
+    /// The length of what follows a packet to prove it.
+    fn proof(&self) -> usize
+        ensures { result ≤ 64 }
+    {
+        match self.lock {
+            Lock::Plain => 0,
+            Lock::ChaCha { .. } | Lock::Gcm { .. } => 16,
+            Lock::Ctr { hash, .. } => hash.size(),
+        }
+    }
+
+    fn step(&mut self) {
+        self.number = self.number.wrapping_add(1);
+        self.packets = self.packets.saturating_add(1);
+    }
+
+    /// Writes a payload as a packet at `at`, and says where it ends. `None` if there is no room, if the payload is longer
+    /// than `PAYLOAD_MOST`, or if this key has sealed as many packets as it may.
+    pub fn seal(&mut self, payload: &[u8], padding: &[u8; PADDING_MOST], out: &mut [u8], at: usize) -> Option<usize>
+        ensures { elim result [ Some n ↦ (n ≤ length out.new) × (at ≤ n) | None ↦ ⊤ ] }
+        ensures same_size { length out.new ≡ length out.old }
+    {
+        if payload.len() > PAYLOAD_MOST || self.packets >= PACKETS_MOST {
+            return None;
+        }
+        let block = self.block();
+        // The length counts for the padding only where it is encrypted with the rest, as nothing is before the first keys.
+        let counted = if self.is_keyed() { 1 + payload.len() } else { 5 + payload.len() };
+        let mut pad = block - counted % block;
+        if pad < 4 {
+            pad += block;
+        }
+        let length = 1 + payload.len() + pad;
+        let proof = self.proof();
+        if at > out.len() || 4 + length + proof > out.len() - at {
+            return None;
+        }
+        let end = at + 4 + length + proof;
+        let packet = &mut out[at..end];
+        let head = four(length as u32);
+        for i in 0..4 {
+            packet[i] = head[i];
+        }
+        packet[4] = pad as u8;
+        for i in 0..payload.len() {
+            packet[5 + i] = payload[i];
+        }
+        for i in 0..pad {
+            packet[5 + payload.len() + i] = if self.is_keyed() { padding[i] } else { 0 };
+        }
+        let number = self.number;
+        let (body, tag) = packet.split_at_mut(4 + length);
+        match &mut self.lock {
+            Lock::Plain => {}
+            Lock::ChaCha { main, length } => {
+                let nonce = chacha_nonce(number);
+                let mut once = [0u8; 32];
+                xor(main, 0, &nonce, &mut once);
+                xor(length, 0, &nonce, &mut body[..4]);
+                xor(main, 1, &nonce, &mut body[4..]);
+                let proof = poly1305(&once, body);
+                for i in 0..tag.len() {
+                    if i < 16 {
+                        tag[i] = proof[i];
+                    }
+                }
+            }
+            Lock::Gcm { key, nonce } => {
+                let proof = key.seal(nonce, &head, &mut body[4..]);
+                // Its last 8 bytes count (RFC 5647 section 7.1).
+                count(&mut nonce[4..]);
+                for i in 0..tag.len() {
+                    if i < 16 {
+                        tag[i] = proof[i];
+                    }
+                }
+            }
+            Lock::Ctr { key, counter, mac, .. } => {
+                ctr(key, counter, &mut body[4..]);
+                let mut mac = *mac;
+                mac.update(&four(number));
+                mac.update(body);
+                let proof = mac.finish();
+                let proof = proof.bytes();
+                for i in 0..tag.len() {
+                    if i < proof.len() {
+                        tag[i] = proof[i];
+                    }
+                }
+            }
+        }
+        self.step();
+        Some(end)
+    }
+
+    /// How long the next packet is on the wire, from its first four bytes. `None` if it is longer than `PACKET_MOST` or has
+    /// no length that a packet may have: then the connection is over. Nothing has proved the length yet.
+    pub fn length(&self, first: &[u8; 4]) -> Option<usize>
+        ensures { elim result [ Some n ↦ (12 ≤ n) × (n ≤ types.PACKET_MOST) | None ↦ ⊤ ] }
+    {
+        let mut head = *first;
+        if let Lock::ChaCha { length, .. } = &self.lock {
+            xor(length, 0, &chacha_nonce(self.number), &mut head);
+        }
+        let length = length_of(&head);
+        let counted = if self.is_keyed() { length } else { length + 4 };
+        if length < 8 || length > PACKET_MOST - 4 - 64 || counted % self.block() != 0 {
+            return None;
+        }
+        Some(4 + length + self.proof())
+    }
+
+    /// Opens a whole packet in place, and says where its payload starts and ends. `None` if it isn't what the other side
+    /// sealed as its next packet: then the connection is over. Nothing is decrypted before that is known.
+    pub fn open(&mut self, packet: &mut [u8]) -> Option<(usize, usize)>
+        ensures { elim result [ Some r ↦ (r.0 < r.1) × (r.1 ≤ length packet.new) | None ↦ ⊤ ] }
+        ensures same_size { length packet.new ≡ length packet.old }
+    {
+        if packet.len() < 16 || self.packets >= PACKETS_MOST {
+            return None;
+        }
+        let first = [packet[0], packet[1], packet[2], packet[3]];
+        let whole = self.length(&first)?;
+        let proof = self.proof();
+        if whole != packet.len() || whole < proof + 12 {
+            return None;
+        }
+        let number = self.number;
+        let (body, tag) = packet.split_at_mut(whole - proof);
+        match &mut self.lock {
+            Lock::Plain => {}
+            Lock::ChaCha { main, .. } => {
+                let nonce = chacha_nonce(number);
+                let mut once = [0u8; 32];
+                xor(main, 0, &nonce, &mut once);
+                if !same(&poly1305(&once, body), tag) {
+                    return None;
+                }
+                xor(main, 1, &nonce, &mut body[4..]);
+            }
+            Lock::Gcm { key, nonce } => {
+                if !key.open(nonce, &first, &mut body[4..], &front::<16>(tag)) {
+                    return None;
+                }
+                // Its last 8 bytes count (RFC 5647 section 7.1).
+                count(&mut nonce[4..]);
+            }
+            Lock::Ctr { key, counter, mac, .. } => {
+                let mut mac = *mac;
+                mac.update(&four(number));
+                mac.update(body);
+                if !same(mac.finish().bytes(), tag) {
+                    return None;
+                }
+                ctr(key, counter, &mut body[4..]);
+            }
+        }
+        self.step();
+        let pad = body[4] as usize;
+        let end = body.len();
+        // At least one byte of payload: the message's number.
+        if pad < 4 || pad + 6 > end {
+            return None;
+        }
+        Some((5, end - pad))
+    }
+}
