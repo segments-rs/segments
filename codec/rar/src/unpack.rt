@@ -1,0 +1,731 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Unpacking an entry's data.
+
+use crate::codes::{Codes, codes_in, peek, symbol};
+use crate::fields::{has, value};
+use crate::filters::{Filter, undo_all};
+use crate::reading::{bytes_at, copy};
+use crate::{Entry, Error};
+use byte_source::Source;
+use core::marker::Model;
+use core::mem::replace;
+use crc32::crc32;
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use drop, get_elem? as item_at, length };
+
+/// How far back the last four repeats started, the latest first. 0 is none.
+#[derive(Clone, Copy, Drop)]
+struct Near {
+    one: usize,
+    two: usize,
+    three: usize,
+    four: usize,
+}
+
+/// What unpacking one file leaves for the next one of a solid archive.
+#[derive(Drop)]
+struct State {
+    raw: Vec<u8>,
+    codes: Codes,
+    near: Near,
+    last: usize,
+}
+
+fn fresh() -> State
+    ensures { specs.state_of result ≡ specs.fresh }
+{
+    State {
+        raw: Vec::new(),
+        codes: Codes { main: Vec::new(), far: Vec::new(), low: Vec::new(), again: Vec::new() },
+        near: Near { one: 0, two: 0, three: 0, four: 0 },
+        last: 0,
+    }
+}
+
+/// Where a file's data ends in `raw` and where it starts, and how far back a repeat may start.
+#[derive(Clone, Copy, Drop)]
+struct Limits {
+    start: usize,
+    size: usize,
+    window: usize,
+}
+
+/// What changes with each item.
+#[derive(Drop)]
+struct Now {
+    at: usize,
+    raw: Vec<u8>,
+    near: Near,
+    last: usize,
+    filters: Vec<Filter>,
+    free: usize,
+}
+
+/// How long a repeat is, by its slot and the bits after it.
+#[inline]
+fn length_of(slot: usize, at: usize, bytes: &[u8]) -> (usize, usize)
+    requires { (slot < 44) × (at < 2 ^ 60) }
+    ensures { result ≡ specs.length_of slot at bytes.now }
+    ensures near { (result.0 < 8192) × (at ≤ result.1) × (result.1 ≤ at + 9) }
+{
+    if slot < 8 {
+        return (slot + 2, at);
+    }
+    let k = slot / 4 - 1;
+    (2 + ((4 + slot % 4) << k) + peek(k, at, bytes), at + k)
+}
+
+/// How far back it starts.
+#[inline]
+fn distance_of(low: &[u16], slot: usize, at: usize, bytes: &[u8]) -> Option<(usize, usize)>
+    requires { (slot < 64) × (at < 2 ^ 59) }
+    ensures { result ≡ specs.distance_of low.now slot at bytes.now }
+    ensures near { (it : _) → result ≡ Some it → (it.0 < 2 ^ 40) × (at ≤ it.1) × (it.1 ≤ at + 60) }
+{
+    if slot < 4 {
+        return Some((slot + 1, at));
+    }
+    let k = slot / 2 - 1;
+    let front = 1 + ((2 + slot % 2) << k);
+    if k < 4 {
+        return Some((front + peek(k, at, bytes), at + k));
+    }
+    let high = if k > 4 { peek(k - 4, at, bytes) } else { 0 };
+    let (it, after) = symbol(low, at + (k - 4), bytes)?;
+    Some((front + 16 * high + it, after))
+}
+
+fn bonus(distance: usize) -> usize
+    ensures { result ≡ specs.bonus distance }
+    ensures small { result ≤ 3 }
+{
+    if distance > 262144 {
+        3
+    } else if distance > 8192 {
+        2
+    } else if distance > 256 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Repeats `n` bytes from so far back.
+fn repeat(n: usize, distance: usize, raw: &mut Vec<u8>) -> Result<(), Error>
+    requires { (0 < distance) × (distance ≤ length raw.old) }
+    ensures { result ≡ Ok tt → raw.new ≡ specs.repeat n distance raw.old }
+    ensures memory { (e : _) → result ≡ Err e → e ≡ types.Error.NoMemory }
+{
+    let mut left = n;
+    while left > 0 {
+        let b = raw[raw.len() - distance];
+        if raw.try_push(b).is_err() {
+            return Err(Error::NoMemory);
+        }
+        left -= 1;
+    }
+    Ok(())
+}
+
+/// Repeats as `now` says.
+fn repeats(limits: &Limits, now: &mut Now) -> Result<(), Error>
+    requires { specs.IsRight limits.now now.old }
+    ensures { specs.Changes (specs.repeats (specs.limits_of limits.now) (specs.now_of now.old)) now.new result }
+    ensures right { result ≡ Ok tt → specs.IsRight limits.now now.new × (now.new.at ≡ now.old.at) }
+{
+    let (n, d) = (now.last, now.near.one);
+    let len = now.raw.len();
+    if n == 0 || d == 0 || d > len || d > limits.window || len < limits.start {
+        return Err(Error::Invalid);
+    }
+    let done = len - limits.start;
+    if done > limits.size || n > limits.size - done {
+        return Err(Error::Invalid);
+    }
+    repeat(n, d, &mut now.raw)
+}
+
+fn nearer(i: usize, near: Near) -> Near
+    ensures { specs.near_of result ≡ specs.nearer i (specs.near_of near) }
+{
+    let Near { one, two, three, four } = near;
+    if i == 0 {
+        near
+    } else if i == 1 {
+        Near { one: two, two: one, three, four }
+    } else if i == 2 {
+        Near { one: three, two: one, three: two, four }
+    } else {
+        Near { one: four, two: one, three: two, four: three }
+    }
+}
+
+/// `n` bytes from the bit `at` on, the lowest first.
+fn low_first(n: usize, at: usize, bytes: &[u8]) -> usize
+    requires { (n ≤ 4) × (at + 8 * n < 2 ^ 60) }
+    ensures { result ≡ specs.low_first n at bytes.now }
+    ensures small { result < 256 ^ n }
+{
+    if n == 0 {
+        return 0;
+    }
+    peek(8, at, bytes) + 256 * low_first(n - 1, at + 8, bytes)
+}
+
+fn number(at: usize, bytes: &[u8]) -> (usize, usize)
+    requires { at < 2 ^ 59 }
+    ensures { result ≡ specs.number at bytes.now }
+    ensures near { (result.0 < 4294967296) × (at ≤ result.1) × (result.1 ≤ at + 34) }
+{
+    let n = peek(2, at, bytes) + 1;
+    (low_first(n, at + 2, bytes), at + 2 + 8 * n)
+}
+
+/// The filter at the bit `at`.
+fn filter_in(limits: &Limits, now: &mut Now, at: usize, bytes: &[u8]) -> Result<(), Error>
+    requires { (at < 2 ^ 58) × specs.IsRight limits.now now.old }
+    ensures { specs.Changes (specs.filter_in (specs.limits_of limits.now) (specs.now_of now.old) at bytes.now) now.new result }
+    ensures right { result ≡ Ok tt → specs.IsRight limits.now now.new × (at < now.new.at) }
+{
+    let (away, at) = number(at, bytes);
+    let (len, at) = number(at, bytes);
+    let kind = peek(3, at, bytes);
+    let begin = now.raw.len() - limits.start + away;
+    if kind > 3 || len < 4 || len > 4194304 || begin < now.free {
+        return Err(Error::Invalid);
+    }
+    let channels = if kind == 0 { peek(5, at + 3, bytes) + 1 } else { 0 };
+    if now.filters.try_push(Filter { begin, len, kind, channels }).is_err() {
+        return Err(Error::NoMemory);
+    }
+    now.at = at + 3 + if kind == 0 { 5 } else { 0 };
+    now.free = begin + len;
+    Ok(())
+}
+
+/// The item at the bit `now.at`.
+#[inline]
+fn item(limits: &Limits, codes: &Codes, bytes: &[u8], now: &mut Now) -> Result<(), Error>
+    requires codes { specs.AreCodes codes.now × (now.old.at < 2 ^ 40) }
+    requires { specs.IsRight limits.now now.old }
+    ensures {
+        specs.Changes (specs.item (specs.limits_of limits.now) (specs.codes_seen codes.now) bytes.now (specs.now_of now.old))
+          now.new result
+    }
+    ensures right { result ≡ Ok tt → specs.IsRight limits.now now.new × (now.old.at < now.new.at) }
+{
+    let Some((s, at)) = symbol(&codes.main, now.at, bytes) else {
+        return Err(Error::Invalid);
+    };
+    if s < 256 {
+        if now.raw.len() - limits.start >= limits.size {
+            return Err(Error::Invalid);
+        }
+        if now.raw.try_push(s as u8).is_err() {
+            return Err(Error::NoMemory);
+        }
+        now.at = at;
+        return Ok(());
+    }
+    if s == 256 {
+        return filter_in(limits, now, at, bytes);
+    }
+    if s == 257 {
+        now.at = at;
+        return repeats(limits, now);
+    }
+    if s < 262 {
+        let Some((slot, at)) = symbol(&codes.again, at, bytes) else {
+            return Err(Error::Invalid);
+        };
+        let (len, at) = length_of(slot, at, bytes);
+        now.at = at;
+        now.near = nearer(s - 258, now.near);
+        now.last = len;
+        return repeats(limits, now);
+    }
+    let (len, at) = length_of(s - 262, at, bytes);
+    let Some((slot, at)) = symbol(&codes.far, at, bytes) else {
+        return Err(Error::Invalid);
+    };
+    let Some((far, at)) = distance_of(&codes.low, slot, at, bytes) else {
+        return Err(Error::Invalid);
+    };
+    now.at = at;
+    now.near = Near { one: far, two: now.near.one, three: now.near.two, four: now.near.three };
+    now.last = len + bonus(far);
+    repeats(limits, now)
+}
+
+/// The items up to the bit `end`.
+fn items(limits: &Limits, codes: &Codes, end: usize, bytes: &[u8], now: &mut Now) -> Result<(), Error>
+    requires codes { specs.AreCodes codes.now × (end < 2 ^ 40) }
+    requires { specs.IsRight limits.now now.old }
+    ensures {
+        specs.Changes
+          (specs.items (suc end) (specs.limits_of limits.now) (specs.codes_seen codes.now) end bytes.now (specs.now_of now.old))
+          now.new result
+    }
+    ensures right { result ≡ Ok tt → specs.IsRight limits.now now.new }
+{
+    while now.at < end {
+        item(limits, codes, bytes, now)?;
+    }
+    if now.at == end { Ok(()) } else { Err(Error::Invalid) }
+}
+
+/// Items that share their codes.
+#[derive(Clone, Copy, Drop)]
+struct Chunk<'a> {
+    has_codes: bool,
+    is_last: bool,
+    end: usize,
+    bytes: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn chunk<'a>(packed: &'a [u8]) -> Option<Chunk<'a>>
+    ensures { specs.chunk packed.now ≡ specs.seen specs.chunk_of result }
+    ensures less { (c : _) → result ≡ Some c → (length c.rest.now < length packed.now) × (c.end < 2 ^ 40) }
+{
+    if packed.len() < 3 {
+        return None;
+    }
+    let flags = packed[0] as usize;
+    let n = flags / 8 % 8 + 1;
+    if n > 3 {
+        return None;
+    }
+    if packed.len() < 2 + n {
+        return None;
+    }
+    let (front, after) = packed.split_at(2 + n);
+    let len = value(front.split_at(2).1);
+    if len == 0 {
+        return None;
+    }
+    if len > after.len() {
+        return None;
+    }
+    let mut sum = 0;
+    for &b in front {
+        sum ^= b;
+    }
+    if sum != 90 {
+        return None;
+    }
+    let (bytes, rest) = after.split_at(len);
+    Some(Chunk { has_codes: has(128, flags), is_last: has(64, flags), end: 8 * len - 7 + flags % 8, bytes, rest })
+}
+
+/// What is left to repeat from.
+fn keep(window: usize, raw: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures { (it : _) → result ≡ Ok it → it ≡ specs.kept window raw }
+    ensures memory { (e : _) → result ≡ Err e → e ≡ types.Error.NoMemory }
+{
+    if raw.len() <= window {
+        return Ok(raw);
+    }
+    let mut kept = Vec::new();
+    if kept.try_extend_from_copies(raw.split_at(raw.len() - window).1).is_err() {
+        return Err(Error::NoMemory);
+    }
+    Ok(kept)
+}
+
+/// How long the chunk is that starts with these bytes. 5 are enough.
+fn chunk_len(packed: &[u8]) -> Option<usize>
+    ensures { specs.chunk_len packed.now ≡ result }
+    ensures long { (len : _) → result ≡ Some len → (2 < len) × (len < 2 ^ 32) }
+{
+    if packed.is_empty() {
+        return None;
+    }
+    let n = packed[0] as usize / 8 % 8 + 1;
+    if n > 3 || packed.len() < 2 + n {
+        return None;
+    }
+    Some(2 + n + value(packed.split_at(2 + n).0.split_at(2).1))
+}
+
+/// All bytes of the chunk in front of the `left` bytes from `at` on. None if it is cut off.
+fn chunk_at<S: Source>(s: &mut S, at: usize, left: usize) -> Result<Option<Vec<u8>>, Error>
+    requires { S-Source.ready s.old }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures reads {
+        (it : _) → result ≡ Ok it → (all : List ℕ) → S-Source.agrees s.new all → at + left ≤ length all
+          → specs.IsChunk (specs.part at left all) it
+    }
+    ensures at_most { (it : _) → result ≡ Ok (Some it) → length it ≤ left }
+    ensures faults { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+{
+    let near = bytes_at(s, at, if left < 5 { left } else { 5 })?;
+    let Some(len) = chunk_len(&near) else {
+        return Ok(None);
+    };
+    if len > left {
+        return Ok(None);
+    }
+    Ok(Some(bytes_at(s, at, len)?))
+}
+
+/// The bit behind the chunk's codes. `codes` are then its own, or still those before if it has none.
+fn codes_for(c: &Chunk, codes: &mut Codes) -> Result<usize, Error>
+    requires { specs.AreCodes codes.old }
+    ensures {
+        specs.Gives (λ at. (specs.codes_seen codes.new, at)) (specs.codes_for (specs.chunk_of c.now) (specs.codes_seen codes.old))
+          result
+    }
+    ensures right { (at : _) → result ≡ Ok at → specs.AreCodes codes.new }
+{
+    if !c.has_codes {
+        return Ok(0);
+    }
+    let (own, at) = codes_in(c.bytes)?;
+    *codes = own;
+    Ok(at)
+}
+
+/// All chunks in the `len` bytes from `place` on. `codes` are those before, and then the last ones.
+fn chunks<S: Source>(
+    s: &mut S,
+    limits: &Limits,
+    codes: &mut Codes,
+    now: &mut Now,
+    place: usize,
+    len: usize,
+) -> Result<(), Error>
+    requires source { S-Source.ready s.old × (place + len < 2 ^ 64) }
+    requires { specs.IsRight limits.now now.old × specs.AreCodes codes.old }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures {
+        (all : List ℕ) → S-Source.agrees s.new all → place + len ≤ length all
+          → specs.GivesFrom S-Source.fails (λ _. (specs.codes_seen codes.new, specs.now_of now.new))
+              (specs.chunks len (specs.limits_of limits.now) (specs.codes_seen codes.old) (specs.now_of now.old)
+                (specs.part place len all))
+              result
+    }
+    ensures right { result ≡ Ok tt → specs.IsRight limits.now now.new × specs.AreCodes codes.new }
+    ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+{
+    let (mut at, mut left) = (place, len);
+    while left > 0 {
+        let Some(packed) = chunk_at(s, at, left)? else {
+            return Err(Error::Invalid);
+        };
+        let Some(c) = chunk(&packed) else {
+            return Err(Error::Invalid);
+        };
+        now.at = codes_for(&c, codes)?;
+        items(limits, codes, c.end, c.bytes, now)?;
+        at += packed.len();
+        left -= packed.len();
+        if c.is_last {
+            return if left == 0 { Ok(()) } else { Err(Error::Invalid) };
+        }
+    }
+    Err(Error::Invalid)
+}
+
+/// The state behind an entry that is compressed, and the filters that its data still needs.
+fn unpacked<S: Source>(s: &mut S, before: State, e: &Entry) -> Result<(State, Vec<Filter>), Error>
+    requires { S-Source.ready s.old × specs.AreCodes before.codes }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures {
+        (all : List ℕ) → S-Source.agrees s.new all → specs.There (length all) e.now
+          → specs.GivesFrom S-Source.fails (λ it. (specs.state_of it.0, specs.filters_of it.1))
+              (specs.unpacked (specs.state_of before) (specs.said all e.now)) result
+    }
+    ensures right {
+        (it : _) → result ≡ Ok it
+          → specs.AreCodes it.0.codes × (e.now.packed.size ≤ length it.0.raw) × specs.AllFit e.now.packed.size it.1
+    }
+    ensures faults { (fault : _) → result ≡ Err (types.Error.Unread fault) → S-Source.fails fault }
+{
+    let State { raw, codes, near, last } = before;
+    let packed = &e.packed;
+    let raw = keep(packed.window, raw)?;
+    let start = raw.len();
+    let limits = Limits { start, size: packed.size, window: packed.window };
+    let mut codes = codes;
+    let mut now = Now { at: 0, raw, near, last, filters: Vec::new(), free: 0 };
+    if now.raw.try_reserve(packed.size).is_err() {
+        return Err(Error::NoMemory);
+    }
+    chunks(s, &limits, &mut codes, &mut now, packed.place, packed.len)?;
+    let Now { raw, near, last, filters, free, .. } = now;
+    if raw.len() - start != packed.size || free > packed.size {
+        return Err(Error::Invalid);
+    }
+    Ok((State { raw, codes, near, last }, filters))
+}
+
+/// Whether it is compressed. Anything else leaves the state alone.
+fn is_packed(e: &Entry) -> bool
+    ensures { result ≡ specs.packs e.now }
+{
+    e.packed.method > 0 && (e.packed.size > 0 || e.packed.len != 0)
+}
+
+/// Whether nothing before this entry matters to it and to those after it.
+fn starts(e: &Entry) -> bool
+    ensures { result ≡ specs.begins e.now }
+{
+    is_packed(e) && !e.packed.is_solid
+}
+
+/// As `unpacked`, by the state in front of the entry. None stands for broken data.
+fn unpacked_from<S: Source>(s: &mut S, before: Option<State>, e: &Entry) -> Result<Option<(State, Vec<Filter>)>, Error>
+    requires { S-Source.ready s.old × specs.HasCodes before }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures {
+        (it : _) → result ≡ Ok it → (all : List ℕ) → S-Source.agrees s.new all → specs.There (length all) e.now
+          → specs.seen specs.both_of it ≡ specs.unpacked_from (specs.seen specs.state_of before) (specs.said all e.now)
+    }
+    ensures right {
+        (it : _) → result ≡ Ok (Some it)
+          → specs.AreCodes it.0.codes × (e.now.packed.size ≤ length it.0.raw) × specs.AllFit e.now.packed.size it.1
+    }
+    ensures faults { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+{
+    let from = if e.packed.is_solid { before } else { Some(fresh()) };
+    let Some(state) = from else {
+        return Ok(None);
+    };
+    match unpacked(s, state, e) {
+        Ok(it) => Ok(Some(it)),
+        Err(Error::NoMemory) => Err(Error::NoMemory),
+        Err(Error::Unread(fault)) => Err(Error::Unread(fault)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The state behind an entry, by the one in front of it.
+fn behind<S: Source>(s: &mut S, before: Option<State>, e: &Entry) -> Result<Option<State>, Error>
+    requires { S-Source.ready s.old × specs.HasCodes before }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures {
+        (it : _) → result ≡ Ok it → (all : List ℕ) → S-Source.agrees s.new all → specs.There (length all) e.now
+          → specs.seen specs.state_of it ≡ specs.after (specs.seen specs.state_of before) (specs.said all e.now)
+    }
+    ensures codes { (it : _) → result ≡ Ok it → specs.HasCodes it }
+    ensures faults { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+{
+    if !is_packed(e) {
+        return Ok(before);
+    }
+    match unpacked_from(s, before, e)? {
+        Some((state, _)) => Ok(Some(state)),
+        None => Ok(None),
+    }
+}
+
+/// The state behind an entry, and its data, which isn't checked yet.
+fn contents<S: Source>(s: &mut S, before: Option<State>, e: &Entry) -> Result<(Option<State>, Option<Vec<u8>>), Error>
+    requires { S-Source.ready s.old × specs.HasCodes before }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures {
+        (it : _) → result ≡ Ok it → (all : List ℕ) → S-Source.agrees s.new all → specs.There (length all) e.now
+          → specs.seen specs.state_of it.0 ≡ specs.after (specs.seen specs.state_of before) (specs.said all e.now)
+    }
+    ensures codes { (it : _) → result ≡ Ok it → specs.HasCodes it.0 }
+    ensures data {
+        (it : _) → result ≡ Ok it → (all : List ℕ) → S-Source.agrees s.new all → specs.There (length all) e.now
+          → it.1 ≡ specs.contents (specs.seen specs.state_of before) (specs.said all e.now)
+    }
+    ensures faults { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+{
+    if !is_packed(e) {
+        if e.packed.len != e.packed.size {
+            return Ok((before, None));
+        }
+        let out = bytes_at(s, e.packed.place, e.packed.len)?;
+        return Ok((before, Some(out)));
+    }
+    let Some((state, filters)) = unpacked_from(s, before, e)? else {
+        return Ok((None, None));
+    };
+    let mut out = copy(state.raw.split_at(state.raw.len() - e.packed.size).1)?;
+    undo_all(&filters, &mut out)?;
+    Ok((Some(state), Some(out)))
+}
+
+fn checked(e: &Entry, out: Vec<u8>) -> Result<Vec<u8>, Error>
+    ensures { (all : List ℕ) → specs.Gives (λ out. out) (specs.checked (specs.said all e.now) out) result }
+{
+    if out.len() != e.packed.size {
+        return Err(Error::Invalid);
+    }
+    if e.is_folder {
+        return Ok(out);
+    }
+    let Some(crc) = e.packed.crc else {
+        return Err(Error::Unsupported);
+    };
+    if crc32(&out) as usize == crc { Ok(out) } else { Err(Error::Invalid) }
+}
+
+/// What `contents` gives, once it is checked.
+fn finished(e: &Entry, given: Option<Vec<u8>>) -> Result<Vec<u8>, Error>
+    ensures { (all : List ℕ) → specs.Gives (λ out. out) (specs.next given (specs.checked (specs.said all e.now))) result }
+{
+    match given {
+        Some(out) => checked(e, out),
+        None => Err(Error::Invalid),
+    }
+}
+
+/// The last entry from `from` to `index` that needs nothing before it, or else `from`. None if one of those that have to be
+/// unpacked is over the limit.
+fn first_of(entries: &[Entry], from: usize, index: usize, limit: usize) -> Option<usize>
+    requires { (from ≤ index) × (index < length entries.now) }
+    ensures found {
+        (first : _) → result ≡ Some first
+          → (from ≤ first) × (first ≤ index)
+            × (first ≢ from → (e : _) → item_at entries.now first ≡ Some e → specs.begins e ≡ true)
+            × ((e : _) → item_at entries.now index ≡ Some e → e.packed.size ≤ limit)
+    }
+    ensures all_small {
+        (first : _) → result ≡ Some first
+          → (i : ℕ) → first ≤ i → i ≤ index → (e : _) → item_at entries.now i ≡ Some e
+          → (i ≡ index) ⊎ (specs.packs e ≡ true)
+          → e.packed.size ≤ limit
+    }
+    ensures too_long {
+        result ≡ None
+          → (i : _) × (e : _) × (i ≤ index) × (item_at entries.now i ≡ Some e) × (limit < e.packed.size)
+            × (i ≢ index → specs.packs e ≡ true)
+            × ((j : ℕ) → i < j → j ≤ index → (it : _) → item_at entries.now j ≡ Some it → specs.begins it ≡ false)
+    }
+{
+    let mut i = index;
+    'back: loop {
+        let e = &entries[i];
+        if (i == index || is_packed(e)) && e.packed.size > limit {
+            return None;
+        }
+        if i == from || starts(e) {
+            return Some(i);
+        }
+        i -= 1;
+    }
+}
+
+/// The state in front of the entry `index`, from the one in front of `first`.
+fn up_to<S: Source>(
+    s: &mut S,
+    entries: &[Entry],
+    first: usize,
+    index: usize,
+    before: Option<State>,
+) -> Result<Option<State>, Error>
+    requires { S-Source.ready s.old × (first ≤ index) × (index ≤ length entries.now) × specs.HasCodes before }
+    ensures ready { S-Source.ready s.new }
+    ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+    ensures {
+        (it : _) → result ≡ Ok it → (all : List ℕ) → S-Source.agrees s.new all → specs.AreThere (length all) entries.now
+          → specs.seen specs.state_of it ≡ specs.walked (specs.seen specs.state_of before) first index (specs.all_said all entries.now)
+    }
+    ensures codes { (it : _) → result ≡ Ok it → specs.HasCodes it }
+    ensures faults { (e : _) → result ≡ Err e → specs.CantRead S-Source.fails e }
+{
+    let mut state = before;
+    for e in entries.split_at(index).0.split_at(first).1 {
+        state = behind(s, state, e)?;
+    }
+    Ok(state)
+}
+
+/// How far a solid archive is unpacked.
+#[derive(Drop)]
+struct Reached {
+    next: usize,
+    /// The state behind the entries before `next`, or None if one that it needs is broken
+    state: Option<State>,
+    ghost codes: { specs.HasCodes state },
+}
+
+fn nowhere() -> Reached
+    ensures { (result.next ≡ 0) × (specs.seen specs.state_of result.state ≡ Some specs.fresh) }
+{
+    Reached { next: 0, state: Some(fresh()) }
+}
+
+/// Unpacks the entries of an archive.
+///
+/// In a solid archive, a file can only be unpacked after those before it. This remembers how far it got, so the entries are
+/// read fastest in their order. Any other order works too, but may unpack the ones before again.
+#[derive(Drop)]
+#[keyed_by(Source)]
+pub struct Unpacker<'e, S: Source> {
+    source: S,
+    entries: &'e [Entry],
+    reached: Reached,
+    ghost ready: { S-Source.ready source },
+    ghost there: { (all : List ℕ) → S-Source.agrees source all → specs.AreThere (length all) entries.now },
+    ghost right: {
+        (all : List ℕ) → S-Source.agrees source all → specs.IsBehind (specs.all_said all entries.now) reached.next reached.state
+    },
+}
+
+/// A contract sees the source and the entries.
+impl<'e, S: Source> Model for Unpacker<'e, S> {
+    ghost Value = { S × List types.Entry };
+    ghost Unpacker = { λ source entries reached. (source, entries.now) };
+}
+
+impl<'e, S: Source + Drop> Unpacker<'e, S> {
+    /// `entries` are what `open` gave for this source.
+    pub fn new(source: S, entries: &'e [Entry]) -> Unpacker<'e, S>
+        requires { S-Source.ready source }
+        requires there { (all : List ℕ) → S-Source.agrees source all → specs.AreThere (length all) entries.now }
+        ensures { result ≡ (source, entries.now) }
+    {
+        Unpacker { source, entries, reached: nowhere() }
+    }
+
+    /// The data of the entry number `index`. `limit` is for the size of this entry, and of each one that has to be unpacked
+    /// before it. What isn't compressed needs none of those, and a folder has no data.
+    pub fn read(&mut self, index: usize, limit: usize) -> Result<Vec<u8>, Error>
+        ensures {
+            (all : List ℕ) → S-Source.agrees self.new.0 all
+              → specs.Reads S-Source.fails (specs.all_said all self.old.1) index limit result
+        }
+        ensures ready { S-Source.ready self.new.0 }
+        ensures keeps { (all : List ℕ) → S-Source.agrees self.new.0 all → S-Source.agrees self.old.0 all }
+        ensures same { self.new.1 ≡ self.old.1 }
+    {
+        let entries = self.entries;
+        if index >= entries.len() {
+            return Err(Error::Invalid);
+        }
+        let e = &entries[index];
+        if !is_packed(e) {
+            // It needs nothing of what is before it.
+            if e.packed.size > limit {
+                return Err(Error::TooLong);
+            }
+            return finished(e, contents(&mut self.source, None, e)?.1);
+        }
+        let next = self.reached.next;
+        let from = if next <= index { next } else { 0 };
+        let Some(first) = first_of(entries, from, index, limit) else {
+            return Err(Error::TooLong);
+        };
+        let Reached { state, .. } = replace(&mut self.reached, nowhere());
+        let start = if first == next { state } else { Some(fresh()) };
+        let before = up_to(&mut self.source, entries, first, index, start)?;
+        let (state, data) = contents(&mut self.source, before, e)?;
+        self.reached = Reached { next: index + 1, state };
+        finished(e, data)
+    }
+}
