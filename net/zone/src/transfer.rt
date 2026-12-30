@@ -1,0 +1,426 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A whole zone read from the messages of an AXFR (RFC 5936), as they came over TCP, each after its length: what
+//! `dig +save` keeps. No IO and no heap.
+//!
+//! dig shows whatever comes, but a zone must be all there, so this is as strict as BIND 9.20's named is as a secondary:
+//!
+//! - Every message is a whole, well-formed answer without an error, with one id, and repeats the question or leaves it
+//!   out, which the first may not.
+//! - The first record is the origin's SOA, and the same SOA ends the zone (its names compared in any case). It is given
+//!   again at the end, since named takes its TTL.
+//! - Every record is of class IN and a type that a zone can hold, and its data is valid. Names are followed through pointers.
+//!
+//! named overlooks three things that this refuses: a record outside the zone, bytes after a message's end, and messages
+//! after the last SOA. Like named, this doesn't mind a message without AA or with TC, or what the authority and
+//! additional sections hold if it is well formed. Whether a server had the right to send the zone is for `//net/tsig`.
+
+#[cfg(test)]
+mod tests;
+
+use crate::heap::{compare_names, in_zone};
+use crate::report::{put, put_number};
+use crate::{Record, TtlFrom, TTL_MOST};
+use dnswire::{Header, CLASS_ANY, CLASS_IN, HEADER_LEN, NAME_MOST, TYPE_OPT, TYPE_TSIG};
+
+const TYPE_SOA: u16 = 6;
+const TYPE_RRSIG: u16 = 46;
+const TYPE_IXFR: u16 = 251;
+const TYPE_AXFR: u16 = 252;
+/// The longest SOA data: two names and five numbers.
+const SOA_MOST: usize = 2 * NAME_MOST + 20;
+
+/// Why a transfer isn't a zone.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// The stream has nothing.
+    Empty,
+    /// It ends within a message.
+    Cut,
+    /// It ends before the SOA that ends a zone.
+    Unended,
+    /// Something comes after that SOA.
+    After,
+    /// A message that can't be read through, or has bytes after its end.
+    Malformed,
+    /// A query, or a message of another opcode.
+    NotAnswer,
+    /// The server's error.
+    Refused { rcode: u16 },
+    /// An id other than the first message's.
+    OtherId,
+    /// The first message has no question.
+    NoQuestion,
+    /// A question that isn't for a transfer of this zone.
+    OtherQuestion,
+    /// The first record isn't an SOA.
+    NotSoa,
+    /// An SOA that isn't the origin's.
+    NotApex,
+    /// The last SOA isn't the first.
+    OtherSoa,
+    /// An IXFR's changes from one serial to another.
+    Changes,
+    Class,
+    /// A type that no zone holds.
+    Type { kind: u16 },
+    Data { kind: u16 },
+    Outside,
+}
+
+/// A fault, in which message, and at which record of the transfer if it is a record's; both from 1.
+#[derive(Clone, Copy, Drop)]
+pub struct Broken {
+    pub message: usize,
+    pub record: Option<usize>,
+    pub fault: Fault,
+}
+
+/// How far the zone has come.
+#[derive(Clone, Copy, Drop)]
+enum State {
+    Start,
+    Within,
+    Ended,
+}
+
+/// A transfer being read.
+#[derive(Clone, Copy, Drop)]
+pub struct Transfer<'t> {
+    stream: &'t [u8],
+    /// Where the next message's length is.
+    at: usize,
+    origin: [u8; NAME_MOST],
+    origin_len: usize,
+    /// The message being read, its next record, and how many answers it has left.
+    msg: &'t [u8],
+    p: usize,
+    left: usize,
+    /// Messages and records so far.
+    messages: usize,
+    records: usize,
+    id: u16,
+    state: State,
+    /// The first SOA's data.
+    soa: [u8; SOA_MOST],
+    soa_len: usize,
+    /// The last record's owner, type and covered type, and the run they are in: named adds such a run as one RRset.
+    last: [u8; NAME_MOST],
+    last_len: usize,
+    last_type: (u16, u16),
+    run: usize,
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c | 0x20 } else { c }
+}
+
+/// Whether two SOAs' data are the same, their names compared in any case. Lengths of labels are under 64, no letter's.
+fn same_soa(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let names = a.len().saturating_sub(20);
+    for k in 0..a.len() {
+        let Some(y) = b.get(k) else { return false };
+        let equal = if k < names { lower(a[k]) == lower(*y) } else { a[k] == *y };
+        if !equal {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_name(from: &[u8], to: &mut [u8; NAME_MOST]) {
+    for k in 0..from.len() {
+        if k < NAME_MOST {
+            to[k] = from[k];
+        }
+    }
+}
+
+impl<'t> Transfer<'t> {
+    /// The zone `origin` (a name in wire form) in the messages of `stream`.
+    pub fn new(stream: &'t [u8], origin: &[u8]) -> Option<Transfer<'t>> {
+        if origin.is_empty() || origin.len() > NAME_MOST {
+            return None;
+        }
+        let mut o = [0u8; NAME_MOST];
+        copy_name(origin, &mut o);
+        Some(Transfer {
+            stream,
+            at: 0,
+            origin: o,
+            origin_len: origin.len(),
+            msg: &[],
+            p: 0,
+            left: 0,
+            messages: 0,
+            records: 0,
+            id: 0,
+            state: State::Start,
+            soa: [0u8; SOA_MOST],
+            soa_len: 0,
+            last: [0u8; NAME_MOST],
+            last_len: 0,
+            last_type: (0, 0),
+            run: 0,
+        })
+    }
+
+    fn origin(&self) -> &[u8] {
+        match self.origin.get(..self.origin_len) {
+            Some(o) => o,
+            None => &[],
+        }
+    }
+
+    fn in_message<T>(&self, fault: Fault) -> Result<T, Broken> {
+        Err(Broken { message: self.messages, record: None, fault })
+    }
+
+    fn in_record<T>(&self, fault: Fault) -> Result<T, Broken> {
+        Err(Broken { message: self.messages, record: Some(self.records), fault })
+    }
+
+    /// The next record, its data in `data`, which needs room for 65,535 bytes; `None` after the last, once the whole
+    /// stream was read. Its `line` is its place in the transfer.
+    pub fn next(&mut self, data: &mut [u8]) -> Result<Option<Record>, Broken> {
+        // A message may have no answers.
+        for _ in 0..usize::MAX {
+            if self.left > 0 {
+                return self.take(data);
+            }
+            if self.at >= self.stream.len() {
+                return match self.state {
+                    State::Ended => Ok(None),
+                    State::Start if self.messages == 0 => self.in_message(Fault::Empty),
+                    _ => self.in_message(Fault::Unended),
+                };
+            }
+            self.messages = self.messages.saturating_add(1);
+            if let State::Ended = self.state {
+                return self.in_message(Fault::After);
+            }
+            self.open(data)?;
+        }
+        self.in_message(Fault::Unended)
+    }
+
+    /// Goes to the next message, and looks at all of it but its answers' data.
+    fn open(&mut self, scratch: &mut [u8]) -> Result<(), Broken> {
+        let Some((start, end)) = self.framed() else { return self.in_message(Fault::Cut) };
+        let Some(msg) = self.stream.get(start..end) else { return self.in_message(Fault::Cut) };
+        self.at = end;
+        let Some(h) = dnswire::header(msg) else { return self.in_message(Fault::Malformed) };
+        if !h.is_response() || h.opcode() != 0 {
+            return self.in_message(Fault::NotAnswer);
+        }
+        if h.rcode() != 0 {
+            return self.in_message(Fault::Refused { rcode: h.rcode() });
+        }
+        if self.messages <= 1 {
+            self.id = h.id;
+            if h.questions == 0 {
+                return self.in_message(Fault::NoQuestion);
+            }
+        } else if h.id != self.id {
+            return self.in_message(Fault::OtherId);
+        }
+        let mut p = HEADER_LEN;
+        for _ in 0..h.questions {
+            let Some(q) = dnswire::question(msg, p) else { return self.in_message(Fault::Malformed) };
+            if (q.kind != TYPE_AXFR && q.kind != TYPE_IXFR) || q.class != CLASS_IN || !dnswire::is_name_at(msg, p, self.origin()) {
+                return self.in_message(Fault::OtherQuestion);
+            }
+            p = q.end;
+        }
+        let first = p;
+        match others_end(msg, p, &h, scratch) {
+            Some(end) if end == msg.len() => {}
+            _ => return self.in_message(Fault::Malformed),
+        }
+        self.msg = msg;
+        self.p = first;
+        self.left = h.answers;
+        Ok(())
+    }
+
+    /// Where the next message starts and ends in the stream.
+    fn framed(&self) -> Option<(usize, usize)> {
+        let start = self.at.checked_add(2)?;
+        let head = self.stream.get(self.at..start)?;
+        let (h, l) = (*head.first()?, *head.get(1)?);
+        let end = start.checked_add(((h as usize) << 8) | (l as usize))?;
+        if end > self.stream.len() { None } else { Some((start, end)) }
+    }
+
+    /// The message's next answer.
+    fn take(&mut self, data: &mut [u8]) -> Result<Option<Record>, Broken> {
+        self.records = self.records.saturating_add(1);
+        self.left = self.left.saturating_sub(1);
+        if let State::Ended = self.state {
+            return self.in_record(Fault::After);
+        }
+        let Some(r) = dnswire::record(self.msg, self.p) else { return self.in_message(Fault::Malformed) };
+        let mut owner = [0u8; NAME_MOST];
+        let Some((owner_len, _)) = dnswire::plain_name(self.msg, self.p, &mut owner) else { return self.in_message(Fault::Malformed) };
+        let Some(name) = owner.get(..owner_len) else { return self.in_message(Fault::Malformed) };
+        self.p = r.end;
+        // OPT and the meta types, MD and MF, and the reserved type 0, as `Reader` has them.
+        if r.kind == 0 || r.kind == 3 || r.kind == 4 || r.kind == TYPE_OPT || (r.kind >= 128 && r.kind <= 255) {
+            return self.in_record(Fault::Type { kind: r.kind });
+        }
+        if r.class != CLASS_IN {
+            return self.in_record(Fault::Class);
+        }
+        let Some(data_len) = dnswire::plain_data(self.msg, &r, data) else { return self.in_record(Fault::Data { kind: r.kind }) };
+        let Some(d) = data.get(..data_len) else { return self.in_record(Fault::Data { kind: r.kind }) };
+        let at_apex = compare_names(name, self.origin()) == 0;
+        let soa = r.kind == TYPE_SOA;
+        match self.state {
+            State::Start => {
+                if !soa {
+                    return self.in_record(Fault::NotSoa);
+                }
+                if !at_apex {
+                    return self.in_record(Fault::NotApex);
+                }
+                for k in 0..d.len() {
+                    if k < SOA_MOST {
+                        self.soa[k] = d[k];
+                    }
+                }
+                self.soa_len = d.len();
+                self.state = State::Within;
+            }
+            _ => {
+                if soa {
+                    if !at_apex {
+                        return self.in_record(Fault::NotApex);
+                    }
+                    let Some(first) = self.soa.get(..self.soa_len) else { return self.in_record(Fault::OtherSoa) };
+                    if !same_soa(first, d) {
+                        return self.in_record(if self.records == 2 { Fault::Changes } else { Fault::OtherSoa });
+                    }
+                    self.state = State::Ended;
+                }
+            }
+        }
+        if !in_zone(name, self.origin()) {
+            return self.in_record(Fault::Outside);
+        }
+        let covered = match (d.first(), d.get(1)) {
+            (Some(h), Some(l)) if r.kind == TYPE_RRSIG => ((*h as u16) << 8) | (*l as u16),
+            _ => 0,
+        };
+        let same_run = match self.last.get(..self.last_len) {
+            Some(last) => self.last_type.0 == r.kind && self.last_type.1 == covered && compare_names(last, name) == 0,
+            None => false,
+        };
+        if !same_run && self.records > 1 {
+            self.run = self.run.saturating_add(1);
+        }
+        self.last = owner;
+        self.last_len = owner_len;
+        self.last_type = (r.kind, covered);
+        let capped = r.ttl > TTL_MOST;
+        Ok(Some(Record {
+            line: self.records,
+            owner,
+            owner_len,
+            ttl: if capped { 0 } else { r.ttl },
+            ttl_from: TtlFrom::Given,
+            ttl_capped: capped,
+            ttl_written: r.ttl,
+            class: CLASS_IN,
+            kind: r.kind,
+            data_len,
+            run: self.run,
+            generated: false,
+        }))
+    }
+}
+
+/// Where a message's records end, from the first at `at`, if each can be read; those after the answers with their data.
+fn others_end(msg: &[u8], at: usize, h: &Header, scratch: &mut [u8]) -> Option<usize> {
+    let mut p = at;
+    for k in 0..h.answers.saturating_add(h.authority).saturating_add(h.additional) {
+        let r = dnswire::record(msg, p)?;
+        if k >= h.answers {
+            let mut owner = [0u8; NAME_MOST];
+            dnswire::plain_name(msg, p, &mut owner)?;
+            let apart = r.kind == TYPE_OPT || (r.kind == TYPE_TSIG && r.class == CLASS_ANY);
+            if !apart {
+                if r.class != CLASS_IN {
+                    return None;
+                }
+                dnswire::plain_data(msg, &r, scratch)?;
+            }
+        }
+        p = r.end;
+    }
+    Some(p)
+}
+
+/// `FILE: message 3, record 17: its data isn't valid for its type, MX`, with a newline.
+pub fn broken_line(file: &[u8], broken: &Broken, out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let mut n = put(out, 0, file);
+    n = put(out, n, b": ");
+    if broken.message > 0 {
+        n = put(out, n, b"message ");
+        n = put_number(out, n, broken.message as u64);
+        if let Some(r) = broken.record {
+            n = put(out, n, b", record ");
+            n = put_number(out, n, r as u64);
+        }
+        n = put(out, n, b": ");
+    }
+    let mut about: Option<u16> = None;
+    let words: &'static [u8] = match broken.fault {
+        Fault::Empty => b"it holds no messages".as_slice(),
+        Fault::Cut => b"it ends within the message".as_slice(),
+        Fault::Unended => b"it ends before the zone's last SOA record".as_slice(),
+        Fault::After => b"it comes after the zone's last SOA record".as_slice(),
+        Fault::Malformed => b"it isn't well formed".as_slice(),
+        Fault::NotAnswer => b"it isn't the answer to a question".as_slice(),
+        Fault::Refused { .. } => b"the server refused: ".as_slice(),
+        Fault::OtherId => b"its id isn't the first message's".as_slice(),
+        Fault::NoQuestion => b"it doesn't say what was asked".as_slice(),
+        Fault::OtherQuestion => b"it isn't from a transfer of this zone".as_slice(),
+        Fault::NotSoa => b"it isn't the zone's SOA record, which must come first".as_slice(),
+        Fault::NotApex => b"an SOA record of another name".as_slice(),
+        Fault::OtherSoa => b"the zone's last SOA record isn't the same as its first".as_slice(),
+        Fault::Changes => b"it holds the changes between two serials (IXFR), not a zone".as_slice(),
+        Fault::Class => b"its class isn't IN".as_slice(),
+        Fault::Type { kind } => {
+            about = Some(kind);
+            b"no zone holds records of type ".as_slice()
+        }
+        Fault::Data { kind } => {
+            about = Some(kind);
+            b"its data isn't valid for its type, ".as_slice()
+        }
+        Fault::Outside => b"its name is outside the zone".as_slice(),
+    };
+    n = put(out, n, words);
+    if let Some(kind) = about {
+        n = match dnswire::type_name(kind) {
+            Some(name) => put(out, n, name),
+            None => {
+                let m = put(out, n, b"TYPE");
+                put_number(out, m, kind as u64)
+            }
+        };
+    }
+    if let Fault::Refused { rcode } = broken.fault {
+        n = match dnswire::rcode_name(rcode) {
+            Some(name) => put(out, n, name),
+            None => put_number(out, n, rcode as u64),
+        };
+    }
+    put(out, n, b"\n")
+}

@@ -1,0 +1,1134 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Zone files, read as BIND 9.20 reads them (RFC 1035 section 5, RFC 2308's `$TTL`): one record at a time, with
+//! no IO and no heap.
+//!
+//! A `Reader` takes a file's text, the origin and the zone's class. Each `next` gives a record (its owner, TTL,
+//! class, type and data in wire form), a `$INCLUDE` for the caller to open and read with `nested`, or the end.
+//! An error names its line and what is wrong. The rules, each checked against BIND:
+//!
+//! - **Logical lines:** parentheses join lines, and may nest; `;` starts a comment outside quotes; CR is a blank.
+//!   A `)` with no `(` is an error.
+//! - **Owner:** the first word, if the line doesn't start with a blank. `@` is the origin, and a name without a
+//!   final dot is relative to it. A blank start repeats the last owner, and is an error before any record.
+//! - **TTL and class:** in either order, each optional. A word is a TTL if it reads as one (`3600`, `1h30m`), a
+//!   class if it names one; otherwise it must be the type. A class other than the zone's is an error. A TTL over
+//!   2^31 - 1 becomes 0 (RFC 2181 section 8).
+//! - **A missing TTL:** `$TTL`'s, if one was given; else the last explicit TTL (RFC 1035's rule); else, for an
+//!   SOA, its own minimum, which later records then take. `TtlFrom` says which, so a checker can warn as BIND does.
+//! - **Types a zone can't hold:** OPT and the meta types 128 to 255, and the obsolete MD and MF, are errors.
+//! - **Directives:** `$ORIGIN` (relative to the current origin), `$TTL`, `$INCLUDE file [origin]`, and
+//!   `$GENERATE range owner [ttl] [class] type data`; any other is an error.
+//! - **`$GENERATE`:** one record for each number in the range, its owner and its data (one word, or one quoted
+//!   string that is read again as the data) made from templates: see `generate`. The records leave the last owner
+//!   as it was. Data between parentheses is an error, as it is in BIND.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use drop, take };
+
+pub mod checks;
+mod generate;
+pub mod heap;
+pub mod report;
+pub mod transfer;
+
+#[cfg(test)]
+mod tests;
+
+pub use checks::{check, Code, Finding, Severity};
+pub use heap::{compare_names, Added, Finished, Rr, Zone, ZoneError};
+use generate::{expand, range, Bad};
+use dnswire::{class_number, name_from_text, rdata_from_text, same_ignoring_case, ttl_from_text, type_number, TextError, NAME_MOST};
+
+/// The largest TTL (RFC 2181 section 8); a larger one becomes 0.
+pub const TTL_MOST: u32 = 2147483647;
+
+/// Where a record's TTL came from.
+#[derive(Clone, Copy, Drop)]
+pub enum TtlFrom {
+    /// Written on the record.
+    Given,
+    /// From `$TTL`.
+    Dollar,
+    /// No `$TTL`: the last TTL written on a record (RFC 1035).
+    Previous,
+    /// No `$TTL` and no TTL yet: the SOA's minimum.
+    SoaMinimum,
+}
+
+/// One record, its data in the caller's buffer.
+#[derive(Clone, Copy, Drop)]
+pub struct Record {
+    /// The line it starts on, from 1.
+    pub line: usize,
+    pub owner: [u8; NAME_MOST],
+    pub owner_len: usize,
+    pub ttl: u32,
+    pub ttl_from: TtlFrom,
+    /// The TTL was over `TTL_MOST`, and is now 0.
+    pub ttl_capped: bool,
+    /// The TTL as written, or as it came, before any cap: BIND's warning quotes it.
+    pub ttl_written: u32,
+    pub class: u16,
+    pub kind: u16,
+    /// The data's length, in the buffer `next` was given.
+    pub data_len: usize,
+    /// Which run of records it is in, or was generated during: see `Reader::run`.
+    pub run: usize,
+    /// Made by `$GENERATE`. One whose owner is outside the zone has no data: BIND doesn't read it.
+    pub generated: bool,
+}
+
+impl Record {
+    /// The owner name, in wire form.
+    pub fn owner(&self) -> &[u8] {
+        match self.owner.get(..self.owner_len) {
+            Some(o) => o,
+            None => &[],
+        }
+    }
+}
+
+/// What the reader found next.
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    Record(Record),
+    /// `$INCLUDE`: the file's name, where it is in the text, and the origin to read it with.
+    Include { line: usize, path_start: usize, path_end: usize, origin: [u8; NAME_MOST], origin_len: usize },
+    /// The text is read to its end.
+    End,
+}
+
+/// What is wrong, on which line, and the word it is about, where in the logical line that `next` left in the
+/// caller's buffer (an empty span if none).
+#[derive(Clone, Copy, Drop)]
+pub struct ReadError {
+    pub line: usize,
+    pub what: What,
+    pub word_start: usize,
+    pub word_end: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum What {
+    /// A `)` with no `(`.
+    Unbalanced,
+    /// The file ends inside parentheses.
+    UnbalancedAtEnd,
+    /// A quote that doesn't close on its line.
+    Quote,
+    /// A logical line longer than the buffer for it.
+    LineTooLong,
+    /// A blank owner before any record.
+    NoOwner,
+    /// An owner name, or a name in a directive, that isn't a name.
+    Name,
+    /// A quote where a bare word should be.
+    Word,
+    /// Words after a directive's last.
+    Extra,
+    /// A `$` directive that doesn't exist, or one with the wrong words.
+    Directive,
+    /// `$TTL` without a TTL.
+    Ttl,
+    /// A class other than the zone's.
+    Class,
+    /// A word where the type should be that names none.
+    Type,
+    /// A type that is a question's or a message's, never a zone's: OPT, and 128 to 255.
+    Meta { kind: u16 },
+    /// MD or MF (RFC 973).
+    Obsolete { kind: u16 },
+    /// TYPE0, which is reserved, with data in the generic form.
+    Reserved { at_end: bool },
+    /// The line ends before the type.
+    Missing,
+    /// No TTL for the record, from anywhere.
+    NoTtl,
+    /// The record's data, refused by `dnswire`; `at` is where, in the logical line left in the caller's buffer.
+    /// `at_end`: the text ends with this line, without a newline.
+    Data { error: TextError, at: usize, kind: u16, at_end: bool },
+    /// A `$GENERATE` that can't be done.
+    Generate(Fault),
+}
+
+/// What is wrong with a `$GENERATE`. For its owner and its data, the caller's buffer holds what the template made.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// No TTL, from anywhere.
+    NoTtl,
+    Range,
+    Type,
+    /// A type that no zone holds: see `What::Meta`.
+    Meta,
+    /// A `${...}` that isn't one.
+    Format,
+    /// What a template makes is too long.
+    Space,
+    /// A number over 2^31 - 1.
+    OutOfRange,
+    /// The owner isn't a name.
+    Name,
+    /// The data, refused by `dnswire`.
+    Data { error: TextError, kind: u16 },
+    /// TYPE0: see `What::Reserved`.
+    Reserved,
+    /// Parentheses in the data that don't balance.
+    Parens,
+    /// Parentheses around the data.
+    ParensAround,
+    /// A quote in the data that doesn't close.
+    Quote,
+}
+
+/// The longest owner and the longest data that a template of `$GENERATE` may make, as in BIND.
+const OWNER_TEXT: usize = 2047;
+const DATA_TEXT: usize = 65511;
+
+fn err<T>(line: usize, what: What) -> Result<T, ReadError>
+    ensures { result ≡ Err (record { line = line; what = what; word_start = 0; word_end = 0; }) }
+{
+    Err(ReadError { line, what, word_start: 0, word_end: 0 })
+}
+
+fn err_at<T>(line: usize, what: What, w: Span) -> Result<T, ReadError>
+    ensures { result ≡ Err (record { line = line; what = what; word_start = w.start; word_end = w.end; }) }
+{
+    Err(ReadError { line, what, word_start: w.start, word_end: w.end })
+}
+
+/// The fault of a template that can't be expanded.
+fn bad<T>(line: usize, b: Bad) -> Result<T, ReadError> {
+    err(line, What::Generate(match b {
+        Bad::Format => Fault::Format,
+        Bad::Space => Fault::Space,
+        Bad::OutOfRange => Fault::OutOfRange,
+    }))
+}
+
+/// Whether a type is a question's or a message's, which no zone holds (BIND's meta types, TYPE0 apart).
+fn is_meta(kind: u16) -> bool
+    ensures { result ≡ (eqb kind 41 || (leb 128 kind && leb kind 255)) }
+{
+    kind == 41 || (kind >= 128 && kind <= 255)
+}
+
+/// Whether BIND reads a type's data until the line ends, and so meets a fault there as part of the data.
+fn to_the_end(kind: u16) -> bool {
+    match kind {
+        16 | 25 | 37 | 42 | 45 | 46 | 47 | 48 | 49 | 50 | 52 | 53 | 56 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 99 | 258 | 261 | 262 => true,
+        _ => false,
+    }
+}
+
+/// Whether record data is TYPE0's in the generic form, and where its next word is.
+fn reserved(kind: u16, text: &[u8]) -> Option<Span>
+    ensures { elim result [ Some _ ↦ kind ≡ 0 | None ↦ ⊤ ] }
+{
+    if kind != 0 {
+        return None;
+    }
+    let first = word(text, 0)?;
+    let b = bytes(text, first);
+    if b.len() != 2 || b[0] != b'\\' || b[1] != b'#' {
+        return None;
+    }
+    match word(text, first.end) {
+        Some(w) => Some(w),
+        None => Some(Span { start: text.len(), end: text.len() }),
+    }
+}
+
+fn is_blank(c: u8) -> bool
+    ensures { result ≡ specs.blank c }
+{
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+/// A word of a logical line: where it starts and ends.
+#[derive(Clone, Copy, Drop)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+/// The next word in `line` from `at`, split by blanks; quotes keep blanks inside, and a backslash takes the next
+/// byte. `None` at the end.
+fn word(line: &[u8], at: usize) -> Option<Span>
+    ensures {
+        at ≤ length line.now
+          → elim result [
+              Some w ↦ specs.word_from line.now at ≡ Some (w.start, w.end)
+            | None ↦ specs.word_from line.now at ≡ None
+            ]
+    }
+{
+    let mut start = line.len();
+    for i in at..line.len() {
+        if !is_blank(line[i]) {
+            start = i;
+            break;
+        }
+    }
+    if start >= line.len() {
+        return None;
+    }
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut end = line.len();
+    for i in start..line.len() {
+        let c = line[i];
+        if escaped {
+            escaped = false;
+        } else if c == b'\\' {
+            escaped = true;
+        } else if c == b'"' {
+            quoted = !quoted;
+        } else if is_blank(c) && !quoted {
+            end = i;
+            break;
+        }
+    }
+    Some(Span { start, end })
+}
+
+/// The next word from `at`, with no quotes in it, as BIND takes a directive's words.
+fn bare_word(line: &[u8], at: usize, line_no: usize) -> Result<Span, ReadError> {
+    let Some(w) = word(line, at) else { return err(line_no, What::Missing) };
+    let b = bytes(line, w);
+    let mut escaped = false;
+    for i in 0..b.len() {
+        if escaped {
+            escaped = false;
+        } else if b[i] == b'\\' {
+            escaped = true;
+        } else if b[i] == b'"' {
+            return err(line_no, What::Word);
+        }
+    }
+    Ok(w)
+}
+
+/// A quoted string's end: its closing quote, from `at`, just after the opening one.
+fn closing_quote(line: &[u8], at: usize) -> Option<usize> {
+    let mut escaped = false;
+    for i in at..line.len() {
+        if escaped {
+            escaped = false;
+        } else if line[i] == b'\\' {
+            escaped = true;
+        } else if line[i] == b'"' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn bytes(line: &[u8], s: Span) -> &[u8]
+    ensures { s.start ≤ s.end → s.end ≤ length line.now → result.now ≡ specs.seg line.now s.start s.end }
+{
+    match line.get(s.start..s.end) {
+        Some(b) => b,
+        None => &[],
+    }
+}
+
+/// A TTL word, capped at `TTL_MOST`: the TTL, and whether it was capped.
+fn ttl_word(w: &[u8]) -> Option<(u32, bool, u32)>
+    ensures {
+        elim result [
+          Some t ↦ (specs.read_ttl w.now ≡ Some t.2) × (t.0 ≡ specs.capped t.2)
+        | None ↦ specs.read_ttl w.now ≡ None
+        ]
+    }
+{
+    let v = ttl_from_text(w)?;
+    if v > TTL_MOST { Some((0, true, v)) } else { Some((v, false, v)) }
+}
+
+/// A zone file being read.
+#[derive(Clone, Copy, Drop)]
+pub struct Reader<'t> {
+    text: &'t [u8],
+    at: usize,
+    /// The line that `at` is on, from 1.
+    line: usize,
+    origin: [u8; NAME_MOST],
+    origin_len: usize,
+    owner: [u8; NAME_MOST],
+    owner_len: usize,
+    class: u16,
+    dollar_ttl: Option<u32>,
+    last_ttl: Option<u32>,
+    /// The zone's origin: what `$GENERATE` makes outside it isn't read.
+    top: [u8; NAME_MOST],
+    top_len: usize,
+    /// A `$GENERATE` with more to give.
+    again: Option<Again>,
+    /// The TTL written on the line last read, if it was over `TTL_MOST`.
+    over_ttl: Option<u32>,
+    /// The line last read writes an owner outside the zone; and the last line that wrote one.
+    outside: bool,
+    owner_line: usize,
+    /// `$ORIGIN` was read after the last record; and the line last read is a record that then left its owner out.
+    new_origin: bool,
+    inherited: bool,
+    run: usize,
+    run_line: usize,
+}
+
+/// A `$GENERATE` that is part done. Its line is read again for each record, so no buffer has to last.
+#[derive(Clone, Copy, Drop)]
+struct Again {
+    at: usize,
+    line: usize,
+    /// The next number, or none if only the words after the data are left to refuse.
+    number: Option<u32>,
+}
+
+/// A logical line: its text in the buffer, its first line, and whether it began with a blank.
+#[derive(Clone, Copy, Drop)]
+struct Logical {
+    len: usize,
+    line: usize,
+    blank_start: bool,
+    /// It has parentheses, and how many were open at the place asked about.
+    parens: bool,
+    depth_at: usize,
+    /// The text ends with it, without a newline.
+    at_end: bool,
+}
+
+/// The words of a `$GENERATE`.
+#[derive(Clone, Copy, Drop)]
+struct Generate {
+    range: Span,
+    owner: Span,
+    ttl: Option<(u32, bool, u32)>,
+    class: Option<u16>,
+    class_word: Span,
+    kind: Span,
+    data: Span,
+    quoted: bool,
+    /// Something follows the data.
+    extra: bool,
+}
+
+fn generate_words(line: &[u8], first: Span, line_no: usize) -> Result<Generate, ReadError> {
+    let range = bare_word(line, first.end, line_no)?;
+    let owner = bare_word(line, range.end, line_no)?;
+    let mut ttl: Option<(u32, bool, u32)> = None;
+    let mut class: Option<u16> = None;
+    let mut class_word = owner;
+    let mut kind = bare_word(line, owner.end, line_no)?;
+    for _ in 0..2 {
+        let b = bytes(line, kind);
+        let as_ttl = if ttl.is_none() { ttl_word(b) } else { None };
+        if let Some(t) = as_ttl {
+            ttl = Some(t);
+        } else {
+            let as_class = if class.is_none() { class_number(b) } else { None };
+            let Some(c) = as_class else { break };
+            class = Some(c);
+            class_word = kind;
+        }
+        kind = bare_word(line, kind.end, line_no)?;
+    }
+    let Some(w) = word(line, kind.end) else { return err(line_no, What::Missing) };
+    let quoted = match line.get(w.start) {
+        Some(c) => *c == b'"',
+        None => false,
+    };
+    let (data, end) = if quoted {
+        let from = w.start.saturating_add(1);
+        let Some(q) = closing_quote(line, from) else { return err(line_no, What::Quote) };
+        (Span { start: from, end: q }, q.saturating_add(1))
+    } else {
+        let w = bare_word(line, kind.end, line_no)?;
+        (w, w.end)
+    };
+    let extra = word(line, end).is_some();
+    Ok(Generate { range, owner, ttl, class, class_word, kind, data, quoted, extra })
+}
+
+/// Copies `from` to the start of `to`, as far as it fits, for an error to quote: where it is.
+fn show(to: &mut [u8], from: &[u8]) -> Span {
+    for k in 0..from.len() {
+        if k >= to.len() {
+            return Span { start: 0, end: to.len() };
+        }
+        to[k] = from[k];
+    }
+    Span { start: 0, end: from.len() }
+}
+
+/// A quoted string's text: BIND drops the backslash before a quote, and keeps every other. Its length in `out`.
+fn unquoted(text: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut n: usize = 0;
+    let mut escaped = false;
+    for i in 0..text.len() {
+        let c = text[i];
+        if escaped && c == b'"' && n > 0 && n <= out.len() {
+            out[n - 1] = c;
+            escaped = false;
+            continue;
+        }
+        escaped = !escaped && c == b'\\';
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = c;
+        n += 1;
+    }
+    Some(n)
+}
+
+impl<'t> Reader<'t> {
+    /// A reader for `text`, with `origin` (a name in wire form) and the zone's class. `None` if the origin isn't
+    /// a name of at most 255 bytes.
+    pub fn new(text: &'t [u8], origin: &[u8], class: u16) -> Option<Reader<'t>> {
+        if origin.is_empty() || origin.len() > NAME_MOST {
+            return None;
+        }
+        let mut o = [0u8; NAME_MOST];
+        for k in 0..origin.len() {
+            o[k] = origin[k];
+        }
+        Some(Reader {
+            text,
+            at: 0,
+            line: 1,
+            origin: o,
+            origin_len: origin.len(),
+            owner: [0u8; NAME_MOST],
+            owner_len: 0,
+            class,
+            dollar_ttl: None,
+            last_ttl: None,
+            top: o,
+            top_len: origin.len(),
+            again: None,
+            over_ttl: None,
+            outside: false,
+            owner_line: 0,
+            new_origin: false,
+            inherited: false,
+            run: 0,
+            run_line: 0,
+        })
+    }
+
+    /// A reader for a file that `$INCLUDE` names: its own text, with the origin the directive gave, and this
+    /// reader's TTLs and owner carried over.
+    pub fn nested<'u>(&self, text: &'u [u8], origin: &[u8]) -> Option<Reader<'u>> {
+        let mut r = Reader::new(text, origin, self.class)?;
+        r.dollar_ttl = self.dollar_ttl;
+        r.last_ttl = self.last_ttl;
+        r.owner = self.owner;
+        r.owner_len = self.owner_len;
+        r.top = self.top;
+        r.top_len = self.top_len;
+        r.run = self.run.saturating_add(1);
+        r.run_line = self.run_line;
+        Some(r)
+    }
+
+    /// Goes on after the file that `nested` read: BIND keeps the TTLs that file left, and not its owner or origin.
+    pub fn resume(&mut self, nested: &Reader<'_>) {
+        self.dollar_ttl = nested.dollar_ttl;
+        self.last_ttl = nested.last_ttl;
+        self.run = nested.run.saturating_add(1);
+    }
+
+    /// The run of records the reader is in, counted from 0. A run goes on while the owner is written the same, or
+    /// not at all; a file of `$INCLUDE` starts one, and so does its end. BIND adds a run to the zone when the next
+    /// one starts, and only then finds what is wrong between its records.
+    pub fn run(&self) -> usize {
+        self.run
+    }
+
+    /// The line the current run started on.
+    pub fn run_line(&self) -> usize {
+        self.run_line
+    }
+
+    /// The owner on the line last read, and that line, if it is written there and outside the zone. BIND warns of
+    /// each, before anything else on the line, and says nothing of the lines after it that leave the owner out.
+    pub fn outside(&self) -> Option<(usize, &[u8])> {
+        if self.outside { Some((self.owner_line, self.owner.get(..self.owner_len)?)) } else { None }
+    }
+
+    /// The owner that the record last read takes from before a `$ORIGIN`: BIND warns, since it stays under the old
+    /// one.
+    pub fn inherited(&self) -> Option<&[u8]> {
+        if self.inherited { self.owner.get(..self.owner_len) } else { None }
+    }
+
+    /// Without `$TTL`, a record that has no TTL takes the last one. That is the TTL BIND kept for the last record,
+    /// its RRset's first in the run, whatever was written: a caller who has it says so here.
+    pub fn settle_ttl(&mut self, kept: u32) {
+        if self.dollar_ttl.is_none() {
+            self.last_ttl = Some(kept);
+        }
+    }
+
+    /// Whether `$TTL` was given, so that `settle_ttl` does nothing.
+    pub fn has_default_ttl(&self) -> bool {
+        self.dollar_ttl.is_some()
+    }
+
+    /// The TTL written on the line last read, if it was over `TTL_MOST`: BIND warns of it before an error on the
+    /// same line, which `next` returns without a record.
+    pub fn over_ttl(&self) -> Option<u32> {
+        self.over_ttl
+    }
+
+    /// The current origin, in wire form.
+    pub fn origin(&self) -> &[u8]
+        ensures { self.now.origin_len ≤ 255 → result.now ≡ (specs.settings_of self.now).origin }
+    {
+        match self.origin.get(..self.origin_len) {
+            Some(o) => o,
+            None => &[],
+        }
+    }
+
+    /// The next logical line into `buf`, without its comments and parentheses; `None` at the end of the text.
+    /// Lines with nothing but blanks and comments are skipped. `probe` is a place in `buf`: how many parentheses
+    /// were open there comes back as `depth_at`.
+    fn logical(&mut self, buf: &mut [u8], probe: usize) -> Result<Option<Logical>, ReadError>
+        ensures same_length { length buf.new ≡ length buf.old }
+        ensures moves { self.new ≡ specs.moved self.old self.new.at self.new.line }
+        ensures reads {
+            self.old.at ≤ length self.old.text.now
+              → elim result [
+                  Ok o ↦ elim o [
+                      Some l ↦ (l.len ≤ length buf.new) × (self.new.at ≤ length self.old.text.now)
+                        × (specs.line_of (specs.left self.old)
+                            ≡ Some (Some (take l.len buf.new, l.blank_start, drop self.new.at self.old.text.now)))
+                    | None ↦ (specs.line_of (specs.left self.old) ≡ Some None) × (self.new.at ≤ length self.old.text.now)
+                    ]
+                | Err e ↦ (specs.line_of (specs.left self.old) ≡ None) ⊎ (e.what ≡ types.LineTooLong)
+                ]
+        }
+    {
+        'entry: for tries in 0..self.text.len() + 1 {
+            if self.at >= self.text.len() {
+                return Ok(None);
+            }
+            let first_line = self.line;
+            let blank_start = match self.text.get(self.at) {
+                Some(c) => is_blank(*c),
+                None => false,
+            };
+            let mut n: usize = 0;
+            let mut depth: usize = 0;
+            let mut parens = false;
+            let mut depth_at: usize = 0;
+            let mut quoted = false;
+            let mut escaped = false;
+            let mut comment = false;
+            let mut i = self.at;
+            let mut ended = false;
+            'byte: for step in 0..self.text.len() + 1 {
+                let Some(c) = self.text.get(i) else { break };
+                let c = *c;
+                i += 1;
+                if c == b'\n' {
+                    self.line = self.line.saturating_add(1);
+                    comment = false;
+                    if quoted {
+                        return err(self.line.saturating_sub(1), What::Quote);
+                    }
+                    if depth == 0 {
+                        ended = true;
+                        break;
+                    }
+                    if n < buf.len() {
+                        buf[n] = b' ';
+                        n += 1;
+                    } else {
+                        return err(first_line, What::LineTooLong);
+                    }
+                    continue;
+                }
+                if comment {
+                    continue;
+                }
+                let mut keep = true;
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    quoted = !quoted;
+                } else if !quoted && c == b';' {
+                    comment = true;
+                    keep = false;
+                } else if !quoted && c == b'(' {
+                    depth = depth.saturating_add(1);
+                    parens = true;
+                    keep = false;
+                } else if !quoted && c == b')' {
+                    if depth == 0 {
+                        return err(self.line, What::Unbalanced);
+                    }
+                    depth -= 1;
+                    keep = false;
+                }
+                let out = if keep { c } else { b' ' };
+                if n == probe {
+                    depth_at = depth;
+                }
+                if n < buf.len() {
+                    buf[n] = out;
+                    n += 1;
+                } else {
+                    return err(first_line, What::LineTooLong);
+                }
+            }
+            self.at = i;
+            if !ended && (depth > 0 || quoted) {
+                return err(self.line, if quoted { What::Quote } else { What::UnbalancedAtEnd });
+            }
+            // Skip a line with nothing on it.
+            let empty = match buf.get(..n) {
+                Some(b) => word(b, 0).is_none(),
+                None => true,
+            };
+            if !empty {
+                return Ok(Some(Logical { len: n, line: first_line, blank_start, parens, depth_at, at_end: !ended }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The next record, `$INCLUDE`, or the end. `buf` holds each logical line while it is read; `data` gets the
+    /// record's data.
+    pub fn next(&mut self, buf: &mut [u8], data: &mut [u8]) -> Result<Step, ReadError>
+        // What the text has next, as RFC 1035 section 5 reads it.
+        ensures reads {
+            specs.well self.old → self.old.again ≡ None
+              → specs.Answers (specs.next_of (specs.settings_of self.old) (specs.left self.old)) result self.new buf.new data.new
+        }
+    {
+        self.over_ttl = None;
+        self.outside = false;
+        self.inherited = false;
+        if let Some(a) = self.again {
+            self.again = None;
+            self.at = a.at;
+            self.line = a.line;
+            let Some(logical) = self.logical(buf, usize::MAX)? else { return Ok(Step::End) };
+            return self.generate(buf, data, logical, a.at, a.line, Some(a.number));
+        }
+        'entry: for tries in 0..self.text.len() + 1 {
+            let (from_at, from_line) = (self.at, self.line);
+            let Some(logical) = self.logical(buf, usize::MAX)? else { return Ok(Step::End) };
+            let Some(line) = buf.get(..logical.len) else { return err(logical.line, What::LineTooLong) };
+            let line_no = logical.line;
+            let Some(first) = word(line, 0) else { continue };
+            let first_bytes = bytes(line, first);
+            let dollar = match first_bytes.first() {
+                Some(c) => *c == b'$',
+                None => false,
+            };
+            if !logical.blank_start && same_ignoring_case(first_bytes, b"$GENERATE") {
+                return self.generate(buf, data, logical, from_at, from_line, None);
+            }
+            if !logical.blank_start && dollar {
+                if let Some(step) = self.directive(line, first, line_no)? {
+                    return Ok(step);
+                }
+                continue;
+            }
+            return self.record(line, first, logical, data);
+        }
+        Ok(Step::End)
+    }
+
+    /// `$ORIGIN`, `$TTL` or `$INCLUDE`: a step for `$INCLUDE`, nothing for the others.
+    fn directive(&mut self, line: &[u8], first: Span, line_no: usize) -> Result<Option<Step>, ReadError>
+        ensures stays { (self.new.text ≡ self.old.text) × (self.new.at ≡ self.old.at) × (self.new.again ≡ self.old.again) }
+        ensures reads {
+            specs.well self.old → specs.word_from line.now 0 ≡ Some (first.start, first.end)
+              → specs.Directed (specs.settings_of self.old) (specs.control_of (specs.settings_of self.old) line.now (first.start, first.end)) result
+                  self.new line.now
+        }
+    {
+        let name = bytes(line, first);
+        let arg = word(line, first.end);
+        if same_ignoring_case(name, b"$ORIGIN") {
+            let Some(a) = arg else { return err(line_no, What::Directive) };
+            let mut o = [0u8; NAME_MOST];
+            let n = match name_from_text(bytes(line, a), self.origin(), a.start, &mut o, 0) {
+                Ok(n) => n,
+                Err(_) => return err(line_no, What::Name),
+            };
+            if word(line, a.end).is_some() || n > NAME_MOST {
+                return err(line_no, What::Directive);
+            }
+            self.origin = o;
+            self.origin_len = n;
+            self.new_origin = true;
+            return Ok(None);
+        }
+        if same_ignoring_case(name, b"$TTL") {
+            let Some(a) = arg else { return err(line_no, What::Ttl) };
+            let Some((ttl, _, _)) = ttl_word(bytes(line, a)) else { return err(line_no, What::Ttl) };
+            if word(line, a.end).is_some() {
+                return err(line_no, What::Directive);
+            }
+            self.dollar_ttl = Some(ttl);
+            return Ok(None);
+        }
+        if same_ignoring_case(name, b"$INCLUDE") {
+            let Some(path) = arg else { return err(line_no, What::Directive) };
+            let mut o = self.origin;
+            let mut origin_len = self.origin_len;
+            if let Some(a) = word(line, path.end) {
+                let n = match name_from_text(bytes(line, a), self.origin(), a.start, &mut o, 0) {
+                    Ok(n) => n,
+                    Err(_) => return err(line_no, What::Name),
+                };
+                if word(line, a.end).is_some() || n > NAME_MOST {
+                    return err(line_no, What::Directive);
+                }
+                origin_len = n;
+            }
+            self.run_line = line_no;
+            return Ok(Some(Step::Include {
+                line: line_no,
+                path_start: path.start,
+                path_end: path.end,
+                origin: o,
+                origin_len,
+            }));
+        }
+        err_at(line_no, What::Directive, first)
+    }
+
+    /// One record of the `$GENERATE` in `buf`, whose line starts at `from_at`. `resume` is none for its first, and
+    /// then what `Again` kept.
+    fn generate(
+        &mut self,
+        buf: &mut [u8],
+        data: &mut [u8],
+        logical: Logical,
+        from_at: usize,
+        from_line: usize,
+        resume: Option<Option<u32>>,
+    ) -> Result<Step, ReadError> {
+        let line_no = logical.line;
+        let words = {
+            let Some(line) = buf.get(..logical.len) else { return err(line_no, What::LineTooLong) };
+            let Some(first) = word(line, 0) else { return err(line_no, What::Missing) };
+            let mut g = generate_words(line, first, line_no)?;
+            // Without a newline after it, BIND takes the end of the file for another word.
+            g.extra = g.extra || logical.at_end;
+            g
+        };
+        if let Some(None) = resume {
+            return err(line_no, What::Extra);
+        }
+        let mut around = false;
+        if logical.parens {
+            // The same line again, to learn whether the data is between parentheses.
+            let (at, line) = (self.at, self.line);
+            self.at = from_at;
+            self.line = from_line;
+            if let Some(l) = self.logical(buf, words.data.start)? {
+                around = l.depth_at > 0;
+            }
+            self.at = at;
+            self.line = line;
+        }
+        let Some(line) = buf.get(..logical.len) else { return err(line_no, What::LineTooLong) };
+        let (ttl, ttl_from, capped, written) = match words.ttl {
+            Some((v, capped, written)) => {
+                if self.dollar_ttl.is_none() {
+                    self.last_ttl = Some(v);
+                }
+                // One warning, not one for each record.
+                let first = resume.is_none();
+                if capped && first {
+                    self.over_ttl = Some(written);
+                }
+                (v, TtlFrom::Given, capped && first, written)
+            }
+            None => match (self.dollar_ttl, self.last_ttl) {
+                (Some(d), _) => (d, TtlFrom::Dollar, false, d),
+                (None, Some(l)) => (l, TtlFrom::Previous, false, l),
+                (None, None) => return err(line_no, What::Generate(Fault::NoTtl)),
+            },
+        };
+        if let Some(c) = words.class {
+            if c != self.class {
+                return err_at(line_no, What::Class, words.class_word);
+            }
+        }
+        let Some(numbers) = range(bytes(line, words.range)) else {
+            return err_at(line_no, What::Generate(Fault::Range), words.range);
+        };
+        let Some(kind) = type_number(bytes(line, words.kind)) else {
+            return err_at(line_no, What::Generate(Fault::Type), words.kind);
+        };
+        if is_meta(kind) {
+            return err_at(line_no, What::Generate(Fault::Meta), words.kind);
+        }
+        let number = match resume {
+            Some(Some(n)) => n,
+            _ => numbers.start,
+        };
+        let mut owner_text = [0u8; OWNER_TEXT];
+        let owner_text_len = match expand(bytes(line, words.owner), number, &mut owner_text) {
+            Ok(n) => n,
+            Err(b) => return bad(line_no, b),
+        };
+        let mut template = [0u8; DATA_TEXT];
+        let mut data_text = [0u8; DATA_TEXT];
+        let template: &[u8] = if words.quoted {
+            let Some(n) = unquoted(bytes(line, words.data), &mut template) else { return bad(line_no, Bad::Space) };
+            template.get(..n).unwrap_or(b"")
+        } else {
+            bytes(line, words.data)
+        };
+        let data_text_len = match expand(template, number, &mut data_text) {
+            Ok(n) => n,
+            Err(b) => return bad(line_no, b),
+        };
+        // From here `buf` is free: it takes the text an error is about.
+        let made = owner_text.get(..owner_text_len).unwrap_or(b"");
+        let mut owner = [0u8; NAME_MOST];
+        let owner_len = match name_from_text(made, self.origin(), 0, &mut owner, 0) {
+            Ok(n) if n <= NAME_MOST => n,
+            _ => {
+                let w = show(buf, made);
+                return err_at(line_no, What::Generate(Fault::Name), w);
+            }
+        };
+        let owner_wire = owner.get(..owner_len).unwrap_or(b"");
+        let mut data_len: usize = 0;
+        if heap::in_zone(owner_wire, self.top.get(..self.top_len).unwrap_or(b"")) {
+            let made = data_text.get(..data_text_len).unwrap_or(b"");
+            data_len = self.generated_data(made, kind, line_no, buf, data)?;
+            if around {
+                return err(line_no, What::Generate(if to_the_end(kind) { Fault::Parens } else { Fault::ParensAround }));
+            }
+        }
+        let next = number.checked_add(numbers.step);
+        self.again = match next {
+            Some(n) if n <= numbers.stop => Some(Again { at: from_at, line: from_line, number: Some(n) }),
+            _ => if words.extra { Some(Again { at: from_at, line: from_line, number: None }) } else { None },
+        };
+        Ok(Step::Record(Record {
+            line: line_no,
+            owner,
+            owner_len,
+            ttl,
+            ttl_from,
+            ttl_capped: capped,
+            ttl_written: written,
+            class: self.class,
+            kind,
+            data_len,
+            run: self.run,
+            generated: true,
+        }))
+    }
+
+    /// The data a `$GENERATE` made, read as a file of its own: comments and parentheses count again. `buf` takes
+    /// its line.
+    fn generated_data(&self, made: &[u8], kind: u16, line_no: usize, buf: &mut [u8], data: &mut [u8]) -> Result<usize, ReadError> {
+        let Some(mut inner) = Reader::new(made, self.origin(), self.class) else { return Ok(0) };
+        let len = match inner.logical(buf, usize::MAX) {
+            Ok(Some(l)) => l.len,
+            Ok(None) => 0,
+            Err(e) => {
+                return err(line_no, match e.what {
+                    What::Unbalanced | What::UnbalancedAtEnd => What::Generate(Fault::Parens),
+                    What::Quote => What::Generate(Fault::Quote),
+                    _ => What::LineTooLong,
+                });
+            }
+        };
+        let text = buf.get(..len).unwrap_or(b"");
+        if let Some(w) = reserved(kind, text) {
+            return err_at(line_no, What::Generate(Fault::Reserved), w);
+        }
+        match rdata_from_text(kind, text, self.origin(), data) {
+            Ok(n) => Ok(n),
+            Err(error) => {
+                let near = match word(text, error.at) {
+                    Some(w) => w,
+                    None => Span { start: text.len(), end: text.len() },
+                };
+                err_at(line_no, What::Generate(Fault::Data { error, kind }), near)
+            }
+        }
+    }
+
+    /// A record's line: owner, TTL and class in either order, type, data.
+    fn record(&mut self, line: &[u8], first: Span, logical: Logical, data: &mut [u8]) -> Result<Step, ReadError>
+        ensures stays { (self.new.text ≡ self.old.text) × (self.new.at ≡ self.old.at) × (self.new.again ≡ self.old.again) }
+        ensures reads {
+            specs.well self.old → specs.word_from line.now 0 ≡ Some (first.start, first.end)
+              → specs.Recorded (specs.settings_of self.old) (specs.entry_of (specs.settings_of self.old) line.now logical.blank_start) result
+                  self.new data.new
+        }
+    {
+        let line_no = logical.line;
+        let mut at = first.start;
+        if !logical.blank_start {
+            let mut o = [0u8; NAME_MOST];
+            let n = match name_from_text(bytes(line, first), self.origin(), first.start, &mut o, 0) {
+                Ok(n) => n,
+                Err(_) => return err_at(line_no, What::Name, first),
+            };
+            if n > NAME_MOST {
+                return err_at(line_no, What::Name, first);
+            }
+            let new = o.get(..n).unwrap_or(b"");
+            if !heap::same_bytes(new, self.owner.get(..self.owner_len).unwrap_or(b"")) {
+                self.run = self.run.saturating_add(1);
+                self.run_line = line_no;
+            }
+            self.owner_line = line_no;
+            self.outside = !heap::in_zone(new, self.top.get(..self.top_len).unwrap_or(b""));
+            self.owner = o;
+            self.owner_len = n;
+            at = first.end;
+        } else if self.owner_len == 0 {
+            return err(line_no, What::NoOwner);
+        } else {
+            self.inherited = self.new_origin;
+        }
+        self.new_origin = false;
+        prove! {
+            specs.well args.self.old → specs.word_from line.now 0 ≡ Some (first.start, first.end)
+              → (at ≤ length line.now) × (self.old.owner_len ≤ 255)
+                × (specs.entry_of (specs.settings_of args.self.old) line.now logical.blank_start
+                    ≡ specs.entry_with (specs.settings_of args.self.old) (take self.old.owner_len self.old.owner) line.now
+                      (specs.head_from 3 line.now at None None))
+        };
+        let mut ttl: Option<(u32, bool, u32)> = None;
+        let mut class: Option<u16> = None;
+        let mut class_word = Span { start: 0, end: 0 };
+        let mut kind: Option<u16> = None;
+        'head: for turn in 0usize..3 {
+            let Some(w) = word(line, at) else { return err(line_no, What::Missing) };
+            let b = bytes(line, w);
+            at = w.end;
+            if ttl.is_none() {
+                if let Some(t) = ttl_word(b) {
+                    ttl = Some(t);
+                    if t.1 {
+                        self.over_ttl = Some(t.2);
+                    }
+                    continue;
+                }
+            }
+            if class.is_none() {
+                if let Some(c) = class_number(b) {
+                    class = Some(c);
+                    class_word = w;
+                    continue;
+                }
+            }
+            match type_number(b) {
+                Some(t) => {
+                    kind = Some(t);
+                    break;
+                }
+                None => return err_at(line_no, What::Type, w),
+            }
+        }
+        let Some(kind) = kind else { return err(line_no, What::Type) };
+        prove! {
+            specs.well args.self.old → specs.word_from line.now 0 ≡ Some (first.start, first.end)
+              → (at ≤ length line.now)
+                × (specs.entry_of (specs.settings_of args.self.old) line.now logical.blank_start
+                    ≡ specs.entry_with (specs.settings_of args.self.old) (take self.old.owner_len self.old.owner) line.now
+                      (Some (specs.ttl_part ttl, class, kind, at)))
+        };
+        if let Some(c) = class {
+            if c != self.class {
+                return err_at(line_no, What::Class, class_word);
+            }
+        }
+        if is_meta(kind) {
+            return err(line_no, What::Meta { kind });
+        }
+        if kind == 3 || kind == 4 {
+            return err(line_no, What::Obsolete { kind });
+        }
+        prove! {
+            specs.well args.self.old → specs.word_from line.now 0 ≡ Some (first.start, first.end)
+              → specs.entry_of (specs.settings_of args.self.old) line.now logical.blank_start
+                ≡ Some (specs.entry_at (specs.settings_of args.self.old) (take self.old.owner_len self.old.owner) line.now
+                  (specs.ttl_part ttl, class, kind, at))
+        };
+        let rest = match line.get(at..) {
+            Some(r) => r,
+            None => &[],
+        };
+        if let Some(w) = reserved(kind, rest) {
+            let near = Span { start: at.saturating_add(w.start), end: at.saturating_add(w.end) };
+            return err_at(line_no, What::Reserved { at_end: logical.at_end }, near);
+        }
+        let data_len = match rdata_from_text(kind, rest, self.origin(), data) {
+            Ok(n) => n,
+            Err(e) => {
+                let where_at = at.saturating_add(e.at);
+                let near = match word(line, where_at) {
+                    Some(w) => w,
+                    None => Span { start: line.len(), end: line.len() },
+                };
+                return err_at(line_no, What::Data { error: e, at: where_at, kind, at_end: logical.at_end }, near);
+            }
+        };
+        // The TTL: written, `$TTL`, the last one written, or an SOA's minimum.
+        let (value, from, capped, written) = match ttl {
+            Some((v, capped, written)) => {
+                if self.dollar_ttl.is_none() {
+                    self.last_ttl = Some(v);
+                }
+                (v, TtlFrom::Given, capped, written)
+            }
+            None => match (self.dollar_ttl, self.last_ttl) {
+                (Some(d), _) => (d, TtlFrom::Dollar, false, d),
+                (None, Some(l)) => (l, TtlFrom::Previous, false, l),
+                (None, None) => {
+                    if kind != 6 || data_len < 4 || data_len > data.len() {
+                        return err(line_no, What::NoTtl);
+                    }
+                    let m = [data[data_len - 4], data[data_len - 3], data[data_len - 2], data[data_len - 1]];
+                    let minimum = u32::from_be_bytes(m);
+                    let (v, capped) = if minimum > TTL_MOST { (0, true) } else { (minimum, false) };
+                    self.last_ttl = Some(v);
+                    (v, TtlFrom::SoaMinimum, capped, minimum)
+                }
+            },
+        };
+        prove! {
+            specs.Timed (specs.settings_of args.self.old) (specs.ttl_part ttl) kind value data_len data.old self.old.last_ttl
+        };
+        Ok(Step::Record(Record {
+            line: line_no,
+            owner: self.owner,
+            owner_len: self.owner_len,
+            ttl: value,
+            ttl_from: from,
+            ttl_capped: capped,
+            ttl_written: written,
+            class: self.class,
+            kind,
+            data_len,
+            run: self.run,
+            generated: false,
+        }))
+    }
+}

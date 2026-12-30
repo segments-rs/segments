@@ -1,0 +1,843 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What is wrong with a finished zone, each finding with its RFC, and with BIND 9.20's severity where BIND has a
+//! check of its own (`named-checkzone`, defaults, `-i local`): an error where BIND refuses the zone, a warning where
+//! it warns. Checks that BIND lacks are warnings: data below a DNAME (Knot and NSD refuse it), data below a zone
+//! cut, a DNSKEY below the apex, NSEC3PARAM over RFC 9276's limits.
+//!
+//! A finished zone is in canonical order, which puts every name's descendants right after it, so delegations and
+//! DNAMEs are found in one pass, and each target by a binary search. No allocation: findings go into the caller's
+//! array, and `check` says if it filled up.
+
+use crate::heap::{compare_names, in_zone, Rr, Zone};
+
+/// What a finding is about.
+#[derive(Clone, Copy, Drop)]
+pub enum Code {
+    /// No SOA at the apex (RFC 1035 section 5.2). Zone-wide.
+    NoSoa,
+    /// An SOA below the apex.
+    SoaNotAtApex,
+    /// More than one record of a type that allows one: SOA, CNAME, DNAME (RFC 2181 section 10.1, RFC 6672).
+    SingletonMany,
+    /// No NS at the apex (RFC 1034 section 4.2.1). Zone-wide.
+    NoApexNs,
+    /// A CNAME beside other data (RFC 1034 section 3.6.2, RFC 2181 section 10.1). DNSSEC's records are allowed.
+    CnameAndData,
+    /// Data below a DNAME (RFC 6672 section 2.4).
+    BelowDname,
+    /// An NS below the apex whose target is a CNAME (RFC 2181 section 10.3).
+    NsTargetCname,
+    /// The same at the apex: BIND refuses the zone.
+    ApexNsCname,
+    /// An NS below the apex whose target is in the zone and has no A or AAAA.
+    NsTargetNoAddress,
+    /// The same at the apex: BIND refuses the zone.
+    ApexNsNoAddress,
+    /// An NS whose target is below another name's zone cut and has no A or AAAA there: glue that its servers would
+    /// need (RFC 9471 section 2.3).
+    SiblingGlue,
+    /// An NS whose target is below a DNAME (RFC 6672 section 2.4), below the apex and at it. `value` is the DNAME's
+    /// index.
+    NsTargetDname,
+    ApexNsDname,
+    /// An NS of a delegation whose target is below it and has no A or AAAA: required glue (RFC 1034 section 4.2.1).
+    MissingGlue,
+    /// Data below a zone cut that isn't glue (RFC 1034 section 4.2.1): servers don't answer with it.
+    Occluded,
+    /// An MX whose target is a CNAME (RFC 2181 section 10.3).
+    MxTargetCname,
+    /// An SRV whose target is a CNAME (RFC 2782).
+    SrvTargetCname,
+    /// An MX or SRV whose target is in the zone and has no A or AAAA.
+    MxTargetNoAddress,
+    SrvTargetNoAddress,
+    /// An MX or SRV whose target is below a DNAME. `value` is the DNAME's index.
+    MxTargetDname,
+    SrvTargetDname,
+    /// The owner of an A, AAAA, WKS or MX that isn't a host name (RFC 952, RFC 1123 section 2.1): BIND's check-names.
+    BadOwnerName,
+    /// The target of an NS, MX, SRV, AFSDB, RT, SVCB, HTTPS or reverse PTR, or one of an SOA's names, that isn't a host name (or mailbox): BIND's check-names.
+    BadTargetName,
+    /// A `*` label that isn't the first (RFC 4592 section 2.1.1).
+    NonTerminalWildcard,
+    /// An RRset too large for a message (65,535 bytes): BIND refuses the zone.
+    RrsetTooBig,
+    /// A record's TTL set to its RRset's first in its block, as BIND warns (RFC 2181 section 5.2). `value` is that TTL.
+    TtlSetToPrior,
+    /// A DNSKEY below the apex (RFC 4035 section 2.1).
+    DnskeyBelowApex,
+    /// NSEC3PARAM with iterations above 0 or a salt (RFC 9276 section 3.1).
+    Nsec3paramLimits,
+    /// An NSEC3 whose owner's first label isn't a hash in base32hex (RFC 5155 section 3).
+    Nsec3Owner,
+    /// A DS with digest type 1, SHA-1, which RFC 8624 deprecates. `value` is the type.
+    DsDigestSha1,
+    /// A DS or DNSKEY with an algorithm RFC 8624 deprecates (1, 3, 5, 6, 7, 12). `value` is the algorithm.
+    DeprecatedAlgorithm,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Code {
+    /// The code's name, as `checkzone` and the tests write it.
+    pub fn name(&self) -> &'static [u8] {
+        match self {
+            Code::NoSoa => b"NoSoa",
+            Code::SoaNotAtApex => b"SoaNotAtApex",
+            Code::SingletonMany => b"SingletonMany",
+            Code::NoApexNs => b"NoApexNs",
+            Code::CnameAndData => b"CnameAndData",
+            Code::BelowDname => b"BelowDname",
+            Code::NsTargetCname => b"NsTargetCname",
+            Code::ApexNsCname => b"ApexNsCname",
+            Code::NsTargetNoAddress => b"NsTargetNoAddress",
+            Code::MissingGlue => b"MissingGlue",
+            Code::ApexNsNoAddress => b"ApexNsNoAddress",
+            Code::SiblingGlue => b"SiblingGlue",
+            Code::NsTargetDname => b"NsTargetDname",
+            Code::ApexNsDname => b"ApexNsDname",
+            Code::MxTargetNoAddress => b"MxTargetNoAddress",
+            Code::SrvTargetNoAddress => b"SrvTargetNoAddress",
+            Code::MxTargetDname => b"MxTargetDname",
+            Code::SrvTargetDname => b"SrvTargetDname",
+            Code::Occluded => b"Occluded",
+            Code::MxTargetCname => b"MxTargetCname",
+            Code::SrvTargetCname => b"SrvTargetCname",
+            Code::BadOwnerName => b"BadOwnerName",
+            Code::BadTargetName => b"BadTargetName",
+            Code::NonTerminalWildcard => b"NonTerminalWildcard",
+            Code::RrsetTooBig => b"RrsetTooBig",
+            Code::TtlSetToPrior => b"TtlSetToPrior",
+            Code::DnskeyBelowApex => b"DnskeyBelowApex",
+            Code::Nsec3paramLimits => b"Nsec3paramLimits",
+            Code::Nsec3Owner => b"Nsec3Owner",
+            Code::DsDigestSha1 => b"DsDigestSha1",
+            Code::DeprecatedAlgorithm => b"DeprecatedAlgorithm",
+        }
+    }
+
+    /// Whether this is about the apex's SOA or NS: BIND then looks at no other name's targets.
+    pub fn ends_targets(&self) -> bool {
+        match self {
+            Code::NoSoa | Code::NoApexNs | Code::ApexNsCname | Code::ApexNsDname | Code::ApexNsNoAddress => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this is about where another name's NS, MX or SRV leads.
+    pub fn is_target(&self) -> bool {
+        match self {
+            Code::NsTargetCname
+            | Code::NsTargetDname
+            | Code::NsTargetNoAddress
+            | Code::MissingGlue
+            | Code::SiblingGlue
+            | Code::MxTargetCname
+            | Code::MxTargetDname
+            | Code::MxTargetNoAddress
+            | Code::SrvTargetCname
+            | Code::SrvTargetDname
+            | Code::SrvTargetNoAddress => true,
+            _ => false,
+        }
+    }
+
+    pub fn severity(&self) -> Severity {
+        match self {
+            Code::NoSoa
+            | Code::SoaNotAtApex
+            | Code::SingletonMany
+            | Code::NoApexNs
+            | Code::CnameAndData
+            | Code::ApexNsCname
+            | Code::ApexNsNoAddress
+            | Code::ApexNsDname
+            | Code::RrsetTooBig
+            | Code::Nsec3Owner => Severity::Error,
+            _ => Severity::Warning,
+        }
+    }
+}
+
+/// One finding: what, and the record it is about (an index into the zone; `usize::MAX` for the whole zone).
+#[derive(Clone, Copy, Drop)]
+pub struct Finding {
+    pub code: Code,
+    pub record: usize,
+    /// For a target: where its name starts in the record's data.
+    pub target_at: usize,
+    pub value: u32,
+}
+
+/// Findings, into the caller's array.
+#[derive(Drop)]
+struct Out<'f> {
+    list: &'f mut [Finding],
+    count: usize,
+    full: bool,
+}
+
+impl<'f> Out<'f> {
+    fn add(&mut self, code: Code, record: usize, target_at: usize, value: u32) {
+        if self.count < self.list.len() {
+            self.list[self.count] = Finding { code, record, target_at, value };
+            self.count += 1;
+        } else {
+            self.full = true;
+            // What refuses a zone is never left out: it takes the last place.
+            if let Severity::Error = code.severity() {
+                if self.count > 0 && self.count <= self.list.len() {
+                    self.list[self.count - 1] = Finding { code, record, target_at, value };
+                }
+            }
+        }
+    }
+}
+
+/// The first record at or after `name` in canonical order, by binary search.
+fn lower_bound(zone: &Zone, name: &[u8]) -> usize {
+    let (mut lo, mut hi) = (0usize, zone.len());
+    for _ in 0..64 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let below = match zone.get(mid) {
+            Some(rr) => compare_names(rr.owner, name) < 0,
+            None => false,
+        };
+        if below {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Which types are at `name`: (A or AAAA, CNAME, any record at all).
+fn types_at(zone: &Zone, name: &[u8]) -> (bool, bool, bool) {
+    let mut k = lower_bound(zone, name);
+    let (mut address, mut cname, mut any) = (false, false, false);
+    for _ in 0..65536 {
+        let Some(rr) = zone.get(k) else { break };
+        if compare_names(rr.owner, name) != 0 {
+            break;
+        }
+        any = true;
+        if rr.kind == 1 || rr.kind == 28 {
+            address = true;
+        }
+        if rr.kind == 5 {
+            cname = true;
+        }
+        k = k.saturating_add(1);
+    }
+    (address, cname, any)
+}
+
+/// Whether any record is at `name` or below it.
+fn exists(zone: &Zone, name: &[u8]) -> bool {
+    match zone.get(lower_bound(zone, name)) {
+        Some(rr) => in_zone(rr.owner, name),
+        None => false,
+    }
+}
+
+/// Which types answer for `name`, as a server finds them: (A or AAAA, CNAME). If the name doesn't exist, the
+/// wildcard at its closest encloser answers (RFC 4592 section 3.3.1).
+fn answers(zone: &Zone, name: &[u8]) -> (bool, bool) {
+    if exists(zone, name) {
+        let (address, cname, _) = types_at(zone, name);
+        return (address, cname);
+    }
+    // Up the ancestors, to the first that exists; then its `*` child.
+    let mut p: usize = 0;
+    for _ in 0..128 {
+        let Some(len) = name.get(p) else { return (false, false) };
+        if *len == 0 {
+            return (false, false);
+        }
+        p = p.saturating_add(1 + *len as usize);
+        let Some(ancestor) = name.get(p..) else { return (false, false) };
+        if exists(zone, ancestor) {
+            let mut wild = [0u8; 255];
+            if ancestor.len() + 2 > wild.len() {
+                return (false, false);
+            }
+            wild[0] = 1;
+            wild[1] = b'*';
+            for k in 0..ancestor.len() {
+                wild[2 + k] = ancestor[k];
+            }
+            let Some(w) = wild.get(..ancestor.len() + 2) else { return (false, false) };
+            let (address, cname, _) = types_at(zone, w);
+            return (address, cname);
+        }
+    }
+    (false, false)
+}
+
+/// Whether some NS record in the zone has `name` as its target: whether an address at `name` is glue.
+fn ns_target_of_any(zone: &Zone, name: &[u8]) -> bool {
+    for k in 0..zone.len() {
+        let Some(rr) = zone.get(k) else { break };
+        if rr.kind == 2 {
+            if let Some(t) = name_in(rr.data, 0) {
+                if compare_names(t, name) == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether one of the NS records of the cut at record `cut` has `name` as its target.
+fn ns_target_of(zone: &Zone, cut: usize, name: &[u8]) -> bool {
+    let Some(c) = zone.get(cut) else { return false };
+    let mut j = cut;
+    for _ in 0..65536 {
+        let Some(rr) = zone.get(j) else { break };
+        if compare_names(rr.owner, c.owner) != 0 {
+            break;
+        }
+        if rr.kind == 2 {
+            if let Some(t) = name_in(rr.data, 0) {
+                if compare_names(t, name) == 0 {
+                    return true;
+                }
+            }
+        }
+        j = j.saturating_add(1);
+    }
+    false
+}
+
+/// The name in `data` from `at`, to its end: (where it ends) or `None` if it isn't a name there.
+pub(crate) fn name_in(data: &[u8], at: usize) -> Option<&[u8]> {
+    let mut p = at;
+    for _ in 0..128 {
+        let len = *data.get(p)? as usize;
+        p = p.checked_add(1 + len)?;
+        if len == 0 {
+            return data.get(at..p);
+        }
+    }
+    None
+}
+
+/// Whether a label is a host name's (RFC 952, RFC 1123): letters, digits and `-`, not at its start or end.
+fn host_label(label: &[u8]) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    for i in 0..label.len() {
+        let c = label[i];
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'-';
+        if !ok {
+            return false;
+        }
+    }
+    label[0] != b'-' && label[label.len() - 1] != b'-'
+}
+
+/// Whether a name in wire form is a host name; `wildcard` allows `*` as its first label, `mailbox` any first label.
+fn host_name(name: &[u8], wildcard: bool, mailbox: bool) -> bool {
+    let mut p: usize = 0;
+    for i in 0..128 {
+        let Some(len) = name.get(p) else { return false };
+        let len = *len as usize;
+        if len == 0 {
+            return true;
+        }
+        let Some(label) = name.get(p + 1..p + 1 + len) else { return false };
+        let star = len == 1 && label[0] == b'*';
+        let ok = (i == 0 && ((wildcard && star) || mailbox)) || host_label(label);
+        if !ok {
+            return false;
+        }
+        p = p + 1 + len;
+    }
+    false
+}
+
+/// Whether a name has a `*` label that isn't its first.
+fn inner_star(name: &[u8]) -> bool {
+    let mut p: usize = 0;
+    for i in 0..128 {
+        let Some(len) = name.get(p) else { return false };
+        let len = *len as usize;
+        if len == 0 {
+            return false;
+        }
+        if i > 0 && len == 1 {
+            if let Some(c) = name.get(p + 1) {
+                if *c == b'*' {
+                    return true;
+                }
+            }
+        }
+        p = p.saturating_add(1 + len);
+    }
+    false
+}
+
+/// Whether a name's first label is an NSEC3 hash: 32 characters of base32hex, for SHA-1.
+fn hash_label(name: &[u8]) -> bool {
+    let Some(len) = name.first() else { return false };
+    if *len != 32 {
+        return false;
+    }
+    for i in 1..33 {
+        let Some(c) = name.get(i) else { return false };
+        let c = *c;
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'v') || (c >= b'A' && c <= b'V');
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn deprecated_algorithm(alg: u8) -> bool {
+    alg == 1 || alg == 3 || alg == 5 || alg == 6 || alg == 7 || alg == 12
+}
+
+/// Checks a finished zone. Returns how many findings went into `list`, and whether more were left out.
+pub fn check(zone: &Zone, list: &mut [Finding]) -> (usize, bool) {
+    let mut out = Out { list, count: 0, full: false };
+    let origin = zone.origin();
+    let n = zone.len();
+
+    let mut soa_at_apex = false;
+    let mut ns_at_apex = false;
+    // The zone cut and the DNAME that the current name is below, if any, as record indexes.
+    let mut cut: Option<usize> = None;
+    let mut dname: Option<usize> = None;
+    // The first record of the current name, and of the current RRset; and the RRset's size.
+    let mut name_start: usize = 0;
+    let mut rrset_start: usize = 0;
+    let mut rrset_bytes: usize = 0;
+    let mut rrset_count: usize = 0;
+    let mut rrset_too_big = false;
+    let mut rrset_sha1 = false;
+    let mut rrset_deprecated = false;
+    let mut star = false;
+
+    for k in 0..n {
+        let Some(rr) = zone.get(k) else { break };
+        let new_name = k == 0
+            || match zone.get(k - 1) {
+                Some(prev) => compare_names(prev.owner, rr.owner) != 0,
+                None => true,
+            };
+        let new_rrset = new_name
+            || match zone.get(k - 1) {
+                Some(prev) => prev.kind != rr.kind || (rr.kind == 46 && covered(&prev) != covered(&rr)),
+                None => true,
+            };
+        let apex = compare_names(rr.owner, origin) == 0;
+        if new_name {
+            name_start = k;
+            // Leaving a cut or a DNAME's subtree?
+            if let Some(c) = cut {
+                if let Some(cr) = zone.get(c) {
+                    if !in_zone(rr.owner, cr.owner) {
+                        cut = None;
+                    }
+                }
+            }
+            if let Some(d) = dname {
+                if let Some(dr) = zone.get(d) {
+                    if !in_zone(rr.owner, dr.owner) {
+                        dname = None;
+                    }
+                }
+            }
+            if dname.is_some() {
+                out.add(Code::BelowDname, k, 0, 0);
+            }
+            star = inner_star(rr.owner);
+            // CNAME beside other data at this name.
+            name_checks(zone, k, &mut out);
+        }
+        // BIND checks no names in what `$GENERATE` makes.
+        if star && !rr.generated && starts_block(zone, name_start, &rr) {
+            out.add(Code::NonTerminalWildcard, k, 0, 0);
+        }
+        if new_rrset {
+            rrset_start = k;
+            rrset_bytes = 0;
+            rrset_count = 0;
+            rrset_too_big = false;
+            rrset_sha1 = false;
+            rrset_deprecated = false;
+        }
+        rrset_bytes = rrset_bytes.saturating_add(rr.data.len());
+        rrset_count = rrset_count.saturating_add(1);
+        if rrset_bytes > 65535 && !rrset_too_big {
+            rrset_too_big = true;
+            out.add(Code::RrsetTooBig, k, 0, 0);
+        }
+        if rrset_count == 2 && (rr.kind == 6 || rr.kind == 5 || rr.kind == 39) {
+            singleton(zone, rrset_start, &mut out);
+        }
+
+        // Strictly below a zone cut, only glue is served: an address at a name that an NS record points at.
+        let below_cut = match cut {
+            Some(c) => match zone.get(c) {
+                Some(cr) => compare_names(rr.owner, cr.owner) != 0,
+                None => false,
+            },
+            None => false,
+        };
+        if below_cut && new_rrset {
+            let glue = (rr.kind == 1 || rr.kind == 28)
+                && match cut {
+                    Some(c) => ns_target_of(zone, c, rr.owner) || ns_target_of_any(zone, rr.owner),
+                    None => false,
+                };
+            if !glue {
+                out.add(Code::Occluded, k, 0, 0);
+            }
+        }
+        if !apex && cut.is_none() && rr.kind == 2 && new_name {
+            cut = Some(k);
+        }
+        if !apex && !below_cut && new_name && dname.is_none() && has_type(zone, k, 39) {
+            dname = Some(k);
+        }
+
+        // BIND looks for no targets of names below a cut or a DNAME, nor of anything but the NS at a cut.
+        let below_dname = match dname {
+            Some(d) => d < name_start,
+            None => false,
+        };
+        let hidden = below_cut || below_dname;
+        if rr.ttl_changed {
+            out.add(Code::TtlSetToPrior, k, 0, rr.prior_ttl);
+        }
+        // The owner of an A, WKS, MX or AAAA.
+        if (rr.kind == 1 || rr.kind == 11 || rr.kind == 15 || rr.kind == 28) && !rr.generated && !host_name(rr.owner, true, false) {
+            out.add(Code::BadOwnerName, k, 0, 0);
+        }
+        match rr.kind {
+            6 => {
+                if apex {
+                    soa_at_apex = true;
+                } else {
+                    out.add(Code::SoaNotAtApex, k, 0, 0);
+                }
+                // MNAME a host name, RNAME a mailbox.
+                let names = if rr.generated { None } else { name_in(rr.data, 0) };
+                if let Some(mname) = names {
+                    if !host_name(mname, false, false) {
+                        out.add(Code::BadTargetName, k, 0, 0);
+                    } else if let Some(rname) = name_in(rr.data, mname.len()) {
+                        if !host_name(rname, false, true) {
+                            out.add(Code::BadTargetName, k, mname.len(), 0);
+                        }
+                    }
+                }
+            }
+            2 => {
+                if apex {
+                    ns_at_apex = true;
+                }
+                ns_target(zone, k, &rr, apex, hidden, &mut out);
+            }
+            15 => target(zone, k, &rr, 2, hidden || cut.is_some(), &mut out),
+            33 => target(zone, k, &rr, 6, hidden || cut.is_some(), &mut out),
+            // AFSDB, RT, SVCB and HTTPS; and PTR where it names an address's host.
+            18 | 21 | 64 | 65 => target_name(k, &rr, 2, &mut out),
+            12 if in_zone(rr.owner, b"\x07in-addr\x04arpa\x00") || in_zone(rr.owner, b"\x03ip6\x04arpa\x00") => target_name(k, &rr, 0, &mut out),
+            43 => {
+                // Once per RRset for each, as BIND reports them.
+                // The algorithm first, then the digest, in BIND's order.
+                if let (Some(alg), Some(digest)) = (rr.data.get(2), rr.data.get(3)) {
+                    if deprecated_algorithm(*alg) && !rrset_deprecated {
+                        rrset_deprecated = true;
+                        out.add(Code::DeprecatedAlgorithm, k, 0, *alg as u32);
+                    }
+                    if *digest == 1 && !rrset_sha1 {
+                        rrset_sha1 = true;
+                        out.add(Code::DsDigestSha1, k, 0, 1);
+                    }
+                }
+            }
+            48 => {
+                if !apex {
+                    out.add(Code::DnskeyBelowApex, k, 0, 0);
+                }
+                if let Some(alg) = rr.data.get(3) {
+                    if deprecated_algorithm(*alg) && !rrset_deprecated {
+                        rrset_deprecated = true;
+                        out.add(Code::DeprecatedAlgorithm, k, 0, *alg as u32);
+                    }
+                }
+            }
+            50 => {
+                if !hash_label(rr.owner) {
+                    out.add(Code::Nsec3Owner, k, 0, 0);
+                }
+            }
+            51 => {
+                let iterations = match (rr.data.get(2), rr.data.get(3)) {
+                    (Some(h), Some(l)) => ((*h as u32) << 8) | (*l as u32),
+                    _ => 0,
+                };
+                let salt = match rr.data.get(4) {
+                    Some(s) => *s,
+                    None => 0,
+                };
+                if iterations > 0 || salt > 0 {
+                    out.add(Code::Nsec3paramLimits, k, 0, iterations);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !soa_at_apex {
+        out.add(Code::NoSoa, usize::MAX, 0, 0);
+    }
+    if !ns_at_apex {
+        out.add(Code::NoApexNs, usize::MAX, 0, 0);
+    }
+    (out.count, out.full)
+}
+
+/// The type an RRSIG covers.
+fn covered(rr: &Rr<'_>) -> u16 {
+    match (rr.data.first(), rr.data.get(1)) {
+        (Some(h), Some(l)) => ((*h as u16) << 8) | (*l as u16),
+        _ => 0,
+    }
+}
+
+/// Whether the name of record `k` has a record of `kind`.
+fn has_type(zone: &Zone, k: usize, kind: u16) -> bool {
+    let Some(rr) = zone.get(k) else { return false };
+    let mut j = k;
+    for _ in 0..65536 {
+        let Some(other) = zone.get(j) else { return false };
+        if compare_names(other.owner, rr.owner) != 0 {
+            return false;
+        }
+        if other.kind == kind {
+            return true;
+        }
+        j = j.saturating_add(1);
+    }
+    false
+}
+
+/// At a name: a CNAME beside anything but RRSIG, NSEC and NSEC3 (RFC 4035 section 2.5).
+fn name_checks(zone: &Zone, first: usize, out: &mut Out<'_>) {
+    let Some(rr) = zone.get(first) else { return };
+    // The first blocks to bring a CNAME, and other data.
+    let mut cname: Option<usize> = None;
+    let mut other: Option<usize> = None;
+    let mut j = first;
+    for _ in 0..65536 {
+        let Some(r) = zone.get(j) else { break };
+        if compare_names(r.owner, rr.owner) != 0 {
+            break;
+        }
+        if r.kind == 5 {
+            cname = earlier(cname, r.block);
+        } else if r.kind != 46 && r.kind != 47 && r.kind != 50 {
+            other = earlier(other, r.block);
+        }
+        j = j.saturating_add(1);
+    }
+    if let (Some(c), Some(o)) = (cname, other) {
+        // BIND finds it when it adds the later of the two blocks, and names that block's last line.
+        out.add(Code::CnameAndData, last_of_block(zone, first, if c > o { c } else { o }), 0, 0);
+    }
+}
+
+/// Whether a record is the first of its block, at the name of record `first`.
+fn starts_block(zone: &Zone, first: usize, rr: &Rr<'_>) -> bool {
+    let mut j = first;
+    for _ in 0..65536 {
+        let Some(r) = zone.get(j) else { return true };
+        if compare_names(r.owner, rr.owner) != 0 {
+            return true;
+        }
+        if r.block == rr.block && r.line < rr.line {
+            return false;
+        }
+        j = j.saturating_add(1);
+    }
+    true
+}
+
+fn earlier(best: Option<usize>, block: usize) -> Option<usize> {
+    match best {
+        Some(b) if b <= block => best,
+        _ => Some(block),
+    }
+}
+
+/// The record with the last line of `block`, at the name of record `first`, its first.
+fn last_of_block(zone: &Zone, first: usize, block: usize) -> usize {
+    let Some(rr) = zone.get(first) else { return first };
+    let mut found = first;
+    let mut line: usize = 0;
+    let mut j = first;
+    for _ in 0..65536 {
+        let Some(r) = zone.get(j) else { break };
+        if compare_names(r.owner, rr.owner) != 0 {
+            break;
+        }
+        if r.block == block && r.line >= line {
+            found = j;
+            line = r.line;
+        }
+        j = j.saturating_add(1);
+    }
+    found
+}
+
+/// An RRset of a type that allows one record has more: found, as BIND does, when the second is added.
+fn singleton(zone: &Zone, start: usize, out: &mut Out<'_>) {
+    let Some(rr) = zone.get(start) else { return };
+    let mut one: Option<usize> = None;
+    let mut two: Option<usize> = None;
+    let mut j = start;
+    for _ in 0..65536 {
+        let Some(r) = zone.get(j) else { break };
+        if r.kind != rr.kind || compare_names(r.owner, rr.owner) != 0 {
+            break;
+        }
+        match one {
+            Some(b) if b <= r.block => two = earlier(two, r.block),
+            _ => {
+                two = one;
+                one = Some(r.block);
+            }
+        }
+        j = j.saturating_add(1);
+    }
+    if let Some(b) = two {
+        // The name's records start before this RRset, if it has an SOA or NS.
+        let first = lower_bound(zone, rr.owner);
+        out.add(Code::SingletonMany, last_of_block(zone, first, b), 0, 0);
+    }
+}
+
+/// Where a name in the zone leads, as BIND looks for an address there.
+#[derive(Clone, Copy, Drop)]
+enum Leads {
+    Address,
+    Cname,
+    /// Below the DNAME at this index.
+    Dname(usize),
+    /// At or below a zone cut: someone else's to answer.
+    Cut,
+    Nowhere,
+}
+
+fn leads(zone: &Zone, name: &[u8]) -> Leads {
+    let origin_len = zone.origin().len();
+    // The names between the apex and this one, the highest first: the first DNAME or cut decides.
+    let mut starts = [0usize; 128];
+    let mut count: usize = 0;
+    let mut p: usize = 0;
+    for i in 0..128 {
+        if name.len().saturating_sub(p) <= origin_len {
+            break;
+        }
+        let Some(len) = name.get(p) else { break };
+        starts[i] = p;
+        count = i + 1;
+        p = p.saturating_add(1 + *len as usize);
+    }
+    for i in 0..count {
+        let Some(at) = starts.get(count - 1 - i) else { break };
+        let Some(above) = name.get(*at..) else { break };
+        let mut j = lower_bound(zone, above);
+        for _ in 0..65536 {
+            let Some(rr) = zone.get(j) else { break };
+            if compare_names(rr.owner, above) != 0 {
+                break;
+            }
+            if rr.kind == 2 {
+                return Leads::Cut;
+            }
+            if rr.kind == 39 && *at > 0 {
+                return Leads::Dname(j);
+            }
+            j = j.saturating_add(1);
+        }
+    }
+    let (address, cname) = answers(zone, name);
+    if cname {
+        Leads::Cname
+    } else if address {
+        Leads::Address
+    } else {
+        Leads::Nowhere
+    }
+}
+
+fn index(k: usize) -> u32 {
+    if k > 0xffff_ffff { u32::MAX } else { k as u32 }
+}
+
+/// BIND's check-names of a target: a host name, or the root. Not of what `$GENERATE` made.
+fn target_name(k: usize, rr: &Rr<'_>, at: usize, out: &mut Out<'_>) {
+    let Some(t) = name_in(rr.data, at) else { return };
+    if !rr.generated && !host_name(t, false, false) {
+        out.add(Code::BadTargetName, k, at, 0);
+    }
+}
+
+/// An MX's or SRV's target. Its name must be a host name, or the root; in the zone, it must have an address, unless
+/// `hidden`.
+fn target(zone: &Zone, k: usize, rr: &Rr<'_>, at: usize, hidden: bool, out: &mut Out<'_>) {
+    target_name(k, rr, at, out);
+    let Some(t) = name_in(rr.data, at) else { return };
+    if t.len() == 1 {
+        return;
+    }
+    if hidden || !in_zone(t, zone.origin()) {
+        return;
+    }
+    let mx = rr.kind == 15;
+    match leads(zone, t) {
+        Leads::Cname => out.add(if mx { Code::MxTargetCname } else { Code::SrvTargetCname }, k, at, 0),
+        Leads::Dname(d) => out.add(if mx { Code::MxTargetDname } else { Code::SrvTargetDname }, k, at, index(d)),
+        Leads::Nowhere => out.add(if mx { Code::MxTargetNoAddress } else { Code::SrvTargetNoAddress }, k, at, 0),
+        Leads::Address | Leads::Cut => {}
+    }
+}
+
+/// An NS's target: not a CNAME or below a DNAME; in the zone, with an address; below a zone cut, with glue.
+fn ns_target(zone: &Zone, k: usize, rr: &Rr<'_>, apex: bool, hidden: bool, out: &mut Out<'_>) {
+    target_name(k, rr, 0, out);
+    let Some(t) = name_in(rr.data, 0) else { return };
+    if hidden || !in_zone(t, zone.origin()) {
+        return;
+    }
+    match leads(zone, t) {
+        Leads::Cname => out.add(if apex { Code::ApexNsCname } else { Code::NsTargetCname }, k, 0, 0),
+        Leads::Dname(d) => out.add(if apex { Code::ApexNsDname } else { Code::NsTargetDname }, k, 0, index(d)),
+        Leads::Nowhere => out.add(if apex { Code::ApexNsNoAddress } else { Code::NsTargetNoAddress }, k, 0, 0),
+        Leads::Cut => {
+            // Only an address at the name itself is glue.
+            let (address, _, _) = types_at(zone, t);
+            if !address && !apex {
+                out.add(if in_zone(t, rr.owner) { Code::MissingGlue } else { Code::SiblingGlue }, k, 0, 0);
+            }
+        }
+        Leads::Address => {}
+    }
+}
