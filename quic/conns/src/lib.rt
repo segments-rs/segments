@@ -1,0 +1,350 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A QUIC server's connections, found and timed (docs/QUIC_SCALE.md, S1), so that the work a datagram brings is
+//! its own connection's and the timers that are due, never a visit to every connection.
+//!
+//! - `siphash24`: SipHash-2-4 (Aumasson and Bernstein, 2012), a keyed hash. Connection IDs that clients choose go
+//!   through it with a key the server drew, so no client can aim its IDs at one part of the index.
+//! - The index: open addressing with linear probing over a slice of `Entry` the caller gives, from a key's hash (a
+//!   connection ID, or a client's chosen ID with its address) to a connection's number; keys aren't kept, so the
+//!   caller checks each connection offered against its own state (docs/QUIC_SCALE.md, S5). Removal shifts the entries
+//!   after it back, so no tombstones build up and a search ends at the first empty entry.
+//! - The timers: a binary min-heap of connections by their next deadline, with each connection's place in the heap
+//!   kept beside it, so a deadline is set, moved or cleared in O(log n), and the earliest is at the top.
+//!
+//! Nothing here allocates: the caller gives every table, sized once. Every index is checked, so a table that
+//! breaks its own rules (a length the heap doesn't hold, a place that isn't the connection's) makes an operation
+//! do nothing, never read or write out of bounds.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The longest key: a client's chosen connection ID (at most 20 bytes) and its address (at most 28, sockaddr_in6).
+pub const KEY_MOST: usize = 48;
+/// A connection that has no deadline in the heap.
+pub const NOWHERE: u32 = 0xffff_ffff;
+
+fn word_le(m: &[u8], at: usize) -> u64 {
+    let mut w: u64 = 0;
+    for j in 0..8usize {
+        if at < m.len() && j < m.len() - at {
+            w = w | ((m[at + j] as u64) << ((8 * j) as u32));
+        }
+    }
+    w
+}
+
+fn rounds(v: &mut [u64; 4], n: usize) {
+    for _ in 0..n {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(13);
+        v[1] = v[1] ^ v[0];
+        v[0] = v[0].rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(16);
+        v[3] = v[3] ^ v[2];
+        v[0] = v[0].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(21);
+        v[3] = v[3] ^ v[0];
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17);
+        v[1] = v[1] ^ v[2];
+        v[2] = v[2].rotate_left(32);
+    }
+}
+
+/// SipHash-2-4 of `m` under `key`.
+pub fn siphash24(key: &[u8; 16], m: &[u8]) -> u64 {
+    let k0 = word_le(key, 0);
+    let k1 = word_le(key, 8);
+    let mut v = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d, k0 ^ 0x6c79_6765_6e65_7261, k1 ^ 0x7465_6462_7974_6573];
+    let blocks = m.len() / 8;
+    for b in 0..blocks {
+        let w = word_le(m, b.saturating_mul(8));
+        v[3] = v[3] ^ w;
+        rounds(&mut v, 2);
+        v[0] = v[0] ^ w;
+    }
+    // The last 0 to 7 bytes, and the length's low byte on top.
+    let rest = blocks.saturating_mul(8);
+    let last = word_le(m, rest) | ((m.len() as u64) << 56);
+    v[3] = v[3] ^ last;
+    rounds(&mut v, 2);
+    v[0] = v[0] ^ last;
+    v[2] = v[2] ^ 0xff;
+    rounds(&mut v, 4);
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+/// One place in the index: a key's hash and the connection it names (16 bytes). The key itself isn't kept: every
+/// connection the index offers is checked against the connection's own state by the caller.
+#[derive(Clone, Copy, Drop)]
+pub struct Entry {
+    pub hash: u64,
+    pub slot: u32,
+    pub used: bool,
+}
+
+pub const EMPTY: Entry = Entry { hash: 0, slot: 0, used: false };
+
+/// The most connections `candidates` offers for one key.
+pub const CANDIDATES: usize = 4;
+
+/// Where a hash's search starts in a table of `n`.
+fn home(hash: u64, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (hash % (n as u64)) as usize
+}
+
+/// The place after `i` in a table of `n`, round to the start.
+fn next(i: usize, n: usize) -> usize {
+    let j = i.saturating_add(1);
+    if j < n { j } else { 0 }
+}
+
+/// How far `to` is past `from`, round the table of `n` (both below `n`).
+fn ahead(from: usize, to: usize, n: usize) -> usize {
+    if to >= from {
+        to - from
+    } else if from - to <= n {
+        n - (from - to)
+    } else {
+        0
+    }
+}
+
+/// The hash a key is kept under, or None for a key of no bytes or more than KEY_MOST.
+pub fn key_hash(sip: &[u8; 16], key: &[u8]) -> Option<u64> {
+    if key.is_empty() || key.len() > KEY_MOST {
+        return None;
+    }
+    Some(siphash24(sip, key))
+}
+
+/// The connections the index has under `key`'s hash, into `out` (at most CANDIDATES): how many. Each is to be
+/// checked by the caller; all but one key in 2^64 that share a hash are the same key.
+pub fn candidates(t: &[Entry], sip: &[u8; 16], key: &[u8], out: &mut [u32; CANDIDATES]) -> usize {
+    let n = t.len();
+    let Some(hash) = key_hash(sip, key) else { return 0; };
+    let mut found: usize = 0;
+    let mut i = home(hash, n);
+    for _ in 0..n {
+        if i >= n || !t[i].used {
+            return found;
+        }
+        if t[i].hash == hash && found < CANDIDATES {
+            out[found] = t[i].slot;
+            found += 1;
+        }
+        i = next(i, n);
+    }
+    found
+}
+
+/// Where connection `slot`'s entry under `hash` is, if it is there.
+fn place(t: &[Entry], hash: u64, slot: u32) -> Option<usize> {
+    let n = t.len();
+    let mut i = home(hash, n);
+    for _ in 0..n {
+        if i >= n || !t[i].used {
+            return None;
+        }
+        if t[i].hash == hash && t[i].slot == slot {
+            return Some(i);
+        }
+        i = next(i, n);
+    }
+    None
+}
+
+/// Adds `key` for connection `slot`. False if that connection has it already, the key is too long or empty, or
+/// the table is full.
+pub fn insert(t: &mut [Entry], sip: &[u8; 16], key: &[u8], slot: u32) -> bool {
+    let n = t.len();
+    let Some(hash) = key_hash(sip, key) else { return false; };
+    if n == 0 || place(t, hash, slot).is_some() {
+        return false;
+    }
+    let mut i = home(hash, n);
+    for _ in 0..n {
+        if i >= n {
+            return false;
+        }
+        if !t[i].used {
+            t[i] = Entry { hash, slot, used: true };
+            return true;
+        }
+        i = next(i, n);
+    }
+    false
+}
+
+/// Removes connection `slot`'s `key`. False if it wasn't there.
+pub fn remove(t: &mut [Entry], sip: &[u8; 16], key: &[u8], slot: u32) -> bool {
+    let n = t.len();
+    let Some(hash) = key_hash(sip, key) else { return false; };
+    let Some(at) = place(t, hash, slot) else { return false; };
+    if at >= n {
+        return false;
+    }
+    t[at].used = false;
+    // Backward shift: each entry after the hole that may sit in it (its search starts at or before the hole) moves
+    // into it, and the hole moves on, until an empty place ends the run.
+    let mut hole = at;
+    let mut j = at;
+    for _ in 0..n {
+        j = next(j, n);
+        if j >= n || hole >= n || !t[j].used {
+            return true;
+        }
+        let start = home(t[j].hash, n);
+        if ahead(hole, j, n) <= ahead(start, j, n) {
+            t[hole] = t[j];
+            t[j].used = false;
+            hole = j;
+        }
+    }
+    true
+}
+
+/// Swaps the heap's places `a` and `b`, and the connections' records of where they are.
+fn swap(heap: &mut [u32], pos: &mut [u32], a: usize, b: usize) {
+    // Places are kept as u32, so no place reaches NOWHERE.
+    if a >= heap.len() || b >= heap.len() || a >= NOWHERE as usize || b >= NOWHERE as usize {
+        return;
+    }
+    let sa = heap[a];
+    let sb = heap[b];
+    heap[a] = sb;
+    heap[b] = sa;
+    if (sa as usize) < pos.len() {
+        pos[sa as usize] = b as u32;
+    }
+    if (sb as usize) < pos.len() {
+        pos[sb as usize] = a as u32;
+    }
+}
+
+/// The deadline of the connection at heap place `i`, or the latest there is if it's out of range.
+fn due(heap: &[u32], at: &[u64], i: usize) -> u64 {
+    if i < heap.len() && (heap[i] as usize) < at.len() {
+        at[heap[i] as usize]
+    } else {
+        0xffff_ffff_ffff_ffff
+    }
+}
+
+/// Moves the connection at place `i` toward the top while it is due before its parent.
+fn up(heap: &mut [u32], pos: &mut [u32], at: &[u64], i: usize) {
+    let mut i = i;
+    for _ in 0..64 {
+        if i == 0 {
+            return;
+        }
+        let parent = (i - 1) / 2;
+        if due(heap, at, i) < due(heap, at, parent) {
+            swap(heap, pos, i, parent);
+            i = parent;
+        } else {
+            return;
+        }
+    }
+}
+
+/// Moves the connection at place `i` toward the leaves while a child is due before it.
+fn down(heap: &mut [u32], pos: &mut [u32], at: &[u64], len: usize, i: usize) {
+    let mut i = i;
+    for _ in 0..64 {
+        if i >= len {
+            return;
+        }
+        let left = i.saturating_mul(2).saturating_add(1);
+        let right = left.saturating_add(1);
+        let mut least = i;
+        if left < len && due(heap, at, left) < due(heap, at, least) {
+            least = left;
+        }
+        if right < len && due(heap, at, right) < due(heap, at, least) {
+            least = right;
+        }
+        if least == i {
+            return;
+        }
+        swap(heap, pos, i, least);
+        i = least;
+    }
+}
+
+/// The heap of deadlines: `heap[..len]` holds connection numbers, `pos[c]` where connection `c` is in it (or
+/// `NOWHERE`), and `at[c]` its deadline.
+#[derive(Clone, Copy, Drop)]
+pub struct Timers {
+    pub len: usize,
+}
+
+impl Timers {
+    pub fn new() -> Timers {
+        Timers { len: 0 }
+    }
+
+    /// Sets connection `c`'s deadline to `t`, adding it to the heap or moving it there.
+    pub fn set(&mut self, heap: &mut [u32], pos: &mut [u32], at: &mut [u64], c: usize, t: u64) {
+        if c >= pos.len() || c >= at.len() || c >= NOWHERE as usize || self.len > heap.len() {
+            return;
+        }
+        let p = pos[c];
+        if (p as usize) < self.len && (p as usize) < heap.len() && heap[p as usize] as usize == c {
+            let earlier = t < at[c];
+            at[c] = t;
+            if earlier {
+                up(heap, pos, at, p as usize);
+            } else {
+                down(heap, pos, at, self.len, p as usize);
+            }
+            return;
+        }
+        if self.len >= heap.len() || self.len >= NOWHERE as usize {
+            return;
+        }
+        let i = self.len;
+        heap[i] = c as u32;
+        pos[c] = i as u32;
+        at[c] = t;
+        self.len = i + 1;
+        up(heap, pos, at, i);
+    }
+
+    /// Takes connection `c` out of the heap, if it is in it.
+    pub fn clear(&mut self, heap: &mut [u32], pos: &mut [u32], at: &mut [u64], c: usize) {
+        if c >= pos.len() || self.len > heap.len() || self.len == 0 {
+            return;
+        }
+        let p = pos[c] as usize;
+        if p >= self.len || heap[p] as usize != c {
+            return;
+        }
+        let last = self.len - 1;
+        swap(heap, pos, p, last);
+        self.len = last;
+        pos[c] = NOWHERE;
+        if p < last {
+            // The one moved into `p` may belong above it or below it.
+            down(heap, pos, at, last, p);
+            up(heap, pos, at, p);
+        }
+    }
+
+    /// The connection due first, and when.
+    pub fn first(&self, heap: &[u32], at: &[u64]) -> Option<(usize, u64)> {
+        if self.len == 0 || heap.is_empty() || (heap[0] as usize) >= at.len() {
+            return None;
+        }
+        Some((heap[0] as usize, at[heap[0] as usize]))
+    }
+}
