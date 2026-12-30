@@ -1,0 +1,328 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! EC-KCDSA (TTAK.KO-12.0015, ISO/IEC 14888-3), Korea's signatures on elliptic curves, on P-224 and P-256. **It isn't ECDSA:** its public
+//! keys are made in another way, as the base point times 1/d, and the start of the public key is hashed before the message.
+//!
+//! The one-time secret comes from RFC 6979's generator, of the key and the message's hash, so no random bytes are needed. The standard lets
+//! the signer choose it.
+//!
+//! No branch or memory address depends on a private key or on a one-time secret, but for cases whose chance is below 2^-30: that a number
+//! has to be drawn again. Checking a signature handles only public data, and is faster for not hiding it.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod curves;
+#[cfg(test)]
+mod tests;
+
+use has160::Has160;
+use hashes::{Hash, Hasher};
+use lsh::Lsh256;
+use weierstrass::{is_zero, Limbs, Point, Secrets, DRAWS};
+
+/// The longest private key and half of a signature in bytes: those of `curves::P256`.
+pub const SIZE: usize = 32;
+/// The longest public key in bytes.
+pub const PUBLIC: usize = 65;
+
+/// One of the curves in the module `curves`.
+#[derive(Clone, Copy, Drop)]
+pub struct Curve {
+    inner: weierstrass::Curve,
+}
+
+impl Curve {
+    /// The length of a private key and of the second half of a signature in bytes: 28 or 32.
+    pub fn size(&self) -> usize
+        ensures { (28 ≤ result) × (result ≤ 32) }
+    {
+        // The highest limb of P-224's prime is only half as long.
+        if self.inner.p.limbs[3] >> 32 == 0 { 28 } else { 32 }
+    }
+}
+
+/// The hash that a signature is made with. It hashes twice: the message, and the one-time value.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kind {
+    Sha224,
+    Sha256,
+    /// LSH-256-224.
+    Lsh224,
+    /// LSH-256-256.
+    Lsh256,
+    /// HAS-160, only to check old signatures with.
+    Has160,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum State {
+    Sha(Hasher),
+    Lsh(Lsh256),
+    Has(Has160),
+}
+
+impl Kind {
+    /// How long its digest is.
+    pub fn size(self) -> usize
+        ensures { (20 ≤ result) × (result ≤ 32) }
+    {
+        match self {
+            Kind::Sha224 | Kind::Lsh224 => 28,
+            Kind::Sha256 | Kind::Lsh256 => 32,
+            Kind::Has160 => 20,
+        }
+    }
+
+    /// How long a block of it is.
+    pub fn block(self) -> usize
+        ensures { (64 ≤ result) × (result ≤ 128) }
+    {
+        match self {
+            Kind::Lsh224 | Kind::Lsh256 => 128,
+            _ => 64,
+        }
+    }
+
+    fn start(self) -> State {
+        match self {
+            Kind::Sha224 => State::Sha(Hasher::new(Hash::Sha224)),
+            Kind::Sha256 => State::Sha(Hasher::new(Hash::Sha256)),
+            Kind::Lsh224 => State::Lsh(Lsh256::new224()),
+            Kind::Lsh256 => State::Lsh(Lsh256::new()),
+            Kind::Has160 => State::Has(Has160::new()),
+        }
+    }
+}
+
+impl State {
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            State::Sha(s) => s.update(data),
+            State::Lsh(s) => s.update(data),
+            State::Has(s) => s.update(data),
+        }
+    }
+
+    /// The digest, and what is behind its end.
+    fn finish(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        match self {
+            State::Sha(s) => put(s.finish().bytes(), &mut out),
+            State::Lsh(s) => out = s.finish(),
+            State::Has(s) => put(s.finish().as_slice(), &mut out),
+        }
+        out
+    }
+}
+
+fn put(from: &[u8], out: &mut [u8; 32]) {
+    for i in 0..32usize {
+        if i < from.len() {
+            out[i] = from[i];
+        }
+    }
+}
+
+/// The last `most` bytes of the digest, which are all of it if it isn't longer. The others are zeros at the end.
+fn cut(kind: Kind, digest: &[u8; 32], most: usize) -> ([u8; 32], usize)
+    ensures { (1 ≤ most) → (1 ≤ result.1) × (result.1 ≤ 32) }
+{
+    let size = kind.size();
+    let skip = if size > most { size - most } else { 0 };
+    let mut out = [0u8; 32];
+    for i in 0..32usize {
+        if i < size - skip {
+            out[i] = digest[(skip + i) % 32];
+        }
+    }
+    (out, size - skip)
+}
+
+/// A message in the making, which takes its text in parts. `PublicKey::message` begins it: the key is a part of what is hashed. Only that
+/// key or its private one can end it: with another the signature is wrong.
+#[derive(Clone, Copy, Drop)]
+pub struct Message {
+    kind: Kind,
+    state: State,
+}
+
+impl Message {
+    pub fn update(&mut self, data: &[u8]) {
+        self.state.update(data);
+    }
+}
+
+/// A private key.
+#[derive(Clone, Copy, Drop)]
+pub struct PrivateKey {
+    curve: Curve,
+    d: Limbs,
+}
+
+impl PrivateKey {
+    /// A private key, as long as the curve's `size`, the highest byte first. `None` if it has another length, or isn't from 1 to the
+    /// order less 1. To make a new one, take the bytes from the system's random generator.
+    pub fn new(curve: Curve, bytes: &[u8]) -> Option<PrivateKey> {
+        if bytes.len() != curve.size() {
+            return None;
+        }
+        let d = curve.inner.number(bytes);
+        if curve.inner.in_range(&d) { Some(PrivateKey { curve, d }) } else { None }
+    }
+
+    /// Its curve.
+    pub fn curve(&self) -> Curve {
+        self.curve
+    }
+
+    /// Its public key: the base point times 1/d.
+    pub fn public_key(&self) -> PublicKey {
+        let c = &self.curve.inner;
+        let k = c.k();
+        let turned = c.n.leave(k, &c.n.invert(k, &c.n.enter(k, &self.d)));
+        let (x, y) = c.affine(&c.times(&turned, &c.base()));
+        PublicKey { curve: self.curve, x, y }
+    }
+
+    /// Signs a message that this key's public key began. `r` gets the first half of the signature, whose length is the result: that of
+    /// the digest, and at most the curve's `size`. `s` gets the second one. `None` if `s` isn't as long as the curve's `size`.
+    pub fn sign(&self, message: Message, r: &mut [u8; 32], s: &mut [u8]) -> Option<usize> {
+        let c = &self.curve.inner;
+        let n = &c.n;
+        let size = self.curve.size();
+        if s.len() != size {
+            return None;
+        }
+        let digest = message.state.finish();
+        // By a name of its own: see `Secrets::apart`.
+        let mut secrets = Secrets::apart(c, Hash::Sha256, &self.d, &c.number(&digest), b"EC-KCDSA");
+        for _ in 0..DRAWS {
+            let mut once = secrets.next(c);
+            if size == 28 {
+                once[3] = once[3] & 0xffffffff;
+            }
+            if c.in_range(&once) {
+                let (x, _) = c.affine(&c.times(&once, &c.base()));
+                let (half, len) = self.curve.half(message.kind, &x);
+                let e = self.curve.mixed(message.kind, &digest, &half);
+                // s = d·(once - e) modulo the order.
+                let v = n.mul(c.k(), &n.enter(c.k(), &self.d), &n.sub(&once, &e));
+                if !is_zero(&v) {
+                    *r = half;
+                    c.write(&v, s);
+                    return Some(len);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Curve {
+    /// The first half of a signature: the hash of the one-time point's x.
+    fn half(&self, kind: Kind, x: &Limbs) -> ([u8; 32], usize)
+        ensures { result.1 ≤ 32 }
+    {
+        let mut bytes = [0u8; 32];
+        let size = self.size();
+        self.inner.write(&self.inner.p.leave(self.inner.k(), x), &mut bytes[..size]);
+        let mut h = kind.start();
+        h.update(&bytes[..size]);
+        cut(kind, &h.finish(), size)
+    }
+
+    /// The first half and the message's digest, one bit against the other, as a number below the order.
+    fn mixed(&self, kind: Kind, digest: &[u8; 32], half: &[u8; 32]) -> Limbs {
+        let (own, len) = cut(kind, digest, self.size());
+        let mut both = [0u8; 32];
+        for i in 0..32usize {
+            both[i] = own[i] ^ half[i];
+        }
+        self.inner.n.once(&self.inner.number(&both[..len]))
+    }
+}
+
+/// A public key: a point of the curve.
+#[derive(Clone, Copy, Drop)]
+pub struct PublicKey {
+    curve: Curve,
+    x: Limbs,
+    y: Limbs,
+}
+
+impl PublicKey {
+    /// A public key as certificates have it: 04, x and y, the highest byte of each first. `None` if it has another length or form, or
+    /// isn't a point of the curve.
+    pub fn new(curve: Curve, bytes: &[u8]) -> Option<PublicKey> {
+        let size = curve.size();
+        let c = &curve.inner;
+        if bytes.len() != 2 * size + 1 || bytes[0] != 4 {
+            return None;
+        }
+        let point = c.point(&c.number(&bytes[1..size + 1]), &c.number(&bytes[size + 1..]))?;
+        Some(PublicKey { curve, x: point.x, y: point.y })
+    }
+
+    /// Its curve.
+    pub fn curve(&self) -> Curve {
+        self.curve
+    }
+
+    /// Writes it as `new` reads it. False if `out` isn't one byte longer than twice the curve's `size`.
+    pub fn write(&self, out: &mut [u8]) -> bool {
+        let c = &self.curve.inner;
+        let size = self.curve.size();
+        if out.len() != 2 * size + 1 {
+            return false;
+        }
+        out[0] = 4;
+        c.write(&c.p.leave(c.k(), &self.x), &mut out[1..size + 1]);
+        c.write(&c.p.leave(c.k(), &self.y), &mut out[size + 1..]);
+        true
+    }
+
+    /// Begins a message, to be signed by this key's private key, or to check a signature with. The first block of the hash is the start
+    /// of the key, and zeros if the key is shorter.
+    pub fn message(&self, kind: Kind) -> Message {
+        let c = &self.curve.inner;
+        let size = self.curve.size();
+        let mut start = [0u8; 128];
+        c.write(&c.p.leave(c.k(), &self.x), &mut start[..size]);
+        c.write(&c.p.leave(c.k(), &self.y), &mut start[size..2 * size]);
+        let mut state = kind.start();
+        state.update(&start[..kind.block()]);
+        Message { kind, state }
+    }
+
+    /// Whether r and s are this key's signature for a message that `message` of the same key began.
+    pub fn verify(&self, message: Message, r: &[u8], s: &[u8]) -> bool {
+        self.verify_digest(message.kind, &message.state.finish(), r, s)
+    }
+
+    /// The same for a digest that somebody else made, of the block that `message` begins with and then the message. What is behind the
+    /// digest's end has to be zeros.
+    pub fn verify_digest(&self, kind: Kind, digest: &[u8; 32], r: &[u8], s: &[u8]) -> bool {
+        let c = &self.curve.inner;
+        let size = self.curve.size();
+        let len = if kind.size() > size { size } else { kind.size() };
+        if r.len() != len || s.len() != size {
+            return false;
+        }
+        let v = c.number(s);
+        if !c.in_range(&v) {
+            return false;
+        }
+        let mut half = [0u8; 32];
+        put(r, &mut half);
+        let e = self.curve.mixed(kind, digest, &half);
+        let point = c.times_both(&e, &v, &Point { x: self.x, y: self.y, z: c.p.one });
+        if is_zero(&point.z) {
+            return false;
+        }
+        let (x, _) = c.affine(&point);
+        let (own, _) = self.curve.half(kind, &x);
+        own == half
+    }
+}
