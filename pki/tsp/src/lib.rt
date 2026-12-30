@@ -1,0 +1,369 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Time stamps (RFC 3161). An authority signs the hash of some bytes together with the time, so that everybody can see that the
+//! bytes existed then. A signature with a stamp over it stays good after its certificate has ended.
+//!
+//! ```
+//! let question = tsp::request(sha256, imprint, None, Some(&nonce), true)?;
+//! // Sent with HTTP, as application/timestamp-query.
+//! let Reply::Token(der) = tsp::reply(answer)? else { return };
+//! let stamp = tsp::read(der)?;
+//! if stamp.is_of(document, &Sbox::ukraine())? { … }
+//! let authority = stamp.signer(&certificates)?;
+//! ```
+//!
+//! **A stamp often comes without its authority's certificate:** most do in Ukraine. `signer` then looks among those that the
+//! caller has, and `Fault::NoCertificate` says that none of them is the one. That isn't a wrong stamp, and it isn't a right one
+//! either: the time is unconfirmed until the certificate is found.
+//!
+//! `signer` only says whose signature it is. `certpath` says whether that authority is to be trusted, with
+//! `certificate::TIME_STAMPS` as the purpose.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use certificate::{Certificate, MOST};
+use cms::{Signed, Signer};
+use gost28147::Sbox;
+use refusals::{one, only, Id, Refusal};
+use signature::PublicKey;
+
+// The identifiers are written as their standards write them, and `readable` makes the bytes when the crate is built.
+// The number after `::<` is how many bytes that comes to, and a wrong one stops the build.
+
+/// id-ct-TSTInfo (RFC 3161), the kind of content that a stamp is.
+pub const STAMP: &[u8] = &readable::oid::<11>(b"1.2.840.113549.1.9.16.1.4");
+/// The parameters that the three SHA-2 identifiers come with: DER's NULL, a tag and a length of 0.
+const NULL: &[u8] = b"\x05\x00";
+/// How a request names the hash of what is stamped: the contents of an AlgorithmIdentifier. SHA-256, SHA-384 and
+/// SHA-512, each with NULL after it.
+pub const SHA256: &[u8] = &readable::joined::<13>(&readable::oid_element::<11>(b"2.16.840.1.101.3.4.2.1"), NULL);
+pub const SHA384: &[u8] = &readable::joined::<13>(&readable::oid_element::<11>(b"2.16.840.1.101.3.4.2.2"), NULL);
+pub const SHA512: &[u8] = &readable::joined::<13>(&readable::oid_element::<11>(b"2.16.840.1.101.3.4.2.3"), NULL);
+/// GOST 34.311, and DSTU 7564 (Kupyna) with 256, 384 and 512 bits, each with nothing after it.
+pub const GOST34311: &[u8] = &readable::oid_element::<12>(b"1.2.804.2.1.1.1.1.2.1");
+pub const KUPYNA256: &[u8] = &readable::oid_element::<13>(b"1.2.804.2.1.1.1.1.2.2.1");
+pub const KUPYNA384: &[u8] = &readable::oid_element::<13>(b"1.2.804.2.1.1.1.1.2.2.2");
+pub const KUPYNA512: &[u8] = &readable::oid_element::<13>(b"1.2.804.2.1.1.1.1.2.2.3");
+
+/// An extendedKeyUsage that has nothing but `certificate::TIME_STAMPS`: id-kp-timeStamping (RFC 3161).
+const STAMPS_ONLY: &[u8] = &readable::oid_element::<10>(b"1.3.6.1.5.5.7.3.8");
+
+/// What an authority sent back.
+#[derive(Clone, Copy, Drop)]
+pub enum Reply<'a> {
+    /// A stamp, for `read`.
+    Token(&'a [u8]),
+    /// There is none, for this reason. The text is the authority's own, in UTF-8 if it kept to the standard. Nobody signed it.
+    Refused(Failure, Option<&'a [u8]>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Failure {
+    Algorithm,
+    BadRequest,
+    BadFormat,
+    NoTime,
+    Policy,
+    Extension,
+    NoInformation,
+    System,
+    /// It says no, and not why.
+    Unnamed,
+}
+
+impl Failure {
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Failure::Algorithm => b"the authority doesn't know the hash",
+            Failure::BadRequest => b"the authority doesn't allow such a request",
+            Failure::BadFormat => b"the authority couldn't read the request",
+            Failure::NoTime => b"the authority's clock isn't available",
+            Failure::Policy => b"the authority doesn't have the policy",
+            Failure::Extension => b"the authority doesn't know an extension",
+            Failure::NoInformation => b"the authority can't say more",
+            Failure::System => b"the authority has a fault",
+            Failure::Unnamed => b"the authority gave no reason",
+        }
+    }
+}
+
+/// A time stamp. The slices are parts of its DER.
+#[derive(Clone, Copy, Drop)]
+pub struct Stamp<'a> {
+    pub signed: Signed<'a>,
+    pub by: Signer<'a>,
+    /// What is signed: the TSTInfo.
+    pub info: &'a [u8],
+    /// The rules that the authority works by, an identifier.
+    pub policy: &'a [u8],
+    /// The hash of what is stamped: the contents of its AlgorithmIdentifier, and the hash itself.
+    pub hash: &'a [u8],
+    pub imprint: &'a [u8],
+    /// The stamp's number, the contents of an INTEGER.
+    pub serial: &'a [u8],
+    /// The time, in seconds since 1970, and millionths of a second after that.
+    pub time: u64,
+    pub micros: u32,
+    /// How far off the time can be, in millionths of a second.
+    pub accuracy: Option<u64>,
+    /// Whether the authority's stamps stand in the order of their times, even where those are closer than the accuracy.
+    pub ordered: bool,
+    /// What the request had, the contents of an INTEGER.
+    pub nonce: Option<&'a [u8]>,
+    /// What the authority calls itself, a general name.
+    pub authority: Option<&'a [u8]>,
+    /// The first critical extension that isn't known here. Such a stamp must not be relied on.
+    pub unknown: Option<Id>,
+}
+
+/// Why it isn't known whose stamp it is.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Fault {
+    /// None of the certificates is the signer's.
+    NoCertificate,
+    /// The signer's certificate isn't one for time stamps only.
+    Purpose,
+    /// The signature isn't right, or can't be checked.
+    Refused(Refusal),
+}
+
+impl Fault {
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Fault::NoCertificate => b"the certificate of the stamp's authority isn't at hand",
+            Fault::Purpose => b"it was made with a certificate that isn't for time stamps only",
+            Fault::Refused(r) => r.text(),
+        }
+    }
+}
+
+/// Takes an authority's answer apart (TimeStampResp).
+pub fn reply<'a>(der: &'a [u8]) -> Result<Reply<'a>, Refusal> {
+    let (status, token) = one(only(der, der::SEQUENCE)?, der::SEQUENCE)?;
+    let (number, rest) = one(status, der::INTEGER)?;
+    match der::small(number) {
+        // Granted, and granted with changes, which the caller sees in the stamp.
+        Some(0) | Some(1) => {
+            only(token, der::SEQUENCE)?;
+            return Ok(Reply::Token(token));
+        }
+        Some(_) => {}
+        None => return Err(Refusal::Malformed),
+    }
+    let (text, rest) = match der::expect(rest, der::SEQUENCE) {
+        Some((texts, rest)) => match der::expect(texts, der::UTF8_STRING) {
+            Some((t, _)) => (Some(t), rest),
+            None => (None, rest),
+        },
+        None => (None, rest),
+    };
+    let mut why = Failure::Unnamed;
+    if !rest.is_empty() {
+        let Some((_, b)) = der::bits(only(rest, der::BIT_STRING)?) else { return Err(Refusal::Malformed) };
+        let names = [
+            (0usize, Failure::Algorithm), (2, Failure::BadRequest), (5, Failure::BadFormat), (14, Failure::NoTime), (15, Failure::Policy),
+            (16, Failure::Extension), (17, Failure::NoInformation), (25, Failure::System),
+        ];
+        for (bit, name) in names {
+            if why == Failure::Unnamed && bit / 8 < b.len() && b[bit / 8] & (128u8 >> (bit % 8) as u32) != 0 {
+                why = name;
+            }
+        }
+    }
+    Ok(Reply::Refused(why, text))
+}
+
+/// Takes a stamp apart (TimeStampToken).
+pub fn read<'a>(der: &'a [u8]) -> Result<Stamp<'a>, Refusal> {
+    let signed = cms::read(der)?;
+    if signed.kind != STAMP {
+        return Err(Refusal::Unsupported(Id::new(signed.kind)));
+    }
+    let by = signed.only_signer()?;
+    let Some(info) = signed.content else { return Err(Refusal::Malformed) };
+    let (version, rest) = one(only(info, der::SEQUENCE)?, der::INTEGER)?;
+    if der::small(version) != Some(1) {
+        return Err(Refusal::Malformed);
+    }
+    let (policy, rest) = one(rest, der::OBJECT_IDENTIFIER)?;
+    let (what, rest) = one(rest, der::SEQUENCE)?;
+    let (hash, own) = one(what, der::SEQUENCE)?;
+    let imprint = only(own, der::OCTET_STRING)?;
+    let (serial, rest) = one(rest, der::INTEGER)?;
+    let (t, rest) = one(rest, der::GENERALIZED_TIME)?;
+    let Some((time, micros)) = moment(t) else { return Err(Refusal::Malformed) };
+    let mut out = Stamp {
+        signed, by, info, policy, hash, imprint, serial, time, micros,
+        accuracy: None, ordered: false, nonce: None, authority: None, unknown: None,
+    };
+    let mut rest = rest;
+    if let Some((a, after)) = der::expect(rest, der::SEQUENCE) {
+        out.accuracy = Some(accuracy(a)?);
+        rest = after;
+    }
+    if let Some((v, after)) = der::expect(rest, der::BOOLEAN) {
+        // DER leaves out the value that stands for nothing, and some authorities write it.
+        out.ordered = match der::boolean(v) {
+            Some(v) => v,
+            None => return Err(Refusal::Malformed),
+        };
+        rest = after;
+    }
+    if let Some((n, after)) = der::expect(rest, der::INTEGER) {
+        out.nonce = Some(n);
+        rest = after;
+    }
+    if let Some((name, after)) = der::expect(rest, der::context(0, true)) {
+        out.authority = Some(name);
+        rest = after;
+    }
+    if let Some((list, after)) = der::expect(rest, der::context(1, true)) {
+        let mut left = list;
+        for _ in 0..MOST {
+            if left.is_empty() {
+                break;
+            }
+            let (this, more) = certificate::next(left)?;
+            if this.critical && out.unknown.is_none() {
+                out.unknown = Some(Id::new(this.id));
+            }
+            left = more;
+        }
+        if !left.is_empty() {
+            return Err(Refusal::TooLarge);
+        }
+        rest = after;
+    }
+    if rest.is_empty() { Ok(out) } else { Err(Refusal::Malformed) }
+}
+
+/// A GeneralizedTime that may have a fraction of a second: the seconds since 1970, and millionths.
+fn moment(contents: &[u8]) -> Option<(u64, u32)> {
+    if contents.len() < 15 || contents[contents.len() - 1] != b'Z' {
+        return None;
+    }
+    let mut whole = [b'Z'; 15];
+    for i in 0..14usize {
+        whole[i] = contents[i];
+    }
+    let seconds = der::seconds(der::generalized_time(&whole)?)?;
+    let mut micros = 0u32;
+    if contents.len() > 15 {
+        // A point, and digits of which the last isn't 0.
+        let last = contents[contents.len() - 2];
+        if contents[14] != b'.' || contents.len() < 17 || last == b'0' {
+            return None;
+        }
+        let mut unit = 100_000u32;
+        for i in 15..contents.len() - 1 {
+            let d = contents[i];
+            if d < b'0' || d > b'9' {
+                return None;
+            }
+            micros = micros.saturating_add(unit.saturating_mul((d - b'0') as u32));
+            unit = unit / 10;
+        }
+    }
+    Some((seconds, micros))
+}
+
+/// Accuracy in millionths of a second: seconds, thousandths and millionths, each of which may be missing.
+fn accuracy(b: &[u8]) -> Result<u64, Refusal> {
+    let mut rest = b;
+    let mut out = 0u64;
+    for (tag, unit, most) in [(der::INTEGER, 1_000_000u64, 0xffff_ffffu64), (der::context(0, false), 1000, 999), (der::context(1, false), 1, 999)] {
+        if let Some((n, after)) = der::expect(rest, tag) {
+            match der::small(n) {
+                Some(n) => if n > most { return Err(Refusal::Malformed) } else { out = out.saturating_add(n.saturating_mul(unit)) },
+                None => return Err(Refusal::Malformed),
+            }
+            rest = after;
+        }
+    }
+    if rest.is_empty() { Ok(out) } else { Err(Refusal::Malformed) }
+}
+
+impl<'a> Stamp<'a> {
+    /// Whether these are the bytes that were stamped. For a signature's time stamp those are the signature's. GOST 34.311 needs a
+    /// substitution, which is `Sbox::ukraine()` in everything that providers make.
+    pub fn is_of(&self, data: &[u8], sbox: &Sbox) -> Result<bool, Refusal> {
+        if let Ok(hash) = signature::hash_in(self.hash) {
+            if hash.is_broken() {
+                return Err(Refusal::WeakHash);
+            }
+        }
+        cms::is_hash(self.hash, sbox, data, self.imprint)
+    }
+
+    /// The authority's certificate, from those in the stamp or else from `candidates`. The stamp's signature is right for it.
+    pub fn signer(&self, candidates: &[Certificate<'a>]) -> Result<Certificate<'a>, Fault> {
+        let own = match self.signed.all_certificates() {
+            Ok(own) => own,
+            Err(r) => return Err(Fault::Refused(r)),
+        };
+        let mut fault = Fault::NoCertificate;
+        for list in [own.as_slice(), candidates] {
+            for i in 0..list.len() {
+                let c = list[i];
+                if !self.by.may_be(&c) {
+                    continue;
+                }
+                match self.check(&c) {
+                    Ok(()) => return Ok(c),
+                    Err(f) => if fault == Fault::NoCertificate { fault = f },
+                }
+            }
+        }
+        Err(fault)
+    }
+
+    fn check(&self, c: &Certificate<'a>) -> Result<(), Fault> {
+        match self.by.is_bound_to(c) {
+            Ok(Some(true)) => {}
+            // Another certificate for the same name.
+            Ok(Some(false)) => return Err(Fault::NoCertificate),
+            // RFC 3161 section 2.4.2: a stamp has to say which certificate it was made with.
+            Ok(None) => return Err(Fault::Refused(Refusal::Malformed)),
+            Err(r) => return Err(Fault::Refused(r)),
+        }
+        // RFC 3161 section 2.3: the certificate is for time stamps and nothing else, and that is critical. Whoever has a key for
+        // something else can't make time stamps with it then.
+        let e = &c.extensions;
+        if e.purposes != Some(STAMPS_ONLY) || !e.purposes_critical || !(e.allows(certificate::DIGITAL_SIGNATURE) || e.allows(certificate::NON_REPUDIATION)) {
+            return Err(Fault::Purpose);
+        }
+        let key = match PublicKey::read(c.key) {
+            Ok(key) => key,
+            Err(r) => return Err(Fault::Refused(r)),
+        };
+        match self.by.verify(STAMP, self.info, &key) {
+            Ok(()) => Ok(()),
+            Err(r) => Err(Fault::Refused(r)),
+        }
+    }
+}
+
+/// Writes a request for a stamp: for a hash, named by the contents of its AlgorithmIdentifier. The nonce is a random number, by
+/// which the answer can be told from an old one. Some authorities send their certificate only if they are asked to.
+pub fn request(hash: &[u8], imprint: &[u8], policy: Option<&[u8]>, nonce: Option<&[u8]>, with_certificate: bool) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    let mut done = der::write_small(&mut out, 1);
+    let start = out.len();
+    done = done && der::write(&mut out, der::SEQUENCE, hash) && der::write(&mut out, der::OCTET_STRING, imprint)
+        && der::enclose(&mut out, start, der::SEQUENCE);
+    if let Some(id) = policy {
+        done = done && der::write(&mut out, der::OBJECT_IDENTIFIER, id);
+    }
+    if let Some(n) = nonce {
+        done = done && der::write_unsigned(&mut out, n);
+    }
+    if with_certificate {
+        done = done && der::write(&mut out, der::BOOLEAN, &[0xff]);
+    }
+    if done && der::enclose(&mut out, 0, der::SEQUENCE) { Ok(out) } else { Err(Refusal::NoMemory) }
+}
