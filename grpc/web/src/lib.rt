@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! gRPC-Web (https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md), sans IO: gRPC as a page in a browser can
+//! call it. A browser shows a page no HTTP trailers, so a reply's status travels in the body, in a frame of its own
+//! after the messages, whose flag byte is 0x80. The rest is gRPC's: this crate says which requests are such calls,
+//! writes that frame, and turns the protocol's text form (`application/grpc-web-text`, base64) into bytes and back.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use hpack::{encode, Fields, LIST_FIELDS};
+
+/// The two forms of a body.
+#[derive(Clone, Copy, Drop)]
+pub enum Form {
+    /// `application/grpc-web`: the frames as they are.
+    Binary,
+    /// `application/grpc-web-text`: the frames in base64.
+    Text,
+}
+
+/// What a request is.
+#[derive(Clone, Copy, Drop)]
+pub enum Checked {
+    /// Not gRPC-Web, by its content-type.
+    NotWeb,
+    /// A call to answer.
+    Call(Form, grpc::Call),
+    /// Refused before it starts, with this HTTP status (405: not POST).
+    Http(u16),
+    /// Refused before it starts, with this gRPC status, as `grpc::Checked::Status`.
+    Status(Form, u32),
+}
+
+fn starts(v: &[u8], with: &[u8]) -> bool {
+    v.len() >= with.len() && &v[..with.len()] == with
+}
+
+/// The form that a content-type names: `application/grpc-web` or `application/grpc-web-text`, or either with
+/// `+format` or `;parameters`.
+pub fn form_of(content_type: &[u8]) -> Option<Form> {
+    let text = b"application/grpc-web-text".as_slice();
+    let binary = b"application/grpc-web".as_slice();
+    let (form, n) = if starts(content_type, text) {
+        (Form::Text, text.len())
+    } else if starts(content_type, binary) {
+        (Form::Binary, binary.len())
+    } else {
+        return None;
+    };
+    if content_type.len() == n || (n < content_type.len() && (content_type[n] == b'+' || content_type[n] == b';')) {
+        Some(form)
+    } else {
+        None
+    }
+}
+
+/// Checks a request's decoded headers. Past the content-type, a call has to be as gRPC wants it.
+pub fn check(fields: &Fields) -> Checked {
+    let mut form = None;
+    for i in 0..LIST_FIELDS {
+        if let Some((n, v)) = fields.field(i) {
+            if n == b"content-type".as_slice() {
+                form = form_of(v);
+                break;
+            }
+        }
+    }
+    let Some(form) = form else {
+        return Checked::NotWeb;
+    };
+    match grpc::check_call(fields) {
+        grpc::Checked::Call(call) => Checked::Call(form, call),
+        grpc::Checked::Status(status) => Checked::Status(form, status),
+        grpc::Checked::Http(status) => Checked::Http(status),
+        grpc::Checked::NotGrpc => Checked::NotWeb,
+    }
+}
+
+/// The content-type of a reply in this form.
+pub fn content_type(form: Form) -> &'static [u8] {
+    match form {
+        Form::Binary => b"application/grpc-web",
+        Form::Text => b"application/grpc-web-text",
+    }
+}
+
+/// The response's headers, as an HPACK block.
+pub fn response_headers(out: &mut [u8], form: Form) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let at = encode(out, 0, b":status", b"200")?;
+    encode(out, at, b"content-type", content_type(form))
+}
+
+/// A response with no messages: the status among its headers, with no body after them. An UNIMPLEMENTED for an encoding
+/// also says which encoding is accepted, as `grpc::trailers_only` does.
+pub fn trailers_only(out: &mut [u8], form: Form, status: u32, message: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let at = response_headers(out, form)?;
+    let at = grpc::put_status(out, at, status, message)?;
+    if status == grpc::UNIMPLEMENTED && message == b"grpc-encoding".as_slice() {
+        return encode(out, at, b"grpc-accept-encoding", b"identity");
+    }
+    Some(at)
+}
+
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if at > out.len() || bytes.len() > out.len() - at {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        out[at + i] = bytes[i];
+    }
+    Some(at + bytes.len())
+}
+
+/// The most of a status's message that a trailer frame carries; the rest is left out.
+pub const MESSAGE_MOST: usize = 300;
+/// Room for any trailer frame.
+pub const TRAILER_MOST: usize = 1024;
+
+/// The frame that ends a reply: the flag 0x80, a length, and the trailers as HTTP/1.1 writes fields, with names in
+/// lower case: `grpc-status`, and `grpc-message` if there is one.
+pub fn trailer(status: u32, message: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut digits = [0u8; 10];
+    let d = grpc::status_digits(status, &mut digits);
+    let mut at = put(out, 0, &[0x80, 0, 0, 0, 0])?;
+    at = put(out, at, b"grpc-status: ")?;
+    at = put(out, at, &digits[..if d <= 10 { d } else { 10 }])?;
+    at = put(out, at, b"\r\n")?;
+    if !message.is_empty() {
+        let mut encoded = [0u8; 3 * MESSAGE_MOST];
+        let short = if message.len() > MESSAGE_MOST { &message[..MESSAGE_MOST] } else { message };
+        let n = grpc::percent_encode(short, &mut encoded)?;
+        at = put(out, at, b"grpc-message: ")?;
+        at = put(out, at, &encoded[..n])?;
+        at = put(out, at, b"\r\n")?;
+    }
+    if at < 5 || at - 5 > 0xffff_ffff {
+        return None;
+    }
+    let length = ((at - 5) as u32).to_be_bytes();
+    out[1] = length[0];
+    out[2] = length[1];
+    out[3] = length[2];
+    out[4] = length[3];
+    Some(at)
+}
+
+// ---- The text form.
+
+fn sextet(c: u8) -> Option<u8>
+    ensures { elim result [ Some n ↦ n < 64 | None ↦ ⊤ ] }
+{
+    if c >= b'A' && c <= b'Z' {
+        Some(c - b'A')
+    } else if c >= b'a' && c <= b'z' {
+        Some(c - b'a' + 26)
+    } else if c >= b'0' && c <= b'9' {
+        Some(c - b'0' + 52)
+    } else if c == b'+' {
+        Some(62)
+    } else if c == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// Turns base64 (RFC 4648 section 4) into its bytes, in place, and says how many there are. A sender may encode a body
+/// in pieces, each with its own padding, so padding may stand after any group of four and not only at the end. Nothing
+/// else is let through: no other character, no group cut short, no bits left over that aren't zero.
+pub fn decode_text(text: &mut [u8]) -> Option<usize>
+    ensures { length text.new ≡ length text.old }
+    ensures within { elim result [ Some n ↦ n ≤ length text.new | None ↦ ⊤ ] }
+{
+    let mut i = 0;
+    let mut w = 0;
+    'groups: while i < text.len() {
+        if text.len() - i < 4 {
+            return None;
+        }
+        let (a, b, c, d) = (text[i], text[i + 1], text[i + 2], text[i + 3]);
+        let a = sextet(a)?;
+        let b = sextet(b)?;
+        text[w] = (a << 2) | (b >> 4);
+        if c == b'=' {
+            if d != b'=' || b & 15 != 0 {
+                return None;
+            }
+            w += 1;
+        } else {
+            let c = sextet(c)?;
+            text[w + 1] = (b << 4) | (c >> 2);
+            if d == b'=' {
+                if c & 3 != 0 {
+                    return None;
+                }
+                w += 2;
+            } else {
+                text[w + 2] = (c << 6) | sextet(d)?;
+                w += 3;
+            }
+        }
+        i += 4;
+    }
+    Some(w)
+}
+
+/// How long the base64 of `n` bytes is.
+pub fn text_len(n: usize) -> Option<usize> {
+    (n / 3).checked_add(if n % 3 == 0 { 0 } else { 1 })?.checked_mul(4)
+}
+
+const LETTERS: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Writes the base64 of `data`, padded, at the start of `out`, and says how long it is.
+pub fn encode_text(data: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut i = 0;
+    let mut at = 0;
+    'groups: while i < data.len() {
+        let left = data.len() - i;
+        let a = data[i];
+        let b = if left > 1 { data[i + 1] } else { 0 };
+        let c = if left > 2 { data[i + 2] } else { 0 };
+        let group = [
+            LETTERS[(a / 4) as usize],
+            LETTERS[(a % 4 * 16 + b / 16) as usize],
+            if left > 1 { LETTERS[(b % 16 * 4 + c / 64) as usize] } else { b'=' },
+            if left > 2 { LETTERS[(c % 64) as usize] } else { b'=' },
+        ];
+        at = put(out, at, &group)?;
+        i += if left > 3 { 3 } else { left };
+    }
+    if at > out.len() { None } else { Some(at) }
+}
