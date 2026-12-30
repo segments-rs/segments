@@ -1,0 +1,461 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reads the pages of a column.
+
+ghost { from native.List use drop, length };
+ghost { from RattleIntegers.Integer use pos };
+ghost { use Rattle.parquet_encodings.specs as encodings };
+ghost { use Rattle.parquet_metadata.specs as metadata };
+
+use super::compress::unpack;
+use super::{Data, Error, Leaf, Values, unread};
+use parquet_encodings::{
+    Strings, look_up_strings, look_up32, look_up64, read_booleans, read_counted, read_delta, read_delta_length, read_delta_strings, read_delta32,
+    read_fixed, read_hybrid, read_indices, read_plain32, read_plain64, read_streams, read_strings,
+};
+use parquet_metadata::{Codec, DataPage, DataPageV2, DictionaryPage, Encoding, Kind, PageHeader, PageKind, first_struct};
+
+/// Reads the pages of a column one after the other.
+#[derive(Drop)]
+pub struct Pages<'a> {
+    leaf: Leaf,
+    codec: Codec,
+    /// How many values are still to come, with those that are missing.
+    left: usize,
+    rest: &'a [u8],
+    limit: usize,
+    dictionary: Option<Values>,
+}
+
+fn size(n: i32, limit: usize) -> Result<usize, Error>
+    ensures { (v : _) → result ≡ Ok v → v ≤ limit }
+    ensures is { (v : ℕ) → n ≡ pos v → specs.Gives_size v result }
+{
+    if n < 0 {
+        return Err(Error::Invalid);
+    }
+    if n as usize <= limit { Ok(n as usize) } else { Err(Error::TooLong) }
+}
+
+/// How many of these levels are the greatest one. None may be greater.
+pub fn count_most(levels: &[u32], from: usize, most: u32) -> Result<usize, Error>
+    ensures { specs.Counts most (drop from levels.now) result }
+{
+    let mut n = 0;
+    for i in from..levels.len() {
+        if levels[i] > most {
+            return Err(Error::Invalid);
+        }
+        if levels[i] == most {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+pub fn is_boolean(kind: Kind) -> bool
+    ensures { result ≡ specs.is_boolean kind }
+{
+    matches!(kind, Kind::Boolean)
+}
+
+pub fn is_int32(kind: Kind) -> bool
+    ensures { result ≡ specs.is_int32 kind }
+{
+    matches!(kind, Kind::Int32)
+}
+
+pub fn is_int64(kind: Kind) -> bool
+    ensures { result ≡ specs.is_int64 kind }
+{
+    matches!(kind, Kind::Int64)
+}
+
+fn is_int96(kind: Kind) -> bool
+    ensures { result ≡ specs.is_int96 kind }
+{
+    matches!(kind, Kind::Int96)
+}
+
+pub fn is_bytes(kind: Kind) -> bool
+    ensures { result ≡ specs.is_bytes kind }
+{
+    matches!(kind, Kind::Bytes)
+}
+
+pub fn is_fixed(kind: Kind) -> bool
+    ensures { result ≡ specs.is_fixed kind }
+{
+    matches!(kind, Kind::Fixed)
+}
+
+fn streams(b: &[u8], size: usize, n: usize) -> Result<Vec<u8>, Error>
+    ensures { specs.Makes (specs.only (encodings.streams size n b.now)) result }
+{
+    let mut plain = Vec::new();
+    match read_streams(b, size, n, &mut plain) {
+        Ok(_) => Ok(plain),
+        Err(why) => Err(unread(why)),
+    }
+}
+
+fn places(b: &[u8], n: usize) -> Result<Vec<u32>, Error>
+    ensures { specs.Makes (encodings.indices n b.now) result }
+{
+    let mut places = Vec::new();
+    match read_indices(b, n, &mut places) {
+        Ok(()) => Ok(places),
+        Err(why) => Err(unread(why)),
+    }
+}
+
+/// What a reader of `parquet_encodings` gives, without the bytes that follow.
+fn read_all(done: Result<&[u8], parquet_encodings::Error>) -> Result<(), Error>
+    ensures { specs.Same_end done result }
+{
+    match done {
+        Ok(_) => Ok(()),
+        Err(why) => Err(unread(why)),
+    }
+}
+
+fn read_words(kind: Kind, encoding: Encoding, b: &[u8], n: usize, dictionary: &Option<Values>, out: &mut Vec<u32>) -> Result<(), Error>
+    ensures {
+        (words : _) → specs.Shows_maybe dictionary.now words
+          → specs.Adds (specs.words_of kind encoding n (specs.words_in words) b.now) out.old out.new result
+    }
+{
+    match encoding {
+        Encoding::Plain => {
+            return if is_boolean(kind) { read_all(read_booleans(b, n, out)) } else { read_all(read_plain32(b, n, out)) };
+        }
+        Encoding::Hybrid => {
+            if !is_boolean(kind) {
+                return Err(Error::Unsupported);
+            }
+            return read_all(read_counted(b, 1, n, out));
+        }
+        Encoding::Delta => {
+            return if is_int32(kind) { read_all(read_delta32(b, n, out)) } else { Err(Error::Unsupported) };
+        }
+        Encoding::Streams => {
+            if is_boolean(kind) {
+                return Err(Error::Unsupported);
+            }
+            let plain = streams(b, 4, n)?;
+            return read_all(read_plain32(&plain, n, out));
+        }
+        Encoding::Dictionary | Encoding::PlainDictionary => {
+            let Some(Values::Words(dictionary)) = dictionary else { return Err(Error::Invalid) };
+            let places = places(b, n)?;
+            return match look_up32(dictionary, &places, out) {
+                Ok(()) => Ok(()),
+                Err(why) => Err(unread(why)),
+            };
+        }
+        Encoding::BitPacked | Encoding::DeltaLength | Encoding::DeltaStrings | Encoding::Alp => Err(Error::Unsupported),
+    }
+}
+
+fn read_longs(kind: Kind, encoding: Encoding, b: &[u8], n: usize, dictionary: &Option<Values>, out: &mut Vec<u64>) -> Result<(), Error>
+    ensures {
+        (words : _) → specs.Shows_maybe dictionary.now words
+          → specs.Adds (specs.longs_of kind encoding n (specs.longs_in words) b.now) out.old out.new result
+    }
+{
+    match encoding {
+        Encoding::Plain => read_all(read_plain64(b, n, out)),
+        Encoding::Delta => {
+            if is_int64(kind) { read_all(read_delta(b, n, out)) } else { Err(Error::Unsupported) }
+        }
+        Encoding::Streams => {
+            let plain = streams(b, 8, n)?;
+            read_all(read_plain64(&plain, n, out))
+        }
+        Encoding::Dictionary | Encoding::PlainDictionary => {
+            let Some(Values::Longs(dictionary)) = dictionary else { return Err(Error::Invalid) };
+            let places = places(b, n)?;
+            look_up64(dictionary, &places, out).map_err(unread)
+        }
+        Encoding::Hybrid | Encoding::BitPacked | Encoding::DeltaLength | Encoding::DeltaStrings | Encoding::Alp => Err(Error::Unsupported),
+    }
+}
+
+fn read_texts(leaf: &Leaf, encoding: Encoding, b: &[u8], n: usize, dictionary: &Option<Values>, limit: usize, out: &mut Strings) -> Result<(), Error>
+    ensures {
+        (words : _) (items : _) → specs.Shows_maybe dictionary.now words → encodings.Has out.old items
+          → specs.Adds_texts (specs.texts_of leaf.now.kind leaf.now.width encoding n (specs.texts_in words) b.now) items out.new result
+    }
+{
+    let most = out.bytes().saturating_add(limit);
+    match encoding {
+        Encoding::Plain => {
+            if is_bytes(leaf.kind) { read_all(read_strings(b, n, out)) } else { read_all(read_fixed(b, leaf.width, n, out)) }
+        }
+        Encoding::DeltaLength => {
+            if is_bytes(leaf.kind) { read_all(read_delta_length(b, n, out)) } else { Err(Error::Unsupported) }
+        }
+        Encoding::DeltaStrings => {
+            if is_int96(leaf.kind) { Err(Error::Unsupported) } else { read_all(read_delta_strings(b, n, most, out)) }
+        }
+        Encoding::Streams => {
+            if !is_fixed(leaf.kind) {
+                return Err(Error::Unsupported);
+            }
+            let plain = streams(b, leaf.width, n)?;
+            read_all(read_fixed(&plain, leaf.width, n, out))
+        }
+        Encoding::Dictionary | Encoding::PlainDictionary => {
+            let Some(Values::Strings(dictionary)) = dictionary else { return Err(Error::Invalid) };
+            let places = places(b, n)?;
+            look_up_strings(dictionary, &places, most, out).map_err(unread)
+        }
+        Encoding::Hybrid | Encoding::BitPacked | Encoding::Delta | Encoding::Alp => Err(Error::Unsupported),
+    }
+}
+
+/// The differences say themselves how many values there are, so there may be fewer than `n`.
+fn so_many(before: usize, after: usize, n: usize) -> Result<(), Error>
+    ensures { (more : ℕ) → after ≡ before + more → specs.If_equal more n result }
+{
+    if after >= before && after - before == n { Ok(()) } else { Err(Error::Invalid) }
+}
+
+/// Puts `n` values behind those in `out`.
+fn read_values(leaf: &Leaf, encoding: Option<Encoding>, b: &[u8], n: usize, dictionary: &Option<Values>, limit: usize, out: &mut Values) -> Result<(), Error>
+    ensures {
+        (words : _) (old : _) → specs.Shows_maybe dictionary.now words → specs.Shows out.old old
+          → specs.Adds_content (specs.values_of old leaf.now.kind leaf.now.width encoding n words b.now) old out.new result
+    }
+{
+    let Some(encoding) = encoding else { return Err(Error::Unsupported) };
+    match out {
+        Values::Words(out) => {
+            let before = out.len();
+            read_words(leaf.kind, encoding, b, n, dictionary, out)?;
+            return so_many(before, out.len(), n);
+        }
+        Values::Longs(out) => {
+            let before = out.len();
+            read_longs(leaf.kind, encoding, b, n, dictionary, out)?;
+            return so_many(before, out.len(), n);
+        }
+        Values::Strings(out) => {
+            let before = out.len();
+            read_texts(leaf, encoding, b, n, dictionary, limit, out)?;
+            return so_many(before, out.len(), n);
+        }
+    }
+}
+
+/// How many bits a level has, if this is the greatest one.
+pub fn level_bits(most: u32) -> usize
+    ensures { result ≡ specs.level_bits most }
+    ensures small { result ≤ 32 }
+{
+    let mut left = most;
+    let mut bits = 0;
+    for i in 0..32usize {
+        if left == 0 {
+            return bits;
+        }
+        left /= 2;
+        bits += 1;
+    }
+    bits
+}
+
+/// Puts the levels of a page of version 1 behind those in `out`. The greatest is `most`.
+fn read_levels<'b>(b: &'b [u8], encoding: i32, most: u32, n: usize, out: &mut Vec<u32>) -> Result<&'b [u8], Error>
+    ensures { specs.Adds_levels (specs.levels most (metadata.encoding_of encoding) n b.now) out.old out.new result }
+{
+    if most == 0 {
+        return Ok(b);
+    }
+    let Some(Encoding::Hybrid) = Encoding::of(encoding) else { return Err(Error::Unsupported) };
+    match read_counted(b, level_bits(most), n, out) {
+        Ok(rest) => Ok(rest),
+        Err(why) => Err(unread(why)),
+    }
+}
+
+/// How many of `n` values are there, if their levels are the last ones in `data`.
+fn there(leaf: &Leaf, data: &Data, definitions: usize, repetitions: usize, n: usize) -> Result<usize, Error>
+    ensures { specs.Finds (specs.present leaf.now n (drop repetitions data.now.repetitions) (drop definitions data.now.definitions)) result }
+{
+    count_most(&data.repetitions, repetitions, leaf.repetitions)?;
+    let there = count_most(&data.definitions, definitions, leaf.definitions)?;
+    Ok(if leaf.definitions == 0 { n } else { there })
+}
+
+/// The encoding of a dictionary's values.
+fn in_dictionary(encoding: Option<Encoding>) -> Option<Encoding>
+    ensures { result ≡ specs.in_dictionary encoding }
+{
+    match encoding {
+        Some(Encoding::PlainDictionary) => Some(Encoding::Plain),
+        _ => encoding,
+    }
+}
+
+/// A page's header, its bytes as they are in the file, and what follows them.
+struct Opened<'b> {
+    header: PageHeader<'b>,
+    body: &'b [u8],
+    rest: &'b [u8],
+}
+
+fn open<'b>(bytes: &'b [u8]) -> Result<Opened<'b>, Error>
+    ensures { (codec : _) (kind : _) (page : specs.Page_at codec kind bytes.now) → specs.Opens page.header page.packed page.more result }
+    ensures shorter { (found : _) → result ≡ Ok found → length found.rest.now < length bytes.now }
+{
+    let Some((fields, rest)) = first_struct(bytes) else { return Err(Error::Invalid) };
+    let Some(header) = PageHeader::read(fields) else { return Err(Error::Invalid) };
+    if header.compressed < 0 || header.compressed as usize > rest.len() || rest.len() >= bytes.len() {
+        return Err(Error::Invalid);
+    }
+    let (body, rest) = rest.split_at(header.compressed as usize);
+    if let Some(crc) = header.crc {
+        if crc32::crc32(body).to_le_bytes() != crc.to_le_bytes() {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(Opened { header, body, rest })
+}
+
+impl<'a> Pages<'a> {
+    pub fn new(leaf: Leaf, codec: Codec, values: usize, bytes: &'a [u8], limit: usize) -> Pages<'a>
+        ensures { (room : ℕ) (it : _) → specs.Follows room leaf codec None values bytes.now it → specs.Ahead result it }
+        ensures leaf { result.leaf ≡ leaf }
+        ensures rest { result.rest.now ≡ bytes.now }
+    {
+        Pages { leaf, codec, left: values, rest: bytes, limit, dictionary: None }
+    }
+
+    fn data_page(&self, page: &DataPage<'_>, header: &PageHeader<'_>, body: &[u8], data: &mut Data) -> Result<usize, Error>
+        ensures {
+            (n : ℕ) (words : _) (whole : List ℕ) (old entries : _) → specs.Shows_data data.old old
+              → specs.Alike old.values (specs.nothing self.now.leaf.kind) → specs.Shows_maybe self.now.dictionary words
+              → specs.Unpacks self.now.codec body.now whole → header.now.bytes ≡ pos (length whole) → page.now.values ≡ pos n
+              → specs.entries_of self.now.leaf words n page.now whole ≡ Some entries → specs.Takes n old entries data.new result
+        }
+    {
+        let n = size(page.values, self.limit)?;
+        let body = unpack(self.codec, body, size(header.bytes, self.limit)?)?;
+        let (definitions, repetitions) = (data.definitions.len(), data.repetitions.len());
+        let rest = read_levels(body.bytes(), page.repetitions, self.leaf.repetitions, n, &mut data.repetitions)?;
+        let rest = read_levels(rest, page.definitions, self.leaf.definitions, n, &mut data.definitions)?;
+        let there = there(&self.leaf, data, definitions, repetitions, n)?;
+        read_values(&self.leaf, Encoding::of(page.encoding), rest, there, &self.dictionary, self.limit, &mut data.values)?;
+        Ok(n)
+    }
+
+    fn data_page_v2(&self, page: &DataPageV2<'_>, header: &PageHeader<'_>, body: &[u8], data: &mut Data) -> Result<usize, Error> {
+        let n = size(page.values, self.limit)?;
+        let all = size(header.bytes, self.limit)?;
+        let first = size(page.repetition_bytes, body.len())?;
+        let (repetition_levels, rest) = body.split_at(first);
+        let second = size(page.definition_bytes, rest.len())?;
+        let (definition_levels, rest) = rest.split_at(second);
+        if all < first || all - first < second {
+            return Err(Error::Invalid);
+        }
+        let codec = if page.is_compressed == Some(false) { Codec::Uncompressed } else { self.codec };
+        let (definitions, repetitions) = (data.definitions.len(), data.repetitions.len());
+        if self.leaf.repetitions > 0 {
+            read_hybrid(repetition_levels, level_bits(self.leaf.repetitions), n, &mut data.repetitions).map_err(unread)?;
+        }
+        if self.leaf.definitions > 0 {
+            read_hybrid(definition_levels, level_bits(self.leaf.definitions), n, &mut data.definitions).map_err(unread)?;
+        }
+        let there = there(&self.leaf, data, definitions, repetitions, n)?;
+        // Some writers leave the values out if there are none, and don't compress nothing either.
+        if there == 0 {
+            return Ok(n);
+        }
+        let values = unpack(codec, rest, all - first - second)?;
+        read_values(&self.leaf, Encoding::of(page.encoding), values.bytes(), there, &self.dictionary, self.limit, &mut data.values)?;
+        Ok(n)
+    }
+
+    fn dictionary_page(&self, header: &PageHeader<'_>, body: &[u8]) -> Result<Values, Error>
+        ensures {
+            (n : ℕ) (fields : _) (page : _) (whole : List ℕ) (content : _) → header.now.dictionary_page ≡ Some fields
+              → metadata.dictionary_page fields.now ≡ Some page → page.values ≡ pos n → specs.Unpacks self.now.codec body.now whole
+              → header.now.bytes ≡ pos (length whole)
+              → specs.values_of (specs.nothing self.now.leaf.kind) self.now.leaf.kind self.now.leaf.width
+                  (specs.in_dictionary (metadata.encoding_of page.encoding)) n None whole ≡ Some content
+              → specs.Gives_values content result
+        }
+    {
+        let Some(fields) = header.dictionary_page else { return Err(Error::Invalid) };
+        let Some(page) = DictionaryPage::read(fields) else { return Err(Error::Invalid) };
+        let n = size(page.values, self.limit)?;
+        let body = unpack(self.codec, body, size(header.bytes, self.limit)?)?;
+        let mut values = Values::new(self.leaf.kind);
+        read_values(&self.leaf, in_dictionary(Encoding::of(page.encoding)), body.bytes(), n, &None, self.limit, &mut values)?;
+        Ok(values)
+    }
+
+    /// Reads one page, and says whether it was one with values. Nothing is to be left out before the call but the pages behind it.
+    fn page(&mut self, data: &mut Data) -> Result<bool, Error>
+        ensures {
+            (it old : _) → 0 < self.old.left → specs.Ahead self.old it → specs.Shows_data data.old old
+              → specs.Alike old.values (specs.nothing self.old.leaf.kind) → specs.Steps it old self.new data.new result
+        }
+        ensures shorter { (found : _) → result ≡ Ok found → length self.new.rest.now < length self.old.rest.now }
+        ensures leaf { self.new.leaf ≡ self.old.leaf }
+    {
+        let Opened { header, body, rest } = open(self.rest)?;
+        self.rest = rest;
+        let n = match PageKind::of(header.kind) {
+            Some(PageKind::Dictionary) => {
+                self.dictionary = Some(self.dictionary_page(&header, body)?);
+                return Ok(false);
+            }
+            Some(PageKind::Data) => {
+                let Some(fields) = header.data_page else { return Err(Error::Invalid) };
+                let Some(page) = DataPage::read(fields) else { return Err(Error::Invalid) };
+                self.data_page(&page, &header, body, data)?
+            }
+            Some(PageKind::DataV2) => {
+                let Some(fields) = header.data_page_v2 else { return Err(Error::Invalid) };
+                let Some(page) = DataPageV2::read(fields) else { return Err(Error::Invalid) };
+                self.data_page_v2(&page, &header, body, data)?
+            }
+            // A page that we don't know is to be skipped.
+            _ => return Ok(false),
+        };
+        if n > self.left {
+            return Err(Error::Invalid);
+        }
+        self.left -= n;
+        Ok(true)
+    }
+
+    /// Puts the next page with values behind what is in `data`, or gives `false` if there is none left. After an error, `data` may have
+    /// more in it than before.
+    pub fn next(&mut self, data: &mut Data) -> Result<bool, Error>
+        ensures {
+            (it old : _) → specs.Ahead self.old it → specs.Shows_data data.old old → specs.Alike old.values (specs.nothing self.old.leaf.kind)
+              → specs.Gives_next it old self.old.leaf.kind self.new data.new result
+        }
+        ensures shorter { result ≡ Ok true → length self.new.rest.now < length self.old.rest.now }
+        ensures leaf { self.new.leaf ≡ self.old.leaf }
+    {
+        if !data.values.fits(self.leaf.kind) {
+            return Err(Error::Invalid);
+        }
+        // Each page takes a byte at least.
+        for i in 0..self.rest.len() {
+            if self.left == 0 {
+                return Ok(false);
+            }
+            if self.page(data)? {
+                return Ok(true);
+            }
+        }
+        if self.left == 0 { Ok(false) } else { Err(Error::Invalid) }
+    }
+}

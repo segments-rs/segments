@@ -1,0 +1,785 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Writes files.
+
+ghost { from native.List use drop, get_elem?, length, take };
+ghost { from RattleIntegers.Integer use pos };
+ghost { use Rattle.parquet_encodings.specs as encodings };
+ghost { use Rattle.parquet_metadata.specs as metadata };
+
+use super::bounds::{bounds, order_of, Order};
+use super::compress::pack;
+use super::distinct::distinct;
+use super::read::{level_bits, count_most, is_boolean, is_bytes, is_fixed, is_int32, is_int64};
+use super::schema::walk;
+use super::{Data, Error, Leaf, Values, refused, unread};
+use parquet_encodings::{
+    Strings, write_booleans, write_counted, write_delta, write_delta_length, write_delta_strings, write_delta32, write_fixed, write_indices, write_plain32,
+    write_plain64, write_streams, write_strings,
+};
+use parquet_metadata::{
+    Chunk, Codec, Column, DataPage, DictionaryPage, Element, Encoding, Footer, Kind, PageHeader, PageKind, RowGroup, Statistics, add_item, add_struct,
+};
+use thrift_wire::{Format, Items, Kind as Wire, Value};
+
+/// How a column is to be written.
+#[derive(Clone, Copy, Drop)]
+pub struct How {
+    pub codec: Codec,
+    /// The level for the codecs that have one: a higher one takes longer and gives fewer bytes.
+    pub level: u8,
+    /// `Encoding::Dictionary` stands for a dictionary if one is of use, and otherwise for `Encoding::Plain`.
+    pub encoding: Encoding,
+    /// The most values in a page, with those that are missing. A row that is a longer list still has one page.
+    pub page: usize,
+}
+
+impl How {
+    /// What nearly every program can read.
+    pub const USUAL: How = How { codec: Codec::Snappy, level: 3, encoding: Encoding::Dictionary, page: 20_000 };
+}
+
+/// Where a leaf is, as `Column::path` has it.
+#[derive(Drop)]
+struct Path {
+    count: u32,
+    names: Vec<u8>,
+    order: Order,
+}
+
+/// Writes a file: the columns of a group in the schema's order, then those of the next group.
+///
+/// Everything is added to the `out` that you give, and what is there may be taken away between two calls. **After an error, give up the
+/// file.**
+///
+/// ```
+/// let mut writer = Writer::new(&elements, &mut out)?;
+/// writer.column(&ids, &How::USUAL, &mut out)?;
+/// writer.column(&names, &How::USUAL, &mut out)?;
+/// writer.finish(b"example", &mut out)?;
+/// ```
+#[derive(Drop)]
+pub struct Writer {
+    /// How many bytes the file has so far.
+    at: u64,
+    rows: u64,
+    count: u32,
+    schema: Vec<u8>,
+    leaves: Vec<Leaf>,
+    paths: Vec<Path>,
+    /// The groups that are done
+    groups: Vec<u8>,
+    group_count: u32,
+    /// The columns of this group that are done
+    chunks: Vec<u8>,
+    next: usize,
+    group_rows: usize,
+    group_start: u64,
+    group_bytes: u64,
+}
+
+fn full<T: Drop>(_: T) -> Error {
+    Error::NoMemory
+}
+
+fn path(elements: &[Element<'_>], parents: &[usize], leaf: &Leaf) -> Result<Path, Error> {
+    let mut above: Vec<usize> = Vec::new();
+    let mut i = leaf.element;
+    // A parent always stands before its children.
+    for _ in 0..elements.len() {
+        if i == 0 || i >= parents.len() {
+            break;
+        }
+        above.try_push(i).map_err(full)?;
+        i = parents[i];
+    }
+    let mut names = Vec::new();
+    let mut count = 0;
+    while let Some(i) = above.pop() {
+        if i >= elements.len() || count == u32::MAX {
+            return Err(Error::Invalid);
+        }
+        thrift_wire::write(&mut names, Format::Compact, &Value::Data(elements[i].name)).map_err(refused)?;
+        count += 1;
+    }
+    if leaf.element >= elements.len() {
+        return Err(Error::Invalid);
+    }
+    Ok(Path { count, names, order: order_of(&elements[leaf.element], leaf.kind) })
+}
+
+fn int32(n: usize) -> Result<i32, Error>
+    ensures { (v : _) → result ≡ Ok v → v ≡ pos n }
+{
+    if n <= 0x7fff_ffff { Ok(n as i32) } else { Err(Error::TooLong) }
+}
+
+fn int64(n: u64) -> Result<i64, Error>
+    ensures { (v : _) → result ≡ Ok v → v ≡ pos n }
+{
+    if n <= 0x7fff_ffff_ffff_ffff { Ok(n as i64) } else { Err(Error::TooLong) }
+}
+
+fn part<T>(all: &[T], from: usize, n: usize) -> Result<&[T], Error>
+    ensures { (v : _) → result ≡ Ok v → (v.now ≡ take n (drop from all.now)) × (from + n ≤ length all.now) }
+{
+    if from > all.len() || n > all.len() - from {
+        return Err(Error::Invalid);
+    }
+    Ok(all.split_at(from).1.split_at(n).0)
+}
+
+/// Whether a writer of `parquet_encodings` could write.
+fn done(end: Result<(), parquet_encodings::Error>) -> Result<(), Error>
+    ensures { result ≡ Ok tt → end ≡ Ok tt }
+{
+    match end {
+        Ok(()) => Ok(()),
+        Err(why) => Err(unread(why)),
+    }
+}
+
+fn write_words(kind: Kind, encoding: Encoding, all: &[u32], out: &mut Vec<u8>) -> Result<(), Error>
+    ensures { result ≡ Ok tt → specs.Added out.old out.new λ body. specs.words_of kind encoding (length all.now) None body ≡ Some all.now }
+{
+    match encoding {
+        Encoding::Plain => {
+            if is_boolean(kind) {
+                return done(write_booleans(all, out));
+            }
+            return done(write_plain32(all, out));
+        }
+        Encoding::Hybrid => {
+            if !is_boolean(kind) {
+                return Err(Error::Unsupported);
+            }
+            return done(write_counted(all, 1, out));
+        }
+        Encoding::Delta => {
+            if !is_int32(kind) {
+                return Err(Error::Unsupported);
+            }
+            return done(write_delta32(all, out));
+        }
+        Encoding::Streams => {
+            if is_boolean(kind) {
+                return Err(Error::Unsupported);
+            }
+            let mut plain = Vec::new();
+            done(write_plain32(all, &mut plain))?;
+            return done(write_streams(&plain, 4, out));
+        }
+        _ => Err(Error::Unsupported),
+    }
+}
+
+fn write_longs(kind: Kind, encoding: Encoding, all: &[u64], out: &mut Vec<u8>) -> Result<(), Error>
+    ensures { result ≡ Ok tt → specs.Added out.old out.new λ body. specs.longs_of kind encoding (length all.now) None body ≡ Some all.now }
+{
+    match encoding {
+        Encoding::Plain => return done(write_plain64(all, out)),
+        Encoding::Delta => {
+            if !is_int64(kind) {
+                return Err(Error::Unsupported);
+            }
+            return done(write_delta(all, out));
+        }
+        Encoding::Streams => {
+            let mut plain = Vec::new();
+            done(write_plain64(all, &mut plain))?;
+            return done(write_streams(&plain, 8, out));
+        }
+        _ => Err(Error::Unsupported),
+    }
+}
+
+fn write_texts(kind: Kind, width: usize, encoding: Encoding, all: &Strings, from: usize, n: usize, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (items : _) → encodings.Has all.now items
+          → specs.Added out.old out.new λ body. specs.texts_of kind width encoding n None body ≡ Some (take n (drop from items))
+    }
+{
+    match encoding {
+        Encoding::Plain => {
+            if is_bytes(kind) {
+                return done(write_strings(all, from, n, out));
+            }
+            return done(write_fixed(all, width, from, n, out));
+        }
+        Encoding::DeltaLength => {
+            if !is_bytes(kind) {
+                return Err(Error::Unsupported);
+            }
+            return done(write_delta_length(all, from, n, out));
+        }
+        Encoding::DeltaStrings => {
+            if !is_bytes(kind) {
+                return Err(Error::Unsupported);
+            }
+            return done(write_delta_strings(all, from, n, out));
+        }
+        Encoding::Streams => {
+            if !is_fixed(kind) {
+                return Err(Error::Unsupported);
+            }
+            let mut plain = Vec::new();
+            done(write_fixed(all, width, from, n, &mut plain))?;
+            return done(write_streams(&plain, width, out));
+        }
+        _ => Err(Error::Unsupported),
+    }
+}
+
+/// Adds the values from `from` on, `n` of them.
+fn write_values(leaf: &Leaf, encoding: Encoding, values: &Values, from: usize, n: usize, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (content : _) → specs.Shows values.now content → specs.Alike content (specs.nothing leaf.now.kind)
+          → from + n ≤ specs.count content
+          → specs.Added out.old out.new λ body.
+              specs.values_of (specs.nothing leaf.now.kind) leaf.now.kind leaf.now.width (Some encoding) n None body
+                ≡ Some (specs.first n (specs.beyond from content))
+    }
+{
+    match values {
+        Values::Words(all) => {
+            let all = part(all, from, n)?;
+            return write_words(leaf.kind, encoding, all, out);
+        }
+        Values::Longs(all) => {
+            let all = part(all, from, n)?;
+            return write_longs(leaf.kind, encoding, all, out);
+        }
+        Values::Strings(all) => return write_texts(leaf.kind, leaf.width, encoding, all, from, n, out),
+    }
+}
+
+/// How many entries and rows there are. The levels and values have to agree.
+fn shape(leaf: &Leaf, data: &Data) -> Result<(usize, usize), Error>
+    ensures { (v : _) (it : _) → result ≡ Ok v → specs.Shows_data data.now it → specs.Whole leaf.now v.0 it }
+{
+    if !data.values.fits(leaf.kind) {
+        return Err(Error::Invalid);
+    }
+    if leaf.definitions == 0 {
+        if leaf.repetitions > 0 || data.definitions.len() > 0 || data.repetitions.len() > 0 {
+            return Err(Error::Invalid);
+        }
+        let n = data.values.len();
+        return Ok((n, n));
+    }
+    let n = data.definitions.len();
+    if count_most(&data.definitions, 0, leaf.definitions)? != data.values.len() {
+        return Err(Error::Invalid);
+    }
+    if leaf.repetitions == 0 {
+        if data.repetitions.len() > 0 {
+            return Err(Error::Invalid);
+        }
+        return Ok((n, n));
+    }
+    count_most(&data.repetitions, 0, leaf.repetitions)?;
+    if data.repetitions.len() != n || (n > 0 && data.repetitions[0] != 0) {
+        return Err(Error::Invalid);
+    }
+    let mut rows = 0;
+    for i in 0..n {
+        if data.repetitions[i] == 0 {
+            rows += 1;
+        }
+    }
+    Ok((n, rows))
+}
+
+/// Whether metadata could be written.
+fn wrote(end: Result<(), thrift_wire::Refusal>) -> Result<(), Error>
+    ensures { result ≡ Ok tt → end ≡ Ok tt }
+{
+    match end {
+        Ok(()) => Ok(()),
+        Err(why) => Err(refused(why)),
+    }
+}
+
+/// The fields of a struct, if they could be written.
+fn made(end: Result<Vec<u8>, thrift_wire::Refusal>) -> Result<Vec<u8>, Error>
+    ensures { (v : _) → result ≡ Ok v → end ≡ Ok v }
+{
+    match end {
+        Ok(fields) => Ok(fields),
+        Err(why) => Err(refused(why)),
+    }
+}
+
+fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ Ok tt → out.new ≡ out.old ++ bytes.now }
+{
+    match out.try_extend_from_copies(bytes) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::NoMemory),
+    }
+}
+
+/// The check of a page, as its header has it.
+fn check(packed: &[u8]) -> i32
+    ensures { specs.Has_crc (Some result) packed.now }
+{
+    i32::from_le_bytes(crc32::crc32(packed).to_le_bytes())
+}
+
+/// Adds the header and the compressed bytes of a page. Gives how many bytes they would have uncompressed.
+fn add_page(header: &PageHeader<'_>, body: &[u8], how: &How, out: &mut Vec<u8>) -> Result<usize, Error>
+    ensures { (v : _) → result ≡ Ok v → specs.Added out.old out.new (specs.Is_page how.now.codec header.now body.now) }
+{
+    let mut packed = Vec::new();
+    pack(how.codec, how.level, body, &mut packed)?;
+    let bytes = int32(body.len())?;
+    let compressed = int32(packed.len())?;
+    let crc = check(&packed);
+    let whole = PageHeader { bytes, compressed, crc: Some(crc), ..*header };
+    let fields = made(whole.write())?;
+    let before = out.len();
+    wrote(add_struct(out, &fields))?;
+    let head = out.len().saturating_sub(before);
+    extend(out, &packed)?;
+    Ok(head.saturating_add(body.len()))
+}
+
+const NO_PAGE: PageHeader<'static> = PageHeader { kind: 0, bytes: 0, compressed: 0, crc: None, data_page: None, dictionary_page: None, data_page_v2: None };
+
+/// Where the page that starts at `from` ends: at a row.
+fn page_end(repetitions: &[u32], from: usize, n: usize, most: usize) -> usize
+    requires { from ≤ n }
+    ensures { (from ≤ result) × (result ≤ n) × (from < n → from < result) }
+{
+    let step = if most == 0 { 1 } else { most };
+    if step >= n - from {
+        return n;
+    }
+    for to in from + step..n {
+        if to >= repetitions.len() || repetitions[to] == 0 {
+            return to;
+        }
+    }
+    n
+}
+
+/// Adds the levels from `from` on, `n` of them. If the greatest is 0, there are none.
+fn write_levels(levels: &[u32], from: usize, n: usize, most: u32, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (most ≡ 0 → levels.now ≡ [])
+          → specs.Added out.old out.new λ body.
+              (more : List ℕ) → specs.levels most (Some specs.hybrid) n (body ++ more) ≡ Some (take n (drop from levels.now), encodings.at more)
+    }
+{
+    if most == 0 {
+        return Ok(());
+    }
+    let levels = part(levels, from, n)?;
+    done(write_counted(levels, level_bits(most), out))
+}
+
+/// Adds the values from `from` on, `n` of them, or their places in the dictionary.
+fn write_part(
+    leaf: &Leaf, values: &Values, found: &Option<(Values, Vec<u32>)>, encoding: Encoding, from: usize, n: usize, out: &mut Vec<u8>,
+) -> Result<(), Error>
+    ensures {
+        result ≡ Ok tt → (content : _) (words : _) → specs.Shows values.now content → specs.Alike content (specs.nothing leaf.now.kind)
+          → specs.Stores found.now encoding words content
+          → (from + n ≤ specs.count content)
+            × specs.Added out.old out.new λ body.
+                specs.values_of (specs.nothing leaf.now.kind) leaf.now.kind leaf.now.width (Some encoding) n words body
+                  ≡ Some (specs.first n (specs.beyond from content))
+    }
+{
+    match found {
+        Some((_, places)) => {
+            let places = part(places, from, n)?;
+            return done(write_indices(places, out));
+        }
+        None => {
+            let all = values.len();
+            if from > all || n > all - from {
+                return Err(Error::Invalid);
+            }
+            return write_values(leaf, encoding, values, from, n, out);
+        }
+    }
+}
+
+/// Adds what a page holds: the entries from `from` on, `n` of them, whose values start at `value`. Gives how many values there are.
+fn page_body(
+    leaf: &Leaf, data: &Data, found: &Option<(Values, Vec<u32>)>, encoding: Encoding, from: usize, n: usize, value: usize, out: &mut Vec<u8>,
+) -> Result<usize, Error>
+    ensures {
+        (there : ℕ) (all : ℕ) (it : _) (words : _) → result ≡ Ok there → specs.Shows_data data.now it → specs.Whole leaf.now all it
+          → specs.Stores found.now encoding words it.values
+          → (value + there ≤ specs.count it.values) × specs.Is_there leaf.now from n there it
+            × specs.Added out.old out.new λ body.
+                (page : _) → metadata.encoding_of page.repetitions ≡ Some specs.hybrid → metadata.encoding_of page.definitions ≡ Some specs.hybrid
+                  → metadata.encoding_of page.encoding ≡ Some encoding
+                  → specs.entries_of leaf.now words n page body ≡ Some (specs.cut from n value there it)
+    }
+{
+    write_levels(&data.repetitions, from, n, leaf.repetitions, out)?;
+    write_levels(&data.definitions, from, n, leaf.definitions, out)?;
+    let there = if leaf.definitions > 0 { count_most(part(&data.definitions, from, n)?, 0, leaf.definitions)? } else { n };
+    write_part(leaf, &data.values, found, encoding, value, there, out)?;
+    Ok(there)
+}
+
+/// Adds a page of values. Gives how many of them are there, and how many bytes it would have uncompressed.
+fn add_data(
+    leaf: &Leaf, data: &Data, found: &Option<(Values, Vec<u32>)>, encoding: Encoding, how: &How, from: usize, n: usize, value: usize,
+    out: &mut Vec<u8>,
+) -> Result<(usize, usize), Error>
+    ensures {
+        (v : _) (all : ℕ) (it : _) (words : _) → result ≡ Ok v → specs.Shows_data data.now it → specs.Whole leaf.now all it
+          → specs.Stores found.now encoding words it.values
+          → (value + v.0 ≤ specs.count it.values) × specs.Is_there leaf.now from n v.0 it
+            × specs.Added out.old out.new (specs.Is_data leaf.now how.now.codec words n (specs.cut from n value v.0 it))
+    }
+{
+    let mut body = Vec::new();
+    let there = page_body(leaf, data, found, encoding, from, n, value, &mut body)?;
+    let hybrid = Encoding::Hybrid.number();
+    let page = DataPage { values: int32(n)?, encoding: encoding.number(), definitions: hybrid, repetitions: hybrid, statistics: None };
+    let fields = made(page.write())?;
+    let header = PageHeader { kind: PageKind::Data.number(), data_page: Some(&fields), ..NO_PAGE };
+    let bytes = add_page(&header, &body, how, out)?;
+    Ok((there, bytes))
+}
+
+/// Adds the page with a dictionary. Gives how many bytes it would have uncompressed.
+fn add_dictionary(leaf: &Leaf, dictionary: &Values, how: &How, out: &mut Vec<u8>) -> Result<usize, Error>
+    ensures {
+        (v : _) (content : _) → result ≡ Ok v → specs.Shows dictionary.now content → specs.Alike content (specs.nothing leaf.now.kind)
+          → specs.Added out.old out.new (specs.Is_words leaf.now how.now.codec content)
+    }
+{
+    let mut body = Vec::new();
+    let n = dictionary.len();
+    write_values(leaf, Encoding::Plain, dictionary, 0, n, &mut body)?;
+    let page = DictionaryPage { values: int32(n)?, encoding: Encoding::Plain.number(), sorted: None };
+    let fields = made(page.write())?;
+    let header = PageHeader { kind: PageKind::Dictionary.number(), dictionary_page: Some(&fields), ..NO_PAGE };
+    add_page(&header, &body, how, out)
+}
+
+/// Adds the pages of `n` entries. Gives how many bytes they would have uncompressed.
+fn add_pages(leaf: &Leaf, data: &Data, found: &Option<(Values, Vec<u32>)>, encoding: Encoding, how: &How, n: usize, out: &mut Vec<u8>) -> Result<usize, Error>
+    ensures {
+        (v : _) (it : _) (words : _) → result ≡ Ok v → specs.Shows_data data.now it → specs.Whole leaf.now n it → specs.Stores found.now encoding words it.values
+          → specs.Added out.old out.new λ body. (more : List ℕ) → (room : ℕ) × specs.Follows room leaf.now how.now.codec words n (body ++ more) it
+    }
+{
+    let mut from = 0;
+    let mut value = 0;
+    let mut bytes: usize = 0;
+    // Each page has an entry at least, but a column without rows still gets a page.
+    for _ in 0..n.saturating_add(1) {
+        let to = page_end(&data.repetitions, from, n, how.page);
+        let (there, more) = add_data(leaf, data, found, encoding, how, from, to - from, value, out)?;
+        bytes = bytes.saturating_add(more);
+        if there > usize::MAX - value {
+            return Err(Error::TooLong);
+        }
+        value += there;
+        from = to;
+        if from >= n {
+            return Ok(bytes);
+        }
+    }
+    Err(Error::Invalid)
+}
+
+/// What the pages of a column came to.
+#[derive(Clone, Copy, Drop)]
+struct Placed {
+    encoding: Encoding,
+    has_dictionary: bool,
+    /// How many bytes the page with the dictionary has
+    dictionary_end: usize,
+    /// How many bytes all pages would have uncompressed
+    bytes: usize,
+}
+
+/// Adds the pages of a column that has `n` entries.
+fn add_column(leaf: &Leaf, data: &Data, n: usize, how: &How, out: &mut Vec<u8>) -> Result<Placed, Error>
+    ensures {
+        (v : _) (it : _) → result ≡ Ok v → specs.Shows_data data.now it → specs.Whole leaf.now n it
+          → specs.Places v × specs.Added out.old out.new λ body. (room : ℕ) × specs.Follows room leaf.now how.now.codec None n body it
+    }
+{
+    let before = out.len();
+    let wants = matches!(how.encoding, Encoding::Dictionary);
+    if wants && !is_boolean(leaf.kind) {
+        if let Some((dictionary, places)) = distinct(&data.values) {
+            let first = add_dictionary(leaf, &dictionary, how, out)?;
+            let dictionary_end = out.len().saturating_sub(before);
+            let found = Some((dictionary, places));
+            let bytes = add_pages(leaf, data, &found, Encoding::Dictionary, how, n, out)?;
+            return Ok(Placed { encoding: Encoding::Dictionary, has_dictionary: true, dictionary_end, bytes: bytes.saturating_add(first) });
+        }
+    }
+    let encoding = if wants { Encoding::Plain } else { how.encoding };
+    let bytes = add_pages(leaf, data, &None, encoding, how, n, out)?;
+    Ok(Placed { encoding, has_dictionary: false, dictionary_end: 0, bytes })
+}
+
+/// The encodings that a column has, as a list, and how many there are.
+fn encodings(placed: &Placed) -> Result<(u32, Vec<u8>), Error> {
+    let mut all = Vec::new();
+    for number in [Encoding::Hybrid.number(), placed.encoding.number()] {
+        wrote(thrift_wire::write(&mut all, Format::Compact, &Value::I32(number)))?;
+    }
+    if !placed.has_dictionary {
+        return Ok((2, all));
+    }
+    wrote(thrift_wire::write(&mut all, Format::Compact, &Value::I32(Encoding::Plain.number())))?;
+    Ok((3, all))
+}
+
+fn statistics(leaf: &Leaf, data: &Data, n: usize, order: Order) -> Result<Vec<u8>, Error> {
+    let limits = bounds(order, leaf.kind, &data.values);
+    let (min, max): (Option<&[u8]>, Option<&[u8]>) = match &limits {
+        Some((min, max)) => (Some(min), Some(max)),
+        None => (None, None),
+    };
+    let exact = if limits.is_some() { Some(true) } else { None };
+    let nulls = int64(n.saturating_sub(data.values.len()) as u64)?;
+    let it = Statistics {
+        old_max: None, old_min: None, nulls: Some(nulls), distinct: None, max, min, max_exact: exact, min_exact: exact, nans: None,
+    };
+    made(it.write())
+}
+
+/// What the footer says of a column whose pages are the `size` bytes at `start`.
+fn chunk_fields(leaf: &Leaf, data: &Data, n: usize, how: &How, placed: &Placed, path: &Path, start: u64, size: usize) -> Result<Vec<u8>, Error>
+    ensures { (v : _) → result ≡ Ok v → specs.Places placed.now → specs.Chunk_says leaf.now how.now.codec n start size (encodings.at v) }
+{
+    let (count, encodings) = encodings(placed)?;
+    let statistics = statistics(leaf, data, n, path.order)?;
+    if placed.dictionary_end as u64 > u64::MAX - start {
+        return Err(Error::TooLong);
+    }
+    let first = int64(start)?;
+    let column = Column {
+        kind: leaf.kind.number(),
+        encodings: Items { kind: Wire::I32, count, bytes: &encodings },
+        path: Items { kind: Wire::Data, count: path.count, bytes: &path.names },
+        codec: how.codec.number(),
+        values: int64(n as u64)?,
+        bytes: int64(placed.bytes as u64)?,
+        compressed: int64(size as u64)?,
+        notes: None,
+        data_page: int64(start + placed.dictionary_end as u64)?,
+        index_page: None,
+        dictionary_page: if placed.has_dictionary { Some(first) } else { None },
+        statistics: Some(&statistics),
+        pages: None,
+        bloom_filter: None,
+        bloom_filter_bytes: None,
+        sizes: None,
+    };
+    let fields = made(column.write())?;
+    let chunk = Chunk {
+        file: None, offset: Some(0), column: Some(&fields), offset_index: None, offset_index_bytes: None, column_index: None, column_index_bytes: None,
+        encryption: None,
+    };
+    made(chunk.write())
+}
+
+/// The schema as the footer has it.
+fn schema_bytes(elements: &[Element<'_>]) -> Result<Vec<u8>, Error>
+    ensures { (v : _) → result ≡ Ok v → specs.Stored specs.Element_in v elements.now }
+{
+    let mut schema = Vec::new();
+    for i in 0..elements.len() {
+        let fields = made(elements[i].write())?;
+        wrote(add_item(&mut schema, &fields))?;
+    }
+    Ok(schema)
+}
+
+impl Writer {
+    /// Starts a file with this schema. Its elements stand as in [`super::File::elements`]: the root, and a parent before its children.
+    pub fn new(elements: &[Element<'_>], out: &mut Vec<u8>) -> Result<Writer, Error>
+        ensures { (v : _) → result ≡ Ok v → specs.Added out.old out.new λ body. specs.Wrote v body elements.now [] [] }
+    {
+        let (leaves, parents) = walk(elements)?;
+        if elements.len() > 0x7fff_ffff {
+            return Err(Error::TooLong);
+        }
+        let schema = schema_bytes(elements)?;
+        let mut paths = Vec::new();
+        for i in 0..leaves.len() {
+            paths.try_push(path(elements, &parents, &leaves[i])?).map_err(full)?;
+        }
+        extend(out, &[b'P', b'A', b'R', b'1'])?;
+        Ok(Writer {
+            at: 4, rows: 0, count: elements.len() as u32, schema, leaves, paths, groups: Vec::new(), group_count: 0, chunks: Vec::new(), next: 0, group_rows: 0,
+            group_start: 4, group_bytes: 0,
+        })
+    }
+
+    /// The columns that the file has.
+    pub fn leaves(&self) -> &[Leaf] {
+        &self.leaves
+    }
+
+    /// Adds the next column of the group. All columns of a group have the same number of rows. After the last one the group is done, and
+    /// the next column is the first one of the next group.
+    pub fn column(&mut self, data: &Data, how: &How, out: &mut Vec<u8>) -> Result<(), Error>
+        ensures {
+            (written : List ℕ) (elements : _) (groups : _) (columns : List _) (it : _) → result ≡ Ok tt → specs.Wrote self.old written elements groups columns
+              → specs.Shows_data data.now it
+              → specs.Added out.old out.new λ body.
+                  specs.Wrote_all self.new (written ++ body) elements (specs.ended (length self.old.leaves) groups (columns ++ [ it ]))
+        }
+    {
+        if self.next >= self.leaves.len() || self.next >= self.paths.len() {
+            return Err(Error::Invalid);
+        }
+        let leaf = self.leaves[self.next];
+        let (n, rows) = shape(&leaf, data)?;
+        if self.next == 0 {
+            self.group_rows = rows;
+            self.group_start = self.at;
+            self.group_bytes = 0;
+        } else if self.group_rows != rows {
+            return Err(Error::Invalid);
+        }
+        let before = out.len();
+        let placed = add_column(&leaf, data, n, how, out)?;
+        if out.len() < before {
+            return Err(Error::Invalid);
+        }
+        let size = out.len() - before;
+        let fields = chunk_fields(&leaf, data, n, how, &placed, &self.paths[self.next], self.at, size)?;
+        self.add_chunk(&fields, size, placed.bytes)
+    }
+
+    /// Notes a column of the group: what the footer says of it, and how many bytes its pages have.
+    fn add_chunk(&mut self, fields: &[u8], size: usize, bytes: usize) -> Result<(), Error>
+        ensures {
+            (written pages : List ℕ) (elements : _) (groups : _) (columns : List _) (leaf : _) (codec : _) (n room : ℕ) (it : _) → result ≡ Ok tt
+              → specs.Wrote self.old written elements groups columns → get_elem? self.old.leaves self.old.next ≡ Some leaf
+              → specs.Chunk_says leaf codec n self.old.at size fields → length pages ≡ size → specs.Follows room leaf codec None n pages it
+              → specs.Wrote_all self.new (written ++ pages) elements (specs.ended (length self.old.leaves) groups (columns ++ [ it ]))
+        }
+    {
+        wrote(add_item(&mut self.chunks, fields))?;
+        if size as u64 > u64::MAX - self.at {
+            return Err(Error::TooLong);
+        }
+        self.at += size as u64;
+        self.group_bytes = self.group_bytes.saturating_add(bytes as u64);
+        if self.next >= self.leaves.len() {
+            return Err(Error::Invalid);
+        }
+        self.next += 1;
+        if self.next < self.leaves.len() {
+            return Ok(());
+        }
+        self.end_group()
+    }
+
+    fn end_group(&mut self) -> Result<(), Error>
+        ensures {
+            (written : List ℕ) (elements : _) (groups : _) (columns : List _) → result ≡ Ok tt → specs.Wrote self.old written elements groups columns
+              → self.old.next ≡ length self.old.leaves → specs.Wrote self.new written elements (groups ++ [ columns ]) []
+        }
+    {
+        if self.leaves.len() > 0x7fff_ffff || self.group_count >= 0x7fff_ffff || self.at < self.group_start {
+            return Err(Error::TooLong);
+        }
+        let group = RowGroup {
+            chunks: Items { kind: Wire::Struct, count: self.leaves.len() as u32, bytes: &self.chunks },
+            bytes: int64(self.group_bytes)?,
+            rows: int64(self.group_rows as u64)?,
+            sorting: None,
+            offset: Some(int64(self.group_start)?),
+            compressed: Some(int64(self.at - self.group_start)?),
+            ordinal: if self.group_count <= 0x7fff { Some(self.group_count as i16) } else { None },
+        };
+        let fields = made(group.write())?;
+        wrote(add_item(&mut self.groups, &fields))?;
+        self.chunks.clear();
+        self.group_count += 1;
+        self.rows = self.rows.saturating_add(self.group_rows as u64);
+        self.next = 0;
+        Ok(())
+    }
+
+    /// Ends the file. `by` names your program.
+    pub fn finish(self, by: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
+        ensures {
+            (written : List ℕ) (elements : _) (groups : _) (columns : List _) → result ≡ Ok tt → specs.Wrote self written elements groups columns
+              → (columns ≡ []) × specs.Added out.old out.new λ body. specs.IsFile (written ++ body) elements groups
+        }
+    {
+        if self.next != 0 || self.leaves.len() > 0x7fff_ffff {
+            return Err(Error::Invalid);
+        }
+        // Each leaf has the usual order of its type: a union whose first field is an empty struct.
+        let mut orders = Vec::new();
+        for _ in 0..self.leaves.len() {
+            wrote(add_struct(&mut orders, &[0x1c, 0]))?;
+        }
+        let footer = Footer {
+            version: 2,
+            schema: Items { kind: Wire::Struct, count: self.count, bytes: &self.schema },
+            rows: int64(self.rows)?,
+            row_groups: Items { kind: Wire::Struct, count: self.group_count, bytes: &self.groups },
+            notes: None,
+            created_by: Some(by),
+            orders: Some(Items { kind: Wire::Struct, count: self.leaves.len() as u32, bytes: &orders }),
+            encryption: None,
+        };
+        let fields = made(footer.write())?;
+        let mut end = Vec::new();
+        wrote(add_struct(&mut end, &fields))?;
+        if end.len() > 0x7fff_ffff {
+            return Err(Error::TooLong);
+        }
+        extend(out, &end)?;
+        extend(out, &(end.len() as u32).to_le_bytes())?;
+        extend(out, &[b'P', b'A', b'R', b'1'])
+    }
+}
+
+/// Adds a group.
+fn add_group(writer: &mut Writer, columns: &[Data], how: &How, out: &mut Vec<u8>) -> Result<(), Error>
+    ensures {
+        (written : List ℕ) (elements : _) (groups : _) (all : List _) → result ≡ Ok tt → specs.Wrote writer.old written elements groups []
+          → specs.Both specs.Shows_data columns.now all
+          → specs.Added out.old out.new λ body. specs.Wrote writer.new (written ++ body) elements (groups ++ [ all ]) []
+    }
+{
+    let n = columns.len();
+    if n == 0 || n != writer.leaves.len() {
+        return Err(Error::Invalid);
+    }
+    for i in 0..n {
+        writer.column(&columns[i], how, out)?;
+    }
+    Ok(())
+}
+
+/// A whole file in memory. Each group has a column for each leaf of the schema, in the schema's order. `by` names your program.
+///
+/// It is proved that [`super::read`] gives back what stands in `groups`, and so do [`super::File::open`] and [`super::File::read_column`].
+pub fn write(elements: &[Element<'_>], groups: &[Vec<Data>], how: &How, by: &[u8]) -> Result<Vec<u8>, Error>
+    ensures {
+        (file : _) (all : List _) → result ≡ Ok file → specs.Both (specs.Both specs.Shows_data) groups.now all → specs.IsFile file elements.now all
+    }
+{
+    let mut out = Vec::new();
+    let mut writer = Writer::new(elements, &mut out)?;
+    for i in 0..groups.len() {
+        add_group(&mut writer, &groups[i], how, &mut out)?;
+    }
+    writer.finish(by, &mut out)?;
+    Ok(out)
+}
