@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The way down from the root to the zone: at each cut, the parent's name servers and DS records for the child, and the
+//! child's keys, held against them.
+
+use dnschain::{below, usable, Below, Why};
+use dnsclient::{Address, Ask};
+use dnssec::{after, anchored, Anchored, Fault, Lack, Name, Part, Work, TYPE_CNAME, TYPE_DNSKEY, TYPE_DS, TYPE_RRSIG};
+use dnswire::{TYPE_A, TYPE_AAAA};
+
+use crate::ask::{ask, ask_any, Addresses, Answer, How, ADDRESSES_MOST};
+use crate::say::{Findings, Level, Piece};
+
+pub const TYPE_NS: u16 = 2;
+/// The most name servers looked at.
+pub const HOSTS_MOST: usize = 16;
+
+/// How far a zone's keys are to be trusted.
+#[derive(Clone, Copy, Drop)]
+pub enum Trust {
+    /// By a chain of signatures from the root.
+    Secure,
+    /// The chain ends above, by proof: resolvers take the zone as unsigned.
+    Insecure,
+    /// The chain is broken: resolvers that validate refuse the zone.
+    Bogus,
+    /// The chain needs an algorithm that dnscheck can't verify.
+    Unknown,
+}
+
+/// How to ask, and whom.
+#[derive(Clone, Copy, Drop)]
+pub struct World {
+    pub ask: Ask,
+    pub resolver: Option<Address>,
+    pub now: u32,
+    /// Warn of signatures that end within so many seconds, and not by the rule of `ends_soon`.
+    pub expire: Option<u32>,
+}
+
+/// A zone that was reached: its servers, and its keys.
+#[derive(Clone, Copy, Drop)]
+pub struct Zone {
+    pub name: Name,
+    pub servers: Addresses,
+    pub keys: Answer,
+    pub trust: Trust,
+}
+
+/// A name server as the parent gives it: its name, and the addresses in the referral.
+#[derive(Clone, Copy, Drop)]
+pub struct Host {
+    pub name: Name,
+    pub glue: Addresses,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Hosts {
+    pub list: [Host; HOSTS_MOST],
+    pub count: usize,
+}
+
+impl Hosts {
+    /// The name servers of `zone` in an answer, wherever they are in it.
+    pub fn of(answer: &Answer, zone: &Name) -> Hosts {
+        let mut out = Hosts { list: [Host { name: Name::root(), glue: Addresses::new() }; HOSTS_MOST], count: 0 };
+        let part = if answer.count(Part::Answer, zone, TYPE_NS) > 0 { Part::Answer } else { Part::Authority };
+        let msg = answer.view();
+        let mut records = dnssec::walk(msg, part);
+        for _ in 0..65536 {
+            let Some(r) = records.next() else { break };
+            if out.count >= HOSTS_MOST {
+                break;
+            }
+            if !dnssec::is_of(msg, &r, zone, TYPE_NS) {
+                continue;
+            }
+            let Some((name, _)) = Name::read(msg, r.data) else { continue };
+            if out.has(&name) {
+                continue;
+            }
+            let mut glue = Addresses::new();
+            glue.add_from(answer, Part::Additional, Some(&name));
+            out.list[out.count] = Host { name, glue };
+            out.count += 1;
+        }
+        // By name: servers give them in any order.
+        for _ in 0..HOSTS_MOST {
+            for k in 0..HOSTS_MOST - 1 {
+                if k + 1 < out.count && out.list[k].name.compare(&out.list[k + 1].name) > 0 {
+                    let first = out.list[k];
+                    out.list[k] = out.list[k + 1];
+                    out.list[k + 1] = first;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn has(&self, name: &Name) -> bool {
+        for k in 0..HOSTS_MOST {
+            if k < self.count && self.list[k].name.same(name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// What the resolver knows of a server's name.
+#[derive(Clone, Copy, Drop)]
+pub struct Looked {
+    pub addresses: Addresses,
+    /// The name is an alias, which a name server's mustn't be.
+    pub alias: bool,
+    /// The resolver answered.
+    pub heard: bool,
+}
+
+/// The addresses of a server's name, by the resolver.
+pub fn look_up(world: &World, name: &Name) -> Looked
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = Looked { addresses: Addresses::new(), alias: false, heard: false };
+    let Some(resolver) = world.resolver else { return out };
+    for kind in [TYPE_A, TYPE_AAAA] {
+        let mut answer = Answer::new();
+        if ask(&resolver, How::Resolver, &world.ask, name, kind, &mut answer).is_ok() {
+            let code = answer.rcode();
+            if code == 0 || code == 3 {
+                out.heard = true;
+            }
+            out.addresses.add_from(&answer, Part::Answer, None);
+            if answer.count(Part::Answer, name, TYPE_CNAME) > 0 {
+                out.alias = true;
+            }
+        }
+    }
+    out
+}
+
+/// What was found at a cut: the answers that told of it, and what they say.
+#[derive(Clone, Copy, Drop)]
+pub struct Cut {
+    /// The parent's name and the server of it that was asked.
+    pub parent: Name,
+    pub asked: Address,
+    pub hosts: Hosts,
+    /// The parent's server serves the zone too, so the name servers are the zone's own and not the parent's.
+    pub same_server: bool,
+    pub ds: Answer,
+    /// How many DS records there are.
+    pub count: usize,
+    pub anchored: Anchored,
+}
+
+/// The keys of a zone, asked of its servers, and how far they are to be trusted by the DS records in `ds`. A server may
+/// have keys that are out of date, so the first whose keys the DS records vouch for counts, or else the first that answers.
+fn keys_of(world: &World, servers: &Addresses, name: &Name, ds: &Answer, signed: Trust, keys: &mut Answer) -> (Trust, Anchored)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut a = dnssec::none_anchored();
+    let mut heard = false;
+    let mut failed: u64 = 0;
+    for k in 0..ADDRESSES_MOST {
+        // Three whose keys don't do are enough.
+        if k >= servers.count || failed >= 3 {
+            break;
+        }
+        let mut answer = Answer::new();
+        if ask(&servers.list[k], How::Udp, &world.ask, name, TYPE_DNSKEY, &mut answer).is_err() || answer.rcode() != 0 {
+            continue;
+        }
+        let this = anchored(ds.view(), Part::Answer, answer.view(), name, world.now);
+        if !heard || this.signed > 0 {
+            heard = true;
+            a = this;
+            *keys = answer;
+        }
+        if this.signed > 0 || this.records == 0 {
+            break;
+        }
+        failed = failed.saturating_add(1);
+    }
+    let trust = match signed {
+        Trust::Secure => {
+            if a.signed > 0 {
+                Trust::Secure
+            } else if unverifiable(&a, ds, name) {
+                Trust::Unknown
+            } else {
+                Trust::Bogus
+            }
+        }
+        other => other,
+    };
+    (trust, a)
+}
+
+/// Whether every DS record is for an algorithm or a digest that dnscheck can't check or that is retired, or some key's form is
+/// all that stands in the way.
+fn unverifiable(a: &Anchored, ds: &Answer, zone: &Name) -> bool {
+    if a.records == 0 {
+        return false;
+    }
+    if let Some(Fault::Key) = a.fault {
+        return true;
+    }
+    !usable(ds.view(), zone)
+}
+
+/// The root, with the keys that the anchors vouch for. `None` if no root server answers, which is said.
+pub fn root(world: &World, servers: &Addresses, anchors: &Answer, out: &mut Findings) -> Option<Zone>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let name = Name::root();
+    let mut keys = Answer::new();
+    let signed = if anchors.count(Part::Answer, &name, TYPE_DS) > 0 { Trust::Secure } else { Trust::Insecure };
+    let (trust, _) = keys_of(world, servers, &name, anchors, signed, &mut keys);
+    if keys.view().is_empty() {
+        out.add(Level::Error, b"", &[Piece::Text(b"No root server answers from here: nothing can be checked")]);
+        return None;
+    }
+    if let Trust::Bogus = trust {
+        out.add(Level::Error, b"RFC 4035 section 5", &[Piece::Text(b"The root's keys aren't those that dnscheck trusts: something answers in the root's place")]);
+    }
+    Some(Zone { name, servers: *servers, keys, trust })
+}
+
+/// One step down from `zone` to `child`: the cut between them, if there is one, and the child as a zone. What is wrong
+/// above the zone that is checked, `last` being false, is said here.
+pub fn step(world: &World, zone: &Zone, child: &Name, last: bool, out: &mut Findings) -> Option<(Cut, Zone)>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut referral = Answer::new();
+    let Some(asked) = ask_any(&zone.servers, &world.ask, child, TYPE_NS, &mut referral) else {
+        out.add(Level::Error, b"RFC 1034 section 4.2.2", &[Piece::Text(b"No server of "), Piece::Domain(&zone.name), Piece::Text(b" answers for "), Piece::Domain(child)]);
+        return None;
+    };
+    let hosts = Hosts::of(&referral, child);
+    if hosts.count == 0 {
+        if referral.rcode() == 3 {
+            out.add(Level::Error, b"RFC 1034 section 4.3.2", &[Piece::Domain(child), Piece::Text(b" doesn't exist, says "), Piece::Domain(&zone.name)]);
+        } else if last {
+            out.add(Level::Error, b"RFC 1034 section 4.2", &[Piece::Domain(child), Piece::Text(b" isn't a zone of its own: "), Piece::Domain(&zone.name), Piece::Text(b" delegates nothing there")]);
+        }
+        return None;
+    }
+    let same_server = referral.count(Part::Answer, child, TYPE_NS) > 0;
+
+    // The DS records, or the proof that there are none.
+    let mut ds = Answer::new();
+    let heard = ask_any(&zone.servers, &world.ask, child, TYPE_DS, &mut ds).is_some();
+    let count = ds.count(Part::Answer, child, TYPE_DS);
+    let signed = match zone.trust {
+        Trust::Secure => {
+            if count == 0 && !heard {
+                out.add(Level::Error, b"RFC 4035 section 5.2", &[Piece::Text(b"No server of "), Piece::Domain(&zone.name), Piece::Text(b" says whether "), Piece::Domain(child), Piece::Text(b" has DS records")]);
+                Trust::Bogus
+            } else {
+                match below(ds.view(), child, &zone.name, zone.keys.view(), world.now, &mut Work::new()) {
+                    // Where it knows none of their algorithms, `keys_of` finds that out.
+                    Below::Zone | Below::Unknown => Trust::Secure,
+                    Below::Unsigned => Trust::Insecure,
+                    Below::Bogus(Why::Set(Fault::Algorithm | Fault::Retired | Fault::Key)) => Trust::Unknown,
+                    Below::Bogus(Why::Denial(Lack::Unsigned(Fault::Algorithm | Fault::Retired | Fault::Key, _, _))) => Trust::Unknown,
+                    Below::Bogus(Why::Denial(lack)) => {
+                        out.add(Level::Error, b"RFC 4035 section 5.4", &[Piece::Domain(&zone.name), Piece::Text(b" gives no DS for "), Piece::Domain(child), Piece::Text(b" and doesn't prove that there is none: "), Piece::Lacking(lack)]);
+                        Trust::Bogus
+                    }
+                    Below::Bogus(why) => {
+                        let fault = if let Why::Set(fault) = why { fault } else { Fault::Signer };
+                        out.add(Level::Error, b"RFC 4035 section 5.2", &[Piece::Text(b"The DS set that "), Piece::Domain(&zone.name), Piece::Text(b" gives for "), Piece::Domain(child), Piece::Text(b" doesn't verify: "), Piece::Because(fault)]);
+                        Trust::Bogus
+                    }
+                    Below::Inside | Below::Nothing => {
+                        out.add(Level::Error, b"RFC 4035 section 5.2", &[Piece::Domain(&zone.name), Piece::Text(b" delegates "), Piece::Domain(child), Piece::Text(b", and proves that there is no delegation")]);
+                        Trust::Bogus
+                    }
+                }
+            }
+        }
+        other => other,
+    };
+
+    // The child's servers, by glue, and by the resolver where there is none.
+    let mut servers = Addresses::new();
+    for k in 0..HOSTS_MOST {
+        if k < hosts.count {
+            servers.add_all(&hosts.list[k].glue);
+        }
+    }
+    if servers.count == 0 || last {
+        for k in 0..HOSTS_MOST {
+            if k < hosts.count && hosts.list[k].glue.count == 0 && (last || servers.count < 4) {
+                servers.add_all(&look_up(world, &hosts.list[k].name).addresses);
+            }
+        }
+    }
+    let mut keys = Answer::new();
+    let (trust, anchored) = keys_of(world, &servers, child, &ds, signed, &mut keys);
+    if !last {
+        if keys.view().is_empty() {
+            out.add(Level::Error, b"RFC 1034 section 4.2.2", &[Piece::Text(b"No server of "), Piece::Domain(child), Piece::Text(b", above the zone, answers")]);
+        } else if let (Trust::Bogus, Trust::Secure) = (trust, signed) {
+            out.add(Level::Error, b"RFC 4035 section 5.2", &[Piece::Text(b"The keys of "), Piece::Domain(child), Piece::Text(b", above the zone, aren't those that its DS records vouch for")]);
+        }
+    }
+    Some((Cut { parent: zone.name, asked, hosts, same_server, ds, count, anchored }, Zone { name: *child, servers, keys, trust }))
+}
+
+/// Whether a signature is about to end: less than two days are left, and less than a quarter of its time. Its end, if so.
+/// Signatures made as they are asked for, as some hosts make them, are always short, and not near their end.
+/// With `within`, it is about to end when fewer than so many seconds are left.
+pub fn ends_soon(answer: &Answer, part: Part, owner: &Name, kind: u16, now: u32, within: Option<u32>) -> Option<u32> {
+    let msg = answer.view();
+    let mut records = dnssec::walk(msg, part);
+    let mut best: Option<(u32, u32)> = None;
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if !dnssec::is_of(msg, &r, owner, TYPE_RRSIG) {
+            continue;
+        }
+        let Some(sig) = dnssec::signature_of(msg, &r) else { continue };
+        if sig.covers != kind || after(now, sig.expires) || after(sig.starts, now) {
+            continue;
+        }
+        // Of several, the one that lasts longest counts.
+        best = match best {
+            Some((_, e)) => if after(sig.expires, e) { Some((sig.starts, sig.expires)) } else { best },
+            None => Some((sig.starts, sig.expires)),
+        };
+    }
+    let (starts, expires) = best?;
+    let left = expires.wrapping_sub(now);
+    let soon = match within {
+        Some(most) => left < most,
+        None => left < 2 * 86400 && left < expires.wrapping_sub(starts) / 4,
+    };
+    if soon { Some(expires) } else { None }
+}
