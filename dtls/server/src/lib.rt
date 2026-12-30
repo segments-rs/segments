@@ -1,0 +1,1915 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A DTLS 1.3 server (RFC 9147), sans IO, for the HTTPS server's profile: TLS_CHACHA20_POLY1305_SHA256, x25519
+//! and an ecdsa_secp256r1_sha256 certificate; no resumption, no 0-RTT. Connection IDs (RFC 9146, RFC 9147 section
+//! 9) when the client offers them and `set_cid` gave the server one; `newest` and `probe` let the caller follow a
+//! client to a new address (RFC 9146 section 6).
+//!
+//! - `screen` answers a datagram from an address with no connection, keeping nothing (section 5.1): a ClientHello
+//!   without a valid cookie gets a HelloRetryRequest carrying one (and asking for an x25519 share if it had none);
+//!   one with a valid cookie is admitted, and only then does a `Server` exist for it.
+//! - `Server::receive` takes one record of a datagram at a time; `Server::datagram` gives the datagrams to send,
+//!   one per call, each at most `DATAGRAM` bytes; `Server::poll` resends what the client hasn't acknowledged when
+//!   the timer says so; `send` and `close` seal application data and close_notify.
+//!
+//! DTLS 1.3's handshake messages are TLS 1.3's, with these differences (section 5.3): a ClientHello has a
+//! legacy_cookie, which must be empty; legacy_version is {254, 253} and DTLS 1.3 is 0xfefc in supported_versions;
+//! a ServerHello doesn't echo the session id; there is no ChangeCipherSpec. The ClientHello is rewritten into the
+//! TLS form for `tls/wire` to read, and the transcript hashes the DTLS messages with TLS-style headers (5.2).
+//!
+//! Where RFC 9147 says nothing, this server's choices (a stateless server keeps no counters, so it takes them from
+//! the client): a HelloRetryRequest has the ClientHello's message_seq and record number; after one, the server's
+//! messages are numbered from the second ClientHello's message_seq, and its epoch-0 records from that
+//! ClientHello's record number. `screen` takes a ClientHello that is whole in one datagram; `Gather` makes one of those
+//! that come in pieces. Invalid records are dropped without an alert (4.5.2); a handshake that can't go on ends without
+//! one.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use dtls_handshake::{note_record,
+    check_cookie, make_cookie, read_ack, read_fragment, write_ack, write_fragment, Fire, Flight, FragmentHeader, Reassembly,
+    Timer, Took, PEER_MOST, SENT_MOST,
+};
+use dtls_record::{
+    is_plain, open_record, read_plain, seal_record, write_plain, Epoch, Next, Record, Window, ACK, ALERT,
+    APPLICATION_DATA, CID_MOST, HANDSHAKE, PLAIN, SEQ_LIMIT,
+};
+use dtls_identity::{
+    chain_key, raw_certificate, raw_key, same_key, signed_content as verify_content, CLIENT_CERTIFICATE_TYPE,
+    RAW_PUBLIC_KEY, SERVER_CERTIFICATE_TYPE, X509,
+};
+use p256::sign;
+use sha256::{digest, Sha256, LEN};
+use tls_schedule::{
+    application_in, binder_key_in, export_in, exporter_master_in, handshake_in, handshake_psk_in, next_secret_in,
+    verify_data_in, DTLS,
+};
+use tls_wire::{
+    certificate, certificate_verify, client_hello, finished, Accepted,
+    ALPN_HTTP11, ALPN_NONE, RETRY_RANDOM,
+};
+use x25519::{is_zero, public_key, x25519};
+
+/// The largest datagram this server sends: what fits any IPv6 path (1280 bytes less 48 of headers), rounded down.
+pub const DATAGRAM: usize = 1200;
+/// The most of a message one record carries, so a record with its headers and tag fits a datagram.
+const CHUNK: usize = DATAGRAM - 64;
+/// The largest ClientHello taken.
+pub const HELLO_MOST: usize = 2048;
+/// `Gather`: a whole ClientHello as one datagram, how many are gathered at once, for how long, and from how many records of a
+/// datagram.
+pub const WHOLE_MOST: usize = 13 + 12 + HELLO_MOST;
+const GATHERED: usize = 8;
+const GATHER_MS: u64 = 5000;
+const RECORDS_MOST: usize = 4;
+/// How long a cookie is good for.
+pub const COOKIE_LIFETIME_S: u64 = 60;
+/// The cookie's flag: the HelloRetryRequest asked for an x25519 share.
+const ASK_SHARE: u8 = 1;
+/// The server's flight, kept to send again: ServerHello, EncryptedExtensions, Certificate, CertificateVerify and
+/// Finished bodies.
+const STORE: usize = 128 + 64 + PLAIN + 128 + 64;
+const MESSAGES_MOST: usize = 6;
+const ACKS_MOST: usize = 32;
+
+const CLIENT_HELLO: u8 = 1;
+const CERTIFICATE: u8 = 11;
+const CERTIFICATE_VERIFY: u8 = 15;
+/// What a client's certificate is checked to: a CA's certificate, and a name the certificate must have.
+pub const ANCHOR_MOST: usize = 2048;
+pub const NAME_MOST: usize = 253;
+const REQUEST_CONNECTION_ID: u8 = 9;
+const NEW_CONNECTION_ID: u8 = 10;
+/// use_srtp (RFC 5764 section 4.1.1).
+const EXT_USE_SRTP: usize = 14;
+
+/// The exporter's label for DTLS-SRTP keying material (RFC 5764 section 4.2).
+pub const SRTP_LABEL: &[u8; 19] = b"EXTRACTOR-dtls_srtp";
+const SRTP_MOST: usize = 8;
+
+/// The DTLS-SRTP keying material a profile takes (RFC 5764 section 4.2, RFC 7714 section 12): both master keys,
+/// then both master salts.
+pub fn srtp_keying_length(profile: u16) -> usize {
+    if profile == 1 || profile == 2 {
+        60
+    } else if profile == 7 {
+        56
+    } else if profile == 8 {
+        88
+    } else {
+        0
+    }
+}
+
+/// pre_shared_key and psk_key_exchange_modes (RFC 8446 section 4.2.9 and 4.2.11); psk_dhe_ke is mode 1.
+const EXT_PRE_SHARED_KEY: usize = 41;
+const EXT_PSK_MODES: usize = 45;
+const PSK_DHE_KE: u8 = 1;
+/// The longest PSK identity and key taken.
+pub const PSK_IDENTITY_MOST: usize = 64;
+pub const PSK_MOST: usize = 64;
+/// The connection_id extension (RFC 9146 section 3).
+const EXT_CONNECTION_ID: usize = 54;
+/// The longest handshake message the server reads after the handshake.
+const LATER_MOST: usize = 1024;
+const SERVER_HELLO: u8 = 2;
+const FINISHED: u8 = 20;
+const KEY_UPDATE: u8 = 24;
+
+// ---- Reading a ClientHello.
+
+fn get(b: &[u8], at: usize) -> Option<u8> {
+    match b.get(at) {
+        Some(v) => Some(*v),
+        None => None,
+    }
+}
+
+fn two(b: &[u8], at: usize) -> Option<usize> {
+    let hi = get(b, at)?;
+    let lo = get(b, at.checked_add(1)?)?;
+    Some(((hi as usize) << 8) | (lo as usize))
+}
+
+fn set(out: &mut [u8], at: usize, v: u8) {
+    if at < out.len() {
+        out[at] = v;
+    }
+}
+
+/// The ClientHello in a handshake record's content, whole in its first fragment, TLS-style in `msg`: its length
+/// and message_seq. None if it isn't one, or comes in pieces.
+fn hello_of(content: &[u8], msg: &mut [u8; HELLO_MOST]) -> Option<(usize, u16)> {
+    let (h, start, end) = read_fragment(content, 0)?;
+    if h.msg_type != CLIENT_HELLO || h.offset != 0 || h.fragment_length != h.length || h.length > HELLO_MOST - 4 {
+        return None;
+    }
+    if start > end || end > content.len() || end - start != h.length {
+        return None;
+    }
+    let l = (h.length as u32).to_be_bytes();
+    msg[0] = CLIENT_HELLO;
+    msg[1] = l[1];
+    msg[2] = l[2];
+    msg[3] = l[3];
+    for i in 0..h.length {
+        msg[4 + i] = content[start + i];
+    }
+    Some((4 + h.length, h.message_seq))
+}
+
+/// What the rewriting found: the TLS form's length, and where the cookie extension's cookie is in the DTLS form.
+#[derive(Clone, Copy, Drop)]
+struct Translated {
+    len: usize,
+    has_cookie: bool,
+    cookie_start: usize,
+    cookie_end: usize,
+    /// The certificate types the client offers (RFC 7250), as bit masks: bit 0 X.509, bit 2 a raw public key.
+    has_client_types: bool,
+    client_types: u8,
+    has_server_types: bool,
+    server_types: u8,
+    /// The SRTP protection profiles offered (RFC 5764), the first eight.
+    srtp: [u16; SRTP_MOST],
+    srtp_count: usize,
+    /// The first PSK identity and binder offered, where the binders start (the ClientHello up to there is what a
+    /// binder covers), and whether psk_dhe_ke is among the modes.
+    has_psk: bool,
+    psk_identity_start: usize,
+    psk_identity_end: usize,
+    binders_at: usize,
+    binder_start: usize,
+    binder_end: usize,
+    psk_dhe: bool,
+    /// Where the connection_id extension's CID is, if the client sent one.
+    has_cid: bool,
+    cid_start: usize,
+    cid_end: usize,
+}
+
+/// A DTLS 1.3 ClientHello rewritten as the TLS 1.3 one `tls/wire` reads: legacy_version {3, 3}, no
+/// legacy_cookie, DTLS 1.3 (0xfefc) in supported_versions as TLS 1.3 (0x0304), and a TLS 1.3 entry made unknown.
+/// None if it is malformed, or isn't one this server takes.
+fn translate(m: &[u8], out: &mut [u8; HELLO_MOST]) -> Option<Translated> {
+    if m.len() < 4 + 2 + 32 + 2 || m.len() > HELLO_MOST || m[0] != CLIENT_HELLO || two(m, 4)? != 0xfefd {
+        return None;
+    }
+    let sid_len = m[38] as usize;
+    if sid_len > 32 {
+        return None;
+    }
+    let cookie_at = 39 + sid_len;
+    // A DTLS 1.3 client's legacy_cookie is empty (section 5.3).
+    if get(m, cookie_at)? != 0 {
+        return None;
+    }
+    let n = m.len() - 1;
+    for i in 0..n {
+        out[i] = if i < cookie_at { m[i] } else { m[i + 1] };
+    }
+    out[4] = 3;
+    out[5] = 3;
+    let l = ((n - 4) as u32).to_be_bytes();
+    out[1] = l[1];
+    out[2] = l[2];
+    out[3] = l[3];
+    let mut t = Translated {
+        len: n,
+        has_cookie: false,
+        cookie_start: 0,
+        cookie_end: 0,
+        has_client_types: false,
+        client_types: 0,
+        has_server_types: false,
+        server_types: 0,
+        srtp: [0u16; SRTP_MOST],
+        srtp_count: 0,
+        has_psk: false,
+        psk_identity_start: 0,
+        psk_identity_end: 0,
+        binders_at: 0,
+        binder_start: 0,
+        binder_end: 0,
+        psk_dhe: false,
+        has_cid: false,
+        cid_start: 0,
+        cid_end: 0,
+    };
+    let mut p = cookie_at.checked_add(1)?;
+    let suites = two(m, p)?;
+    p = p.checked_add(2)?.checked_add(suites)?;
+    let compression = get(m, p)? as usize;
+    p = p.checked_add(1)?.checked_add(compression)?;
+    if p >= m.len() {
+        // No extensions: tls/wire refuses it.
+        return Some(t);
+    }
+    let exts = two(m, p)?;
+    p = p.checked_add(2)?;
+    let end = p.checked_add(exts)?;
+    if end != m.len() {
+        return None;
+    }
+    for _ in 0..256 {
+        if p >= end {
+            break;
+        }
+        let kind = two(m, p)?;
+        let len = two(m, p.checked_add(2)?)?;
+        let body = p.checked_add(4)?;
+        let body_end = body.checked_add(len)?;
+        if body_end > end {
+            return None;
+        }
+        if kind == 43 {
+            let list = get(m, body)? as usize;
+            if list.checked_add(1)? != len || list % 2 != 0 {
+                return None;
+            }
+            for k in 0..list / 2 {
+                let at = body.checked_add(1)?.checked_add(2 * k)?;
+                let v = two(m, at)?;
+                // The same bytes sit one earlier in the TLS form.
+                let o = at.checked_sub(1)?;
+                if v == 0xfefc {
+                    set(out, o, 3);
+                    set(out, o.checked_add(1)?, 4);
+                } else if v == 0x0304 {
+                    set(out, o, 0);
+                    set(out, o.checked_add(1)?, 0);
+                }
+            }
+        } else if kind == 44 {
+            let c = two(m, body)?;
+            if c == 0 || c.checked_add(2)? != len {
+                return None;
+            }
+            t.has_cookie = true;
+            t.cookie_start = body + 2;
+            t.cookie_end = body_end;
+        } else if kind == CLIENT_CERTIFICATE_TYPE || kind == SERVER_CERTIFICATE_TYPE {
+            let l = get(m, body)? as usize;
+            if l == 0 || l.checked_add(1)? != len {
+                return None;
+            }
+            let mut mask = 0u8;
+            for k in 0..l {
+                let v = get(m, body.checked_add(1 + k)?)?;
+                if v < 8 {
+                    mask |= 1u8 << v;
+                }
+            }
+            if kind == CLIENT_CERTIFICATE_TYPE {
+                t.has_client_types = true;
+                t.client_types = mask;
+            } else {
+                t.has_server_types = true;
+                t.server_types = mask;
+            }
+        } else if kind == EXT_USE_SRTP {
+            // SRTPProtectionProfiles<2..2^16-1>, then srtp_mki<0..255>.
+            let l = two(m, body)?;
+            let list_end = body.checked_add(2)?.checked_add(l)?;
+            let mki = get(m, list_end)? as usize;
+            if l < 2 || l % 2 != 0 || list_end.checked_add(1)?.checked_add(mki)? != body_end {
+                return None;
+            }
+            for k in 0..SRTP_MOST {
+                if 2 * k < l {
+                    let v = two(m, body.checked_add(2 + 2 * k)?)?;
+                    if v > 0xffff {
+                        return None;
+                    }
+                    t.srtp[k] = v as u16;
+                    t.srtp_count = k + 1;
+                }
+            }
+        } else if kind == EXT_PSK_MODES {
+            let l = get(m, body)? as usize;
+            if l == 0 || l.checked_add(1)? != len {
+                return None;
+            }
+            for k in 0..l {
+                if get(m, body.checked_add(1 + k)?)? == PSK_DHE_KE {
+                    t.psk_dhe = true;
+                }
+            }
+        } else if kind == EXT_PRE_SHARED_KEY {
+            // identities<7..2^16-1> (each identity<1..2^16-1> and a 32-bit age), then binders<33..2^16-1>.
+            let ids = two(m, body)?;
+            let ids_end = body.checked_add(2)?.checked_add(ids)?;
+            let first = two(m, body.checked_add(2)?)?;
+            let first_start = body.checked_add(4)?;
+            let first_end = first_start.checked_add(first)?;
+            if ids < 7 || first == 0 || first_end.checked_add(4)? > ids_end {
+                return None;
+            }
+            let binders = two(m, ids_end)?;
+            let b_len = get(m, ids_end.checked_add(2)?)? as usize;
+            let b_start = ids_end.checked_add(3)?;
+            let b_end = b_start.checked_add(b_len)?;
+            if ids_end.checked_add(2)?.checked_add(binders)? != body_end || b_end > body_end || binders < 33 {
+                return None;
+            }
+            t.has_psk = true;
+            t.psk_identity_start = first_start;
+            t.psk_identity_end = first_end;
+            t.binders_at = ids_end;
+            t.binder_start = b_start;
+            t.binder_end = b_end;
+        } else if kind == EXT_CONNECTION_ID {
+            let c = get(m, body)? as usize;
+            if c.checked_add(1)? != len {
+                return None;
+            }
+            t.has_cid = true;
+            t.cid_start = body + 1;
+            t.cid_end = body_end;
+        }
+        p = body_end;
+    }
+    if p != end {
+        return None;
+    }
+    Some(t)
+}
+
+// ---- Writing the server's hellos.
+
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(bytes.len())?;
+    if end > out.len() {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        out[at + i] = bytes[i];
+    }
+    Some(end)
+}
+
+fn put_two(out: &mut [u8], at: usize, v: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let b = (v as u64).to_be_bytes();
+    put(out, at, &[b[6], b[7]])
+}
+
+/// Sets a handshake message's TLS-style header once its body, from 4 to `end`, is written.
+fn header(out: &mut [u8], kind: u8, end: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if end > out.len() || end < 4 || end - 4 >= 1 << 24 {
+        return None;
+    }
+    let l = ((end - 4) as u32).to_be_bytes();
+    put(out, 0, &[kind, l[1], l[2], l[3]])?;
+    Some(end)
+}
+
+/// A DTLS 1.3 HelloRetryRequest (section 5.3): supported_versions, an x25519 key_share request if `ask_share`,
+/// and the cookie.
+fn hello_retry(out: &mut [u8], ask_share: bool, cookie: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if cookie.len() > 255 {
+        return None;
+    }
+    let mut at = put(out, 4, &[0xfe, 0xfd])?;
+    at = put(out, at, &RETRY_RANDOM)?;
+    at = put(out, at, &[0, 0x13, 0x03, 0])?;
+    let share = if ask_share { 6 } else { 0 };
+    at = put_two(out, at, 6 + share + 6 + cookie.len())?;
+    at = put(out, at, &[0x00, 0x2b, 0x00, 0x02, 0xfe, 0xfc])?;
+    if ask_share {
+        at = put(out, at, &[0x00, 0x33, 0x00, 0x02, 0x00, 0x1d])?;
+    }
+    at = put(out, at, &[0x00, 0x2c])?;
+    at = put_two(out, at, cookie.len() + 2)?;
+    at = put_two(out, at, cookie.len())?;
+    at = put(out, at, cookie)?;
+    header(out, SERVER_HELLO, at)
+}
+
+/// No certificate type in EncryptedExtensions.
+const NO_TYPE: u8 = 0xff;
+
+/// EncryptedExtensions: ALPN's choice, if any, then the certificate types chosen (RFC 7250 section 4.2), each only
+/// when the client offered types for it.
+fn encrypted_extensions(out: &mut [u8], protocol: u8, srtp: u16, client_type: u8, server_type: u8) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut at = put(out, 4, &[0, 0])?;
+    if protocol == ALPN_HTTP11 {
+        at = put(out, at, &[0x00, 0x10, 0x00, 0x0b, 0x00, 0x09, 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'])?;
+    }
+    if srtp != 0 {
+        // use_srtp: the one profile chosen, and an empty MKI (RFC 5764 sections 4.1.1 and 4.1.3).
+        let p = srtp.to_be_bytes();
+        at = put(out, at, &[0x00, 0x0e, 0x00, 0x05, 0x00, 0x02, p[0], p[1], 0x00])?;
+    }
+    if client_type != NO_TYPE {
+        at = put(out, at, &[0x00, 0x13, 0x00, 0x01, client_type])?;
+    }
+    if server_type != NO_TYPE {
+        at = put(out, at, &[0x00, 0x14, 0x00, 0x01, server_type])?;
+    }
+    if at < 6 {
+        return None;
+    }
+    put_two(out, 4, at - 6)?;
+    header(out, 8, at)
+}
+
+/// A DTLS 1.3 ServerHello: the session id not echoed, x25519 with the server's share, DTLS 1.3, and, if the client
+/// offered connection IDs, the CID the server wants records to it to carry.
+fn server_hello(out: &mut [u8], random: &[u8; 32], share: &[u8; 32], cid: Option<&[u8]>, psk: bool) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let psk_len = if psk { 6 } else { 0 };
+    let extra = psk_len + match cid {
+        Some(c) => {
+            if c.len() > CID_MOST {
+                return None;
+            }
+            4 + 1 + c.len()
+        }
+        None => 0,
+    };
+    let mut at = put(out, 4, &[0xfe, 0xfd])?;
+    at = put(out, at, random)?;
+    at = put(out, at, &[0, 0x13, 0x03, 0])?;
+    at = put_two(out, at, 46 + extra)?;
+    at = put(out, at, &[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20])?;
+    at = put(out, at, share)?;
+    at = put(out, at, &[0x00, 0x2b, 0x00, 0x02, 0xfe, 0xfc])?;
+    if psk {
+        // pre_shared_key: the first identity, the only one taken.
+        at = put(out, at, &[0x00, 0x29, 0x00, 0x02, 0x00, 0x00])?;
+    }
+    if let Some(c) = cid {
+        at = put(out, at, &[0x00, 0x36])?;
+        at = put_two(out, at, 1 + c.len())?;
+        at = put(out, at, &[c.len() as u8])?;
+        at = put(out, at, c)?;
+    }
+    header(out, SERVER_HELLO, at)
+}
+
+// ---- Before a connection: the cookie exchange.
+
+/// What `screen` learned of a ClientHello it admitted, for `Server::new`.
+#[derive(Clone, Copy, Drop)]
+pub struct Admission {
+    /// A HelloRetryRequest came first: the transcript starts from the first ClientHello's hash.
+    pub retried: bool,
+    pub first_hash: [u8; LEN],
+    /// That HelloRetryRequest asked for an x25519 share.
+    pub asked_share: bool,
+    /// The first PSK identity the ClientHello offers, if any, so the caller can find its key (`Server::set_psk`).
+    pub psk_identity: [u8; PSK_IDENTITY_MOST],
+    pub psk_identity_len: usize,
+}
+
+impl Admission {
+    /// The PSK identity offered, or empty.
+    pub fn psk_identity(&self) -> &[u8] {
+        let n = if self.psk_identity_len > PSK_IDENTITY_MOST { 0 } else { self.psk_identity_len };
+        &self.psk_identity[..n]
+    }
+}
+
+/// An Admission with the identity found in a ClientHello copied in.
+fn admission(retried: bool, first_hash: [u8; LEN], asked_share: bool, msg: &[u8], t: &Translated) -> Admission {
+    let mut a = Admission { retried, first_hash, asked_share, psk_identity: [0u8; PSK_IDENTITY_MOST], psk_identity_len: 0 };
+    if t.has_psk && t.psk_identity_start <= t.psk_identity_end && t.psk_identity_end <= msg.len()
+        && t.psk_identity_end - t.psk_identity_start <= PSK_IDENTITY_MOST
+    {
+        for i in 0..t.psk_identity_end - t.psk_identity_start {
+            a.psk_identity[i] = msg[t.psk_identity_start + i];
+        }
+        a.psk_identity_len = t.psk_identity_end - t.psk_identity_start;
+    }
+    a
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Screen {
+    /// Not a ClientHello this server takes, or a cookie that isn't valid: drop it.
+    Drop,
+    /// Send the first n bytes of `out`, a HelloRetryRequest, and forget the client.
+    Reply(usize),
+    /// Make a `Server` for this client and give it the datagram.
+    Admit(Admission),
+}
+
+/// A ClientHello of which a part has come.
+#[derive(Clone, Copy, Drop)]
+struct Part {
+    peer: [u8; PEER_MOST],
+    /// 0: nothing is here.
+    peer_len: usize,
+    /// When its first piece came.
+    since: u64,
+    message_seq: u16,
+    length: usize,
+    have: [u64; HELLO_MOST / 64],
+    received: usize,
+    body: [u8; HELLO_MOST],
+}
+
+fn no_part() -> Part {
+    Part { peer: [0u8; PEER_MOST], peer_len: 0, since: 0, message_seq: 0, length: 0, have: [0u64; HELLO_MOST / 64], received: 0,
+        body: [0u8; HELLO_MOST] }
+}
+
+/// ClientHellos that come in pieces, as one with a post-quantum key share does: it doesn't fit a datagram. This is the one
+/// thing kept for a client that hasn't proved its address, so it is bounded: GATHERED of them, each for GATHER_MS, the oldest
+/// making room. Whoever floods it with pieces shuts out only clients whose own ClientHello comes in pieces.
+#[derive(Drop)]
+pub struct Gather {
+    parts: [Part; GATHERED],
+}
+
+impl Gather {
+    pub fn new() -> Gather {
+        Gather { parts: [no_part(); GATHERED] }
+    }
+
+    /// Takes the pieces in a datagram from an address with no connection. Once a ClientHello is whole, it is in `out` as one
+    /// datagram, of the length given, for `screen` and `Server::receive` to take in place of the one that came. That is no
+    /// longer than what the client sent, so `screen`'s reply may be measured against it. None if more is to come, and for
+    /// anything but a piece: a ClientHello that came whole, too.
+    pub fn take(&mut self, dg: &[u8], peer: &[u8], now_ms: u64, out: &mut [u8; WHOLE_MOST]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if peer.is_empty() || peer.len() > PEER_MOST {
+            return None;
+        }
+        let mut at = 0;
+        for _ in 0..RECORDS_MOST {
+            let r = match read_plain(dg, at) {
+                Next::Record(r) => r,
+                _ => return None,
+            };
+            if r.kind != HANDSHAKE || r.epoch != 0 || r.start > r.end || r.end > dg.len() {
+                return None;
+            }
+            let content = &dg[r.start..r.end];
+            let (h, start, end) = read_fragment(content, 0)?;
+            if h.msg_type != CLIENT_HELLO || h.fragment_length == 0 || h.fragment_length >= h.length || h.length > HELLO_MOST - 4
+                || start > end || end > content.len()
+            {
+                return None;
+            }
+            let k = self.place(peer, &h, now_ms);
+            if k < GATHERED {
+                if !self.parts[k].add(h.offset, &content[start..end]) {
+                    // Not the message that the pieces before were of.
+                    self.parts[k].begin(peer, &h, now_ms);
+                    self.parts[k].add(h.offset, &content[start..end]);
+                }
+                if self.parts[k].received >= h.length {
+                    self.parts[k].peer_len = 0;
+                    let mut whole = [0u8; 12 + HELLO_MOST];
+                    let n = write_fragment(&mut whole, 0, CLIENT_HELLO, h.message_seq, &self.parts[k].body[..h.length], 0, h.length)?;
+                    return write_plain(out, 0, HANDSHAKE, r.seq, &whole[..n]);
+                }
+            }
+            at = r.next;
+        }
+        None
+    }
+
+    /// Where the message that `h` is a piece of is gathered: with the client's earlier pieces, or a place made ready.
+    fn place(&mut self, peer: &[u8], h: &FragmentHeader, now_ms: u64) -> usize
+        ensures { result < 8 }
+    {
+        let mut chosen = 0;
+        let mut oldest = u64::MAX;
+        for k in 0..GATHERED {
+            let p = &self.parts[k];
+            let mut same = p.peer_len == peer.len();
+            for i in 0..PEER_MOST {
+                if i < peer.len() && p.peer[i] != peer[i] {
+                    same = false;
+                }
+            }
+            if same {
+                if p.message_seq != h.message_seq || p.length != h.length || now_ms.saturating_sub(p.since) >= GATHER_MS {
+                    self.parts[k].begin(peer, h, now_ms);
+                }
+                return k;
+            }
+            let age = if p.peer_len == 0 { 0 } else { p.since };
+            if age < oldest {
+                oldest = age;
+                chosen = k;
+            }
+        }
+        if chosen >= GATHERED {
+            return 0;
+        }
+        self.parts[chosen].begin(peer, h, now_ms);
+        chosen
+    }
+}
+
+impl Part {
+    fn begin(&mut self, peer: &[u8], h: &FragmentHeader, now_ms: u64) {
+        self.peer_len = if peer.len() > PEER_MOST { 0 } else { peer.len() };
+        for i in 0..PEER_MOST {
+            self.peer[i] = if i < peer.len() { peer[i] } else { 0 };
+        }
+        self.since = now_ms;
+        self.message_seq = h.message_seq;
+        self.length = h.length;
+        self.have = [0u64; HELLO_MOST / 64];
+        self.received = 0;
+    }
+
+    /// Adds the bytes from `offset`. False if one was there already and was another.
+    fn add(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        for i in 0..bytes.len() {
+            let p = offset.saturating_add(i);
+            if p < HELLO_MOST {
+                let bit = 1u64 << (p % 64) as u64;
+                if self.have[p / 64] & bit == 0 {
+                    self.body[p] = bytes[i];
+                    self.have[p / 64] |= bit;
+                    self.received = self.received.wrapping_add(1);
+                } else if self.body[p] != bytes[i] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// What to do with a datagram from `peer` (its address and port, as bytes), which has no connection, keeping no
+/// state (section 5.1). With `demand_cookie`, every client proves its address first; without, a ClientHello with
+/// an x25519 share is admitted at once.
+pub fn screen(dg: &[u8], peer: &[u8], secret: &[u8; LEN], now_s: u64, demand_cookie: bool, out: &mut [u8]) -> Screen {
+    let r = match read_plain(dg, 0) {
+        Next::Record(r) => r,
+        _ => return Screen::Drop,
+    };
+    if r.kind != HANDSHAKE || r.epoch != 0 || r.start > r.end || r.end > dg.len() {
+        return Screen::Drop;
+    }
+    let mut msg = [0u8; HELLO_MOST];
+    let (n, msg_seq) = match hello_of(&dg[r.start..r.end], &mut msg) {
+        Some(v) => v,
+        None => return Screen::Drop,
+    };
+    if n > HELLO_MOST {
+        return Screen::Drop;
+    }
+    let mut tls = [0u8; HELLO_MOST];
+    let t = match translate(&msg[..n], &mut tls) {
+        Some(t) => t,
+        None => return Screen::Drop,
+    };
+    if n > HELLO_MOST || t.len > HELLO_MOST || t.cookie_start > t.cookie_end || t.cookie_end > n {
+        return Screen::Drop;
+    }
+    let share = match client_hello(&tls[..t.len]) {
+        Ok(Accepted::Go(h)) => h.has_key_share,
+        Ok(Accepted::Retry(_)) => false,
+        Err(_) => return Screen::Drop,
+    };
+    if t.has_cookie {
+        if !share {
+            return Screen::Drop;
+        }
+        return match check_cookie(secret, peer, &msg[t.cookie_start..t.cookie_end], now_s, COOKIE_LIFETIME_S) {
+            Some((hash, flags)) => Screen::Admit(admission(true, hash, flags & ASK_SHARE != 0, &msg[..n], &t)),
+            None => Screen::Drop,
+        };
+    }
+    if share && !demand_cookie {
+        return Screen::Admit(admission(false, [0u8; LEN], false, &msg[..n], &t));
+    }
+    let flags = if share { 0 } else { ASK_SHARE };
+    let cookie = make_cookie(secret, peer, &digest(&msg[..n]), flags, now_s);
+    let mut hrr = [0u8; 256];
+    let h = match hello_retry(&mut hrr, !share, &cookie) {
+        Some(h) => h,
+        None => return Screen::Drop,
+    };
+    if h < 4 {
+        return Screen::Drop;
+    }
+    let mut frag = [0u8; 256 + 12];
+    let f = match write_fragment(&mut frag, 0, SERVER_HELLO, msg_seq, &hrr[4..h], 0, h - 4) {
+        Some(f) => f,
+        None => return Screen::Drop,
+    };
+    match write_plain(out, 0, HANDSHAKE, r.seq, &frag[..f]) {
+        Some(w) => Screen::Reply(w),
+        None => Screen::Drop,
+    }
+}
+
+// ---- A connection.
+
+#[derive(Clone, Copy, Drop)]
+enum Phase {
+    /// Waiting for the admitted ClientHello.
+    Hello,
+    /// The server's flight was sent; waiting for the client's Finished.
+    Finish,
+    /// Application data flows.
+    Open,
+    Closed,
+}
+
+/// What `receive` did with a record.
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    Nothing,
+    /// There is something to send: call `datagram` until it says None.
+    Send,
+    /// Application data from the client, in the datagram from the first to the second index.
+    Data(usize, usize),
+    /// The connection is over.
+    Closed,
+}
+
+/// A handshake message of the server's current flight: its type, message_seq, and where its body is kept.
+#[derive(Clone, Copy, Drop)]
+struct Message {
+    msg_type: u8,
+    seq: u16,
+    start: usize,
+    len: usize,
+}
+
+fn no_epoch() -> Epoch {
+    Epoch { epoch: 0, key: [0u8; 32], iv: [0u8; 12], sn_key: [0u8; 32] }
+}
+
+#[derive(Drop)]
+pub struct Server {
+    phase: Phase,
+    admission: Admission,
+    transcript: Sha256,
+    random: [u8; 32],
+    ephemeral: [u8; 32],
+    protocol: u8,
+    /// The client's next handshake message.
+    incoming: Reassembly,
+    /// The server's next message_seq.
+    next_seq: u16,
+    store: [u8; STORE],
+    store_used: usize,
+    messages: [Message; MESSAGES_MOST],
+    message_count: usize,
+    /// The records of the current flight, and which are to be sent in the next datagrams.
+    flight: Flight,
+    due: [bool; SENT_MOST],
+    timer: Timer,
+    plain_seq: u64,
+    hs_write: Epoch,
+    hs_write_seq: u64,
+    hs_read: Epoch,
+    hs_window: Window,
+    has_hs_read: bool,
+    app_write: Epoch,
+    app_write_seq: u64,
+    app_write_secret: [u8; LEN],
+    app_read: Epoch,
+    app_window: Window,
+    app_read_secret: [u8; LEN],
+    /// The client's next keys, after its KeyUpdate; the old ones stay until a record decrypts under these (8).
+    next_read: Epoch,
+    next_window: Window,
+    next_read_secret: [u8; LEN],
+    has_next_read: bool,
+    /// The server's KeyUpdate is out, and its keys change when it is acknowledged (8).
+    updating: bool,
+    expected_finished: [u8; LEN],
+    /// Client certificates (RFC 8446 section 4.3.2): whether the server asks for one, what it is checked to, and
+    /// where the client's flight stands: its Certificate, CertificateVerify, then Finished.
+    client_auth: bool,
+    /// DTLS-SRTP: the profiles the server takes, in its order of preference, and the one chosen.
+    srtp_accepted: [u16; SRTP_MOST],
+    srtp_accepted_count: usize,
+    srtp_profile: u16,
+    /// The exporter master secret (RFC 8446 section 7.1), once the server's Finished is written.
+    exporter: [u8; LEN],
+    /// An external pre-shared key (RFC 8446 section 4.2.11): its identity and key, and whether this handshake uses it.
+    psk_identity: [u8; PSK_IDENTITY_MOST],
+    psk_identity_len: usize,
+    psk: [u8; PSK_MOST],
+    psk_len: usize,
+    psk_mode: bool,
+    /// Or a raw public key the client must show (RFC 7250), and which kinds were chosen.
+    client_key_mode: bool,
+    client_pinned: [u8; 65],
+    client_rpk: bool,
+    server_rpk: bool,
+    client_anchor: [u8; ANCHOR_MOST],
+    client_anchor_len: usize,
+    client_name: [u8; NAME_MOST],
+    client_name_len: usize,
+    now_s: u64,
+    client_expect: u8,
+    client_leaf: [u8; 65],
+    client_handshake: [u8; LEN],
+    client_verified: bool,
+    client_application: [u8; LEN],
+    server_application: [u8; LEN],
+    /// Record numbers to acknowledge.
+    acks: [(u64, u64); ACKS_MOST],
+    ack_count: usize,
+    /// The records of the client's last flight, to acknowledge together.
+    heard: [(u64, u64); ACKS_MOST],
+    heard_count: usize,
+    /// Connection IDs (RFC 9146, RFC 9147 section 9): the server's, which records to it carry, and the client's,
+    /// which records to the client carry; both in use once the client offered the extension.
+    own_cid: [u8; CID_MOST],
+    own_cid_len: usize,
+    peer_cid: [u8; CID_MOST],
+    peer_cid_len: usize,
+    cid_on: bool,
+    /// The newest record that deprotected, by epoch then number, and whether the last one `receive` took was newer
+    /// than all before it.
+    highest: (u64, u64),
+    heard_any: bool,
+    newest: bool,
+}
+
+impl Server {
+    /// A connection for a ClientHello `screen` admitted, from 64 random bytes: the server random, then the x25519
+    /// private key.
+    pub fn new(random: &[u8; 64], admission: &Admission) -> Server {
+        let mut r = [0u8; 32];
+        let mut e = [0u8; 32];
+        for i in 0..32 {
+            r[i] = random[i];
+            e[i] = random[32 + i];
+        }
+        Server {
+            phase: Phase::Hello,
+            admission: *admission,
+            transcript: Sha256::new(),
+            random: r,
+            ephemeral: e,
+            protocol: ALPN_NONE,
+            incoming: Reassembly::new(0),
+            next_seq: 0,
+            store: [0u8; STORE],
+            store_used: 0,
+            messages: [Message { msg_type: 0, seq: 0, start: 0, len: 0 }; MESSAGES_MOST],
+            message_count: 0,
+            flight: Flight::new(),
+            due: [false; SENT_MOST],
+            timer: Timer::new(),
+            plain_seq: 0,
+            hs_write: no_epoch(),
+            hs_write_seq: 0,
+            hs_read: no_epoch(),
+            hs_window: Window::new(),
+            has_hs_read: false,
+            app_write: no_epoch(),
+            app_write_seq: 0,
+            app_write_secret: [0u8; LEN],
+            app_read: no_epoch(),
+            app_window: Window::new(),
+            app_read_secret: [0u8; LEN],
+            next_read: no_epoch(),
+            next_window: Window::new(),
+            next_read_secret: [0u8; LEN],
+            has_next_read: false,
+            updating: false,
+            expected_finished: [0u8; LEN],
+            client_auth: false,
+            srtp_accepted: [0u16; SRTP_MOST],
+            srtp_accepted_count: 0,
+            srtp_profile: 0,
+            exporter: [0u8; LEN],
+            psk_identity: [0u8; PSK_IDENTITY_MOST],
+            psk_identity_len: 0,
+            psk: [0u8; PSK_MOST],
+            psk_len: 0,
+            psk_mode: false,
+            client_key_mode: false,
+            client_pinned: [0u8; 65],
+            client_rpk: false,
+            server_rpk: false,
+            client_anchor: [0u8; ANCHOR_MOST],
+            client_anchor_len: 0,
+            client_name: [0u8; NAME_MOST],
+            client_name_len: 0,
+            now_s: 0,
+            client_expect: FINISHED,
+            client_leaf: [0u8; 65],
+            client_handshake: [0u8; LEN],
+            client_verified: false,
+            client_application: [0u8; LEN],
+            server_application: [0u8; LEN],
+            acks: [(0u64, 0u64); ACKS_MOST],
+            ack_count: 0,
+            heard: [(0u64, 0u64); ACKS_MOST],
+            heard_count: 0,
+            own_cid: [0u8; CID_MOST],
+            own_cid_len: 0,
+            peer_cid: [0u8; CID_MOST],
+            peer_cid_len: 0,
+            cid_on: false,
+            highest: (0, 0),
+            heard_any: false,
+            newest: false,
+        }
+    }
+
+    /// The protocol ALPN chose: `ALPN_NONE` or `ALPN_HTTP11`.
+    pub fn protocol(&self) -> u8 {
+        self.protocol
+    }
+
+    pub fn is_open(&self) -> bool {
+        matches!(self.phase, Phase::Open)
+    }
+
+    /// Sets the CID the server asks the client to put in its records, if the client offers connection IDs: at most
+    /// `CID_MOST` bytes, before the ClientHello. Empty (the default): the server sends with the client's CID but
+    /// asks for none.
+    pub fn set_cid(&mut self, cid: &[u8]) -> bool {
+        if !matches!(self.phase, Phase::Hello) || cid.len() > CID_MOST {
+            return false;
+        }
+        for i in 0..cid.len() {
+            self.own_cid[i] = cid[i];
+        }
+        self.own_cid_len = cid.len();
+        true
+    }
+
+    /// Asks the client for its certificate (mutual authentication, RFC 8446 section 4.3.2), which must chain to
+    /// `anchor` (a CA's certificate, DER), name `name` and be valid at `now_s`; before the ClientHello. A client that
+    /// shows none, or one that doesn't check, doesn't get through the handshake.
+    pub fn require_client_cert(&mut self, anchor: &[u8], name: &[u8], now_s: u64) -> bool {
+        if !matches!(self.phase, Phase::Hello) || anchor.is_empty() || anchor.len() > ANCHOR_MOST || name.is_empty()
+            || name.len() > NAME_MOST
+        {
+            return false;
+        }
+        for i in 0..anchor.len() {
+            self.client_anchor[i] = anchor[i];
+        }
+        self.client_anchor_len = anchor.len();
+        for i in 0..name.len() {
+            self.client_name[i] = name[i];
+        }
+        self.client_name_len = name.len();
+        self.now_s = now_s;
+        self.client_auth = true;
+        true
+    }
+
+    /// Asks the client for its raw public key (RFC 7250), which must be `point`; before the ClientHello. A client
+    /// that doesn't offer raw public keys for itself, or shows another, doesn't get through the handshake. Takes
+    /// the place of `require_client_cert`.
+    pub fn require_client_key(&mut self, point: &[u8; 65]) -> bool {
+        if !matches!(self.phase, Phase::Hello) {
+            return false;
+        }
+        self.client_pinned = *point;
+        self.client_key_mode = true;
+        true
+    }
+
+    /// Accepts an external pre-shared key (RFC 8446 section 4.2.11, psk_dhe_ke only): if the ClientHello offers
+    /// `identity` first, with a binder made from `key`, the handshake uses the key, with x25519, and no certificate
+    /// on either side. A wrong binder ends the handshake; another identity, and the handshake goes on with the
+    /// server's certificate. Before the ClientHello.
+    pub fn set_psk(&mut self, identity: &[u8], key: &[u8]) -> bool {
+        if !matches!(self.phase, Phase::Hello) || identity.is_empty() || identity.len() > PSK_IDENTITY_MOST
+            || key.is_empty() || key.len() > PSK_MOST
+        {
+            return false;
+        }
+        for i in 0..identity.len() {
+            self.psk_identity[i] = identity[i];
+        }
+        self.psk_identity_len = identity.len();
+        for i in 0..key.len() {
+            self.psk[i] = key[i];
+        }
+        self.psk_len = key.len();
+        true
+    }
+
+    /// Takes DTLS-SRTP (RFC 5764) with these protection profiles, the most preferred first (at most 8): the
+    /// first of them that the client offers is chosen. Before the ClientHello.
+    pub fn accept_srtp(&mut self, profiles: &[u16]) -> bool {
+        if !matches!(self.phase, Phase::Hello) || profiles.is_empty() || profiles.len() > SRTP_MOST {
+            return false;
+        }
+        for i in 0..profiles.len() {
+            self.srtp_accepted[i] = profiles[i];
+        }
+        self.srtp_accepted_count = profiles.len();
+        true
+    }
+
+    /// The SRTP protection profile chosen, or 0.
+    pub fn srtp_profile(&self) -> u16 {
+        self.srtp_profile
+    }
+
+    /// TLS-Exporter (RFC 8446 section 7.5, with DTLS's labels): `out.len()` bytes for `label` and `context`. False
+    /// until the handshake is done, or for a label over 32 bytes or more than 255 bytes.
+    pub fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        export_in(&DTLS, &self.exporter, label, context, out)
+    }
+
+    /// The DTLS-SRTP keying material (RFC 5764 section 4.2) into `out`: client master key, server master key, client
+    /// master salt, server master salt. Its length, or None without a profile or before the handshake is done.
+    pub fn srtp_keys(&self, out: &mut [u8]) -> Option<usize> {
+        let n = srtp_keying_length(self.srtp_profile);
+        if n == 0 || n > out.len() || !self.export(SRTP_LABEL, &[], &mut out[..n]) {
+            return None;
+        }
+        Some(n)
+    }
+
+    /// Whether the handshake used the pre-shared key.
+    pub fn psk_used(&self) -> bool {
+        self.psk_mode
+    }
+
+    /// Whether the server showed its raw public key rather than its certificate chain: the client asked for one.
+    pub fn shows_raw_key(&self) -> bool {
+        self.server_rpk
+    }
+
+    /// Whether the client proved the identity `require_client_cert` asked for.
+    pub fn client_verified(&self) -> bool {
+        self.client_verified
+    }
+
+    /// Whether connection IDs are in use: the client offered them.
+    pub fn uses_cid(&self) -> bool {
+        self.cid_on
+    }
+
+    /// Whether the record `receive` last took deprotected and is newer, by epoch then number, than every record
+    /// before it: the condition, with a reachability test, for following the client to a new address (RFC 9146
+    /// section 6).
+    pub fn newest(&self) -> bool {
+        self.newest
+    }
+
+    fn own(&self) -> ([u8; CID_MOST], usize) {
+        let n = if self.cid_on && self.own_cid_len <= CID_MOST { self.own_cid_len } else { 0 };
+        (self.own_cid, n)
+    }
+
+    fn peer(&self) -> ([u8; CID_MOST], usize) {
+        let n = if self.cid_on && self.peer_cid_len <= CID_MOST { self.peer_cid_len } else { 0 };
+        (self.peer_cid, n)
+    }
+
+    /// Sends a KeyUpdate (update_not_requested): a reachability test for a new client address, when what
+    /// `datagram` gives goes only there. Its acknowledgment, which moves `write_epoch` on, shows that the client
+    /// received it. False unless open with nothing else in flight.
+    pub fn probe(&mut self, now_ms: u64) -> bool {
+        if !self.is_open() || self.updating || self.flight.count > 0 {
+            return false;
+        }
+        self.key_update(now_ms)
+    }
+
+    fn key_update(&mut self, now_ms: u64) -> bool {
+        self.forget();
+        let epoch_now = self.app_write.epoch;
+        if !self.add(epoch_now, &[KEY_UPDATE, 0, 0, 1, 0]) {
+            return false;
+        }
+        self.updating = true;
+        self.timer.arm(now_ms);
+        true
+    }
+
+    /// The epoch the server sends application data in.
+    pub fn write_epoch(&self) -> u64 {
+        self.app_write.epoch
+    }
+
+    /// When `poll` next has something to do, if anything.
+    pub fn deadline(&self) -> Option<u64> {
+        if self.timer.armed { Some(self.timer.due_ms) } else { None }
+    }
+
+    fn end(&mut self) -> Step {
+        self.phase = Phase::Closed;
+        Step::Closed
+    }
+
+    /// Forgets the flight, which was answered or acknowledged.
+    fn forget(&mut self) {
+        self.flight.clear();
+        self.message_count = 0;
+        self.store_used = 0;
+        self.timer.disarm();
+    }
+
+    /// Adds a message (TLS-style, its 4-byte header included) to the flight, cut into records of at most CHUNK
+    /// bytes, all due.
+    fn add(&mut self, epoch: u64, msg: &[u8]) -> bool {
+        if msg.len() < 4 || self.message_count >= MESSAGES_MOST || self.store_used > STORE {
+            return false;
+        }
+        let body = msg.len() - 4;
+        let start = self.store_used;
+        if body > STORE - start {
+            return false;
+        }
+        for i in 0..body {
+            self.store[start + i] = msg[4 + i];
+        }
+        self.store_used = start + body;
+        let index = self.message_count;
+        self.messages[index] = Message { msg_type: msg[0], seq: self.next_seq, start, len: body };
+        self.message_count = index + 1;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut offset: usize = 0;
+        for _ in 0..SENT_MOST {
+            if offset > body {
+                return false;
+            }
+            let len = if body - offset > CHUNK { CHUNK } else { body - offset };
+            let i = self.flight.count;
+            if !self.flight.record(epoch, 0, index, offset, len) || i >= SENT_MOST {
+                return false;
+            }
+            self.due[i] = true;
+            offset += len;
+            if offset >= body {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Marks what the client hasn't acknowledged to be sent again.
+    fn resend(&mut self) -> Step {
+        let mut any = false;
+        for i in 0..SENT_MOST {
+            if i < self.flight.count && !self.flight.sent[i].acked {
+                self.due[i] = true;
+                any = true;
+            }
+        }
+        if any { Step::Send } else { Step::Nothing }
+    }
+
+    fn queue_ack(&mut self, epoch: u64, seq: u64) {
+        self.ack_count = note_record(&mut self.acks, self.ack_count, epoch, seq);
+    }
+
+    /// Checks the retransmission timer (section 5.8): Send if the flight is due again, Closed after too many tries.
+    pub fn poll(&mut self, now_ms: u64) -> Step {
+        match self.timer.fire(now_ms) {
+            Fire::NotYet => Step::Nothing,
+            Fire::Retransmit => self.resend(),
+            Fire::GiveUp => self.end(),
+        }
+    }
+
+    /// The next datagram to send into `out` (at least `DATAGRAM` bytes): records of the flight that are due, then
+    /// an ACK if one is owed and fits. None when there is nothing left.
+    pub fn datagram(&mut self, out: &mut [u8]) -> Option<usize> {
+        if matches!(self.phase, Phase::Closed) || out.len() < DATAGRAM {
+            return None;
+        }
+        let mut at: usize = 0;
+        for i in 0..SENT_MOST {
+            if i < self.flight.count && self.due[i] {
+                let s = self.flight.sent[i];
+                let overhead: usize = if s.epoch == 0 { 13 + 12 } else { 5 + 12 + 1 + 16 };
+                if s.len > CHUNK || at > DATAGRAM || DATAGRAM - at < overhead + s.len {
+                    break;
+                }
+                if s.message >= MESSAGES_MOST {
+                    return None;
+                }
+                let m = self.messages[s.message];
+                if m.start > STORE || m.len > STORE - m.start {
+                    return None;
+                }
+                let mut frag = [0u8; DATAGRAM];
+                let f = write_fragment(&mut frag, 0, m.msg_type, m.seq, &self.store[m.start..m.start + m.len], s.offset, s.len)?;
+                let seq = if s.epoch == 0 {
+                    let q = self.plain_seq;
+                    at = write_plain(out, at, HANDSHAKE, q, &frag[..f])?;
+                    self.plain_seq = q.wrapping_add(1);
+                    q
+                } else if s.epoch == 2 {
+                    let q = self.hs_write_seq;
+                    let k = self.hs_write;
+                    let (pc, pl) = self.peer();
+                    let pl = if pl > CID_MOST { CID_MOST } else { pl };
+                    at = seal_record(out, at, &k, q, &pc[..pl], HANDSHAKE, &frag[..f])?;
+                    self.hs_write_seq = q.wrapping_add(1);
+                    q
+                } else {
+                    let q = self.app_write_seq;
+                    let k = self.app_write;
+                    let (pc, pl) = self.peer();
+                    let pl = if pl > CID_MOST { CID_MOST } else { pl };
+                    at = seal_record(out, at, &k, q, &pc[..pl], HANDSHAKE, &frag[..f])?;
+                    self.app_write_seq = q.wrapping_add(1);
+                    q
+                };
+                self.flight.sent[i].seq = seq;
+                self.due[i] = false;
+            }
+        }
+        // ACKs go in the application epoch, at or above that of what they acknowledge (section 7).
+        if self.ack_count > 0 && matches!(self.phase, Phase::Open) && at <= DATAGRAM {
+            let n = if self.ack_count > ACKS_MOST { ACKS_MOST } else { self.ack_count };
+            if DATAGRAM - at >= 5 + 2 + 16 * n + 1 + 16 {
+                let mut content = [0u8; 2 + 16 * ACKS_MOST];
+                let c = write_ack(&mut content, 0, &self.acks[..n])?;
+                let q = self.app_write_seq;
+                let k = self.app_write;
+                let (pc, pl) = self.peer();
+                let pl = if pl > CID_MOST { CID_MOST } else { pl };
+                at = seal_record(out, at, &k, q, &pc[..pl], ACK, &content[..c])?;
+                self.app_write_seq = q.wrapping_add(1);
+                self.ack_count = 0;
+            }
+        }
+        if at == 0 { None } else { Some(at) }
+    }
+
+    /// Handles the record at `at` of a datagram: says what it did, and where the next record starts. Protected
+    /// records are deprotected in place, so application data is read from the datagram.
+    pub fn receive(&mut self, dg: &mut [u8], at: usize, now_ms: u64, chain: &[u8], key: &[u8; 32]) -> (Step, usize) {
+        self.newest = false;
+        if matches!(self.phase, Phase::Closed) {
+            return (Step::Closed, dg.len());
+        }
+        if at >= dg.len() {
+            return (Step::Nothing, dg.len());
+        }
+        if is_plain(dg, at) {
+            let r = match read_plain(dg, at) {
+                Next::Record(r) => r,
+                _ => return (Step::Nothing, dg.len()),
+            };
+            if r.next <= at || r.next > dg.len() || r.start > r.end || r.end > dg.len() || r.epoch != 0 {
+                return (Step::Nothing, dg.len());
+            }
+            let step = if r.kind != HANDSHAKE {
+                Step::Nothing
+            } else if matches!(self.phase, Phase::Hello) {
+                self.hello(&dg[r.start..r.end], r.seq, now_ms, chain, key)
+            } else if matches!(self.phase, Phase::Finish) {
+                self.hello_again(&dg[r.start..r.end])
+            } else {
+                Step::Nothing
+            };
+            return (step, r.next);
+        }
+        let bits = (dg[at] & 3) as u64;
+        let (oc, ol) = self.own();
+        let ol = if ol > CID_MOST { CID_MOST } else { ol };
+        let next = if self.has_next_read && self.next_read.epoch & 3 == bits {
+            let k = self.next_read;
+            open_record(dg, at, &k, &mut self.next_window, &oc[..ol])
+        } else if matches!(self.phase, Phase::Open) && self.app_read.epoch & 3 == bits {
+            let k = self.app_read;
+            open_record(dg, at, &k, &mut self.app_window, &oc[..ol])
+        } else if self.has_hs_read && bits == 2 {
+            let k = self.hs_read;
+            open_record(dg, at, &k, &mut self.hs_window, &oc[..ol])
+        } else {
+            Next::Malformed
+        };
+        match next {
+            Next::Record(r) => {
+                if r.next <= at || r.next > dg.len() || r.start > r.end || r.end > dg.len() {
+                    return (Step::Nothing, dg.len());
+                }
+                let (e, q) = self.highest;
+                self.newest = !self.heard_any || r.epoch > e || (r.epoch == e && r.seq > q);
+                if self.newest {
+                    self.highest = (r.epoch, r.seq);
+                    self.heard_any = true;
+                }
+                (self.protected(dg, &r, now_ms), r.next)
+            }
+            Next::Dropped(n) => {
+                if n > at && n <= dg.len() { (Step::Nothing, n) } else { (Step::Nothing, dg.len()) }
+            }
+            _ => (Step::Nothing, dg.len()),
+        }
+    }
+
+    /// The ClientHello again while the server waits for the Finished: the client lost some of the flight, so send
+    /// what it hasn't acknowledged (section 5.8.1).
+    fn hello_again(&mut self, content: &[u8]) -> Step {
+        match read_fragment(content, 0) {
+            Some((h, _, _)) => {
+                if h.msg_type == CLIENT_HELLO && h.message_seq < self.incoming.expected {
+                    self.resend()
+                } else {
+                    Step::Nothing
+                }
+            }
+            None => Step::Nothing,
+        }
+    }
+
+    /// The admitted ClientHello: answer it with the whole flight.
+    fn hello(&mut self, content: &[u8], record_seq: u64, now_ms: u64, chain: &[u8], key: &[u8; 32]) -> Step {
+        match self.answer(content, record_seq, now_ms, chain, key) {
+            Some(s) => s,
+            None => self.end(),
+        }
+    }
+
+    fn answer(&mut self, content: &[u8], record_seq: u64, now_ms: u64, chain: &[u8], key: &[u8; 32]) -> Option<Step> {
+        let mut msg = [0u8; HELLO_MOST];
+        let (n, msg_seq) = hello_of(content, &mut msg)?;
+        if n > HELLO_MOST {
+            return None;
+        }
+        let mut tls = [0u8; HELLO_MOST];
+        let t = translate(&msg[..n], &mut tls)?;
+        if t.len > HELLO_MOST || t.cookie_start > t.cookie_end || t.cookie_end > n || t.has_cookie != self.admission.retried
+            || msg_seq == 0xffff || t.cid_start > t.cid_end || t.cid_end > n
+        {
+            return None;
+        }
+        // Connection IDs, if the client offers them with a CID the record layer can carry; a longer one, and the
+        // extension isn't answered, so neither side uses CIDs.
+        if t.has_cid && t.cid_end - t.cid_start <= CID_MOST {
+            for i in 0..t.cid_end - t.cid_start {
+                self.peer_cid[i] = msg[t.cid_start + i];
+            }
+            self.peer_cid_len = t.cid_end - t.cid_start;
+            self.cid_on = true;
+        }
+        let h = match client_hello(&tls[..t.len]) {
+            Ok(Accepted::Go(h)) => h,
+            _ => return None,
+        };
+        if !h.has_key_share {
+            return None;
+        }
+        // ALPN (RFC 7301): http/1.1 if offered; a client that offers only other protocols is refused.
+        self.protocol = if !h.alpn {
+            ALPN_NONE
+        } else if h.http11 {
+            ALPN_HTTP11
+        } else {
+            return None;
+        };
+        let shared = x25519(&self.ephemeral, &h.key_share);
+        if is_zero(&shared) {
+            return None;
+        }
+        if self.admission.retried {
+            // The transcript after a HelloRetryRequest (RFC 8446 section 4.4.1): the first ClientHello's hash as a
+            // message_hash, then the HelloRetryRequest, written again from the cookie.
+            let mut t2 = Sha256::new();
+            t2.update(&[254, 0, 0, 32]);
+            t2.update(&self.admission.first_hash);
+            let mut hrr = [0u8; 512];
+            let hn = hello_retry(&mut hrr, self.admission.asked_share, &msg[t.cookie_start..t.cookie_end])?;
+            t2.update(&hrr[..hn]);
+            self.transcript = t2;
+        }
+        // A pre-shared key, if the client offers this one first: its binder, an HMAC over the transcript so far and
+        // the ClientHello up to its binders, must be right (RFC 8446 section 4.2.11.2).
+        if t.has_psk && t.psk_dhe && self.psk_len > 0 && self.psk_len <= PSK_MOST
+            && self.psk_identity_len <= PSK_IDENTITY_MOST && t.psk_identity_start <= t.psk_identity_end
+            && t.psk_identity_end <= n && t.binders_at <= n && t.binder_start <= t.binder_end && t.binder_end <= n
+            && t.psk_identity_end - t.psk_identity_start == self.psk_identity_len
+        {
+            let mut same = true;
+            for i in 0..self.psk_identity_len {
+                if msg[t.psk_identity_start + i] != self.psk_identity[i] {
+                    same = false;
+                }
+            }
+            if same {
+                let mut partial = self.transcript;
+                partial.update(&msg[..t.binders_at]);
+                let psk = self.psk;
+                let want = verify_data_in(&DTLS, &binder_key_in(&DTLS, &psk[..self.psk_len]), &partial.finish());
+                if t.binder_end - t.binder_start != LEN {
+                    return None;
+                }
+                let mut diff = 0u8;
+                for i in 0..LEN {
+                    diff |= msg[t.binder_start + i] ^ want[i];
+                }
+                if diff != 0 {
+                    return None;
+                }
+                self.psk_mode = true;
+            }
+        }
+        self.transcript.update(&msg[..n]);
+        self.incoming = Reassembly::new(msg_seq + 1);
+        self.next_seq = msg_seq;
+        self.plain_seq = record_seq;
+        let mut sh = [0u8; 128];
+        let own = self.own_cid;
+        let own_len = if self.own_cid_len > CID_MOST { CID_MOST } else { self.own_cid_len };
+        let offered = if self.cid_on { Some(&own[..own_len]) } else { None };
+        let sn = server_hello(&mut sh, &self.random, &public_key(&self.ephemeral), offered, self.psk_mode)?;
+        self.transcript.update(&sh[..sn]);
+        let psk = self.psk;
+        let psk_len = if self.psk_len > PSK_MOST { PSK_MOST } else { self.psk_len };
+        let secrets = if self.psk_mode {
+            handshake_psk_in(&DTLS, &psk[..psk_len], &shared, &self.transcript.finish())
+        } else {
+            handshake_in(&DTLS, &shared, &self.transcript.finish())
+        };
+        if !self.add(0, &sh[..sn]) {
+            return None;
+        }
+        // Certificate types (RFC 7250 section 4.2): a raw public key if the client asks for one, X.509 if it can
+        // take that; a client that offers neither is refused (unsupported_certificate, unsent). For the client's own,
+        // what the server requires.
+        let mut server_type = NO_TYPE;
+        if t.has_server_types {
+            if t.server_types & (1 << RAW_PUBLIC_KEY) != 0 {
+                self.server_rpk = true;
+                server_type = RAW_PUBLIC_KEY;
+            } else if t.server_types & (1 << X509) != 0 {
+                server_type = X509;
+            } else {
+                return None;
+            }
+        }
+        let mut client_type = NO_TYPE;
+        if self.client_key_mode {
+            if !t.has_client_types || t.client_types & (1 << RAW_PUBLIC_KEY) == 0 {
+                return None;
+            }
+            self.client_rpk = true;
+            client_type = RAW_PUBLIC_KEY;
+        } else if self.client_auth && t.has_client_types {
+            if t.client_types & (1 << X509) == 0 {
+                return None;
+            }
+            client_type = X509;
+        }
+        // DTLS-SRTP: the first of the server's profiles that the client offers; none in common, and no use_srtp.
+        if self.srtp_accepted_count <= SRTP_MOST && t.srtp_count <= SRTP_MOST {
+            for i in 0..SRTP_MOST {
+                if i < self.srtp_accepted_count && self.srtp_profile == 0 {
+                    for k in 0..SRTP_MOST {
+                        if k < t.srtp_count && t.srtp[k] == self.srtp_accepted[i] && self.srtp_profile == 0 {
+                            self.srtp_profile = self.srtp_accepted[i];
+                        }
+                    }
+                }
+            }
+        }
+        let mut part = [0u8; PLAIN];
+        let e = encrypted_extensions(&mut part, self.protocol, self.srtp_profile, client_type, server_type)?;
+        self.transcript.update(&part[..e]);
+        if !self.add(2, &part[..e]) {
+            return None;
+        }
+        // With a pre-shared key, neither side shows a certificate (RFC 8446 section 4.3.2).
+        let asks = (self.client_auth || self.client_key_mode) && !self.psk_mode;
+        if asks {
+            // CertificateRequest: an empty context, and signature_algorithms: ecdsa_secp256r1_sha256.
+            let request = [13, 0, 0, 11, 0, 0, 8, 0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03];
+            self.transcript.update(&request);
+            if !self.add(2, &request) {
+                return None;
+            }
+        }
+        if !self.psk_mode {
+            let c = if self.server_rpk {
+                let point = p256::public_key(key)?;
+                let m = raw_certificate(&point);
+                put(&mut part, 0, &m)?
+            } else {
+                certificate(&mut part, chain)?
+            };
+            self.transcript.update(&part[..c]);
+            if !self.add(2, &part[..c]) {
+                return None;
+            }
+            let (signature, s_len) = sign(key, &verify_content(&self.transcript.finish(), false))?;
+            if s_len > signature.len() {
+                return None;
+            }
+            let v = certificate_verify(&mut part, &signature[..s_len])?;
+            self.transcript.update(&part[..v]);
+            if !self.add(2, &part[..v]) {
+                return None;
+            }
+        }
+        let f = finished(&mut part, &verify_data_in(&DTLS, &secrets.server_handshake, &self.transcript.finish()))?;
+        self.transcript.update(&part[..f]);
+        if !self.add(2, &part[..f]) {
+            return None;
+        }
+        let through_finished = self.transcript.finish();
+        let (c_app, s_app) = application_in(&DTLS, &secrets.master, &through_finished);
+        self.exporter = exporter_master_in(&DTLS, &secrets.master, &through_finished);
+        self.client_application = c_app;
+        self.server_application = s_app;
+        self.expected_finished = verify_data_in(&DTLS, &secrets.client_handshake, &through_finished);
+        self.client_handshake = secrets.client_handshake;
+        self.client_expect = if asks { CERTIFICATE } else { FINISHED };
+        self.hs_write = Epoch::from_secret(2, &secrets.server_handshake);
+        self.hs_write_seq = 0;
+        self.hs_read = Epoch::from_secret(2, &secrets.client_handshake);
+        self.hs_window = Window::new();
+        self.has_hs_read = true;
+        self.phase = Phase::Finish;
+        self.timer.arm(now_ms);
+        Some(Step::Send)
+    }
+
+    /// A record that decrypted.
+    fn protected(&mut self, dg: &[u8], r: &Record, now_ms: u64) -> Step {
+        if self.has_next_read && r.epoch == self.next_read.epoch {
+            // The client's new keys work: the old ones go (section 8).
+            self.app_read = self.next_read;
+            self.app_window = self.next_window;
+            self.app_read_secret = self.next_read_secret;
+            self.has_next_read = false;
+        }
+        if r.start > r.end || r.end > dg.len() {
+            return Step::Nothing;
+        }
+        let content = &dg[r.start..r.end];
+        if r.kind == ACK {
+            return self.acknowledged(content);
+        }
+        if r.kind == ALERT {
+            // close_notify or any other alert: either way the client is done.
+            return self.end();
+        }
+        if r.kind == APPLICATION_DATA {
+            if matches!(self.phase, Phase::Open) && r.epoch >= 3 {
+                return Step::Data(r.start, r.end);
+            }
+            return Step::Nothing;
+        }
+        if r.kind == HANDSHAKE {
+            return self.handshake(content, r.epoch, r.seq, now_ms);
+        }
+        Step::Nothing
+    }
+
+    /// An ACK: the records it names need not be sent again (section 7).
+    fn acknowledged(&mut self, content: &[u8]) -> Step {
+        let mut list = [(0u64, 0u64); ACKS_MOST];
+        let n = match read_ack(content, &mut list) {
+            Some(n) => n,
+            None => return Step::Nothing,
+        };
+        for i in 0..ACKS_MOST {
+            if i < n {
+                let (e, s) = list[i];
+                self.flight.ack(e, s);
+            }
+        }
+        if self.flight.count > 0 && self.flight.all_acked() {
+            self.forget();
+            if self.updating {
+                // The server's KeyUpdate arrived: its new keys may be used now (section 8).
+                if self.app_write.epoch >= SEQ_LIMIT - 1 {
+                    return self.end();
+                }
+                self.app_write_secret = next_secret_in(&DTLS, &self.app_write_secret);
+                self.app_write = Epoch::from_secret(self.app_write.epoch + 1, &self.app_write_secret);
+                self.app_write_seq = 0;
+                self.updating = false;
+            }
+        }
+        Step::Nothing
+    }
+
+    /// Handshake fragments, each taken toward the client's next message.
+    fn handshake(&mut self, content: &[u8], epoch: u64, seq: u64, now_ms: u64) -> Step {
+        let mut at: usize = 0;
+        let mut step = Step::Nothing;
+        let mut ack = false;
+        let finishing = matches!(self.phase, Phase::Finish);
+        // Whether every fragment was taken: an ACK names no record that was dropped, in part or whole (section 7).
+        let mut kept = true;
+        for _ in 0..64 {
+            if at >= content.len() {
+                break;
+            }
+            let (h, s, e) = match read_fragment(content, at) {
+                Some(v) => v,
+                None => {
+                    kept = false;
+                    break;
+                }
+            };
+            if s > e || e > content.len() || e <= at {
+                kept = false;
+                break;
+            }
+            match self.incoming.take(&h, &content[s..e]) {
+                Took::Complete => {
+                    ack = true;
+                    match self.message(epoch, now_ms) {
+                        Step::Closed => return Step::Closed,
+                        Step::Send => step = Step::Send,
+                        _ => {}
+                    }
+                    self.incoming.advance();
+                }
+                Took::Partial => ack = true,
+                // The client sent this again: it lost the ACK, so acknowledge again (section 5.8.1).
+                Took::Old => ack = true,
+                Took::Future => kept = false,
+                Took::Malformed => return self.end(),
+            }
+            at = e;
+        }
+        if finishing && epoch == 2 && kept {
+            // A record of the client's last flight, all of which its Finished's ACK names (section 7).
+            self.heard_count = note_record(&mut self.heard, self.heard_count, epoch, seq);
+        }
+        if finishing && matches!(self.phase, Phase::Open) {
+            for i in 0..ACKS_MOST {
+                if i < self.heard_count {
+                    let (e, q) = self.heard[i];
+                    self.queue_ack(e, q);
+                }
+            }
+            self.heard_count = 0;
+            step = Step::Send;
+        } else if ack && kept && matches!(self.phase, Phase::Open) {
+            self.queue_ack(epoch, seq);
+            step = Step::Send;
+        }
+        step
+    }
+
+    /// A whole message from the client: its Finished, then KeyUpdate, NewConnectionId or RequestConnectionId.
+    fn message(&mut self, epoch: u64, now_ms: u64) -> Step {
+        let mut m = [0u8; PLAIN + 4];
+        let whole = self.incoming.message();
+        let n = whole.len();
+        if n > PLAIN + 4 || n < 4 || (n > LATER_MOST && !matches!(self.phase, Phase::Finish)) {
+            return self.end();
+        }
+        for i in 0..n {
+            m[i] = whole[i];
+        }
+        if matches!(self.phase, Phase::Finish) && self.client_expect != FINISHED {
+            return self.client_identity(&m[..n], epoch);
+        }
+        if matches!(self.phase, Phase::Finish) {
+            if epoch != 2 || n != 4 + LEN || m[0] != FINISHED || m[1] != 0 || m[2] != 0 || m[3] != 32 {
+                return self.end();
+            }
+            let mut diff = 0u8;
+            for i in 0..LEN {
+                diff |= m[4 + i] ^ self.expected_finished[i];
+            }
+            if diff != 0 {
+                return self.end();
+            }
+            // The Finished acknowledges the server's flight (section 7.1); application keys both ways.
+            self.client_verified = (self.client_auth || self.client_key_mode) && !self.psk_mode;
+            self.forget();
+            self.app_read_secret = self.client_application;
+            self.app_read = Epoch::from_secret(3, &self.app_read_secret);
+            self.app_window = Window::new();
+            self.app_write_secret = self.server_application;
+            self.app_write = Epoch::from_secret(3, &self.app_write_secret);
+            self.app_write_seq = 0;
+            self.phase = Phase::Open;
+            return Step::Nothing;
+        }
+        if matches!(self.phase, Phase::Open) && epoch >= 3 && (m[0] == NEW_CONNECTION_ID || m[0] == REQUEST_CONNECTION_ID) {
+            // Only once connection IDs were negotiated (section 9). A request is acknowledged, not answered (it
+            // SHOULD be); of new CIDs, the first is used at once if the client says so, and spares are let go.
+            if !self.cid_on {
+                return self.end();
+            }
+            if m[0] == REQUEST_CONNECTION_ID {
+                return if n == 5 { Step::Nothing } else { self.end() };
+            }
+            return self.new_cids(&m[..n]);
+        }
+        if matches!(self.phase, Phase::Open) {
+            if epoch < 3 || n != 5 || m[0] != KEY_UPDATE || m[1] != 0 || m[2] != 0 || m[3] != 1 || m[4] > 1 {
+                return self.end();
+            }
+            if !self.has_next_read && epoch == self.app_read.epoch {
+                if self.app_read.epoch >= SEQ_LIMIT - 1 {
+                    return self.end();
+                }
+                self.next_read_secret = next_secret_in(&DTLS, &self.app_read_secret);
+                self.next_read = Epoch::from_secret(self.app_read.epoch + 1, &self.next_read_secret);
+                self.next_window = Window::new();
+                self.has_next_read = true;
+                if self.next_read.epoch >= 6 {
+                    // Epochs are told apart by their two low bits: 6 would be taken for 2.
+                    self.has_hs_read = false;
+                }
+            }
+            if m[4] == 1 && !self.updating {
+                // update_requested: the server updates its own keys too, once its KeyUpdate is acknowledged.
+                return if self.key_update(now_ms) { Step::Send } else { self.end() };
+            }
+            return Step::Nothing;
+        }
+        Step::Nothing
+    }
+
+    /// The client's Certificate, checked to the anchor for the name, then its CertificateVerify, signed with
+    /// "TLS 1.3, client CertificateVerify"; after which its Finished covers both.
+    fn client_identity(&mut self, m: &[u8], epoch: u64) -> Step {
+        if epoch != 2 || m.len() < 4 {
+            return self.end();
+        }
+        if self.client_expect == CERTIFICATE {
+            if m[0] != CERTIFICATE || self.client_anchor_len > ANCHOR_MOST || self.client_name_len > NAME_MOST {
+                return self.end();
+            }
+            // An empty Certificate is no identity: certificate_required (RFC 8446 section 4.4.2.4), unsent.
+            if self.client_rpk {
+                match raw_key(m) {
+                    Ok(point) => {
+                        if !same_key(&point, &self.client_pinned) {
+                            return self.end();
+                        }
+                        self.client_leaf = point;
+                    }
+                    Err(_) => return self.end(),
+                }
+            } else {
+                let anchor = self.client_anchor;
+                let name = self.client_name;
+                match chain_key(m, &name[..self.client_name_len], self.now_s, &anchor[..self.client_anchor_len]) {
+                    Ok(point) => self.client_leaf = point,
+                    Err(_) => return self.end(),
+                }
+            }
+            self.transcript.update(m);
+            self.client_expect = CERTIFICATE_VERIFY;
+            return Step::Nothing;
+        }
+        if m[0] != CERTIFICATE_VERIFY || m.len() < 8 || m[4] != 0x04 || m[5] != 0x03 {
+            return self.end();
+        }
+        let l = ((m[6] as usize) << 8) | (m[7] as usize);
+        if l + 8 != m.len() || !p256::verify(&self.client_leaf, &verify_content(&self.transcript.finish(), true), &m[8..]) {
+            return self.end();
+        }
+        self.transcript.update(m);
+        self.expected_finished = verify_data_in(&DTLS, &self.client_handshake, &self.transcript.finish());
+        self.client_expect = FINISHED;
+        Step::Nothing
+    }
+
+    /// NewConnectionId (section 9): CIDs, each with a length byte, in a list with a 16-bit length, then the usage:
+    /// cid_immediate (0) or cid_spare (1).
+    fn new_cids(&mut self, m: &[u8]) -> Step {
+        let list = match two(m, 4) {
+            Some(l) => l,
+            None => return self.end(),
+        };
+        if list.checked_add(7) != Some(m.len()) {
+            return self.end();
+        }
+        let usage = m[m.len() - 1];
+        if usage > 1 {
+            return self.end();
+        }
+        let mut at: usize = 6;
+        let end = 6 + list;
+        let mut first: Option<(usize, usize)> = None;
+        for _ in 0..256 {
+            if at >= end {
+                break;
+            }
+            let c = m[at] as usize;
+            let next = at + 1 + c;
+            if next > end {
+                return self.end();
+            }
+            if first.is_none() {
+                first = Some((at + 1, next));
+            }
+            at = next;
+        }
+        if at != end {
+            return self.end();
+        }
+        if usage == 0 {
+            match first {
+                Some((s, e)) => {
+                    if s > e || e > m.len() || e - s > CID_MOST {
+                        return self.end();
+                    }
+                    for i in 0..e - s {
+                        self.peer_cid[i] = m[s + i];
+                    }
+                    self.peer_cid_len = e - s;
+                }
+                // cid_immediate with no CID can't be followed.
+                None => return self.end(),
+            }
+        }
+        Step::Nothing
+    }
+
+    /// Seals application data into one datagram. None unless open, or if `data` doesn't fit a record.
+    pub fn send(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.is_open() {
+            return None;
+        }
+        let k = self.app_write;
+        let (pc, pl) = self.peer();
+        let pl = if pl > CID_MOST { CID_MOST } else { pl };
+        let n = seal_record(out, 0, &k, self.app_write_seq, &pc[..pl], APPLICATION_DATA, data)?;
+        self.app_write_seq = self.app_write_seq.wrapping_add(1);
+        Some(n)
+    }
+
+    /// A close_notify alert, after which nothing more is sent.
+    pub fn close(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.is_open() {
+            return None;
+        }
+        let k = self.app_write;
+        let (pc, pl) = self.peer();
+        let pl = if pl > CID_MOST { CID_MOST } else { pl };
+        let n = seal_record(out, 0, &k, self.app_write_seq, &pc[..pl], ALERT, &[1, 0])?;
+        self.app_write_seq = self.app_write_seq.wrapping_add(1);
+        self.phase = Phase::Closed;
+        Some(n)
+    }
+}
