@@ -1,0 +1,330 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Follows one TCP connection from the middle, as a firewall or a packet capture sees it: whether a segment belongs to it, and
+//! whether it is opening, open, closing or over. The crate `conntrack` keeps a table of many.
+//!
+//! The one in the middle doesn't know which segments arrive, so it goes by what each side may send at all (RFC 9293, 3.4 and
+//! 3.8):
+//!
+//! - No side sends further than the largest window that the other one offered, or one byte more, to probe a window of 0.
+//! - No side sends again what ends more than one window behind its newest byte, as all of that was acknowledged.
+//! - No side acknowledges what the other one hasn't sent, or what is two windows old (RFC 5961, 5.2).
+//!
+//! It is proved that `follow` takes nothing that breaks one of these, but for a SYN on an open connection: that one goes on to
+//! the receiver, who answers it with an acknowledgment (RFC 5961, 4.2), and changes nothing here. Guido van Rooij described such
+//! bounds for IP Filter in "Real Stateful TCP Packet Filtering in IP Filter" (2000).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use sequence_number::steps;
+use tcp_wire::{Tcp, ACK, FIN, RST, SYN};
+
+#[cfg(test)]
+mod tests;
+
+/// What counts of a segment.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Segment {
+    pub sequence: u32,
+    pub acknowledgment: u32,
+    pub flags: u8,
+    /// How many bytes of data it has.
+    pub size: u32,
+    pub window: u16,
+    /// The window's scale, which only a SYN has.
+    pub scale: Option<u8>,
+}
+
+/// One side of a connection.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Side {
+    /// The number of its SYN.
+    pub first: u32,
+    /// The number after the newest byte that it sent.
+    pub next: u32,
+    /// Up to where the other side lets it send.
+    pub limit: u32,
+    /// The largest window that the other side offered.
+    pub most: u32,
+    /// The scale that its SYN had.
+    pub scale: Option<u8>,
+    /// Whether it has sent all.
+    pub done: bool,
+}
+
+/// Where a connection stands.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Phase {
+    /// The side that opened it hasn't acknowledged the other side's SYN yet.
+    Opening,
+    Open,
+    /// One side has sent all.
+    Half,
+    /// Both sides have sent all, or one of them has reset it.
+    Over,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Connection {
+    /// The side that opened it.
+    pub opener: Side,
+    /// Before `answered`, only `most` counts.
+    pub other: Side,
+    /// Whether the other side has sent its SYN.
+    pub answered: bool,
+    /// Whether the opener has acknowledged the other side's SYN.
+    pub agreed: bool,
+    pub reset: bool,
+}
+
+const NOBODY: Side = Side { first: 0, next: 0, limit: 0, most: 0, scale: None, done: false };
+
+/// How many steps lead from `a` on to `b`.
+fn far(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.far a b }
+{
+    steps(a, b)
+}
+
+/// Whether `n` is one of the numbers from `first` on to `last`.
+fn within(first: u32, n: u32, last: u32) -> bool
+    ensures { result ≡ specs.within first n last }
+{
+    far(first, n) <= far(first, last)
+}
+
+/// The one of two numbers that comes later, if they are less than 2^31 steps apart.
+fn later(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.later a b }
+{
+    if far(a, b) < 0x8000_0000 { b } else { a }
+}
+
+impl Segment {
+    /// What counts of a segment that `tcp_wire::receive` took.
+    pub fn new(header: &Tcp, segment: &[u8]) -> Segment
+        ensures {
+            (result.sequence ≡ header.now.sequence) × (result.acknowledgment ≡ header.now.acknowledgment)
+                × (result.flags ≡ header.now.flags) × (result.window ≡ header.now.window)
+        }
+    {
+        let size = if segment.len() > 65535 { 65535 } else { segment.len() as u32 };
+        let above = if header.header > 60 { 60 } else { header.header as u32 };
+        let scale = if header.flags & SYN == 0 {
+            None
+        } else {
+            match segment.get(20..header.header) {
+                Some(options) => tcp_wire::options(options).scale,
+                None => None,
+            }
+        };
+        Segment {
+            sequence: header.sequence,
+            acknowledgment: header.acknowledgment,
+            flags: header.flags,
+            size: size.saturating_sub(above),
+            window: header.window,
+            scale,
+        }
+    }
+
+    fn has(&self, flag: u8) -> bool
+        ensures { result ≡ specs.has self.now.flags flag }
+    {
+        self.flags & flag != 0
+    }
+
+    /// Whether it is a plain SYN, which opens a connection.
+    fn opens(&self) -> bool
+        ensures { result ≡ specs.opens self.now }
+    {
+        self.has(SYN) && !self.has(ACK) && !self.has(FIN) && !self.has(RST)
+    }
+
+    /// The number after its last byte. SYN and FIN count as one each.
+    fn end(&self) -> u32
+        ensures { result ≡ specs.end self.now }
+    {
+        let mut end = self.sequence.wrapping_add(self.size);
+        if self.has(SYN) {
+            end = end.wrapping_add(1);
+        }
+        if self.has(FIN) {
+            end = end.wrapping_add(1);
+        }
+        end
+    }
+}
+
+impl Connection {
+    /// The connection that this segment opens. `None` if it is no plain SYN.
+    pub fn open(segment: &Segment) -> Option<Connection>
+        ensures { result ≡ cond (specs.opens segment.now) (Some (specs.opened segment.now)) None }
+    {
+        if !segment.opens() {
+            return None;
+        }
+        let end = segment.end();
+        let opener = Side { first: segment.sequence, next: end, limit: end, most: 0, scale: segment.scale, done: false };
+        let other = Side { most: segment.window as u32, ..NOBODY };
+        Some(Connection { opener, other, answered: false, agreed: false, reset: false })
+    }
+
+    pub fn phase(&self) -> Phase
+        ensures { result ≡ specs.phase self.now }
+    {
+        if self.reset || self.opener.done && self.other.done {
+            Phase::Over
+        } else if !self.agreed {
+            Phase::Opening
+        } else if self.opener.done || self.other.done {
+            Phase::Half
+        } else {
+            Phase::Open
+        }
+    }
+
+    /// Whether the opener starts anew with this segment, as `open` then says: on a connection that is over, or that the other
+    /// side never answered.
+    pub fn renews(&self, from_opener: bool, segment: &Segment) -> bool
+        ensures { result ≡ specs.renews self.now from_opener segment.now }
+    {
+        from_opener && segment.opens() && (!self.answered || self.reset || self.opener.done && self.other.done)
+    }
+
+    /// The connection after this segment, or `None` if the segment doesn't belong to it.
+    pub fn follow(&self, from_opener: bool, segment: &Segment) -> Option<Connection>
+        ensures exact {
+            result ≡ cond (specs.belongs self.now from_opener segment.now)
+                (Some (specs.after self.now from_opener segment.now)) None
+        }
+        ensures same { elim result [ Some it ↦ it.opener.first ≡ self.now.opener.first | None ↦ ⊤ ] }
+        ensures agreed {
+            elim result
+                [ Some it ↦ it.agreed ≡ true → (self.now.agreed ≡ true) ⊎ ((from_opener ≡ true) × (self.now.answered ≡ true))
+                | None ↦ ⊤ ]
+        }
+    {
+        let (syn, ack, rst) = (segment.has(SYN), segment.has(ACK), segment.has(RST));
+        if syn && (rst || segment.has(FIN)) || !syn && !ack && !rst {
+            return None;
+        }
+        if !self.answered {
+            if !from_opener {
+                return self.answer(segment);
+            }
+            // The opener again, with the same SYN, or because it gave up.
+            if segment.opens() && segment.sequence == self.opener.first {
+                return Some(*self);
+            }
+            return if rst && segment.sequence == self.opener.next { Some(Connection { reset: true, ..*self }) } else { None };
+        }
+        let (from, to) = if from_opener { (self.opener, self.other) } else { (self.other, self.opener) };
+        if syn && segment.sequence != from.first {
+            return Some(*self);
+        }
+        if !fits(&from, &to, segment) {
+            return None;
+        }
+        if rst {
+            // Only the exact number ends a connection (RFC 5961, 3.2). For another one, the receiver asks back.
+            return Some(Connection { reset: self.reset || segment.sequence == from.next, ..*self });
+        }
+        let from_now = Side { next: later(from.next, segment.end()), done: from.done || segment.has(FIN), ..from };
+        let to_now = if ack { offered(&from, &to, segment) } else { to };
+        let agreed = self.agreed || from_opener && ack;
+        let (opener, other) = if from_opener { (from_now, to_now) } else { (to_now, from_now) };
+        Some(Connection { opener, other, answered: true, agreed, reset: false })
+    }
+
+    /// Whether this side sent a segment with this number that may still be on its way. An ICMP error that quotes another one is
+    /// forged, or too late to matter (RFC 5927, 4.1).
+    pub fn sent(&self, opener: bool, sequence: u32) -> bool
+        ensures {
+            result ≡ ((opener || self.now.answered) && specs.on_its_way (cond opener self.now.opener self.now.other) sequence)
+        }
+    {
+        let from = if opener { self.opener } else { self.other };
+        (opener || self.answered) && within(from.next.wrapping_sub(from.most).wrapping_sub(2), sequence, from.next)
+    }
+
+    /// The first segment of the other side: its SYN, or a reset that says that nobody listens.
+    fn answer(&self, segment: &Segment) -> Option<Connection>
+        ensures {
+            result ≡ cond (specs.answers self.now.opener segment.now)
+                (Some (cond (specs.rst segment.now) (specs.ended self.now) (specs.begun self.now segment.now))) None
+        }
+    {
+        let opener = self.opener;
+        let ack = segment.has(ACK);
+        if ack && !within(opener.first.wrapping_add(1), segment.acknowledgment, opener.next) {
+            return None;
+        }
+        if segment.has(RST) {
+            return if ack { Some(Connection { reset: true, ..*self }) } else { None };
+        }
+        if !segment.has(SYN) {
+            return None;
+        }
+        let window = segment.window as u32;
+        let known = if ack { segment.acknowledgment } else { opener.first.wrapping_add(1) };
+        let opener = Side { limit: later(opener.next, known.wrapping_add(window)), most: window, ..opener };
+        let end = segment.end();
+        let other = Side {
+            first: segment.sequence,
+            next: end,
+            limit: later(end, segment.sequence.wrapping_add(1).wrapping_add(self.other.most)),
+            scale: segment.scale,
+            ..self.other
+        };
+        Some(Connection { opener, other, answered: true, ..*self })
+    }
+}
+
+/// Whether `from` may send this segment to `to`, if it sees its own bytes acknowledged and its windows kept.
+fn fits(from: &Side, to: &Side, segment: &Segment) -> bool
+    ensures { result ≡ specs.fits from.now to.now segment.now }
+{
+    // One byte more goes out to ask whether a window of 0 is still closed (RFC 9293, 3.8.6.1), and a segment that keeps a
+    // connection alive starts one byte back (3.8.4). Such a byte may also have overtaken such a segment: that makes two.
+    let first = from.next.wrapping_sub(from.most).wrapping_sub(2);
+    let last = from.limit.wrapping_add(1);
+    if !within(first, segment.end(), last) {
+        return false;
+    }
+    let oldest = to.next.wrapping_sub(to.most).wrapping_sub(to.most).wrapping_sub(2);
+    !segment.has(ACK) || within(oldest, segment.acknowledgment, to.next)
+}
+
+/// How far the windows of `from` are to be moved. A SYN's own window never is, and no other is unless both sides have a scale
+/// (RFC 7323, 2.2).
+fn shift(from: &Side, to: &Side, segment: &Segment) -> u32
+    ensures { result ≡ specs.shift from.now.scale to.now.scale segment.now }
+    ensures most { result ≤ 14 }
+{
+    match (from.scale, to.scale) {
+        (Some(scale), Some(_)) => if segment.has(SYN) { 0 } else if scale > 14 { 14 } else { scale as u32 },
+        _ => 0,
+    }
+}
+
+/// The window that `from` offers with this segment, in bytes.
+fn window(from: &Side, to: &Side, segment: &Segment) -> u32
+    ensures { result ≡ specs.window from.now to.now segment.now }
+{
+    (segment.window as u32) << shift(from, to, segment)
+}
+
+/// `to` after `from` acknowledged bytes and offered a window.
+fn offered(from: &Side, to: &Side, segment: &Segment) -> Side
+    ensures { result ≡ specs.offered from.now to.now segment.now }
+{
+    let window = window(from, to, segment);
+    Side {
+        limit: later(to.limit, segment.acknowledgment.wrapping_add(window)),
+        most: if window > to.most { window } else { to.most },
+        ..*to
+    }
+}
