@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What a secondary DNS server decides about its copy of a zone (RFC 1034 section 4.3.5): whether the primary has a newer one,
+//! when to ask it again, and until when the copy may be served. And the note that is kept beside a copy, which says when the
+//! primary last confirmed it. No IO.
+//!
+//! Proved: `newer` is RFC 1982's order of serial numbers, `fresh` says yes until the SOA record's expiry has passed and never
+//! after it, and a wait is never shorter than `WAIT_LEAST` or longer than `WAIT_MOST`, whatever the zone says. By tests: how
+//! an SOA record and a note are read and written.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use dnswire::{HEADER_LEN, NAME_MOST};
+use sequence_number::{Order, compare};
+use zone::Zone;
+
+const TYPE_SOA: u16 = 6;
+/// The longest SOA data: two names and five numbers.
+const SOA_MOST: usize = 2 * NAME_MOST + 20;
+
+/// The shortest and the longest time between two questions to a primary, in seconds: 10 seconds, and 4 weeks.
+pub const WAIT_LEAST: u64 = 10;
+pub const WAIT_MOST: u64 = 2_419_200;
+/// The longest wait for a zone that was never fetched.
+const FIRST_MOST: u64 = 3600;
+
+/// The numbers of an SOA record that a secondary goes by (RFC 1035 section 3.3.13), the times in seconds.
+#[derive(Clone, Copy, Drop)]
+pub struct Soa {
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+}
+
+fn four(data: &[u8], at: usize) -> Option<u32> {
+    let b = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes([*b.get(0)?, *b.get(1)?, *b.get(2)?, *b.get(3)?]))
+}
+
+/// From an SOA record's data, its names written out: the numbers are its last 20 bytes.
+fn numbers(data: &[u8]) -> Option<Soa> {
+    let at = data.len().checked_sub(20)?;
+    Some(Soa {
+        serial: four(data, at)?,
+        refresh: four(data, at.checked_add(4)?)?,
+        retry: four(data, at.checked_add(8)?)?,
+        expire: four(data, at.checked_add(12)?)?,
+    })
+}
+
+/// The SOA record of a loaded zone.
+pub fn soa_of(zone: &Zone) -> Option<Soa> {
+    for k in 0..zone.len() {
+        let rr = zone.get(k)?;
+        if rr.kind == TYPE_SOA && zone::compare_names(rr.owner, zone.origin()) == 0 {
+            return numbers(rr.data);
+        }
+    }
+    None
+}
+
+/// The SOA record in a primary's answer to `query`, which asked for it, or what is wrong with the answer.
+pub fn soa_in(query: &[u8], answer: &[u8]) -> Result<Soa, &'static [u8]> {
+    if !dnswire::answers_query(query, answer) {
+        return Err(b"it answered something else");
+    }
+    let Some(h) = dnswire::header(answer) else { return Err(b"it answered something else") };
+    if h.rcode() != 0 {
+        return Err(match dnswire::rcode_name(h.rcode()) {
+            Some(name) => name,
+            None => b"it answered with an error",
+        });
+    }
+    // The AA bit. Else it only says what it heard from others.
+    if h.flags & 0x0400 == 0 {
+        return Err(b"it has no authority for the zone");
+    }
+    let mut name = [0u8; NAME_MOST];
+    let Some((name_len, _)) = dnswire::plain_name(query, HEADER_LEN, &mut name) else { return Err(b"it answered something else") };
+    let Some(name) = name.get(..name_len) else { return Err(b"it answered something else") };
+    let Some(q) = dnswire::question(answer, HEADER_LEN) else { return Err(b"it answered something else") };
+    let mut at = q.end;
+    for _ in 0..h.answers {
+        let Some(r) = dnswire::record(answer, at) else { break };
+        at = r.end;
+        if r.kind != TYPE_SOA || !dnswire::is_name_at(answer, r.owner, name) {
+            continue;
+        }
+        let mut data = [0u8; SOA_MOST];
+        let Some(n) = dnswire::plain_data(answer, &r, &mut data) else { break };
+        let Some(data) = data.get(..n) else { break };
+        let Some(soa) = numbers(data) else { break };
+        return Ok(soa);
+    }
+    Err(b"its answer has no SOA record")
+}
+
+/// Whether the serial number `theirs` is later than `ours` (RFC 1982): they go round, so it is if it is up to half the way ahead.
+pub fn newer(theirs: u32, ours: u32) -> bool
+    ensures { result ≡ specs.newer theirs ours }
+{
+    matches!(compare(theirs, ours), Order::Greater)
+}
+
+/// Whether a copy may be served at the time `now`, if the primary last confirmed it at `checked`: until the SOA record's expiry
+/// has passed. Both are in seconds since 1970.
+pub fn fresh(checked: u64, expire: u32, now: u64) -> bool
+    ensures { result ≡ specs.fresh checked expire now }
+{
+    now <= checked || now - checked <= expire as u64
+}
+
+fn within(seconds: u64) -> u64
+    ensures value { result ≡ specs.wait seconds }
+    ensures least { types.WAIT_LEAST ≤ result }
+    ensures most { result ≤ types.WAIT_MOST }
+{
+    if seconds < WAIT_LEAST {
+        WAIT_LEAST
+    } else if seconds > WAIT_MOST {
+        WAIT_MOST
+    } else {
+        seconds
+    }
+}
+
+/// How many seconds to wait before the primary is asked again, after it confirmed the copy.
+pub fn after_success(soa: &Soa) -> u64
+    ensures value { result ≡ specs.wait soa.now.refresh }
+    ensures least { types.WAIT_LEAST ≤ result }
+    ensures most { result ≤ types.WAIT_MOST }
+{
+    within(soa.refresh as u64)
+}
+
+/// The same after `failures` failures in a row, at least one: the SOA record's time for that. Without a copy there is none, and
+/// the wait doubles each time, from 10 seconds to an hour.
+pub fn after_failure(soa: Option<&Soa>, failures: u32) -> u64
+    ensures value { elim soa [ Some s ↦ result ≡ specs.wait s.now.retry | None ↦ result ≤ types.FIRST_MOST ] }
+    ensures least { types.WAIT_LEAST ≤ result }
+    ensures most { result ≤ types.WAIT_MOST }
+{
+    if let Some(soa) = soa {
+        return within(soa.retry as u64);
+    }
+    let mut wait = WAIT_LEAST;
+    for k in 1..failures {
+        if k > 16 || wait >= FIRST_MOST {
+            break;
+        }
+        wait = wait.saturating_mul(2);
+    }
+    within(if wait > FIRST_MOST { FIRST_MOST } else { wait })
+}
+
+/// What is kept beside a copy, in a file of its own.
+#[derive(Clone, Copy, Drop)]
+pub struct Note {
+    /// The copy's serial number.
+    pub serial: u32,
+    /// When it was fetched, in seconds since 1970.
+    pub fetched: u64,
+    /// When the primary last said that this is the newest.
+    pub checked: u64,
+}
+
+/// No note is longer.
+pub const NOTE_MOST: usize = 96;
+const TITLE: &[u8] = b"zonecopy 1 ";
+
+fn put(out: &mut [u8; NOTE_MOST], at: usize, bytes: &[u8]) -> usize {
+    let mut n = at;
+    for k in 0..bytes.len() {
+        if let Some(to) = out.get_mut(n) {
+            *to = bytes[k];
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+fn put_number(out: &mut [u8; NOTE_MOST], at: usize, value: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut rest = value;
+    let mut start: usize = 0;
+    for k in 0..20 {
+        digits[19 - k] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            start = 19 - k;
+            break;
+        }
+    }
+    put(out, at, digits.get(start..).unwrap_or(b""))
+}
+
+/// Writes a note into `out`: its length.
+pub fn write_note(note: &Note, out: &mut [u8; NOTE_MOST]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let mut n = put(out, 0, TITLE);
+    n = put_number(out, n, note.serial as u64);
+    n = put(out, n, b" ");
+    n = put_number(out, n, note.fetched);
+    n = put(out, n, b" ");
+    n = put_number(out, n, note.checked);
+    n = put(out, n, b"\n");
+    if n > out.len() { out.len() } else { n }
+}
+
+/// The number at `at`, up to `end`, which has to follow it, and the place after that.
+fn number(text: &[u8], at: usize, end: u8) -> Option<(u64, usize)> {
+    let mut value: u64 = 0;
+    for k in at..text.len() {
+        let c = *text.get(k)?;
+        if c == end && k > at {
+            return Some((value, k.checked_add(1)?));
+        }
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    None
+}
+
+/// Reads a note. `None` unless it is whole, and nothing else.
+pub fn read_note(text: &[u8]) -> Option<Note> {
+    for k in 0..TITLE.len() {
+        if *text.get(k)? != TITLE[k] {
+            return None;
+        }
+    }
+    let (serial, at) = number(text, TITLE.len(), b' ')?;
+    let (fetched, at) = number(text, at, b' ')?;
+    let (checked, at) = number(text, at, b'\n')?;
+    if at != text.len() || serial > 0xffff_ffff {
+        return None;
+    }
+    Some(Note { serial: serial as u32, fetched, checked })
+}
