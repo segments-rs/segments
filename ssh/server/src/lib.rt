@@ -1,0 +1,807 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! An SSH server without its IO: a client signs in with a key from a list (RFC 4252), and gives one command at a time
+//! (RFC 4254). The caller reads as many bytes as `want` says, gives them to `receive`, sends what that writes, and does what
+//! the `Event` asks for:
+//!
+//! 1. `Sign`: sign what `to_sign` gives with the server's key, and call `reply`.
+//! 2. `Line`: do what the line says. Its input comes with `Input`, after which call `used`, and ends with `Ended`.
+//! 3. Send output with `output` and `errors`, at most as much as `room` says, and at last call `finish`.
+//!
+//! What is proved, whatever the client sends:
+//!
+//! - A line and its input come only from somebody who has signed in, and nothing is sent to a channel before.
+//! - Somebody has signed in only with a key that the list allows, as `specs.Listed` defines it. The one function that lets
+//!   anybody in asks for a signature that `ssh_keys` has checked, of a message with this connection's name and this user's.
+//! - `output` and `errors` never send more than the client has said that it takes.
+//!
+//! There is no password, no shell, no terminal, no forwarding, and no second channel beside the first: each is refused.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+mod list;
+
+pub use list::{check, is_listed};
+
+use ssh_keys::{verified, Kind, PublicKey, Verified};
+use ssh_server_transport::{Fault, Offer, Step, Transport};
+use ssh_wire::{byte, put, put_string, put_u32, string, u32_of};
+use std::marker::Model;
+
+/// Room for all that one call writes.
+pub const OUT_MOST: usize = 65536;
+/// How many bytes of input may be on their way, and how many come or go in one message.
+pub const WINDOW: u32 = 0x4_0000;
+pub const PACKET: u32 = 32768;
+/// How many requests to sign in may fail.
+pub const TRIES: u32 = 20;
+/// How many messages a client can send before it has signed in, whatever they are. An ordinary one needs six and one or two for
+/// each key that it tries.
+pub const EARLY_MOST: u32 = 100;
+
+/// The longest user's name, and the longest key.
+const USER_MOST: usize = 256;
+const KEY_MOST: usize = 8192;
+/// Room for what a key signs: a session's name, a user's, an algorithm's, a key, and some words.
+const SIGNED_MOST: usize = 9216;
+/// How many answers can wait while keys are exchanged.
+const ANSWERS_MOST: usize = 16;
+/// How many questions whether the client is there can wait for their answers.
+const KNOCKS_MOST: u32 = 16;
+/// The question's name. Nobody knows it as a request, and everybody has to answer that (RFC 4254 section 4).
+const KNOCK: &[u8] = b"keepalive@openssh.com";
+
+const SERVICE: &[u8] = b"ssh-connection";
+const PUBLICKEY: &[u8] = b"publickey";
+const PK_OK: u8 = 60;
+
+/// What came, and what to do. A range is of the bytes that `receive` got. All text is the client's, and may have any bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Event {
+    Going,
+    /// The server's key has to sign: sign what `to_sign` gives as `algorithm` says, and call `reply`.
+    Sign,
+    /// The client asked whether a key would do. The range is the algorithm and the key, each as a string. It has its answer.
+    Offered(usize, usize),
+    /// A request to sign in was refused. After `TRIES` of them comes `TooMany`, and also after `EARLY_MOST` messages from a
+    /// client that hasn't signed in.
+    Refused,
+    TooMany,
+    /// Somebody signed in, with the key in this range.
+    SignedIn(usize, usize),
+    /// A line to run. If `columns` gives a number, the client runs it in a terminal, and sends every key as it is.
+    Line(usize, usize),
+    /// Somebody at a terminal wants a prompt.
+    Shell,
+    /// Input for the line or the prompt.
+    Input(usize, usize),
+    /// The line gets no more input.
+    Ended,
+    /// The client doesn't want the line's output any more.
+    Gone,
+    /// The client answered `knock`: it is there, and did nothing else.
+    Here,
+    Closed(u32, usize, usize),
+    Failed(Fault),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Stage {
+    /// Nobody asked to sign in yet.
+    Service,
+    SigningIn,
+    /// Somebody has signed in, and there is no channel.
+    Idle,
+    /// There is a channel, and no line.
+    Opened,
+    Running,
+    /// Our CLOSE is out, and the client's isn't here.
+    Closing,
+}
+
+/// What waits to be sent.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Answer {
+    Service,
+    Refusal,
+    Success,
+    /// The answer to a request about the whole connection. None is granted.
+    NoRequest,
+    Channel,
+    NoChannel(u32),
+    Yes,
+    No,
+    Close,
+}
+
+#[derive(Drop)]
+pub struct Server<'a> {
+    transport: Transport,
+    list: &'a [u8],
+    user: &'a [u8],
+    /// Whether somebody has signed in. Only `admit` changes it.
+    signed: bool,
+    stage: Stage,
+    refused: u32,
+    /// How many messages came before somebody has signed in.
+    early: u32,
+    /// Questions of ours that the client hasn't answered.
+    knocks: u32,
+    /// The client's number of its channel, how many bytes it still takes, and how many at once.
+    channel: u32,
+    window: u32,
+    packet: u32,
+    /// How many bytes of input we still take, and how many we can say again that we take.
+    ours: u32,
+    owed: u32,
+    /// Whether the input is over.
+    ended: bool,
+    /// Whether the client has a terminal, and how many columns it has.
+    terminal: bool,
+    columns: u32,
+    answers: [Answer; 16],
+    waiting: usize,
+    ghost short: { waiting ≤ 16 },
+    ghost listed: { signed ≡ true → (key : List ℕ) × specs.Listed key list.now },
+}
+
+impl<'a> Model for Server<'a> {
+    ghost Value = { specs.Seen };
+    ghost Server = {
+        λ transport list user signed _ _ _ _ _ window _ _ _ _ _ _ _ _. record {
+          session = transport; list = list.now; user = user.now; signed = signed; room = window;
+        }
+    };
+}
+
+/// The start of a range of `whole` that ends where a part's rest starts, for the last string of a message.
+fn range(from: usize, whole: &[u8], part: &[u8], rest: &[u8]) -> Option<(usize, usize)>
+    ensures { elim result [ Some r ↦ (r.0 ≤ r.1) × (r.1 ≤ from + length whole.now) | None ↦ ⊤ ] }
+{
+    if rest.len() > whole.len() || part.len() > whole.len() - rest.len() || from > 0xffff_ffff || whole.len() > 0xffff_ffff {
+        return None;
+    }
+    let end = from + (whole.len() - rest.len());
+    Some((end - part.len(), end))
+}
+
+/// Writes what a key signs to sign in to a connection.
+fn asked(session: &[u8], user: &[u8], algorithm: &[u8], key: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures {
+        elim result [
+          Some n ↦ (n ≤ length out.new) × (take n out.new ≡ specs.asked session.now user.now algorithm.now key.now)
+        | None ↦ ⊤
+        ]
+    }
+{
+    let at = put_string(out, 0, session)?;
+    let at = put(out, at, &[ssh_wire::USERAUTH_REQUEST])?;
+    let at = put_string(out, at, user)?;
+    let at = put_string(out, at, SERVICE)?;
+    let at = put_string(out, at, PUBLICKEY)?;
+    let at = put(out, at, &[1])?;
+    let at = put_string(out, at, algorithm)?;
+    put_string(out, at, key)
+}
+
+/// Whether a key can sign as this algorithm says.
+fn suits(key: &[u8], algorithm: &[u8]) -> bool {
+    match PublicKey::read(key) {
+        Some(key) if key.kind() == Kind::Rsa => algorithm == b"rsa-sha2-256" || algorithm == b"rsa-sha2-512",
+        Some(key) => algorithm == key.kind().name(),
+        None => false,
+    }
+}
+
+impl<'a> Server<'a> {
+    /// Starts a connection, and writes our version and our lists. `key` is the server's public key as SSH sends it, `list` the
+    /// text of the list of keys, which `check` should have read before, and `user` the one name that can sign in. The seed has
+    /// to come from the system's random numbers. `None` if something is too long.
+    pub fn start(
+        offer: &Offer, key: &[u8], list: &'a [u8], user: &'a [u8], seed: &[u8; 32], out: &mut [u8],
+    ) -> Option<(Server<'a>, usize)>
+        ensures {
+            elim result [
+              Some r ↦
+                (r.0.signed ≡ false) × (r.0.session ≡ None) × (r.0.list ≡ list.now) × (r.0.user ≡ user.now)
+                  × (r.1 ≤ length out.new)
+            | None ↦ ⊤
+            ]
+        }
+    {
+        if user.len() > USER_MOST {
+            return None;
+        }
+        let (transport, end) = Transport::start(offer, key, seed, out)?;
+        let server = Server {
+            transport,
+            list,
+            user,
+            signed: false,
+            stage: Stage::Service,
+            refused: 0,
+            early: 0,
+            knocks: 0,
+            channel: 0,
+            window: 0,
+            packet: 0,
+            ours: 0,
+            owed: 0,
+            ended: false,
+            terminal: false,
+            columns: 0,
+            answers: [Answer::No; 16],
+            waiting: 0,
+        };
+        Some((server, end))
+    }
+
+    /// Whether somebody has signed in. If so, the list allows a key.
+    pub fn is_signed_in(&self) -> bool
+        ensures { result ≡ self.now.signed }
+        ensures listed { result ≡ true → (key : List ℕ) × specs.Listed key self.now.list }
+    {
+        self.signed
+    }
+
+    /// How many bytes `receive` needs, those included that the caller already has of them.
+    pub fn want(&self, have: &[u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ 35072 | None ↦ ⊤ ] }
+    {
+        self.transport.want(have)
+    }
+
+    /// Whether output can be sent now. While keys are exchanged it can't: keep on with `receive` until it can.
+    pub fn is_open(&self) -> bool {
+        self.transport.is_open()
+    }
+
+    /// How many columns the client's terminal has, if it has one. It may say any number, 0 too.
+    pub fn columns(&self) -> Option<u32> {
+        if self.terminal { Some(self.columns) } else { None }
+    }
+
+    pub fn algorithm(&self) -> &[u8] {
+        self.transport.algorithm()
+    }
+
+    pub fn to_sign(&self) -> &[u8] {
+        self.transport.to_sign()
+    }
+
+    /// Goes on with the server's signature, after `Event::Sign`.
+    pub fn reply(&mut self, signature: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        self.transport.reply(signature, out)
+    }
+
+    /// Ends the connection. The reason is a number of RFC 4253 section 11.1.
+    pub fn close(&mut self, reason: u32, out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        self.transport.close(reason, out)
+    }
+
+    /// Lets somebody in. It takes a signature that was checked, and that has to be right for this connection.
+    fn admit(&mut self, proof: Verified<'_>)
+        requires { specs.Right self.old proof }
+        ensures { self.new ≡ record self.old { signed = true } }
+    {
+        let _ = proof;
+        self.signed = true;
+        self.stage = Stage::Idle;
+    }
+
+    /// Checks a request to sign in, and lets its sender in if it is right. The list is read and the signature checked also for
+    /// a wrong name, so that the time doesn't tell which names are right.
+    fn signs_in(&mut self, user: &[u8], algorithm: &[u8], key: &[u8], signature: &[u8]) -> bool
+        ensures same { specs.Kept self.old self.new × (self.new.session ≡ self.old.session) × (self.new.room ≡ self.old.room) }
+        ensures { self.new.signed ≡ (self.old.signed || result) }
+    {
+        let mut message = [0u8; SIGNED_MOST];
+        if !self.transport.is_begun() {
+            return false;
+        }
+        let Some(len) = asked(self.transport.session(), user, algorithm, key, &mut message) else { return false };
+        let listed = is_listed(self.list, key);
+        let proof = verified(key, algorithm, &message[..len], signature);
+        let right = user == self.user;
+        match proof {
+            Some(proof) => {
+                if !listed || !right {
+                    return false;
+                }
+                self.admit(proof);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Adds an answer to those that wait. `None` if there are too many, which only a client gets that breaks the rules.
+    fn later(&mut self, answer: Answer) -> Option<()>
+        ensures { self.new ≡ self.old }
+    {
+        if self.waiting >= ANSWERS_MOST {
+            return None;
+        }
+        self.answers[self.waiting] = answer;
+        self.waiting += 1;
+        Some(())
+    }
+
+    /// Writes one answer.
+    fn say(&mut self, answer: Answer, out: &mut [u8], at: usize) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ (n ≤ length out.new) × (at ≤ n) | None ↦ ⊤ ] }
+        ensures same_size { length out.new ≡ length out.old }
+    {
+        let mut m = [0u8; 64];
+        let len = match answer {
+            Answer::Service => {
+                let to = put(&mut m, 0, &[ssh_wire::SERVICE_ACCEPT])?;
+                put_string(&mut m, to, b"ssh-userauth")?
+            }
+            Answer::Refusal => {
+                let to = put(&mut m, 0, &[ssh_wire::USERAUTH_FAILURE])?;
+                let to = put_string(&mut m, to, PUBLICKEY)?;
+                put(&mut m, to, &[0])?
+            }
+            Answer::Success => put(&mut m, 0, &[ssh_wire::USERAUTH_SUCCESS])?,
+            Answer::NoRequest => put(&mut m, 0, &[ssh_wire::REQUEST_FAILURE])?,
+            Answer::Channel => {
+                let to = put(&mut m, 0, &[ssh_wire::CHANNEL_OPEN_CONFIRMATION])?;
+                let to = put_u32(&mut m, to, self.channel)?;
+                // Our number of it.
+                let to = put_u32(&mut m, to, 0)?;
+                let to = put_u32(&mut m, to, WINDOW)?;
+                put_u32(&mut m, to, PACKET)?
+            }
+            Answer::NoChannel(theirs) => {
+                let to = put(&mut m, 0, &[ssh_wire::CHANNEL_OPEN_FAILURE])?;
+                let to = put_u32(&mut m, to, theirs)?;
+                // 1: administratively prohibited.
+                let to = put_u32(&mut m, to, 1)?;
+                let to = put_string(&mut m, to, b"not here")?;
+                put_string(&mut m, to, b"")?
+            }
+            Answer::Yes => self.about(ssh_wire::CHANNEL_SUCCESS, &mut m)?,
+            Answer::No => self.about(ssh_wire::CHANNEL_FAILURE, &mut m)?,
+            Answer::Close => self.about(ssh_wire::CHANNEL_CLOSE, &mut m)?,
+        };
+        self.transport.send(&m[..len], out, at)
+    }
+
+    /// The start of a message about the channel.
+    fn about(&self, number: u8, out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+        ensures same_size { length out.new ≡ length out.old }
+    {
+        let at = put(out, 0, &[number])?;
+        put_u32(out, at, self.channel)
+    }
+
+    /// Sends what waits, if messages can be sent now.
+    fn settle(&mut self, out: &mut [u8], at: usize) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        let mut at = at;
+        if at > out.len() {
+            return None;
+        }
+        if !self.transport.is_open() {
+            return Some(at);
+        }
+        let answers = self.answers;
+        let count = self.waiting;
+        for i in 0..count {
+            at = self.say(answers[i], out, at)?;
+        }
+        self.waiting = 0;
+        if self.owed >= WINDOW / 4 && !self.ended && self.stage == Stage::Running {
+            let mut m = [0u8; 16];
+            let len = self.about(ssh_wire::CHANNEL_WINDOW_ADJUST, &mut m)?;
+            let len = put_u32(&mut m, len, self.owed)?;
+            at = self.transport.send(&m[..len], out, at)?;
+            self.ours = self.ours.saturating_add(self.owed);
+            self.owed = 0;
+        }
+        if at == 0 && self.transport.is_due() {
+            return self.transport.renew(out);
+        }
+        Some(at)
+    }
+
+    /// Takes what `want` asked for, and says what it was and how many bytes it wrote to `out`, which the caller sends.
+    pub fn receive(&mut self, unit: &mut [u8], out: &mut [u8]) -> (Event, usize)
+        ensures same { specs.Kept self.old self.new }
+        ensures wrote { result.1 ≤ length out.new }
+        ensures { specs.Fits result.0 (length unit.new) self.new.signed }
+    {
+        if !self.signed {
+            if self.early >= EARLY_MOST {
+                return (Event::TooMany, 0);
+            }
+            self.early += 1;
+        }
+        let (step, wrote) = self.transport.receive(unit, out);
+        let event = match step {
+            Step::Going | Step::Open => Event::Going,
+            Step::Sign => {
+                // Each exchange costs us a signature, so a stranger gets only one.
+                if !self.signed && self.transport.is_begun() {
+                    return (Event::Failed(Fault::Protocol), 0);
+                }
+                return (Event::Sign, wrote);
+            }
+            Step::Closed(why, a, b) => return (Event::Closed(why, a, b), wrote),
+            Step::Failed(fault) => return (Event::Failed(fault), wrote),
+            Step::Message(a, b) => match self.message(&unit[a..b], a) {
+                Some(event) => event,
+                None => return (Event::Failed(Fault::Protocol), wrote),
+            },
+        };
+        let Some(end) = self.settle(out, wrote) else { return (Event::Failed(Fault::Room), 0) };
+        if let Event::Offered(a, b) = event {
+            // PK_OK repeats the algorithm and the key.
+            let mut m = [0u8; SIGNED_MOST];
+            let Some(len) = put(&mut m, 0, &[PK_OK]) else { return (Event::Failed(Fault::Room), 0) };
+            let Some(len) = put(&mut m, len, &unit[a..b]) else { return (Event::Failed(Fault::Room), 0) };
+            return match self.transport.send(&m[..len], out, end) {
+                Some(end) => (event, end),
+                None => (Event::Failed(Fault::Protocol), 0),
+            };
+        }
+        if event == Event::Refused && self.refused >= TRIES {
+            return (Event::TooMany, end);
+        }
+        (event, end)
+    }
+
+    /// Takes a message, whose first byte is at `from`. `None` if it can't come now, or isn't well formed.
+    fn message(&mut self, message: &[u8], from: usize) -> Option<Event>
+        ensures same { specs.Kept self.old self.new }
+        ensures { elim result [ None ↦ ⊤ | Some event ↦ specs.Fits event (from + length message.now) self.new.signed ] }
+    {
+        let (number, rest) = byte(message)?;
+        if number == ssh_wire::SERVICE_REQUEST {
+            let (name, rest) = string(rest)?;
+            if name != b"ssh-userauth" || !rest.is_empty() || self.stage != Stage::Service {
+                return None;
+            }
+            self.stage = Stage::SigningIn;
+            self.later(Answer::Service)?;
+            return Some(Event::Going);
+        }
+        if !self.signed {
+            // Whatever else comes before somebody has signed in ends the connection.
+            if number != ssh_wire::USERAUTH_REQUEST || self.stage != Stage::SigningIn {
+                return None;
+            }
+            return self.request(message, rest, from);
+        }
+        match number {
+            // RFC 4252 section 5.1: what comes after the success is ignored.
+            ssh_wire::USERAUTH_REQUEST => Some(Event::Going),
+            ssh_wire::GLOBAL_REQUEST => {
+                let (_, rest) = string(rest)?;
+                let (answer, _) = byte(rest)?;
+                if answer != 0 {
+                    self.later(Answer::NoRequest)?;
+                }
+                Some(Event::Going)
+            }
+            ssh_wire::REQUEST_SUCCESS | ssh_wire::REQUEST_FAILURE => {
+                // The answer to a question of ours. There is no other request.
+                if self.knocks == 0 {
+                    return None;
+                }
+                self.knocks -= 1;
+                Some(Event::Here)
+            }
+            ssh_wire::CHANNEL_OPEN => {
+                let (kind, rest) = string(rest)?;
+                let (theirs, rest) = u32_of(rest)?;
+                let (window, rest) = u32_of(rest)?;
+                let (packet, _) = u32_of(rest)?;
+                if kind != b"session" || self.stage != Stage::Idle {
+                    self.later(Answer::NoChannel(theirs))?;
+                    return Some(Event::Going);
+                }
+                self.stage = Stage::Opened;
+                self.channel = theirs;
+                self.window = window;
+                self.packet = packet;
+                self.ours = WINDOW;
+                self.owed = 0;
+                self.ended = false;
+                self.terminal = false;
+                self.columns = 0;
+                self.later(Answer::Channel)?;
+                Some(Event::Going)
+            }
+            _ => self.of_channel(number, message, rest, from),
+        }
+    }
+
+    /// Takes a request to sign in.
+    fn request(&mut self, message: &[u8], rest: &[u8], from: usize) -> Option<Event>
+        ensures same { specs.Kept self.old self.new }
+        ensures { elim result [ None ↦ ⊤ | Some event ↦ specs.Fits event (from + length message.now) self.new.signed ] }
+    {
+        let (user, rest) = string(rest)?;
+        let (service, rest) = string(rest)?;
+        let (method, rest) = string(rest)?;
+        if service == SERVICE && method == PUBLICKEY {
+            let (signed, rest) = byte(rest)?;
+            let both = rest;
+            let (algorithm, rest) = string(rest)?;
+            let (key, rest) = string(rest)?;
+            if key.len() > KEY_MOST || algorithm.len() > 64 || user.len() > USER_MOST {
+                return self.refuse();
+            }
+            if signed == 0 {
+                if !rest.is_empty() {
+                    return None;
+                }
+                let listed = is_listed(self.list, key);
+                if listed && suits(key, algorithm) && user == self.user {
+                    let (a, b) = range(from, message, both, rest)?;
+                    return Some(Event::Offered(a, b));
+                }
+                return self.refuse();
+            }
+            let (signature, end) = string(rest)?;
+            if !end.is_empty() {
+                return None;
+            }
+            if self.signs_in(user, algorithm, key, signature) {
+                self.later(Answer::Success)?;
+                let (a, b) = range(from, message, key, rest)?;
+                return Some(Event::SignedIn(a, b));
+            }
+        }
+        self.refuse()
+    }
+
+    fn refuse(&mut self) -> Option<Event>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ None ↦ ⊤ | Some event ↦ event ≡ types.Refused ] }
+    {
+        self.refused = self.refused.saturating_add(1);
+        self.later(Answer::Refusal)?;
+        Some(Event::Refused)
+    }
+
+    /// Takes a message about the channel, from somebody who has signed in.
+    fn of_channel(&mut self, number: u8, message: &[u8], rest: &[u8], from: usize) -> Option<Event>
+        requires { self.old.signed ≡ true }
+        ensures same { specs.Kept self.old self.new }
+        ensures { elim result [ None ↦ ⊤ | Some event ↦ specs.Fits event (from + length message.now) self.new.signed ] }
+    {
+        let (channel, rest) = u32_of(rest)?;
+        // Our channel is number 0.
+        if channel != 0 || self.stage == Stage::Idle {
+            return None;
+        }
+        match number {
+            ssh_wire::CHANNEL_WINDOW_ADJUST => {
+                let (more, _) = u32_of(rest)?;
+                self.window = self.window.saturating_add(more);
+                Some(Event::Going)
+            }
+            ssh_wire::CHANNEL_DATA => {
+                let (data, rest) = string(rest)?;
+                if !self.took(data.len()) || self.ended {
+                    return None;
+                }
+                let (a, b) = range(from, message, data, rest)?;
+                Some(if self.stage == Stage::Running { Event::Input(a, b) } else { Event::Going })
+            }
+            ssh_wire::CHANNEL_EXTENDED_DATA => {
+                // A line has only one input.
+                let (_, rest) = u32_of(rest)?;
+                let (data, _) = string(rest)?;
+                if !self.took(data.len()) || self.ended {
+                    return None;
+                }
+                Some(Event::Going)
+            }
+            ssh_wire::CHANNEL_EOF => {
+                self.ended = true;
+                Some(if self.stage == Stage::Running { Event::Ended } else { Event::Going })
+            }
+            ssh_wire::CHANNEL_CLOSE => {
+                let stage = self.stage;
+                self.stage = Stage::Idle;
+                if stage == Stage::Closing {
+                    return Some(Event::Going);
+                }
+                self.later(Answer::Close)?;
+                Some(Event::Gone)
+            }
+            ssh_wire::CHANNEL_REQUEST => {
+                let (name, rest) = string(rest)?;
+                let (answer, rest) = byte(rest)?;
+                if self.stage == Stage::Closing {
+                    return Some(Event::Going);
+                }
+                // RFC 4254 sections 6.2 and 6.7.
+                let terminal = name == b"pty-req" && self.stage == Stage::Opened;
+                let resized = name == b"window-change" && self.terminal;
+                let shell = name == b"shell" && self.stage == Stage::Opened && self.terminal;
+                let runs = name == b"exec" && self.stage == Stage::Opened;
+                if answer != 0 {
+                    self.later(if terminal || resized || shell || runs { Answer::Yes } else { Answer::No })?;
+                }
+                if terminal {
+                    // The terminal's name comes first. What it can do is all the same to us, and so are its modes.
+                    let (_, rest) = string(rest)?;
+                    let (columns, _) = u32_of(rest)?;
+                    self.terminal = true;
+                    self.columns = columns;
+                    return Some(Event::Going);
+                }
+                if resized {
+                    let (columns, _) = u32_of(rest)?;
+                    self.columns = columns;
+                    return Some(Event::Going);
+                }
+                if shell {
+                    self.stage = Stage::Running;
+                    return Some(Event::Shell);
+                }
+                if !runs {
+                    return Some(Event::Going);
+                }
+                let (line, rest) = string(rest)?;
+                let (a, b) = range(from, message, line, rest)?;
+                self.stage = Stage::Running;
+                Some(Event::Line(a, b))
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes input into account. False if it is more than we said that we take.
+    fn took(&mut self, len: usize) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        if len > self.ours as usize || len > PACKET as usize {
+            return false;
+        }
+        self.ours -= len as u32;
+        true
+    }
+
+    /// Says that the line has used so much of its input, so that the client may send as much again. The input that is waiting
+    /// somewhere should not be named here before it is used: that is what bounds the memory. Says how many bytes to send.
+    pub fn used(&mut self, len: usize, out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        self.owed = self.owed.saturating_add(len.min(WINDOW as usize) as u32).min(WINDOW);
+        self.settle(out, 0)
+    }
+
+    /// Asks the client whether it is still there. Any message of it is an answer, and `Event::Here` is the one to the question itself.
+    /// `None` if messages can't be sent now, if nobody has signed in, or if 16 questions wait.
+    pub fn knock(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures known { elim result [ Some _ ↦ self.old.signed ≡ true | None ↦ ⊤ ] }
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.signed || self.knocks >= KNOCKS_MOST {
+            return None;
+        }
+        let mut m = [0u8; 32];
+        let at = put(&mut m, 0, &[ssh_wire::GLOBAL_REQUEST])?;
+        let at = put_string(&mut m, at, KNOCK)?;
+        let at = put(&mut m, at, &[1])?;
+        let end = self.transport.send(&m[..at], out, 0)?;
+        self.knocks += 1;
+        Some(end)
+    }
+
+    /// Starts to exchange new keys, because the old ones have been used for long. After so many bytes or packets this happens by
+    /// itself. `None` if nobody has signed in, or if keys are being exchanged already.
+    pub fn renew(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures known { elim result [ Some _ ↦ self.old.signed ≡ true | None ↦ ⊤ ] }
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.signed {
+            return None;
+        }
+        self.transport.renew(out)
+    }
+
+    /// How many bytes of output can be sent now: what the client still takes, and at most what fits in one message.
+    pub fn room(&self) -> usize
+        ensures { (result ≤ self.now.room) × (result ≤ 32768) × ((1 ≤ result) → self.now.signed ≡ true) }
+    {
+        if !self.signed || self.stage != Stage::Running || !self.transport.is_open() {
+            return 0;
+        }
+        (self.window as usize).min(self.packet as usize).min(PACKET as usize)
+    }
+
+    /// Sends output of the line, at most as much as `room` says.
+    pub fn output(&mut self, bytes: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures known { elim result [ Some _ ↦ self.old.signed ≡ true | None ↦ ⊤ ] }
+        ensures within {
+            elim result [ Some _ ↦ self.new.room + length bytes.now ≡ self.old.room | None ↦ self.new.room ≡ self.old.room ]
+        }
+        ensures same { self.new ≡ record self.old { room = self.new.room } }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        self.data(false, bytes, out)
+    }
+
+    /// Sends the line's complaints, at most as much as `room` says.
+    pub fn errors(&mut self, bytes: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures known { elim result [ Some _ ↦ self.old.signed ≡ true | None ↦ ⊤ ] }
+        ensures within {
+            elim result [ Some _ ↦ self.new.room + length bytes.now ≡ self.old.room | None ↦ self.new.room ≡ self.old.room ]
+        }
+        ensures same { self.new ≡ record self.old { room = self.new.room } }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        self.data(true, bytes, out)
+    }
+
+    fn data(&mut self, errors: bool, bytes: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures known { elim result [ Some _ ↦ self.old.signed ≡ true | None ↦ ⊤ ] }
+        ensures within {
+            elim result [ Some _ ↦ self.new.room + length bytes.now ≡ self.old.room | None ↦ self.new.room ≡ self.old.room ]
+        }
+        ensures same { self.new ≡ record self.old { room = self.new.room } }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if bytes.is_empty() || bytes.len() > self.room() {
+            return None;
+        }
+        let mut m = [0u8; 32768 + 16];
+        let mut at = self.about(if errors { ssh_wire::CHANNEL_EXTENDED_DATA } else { ssh_wire::CHANNEL_DATA }, &mut m)?;
+        if errors {
+            // 1 is the only kind that there is.
+            at = put_u32(&mut m, at, 1)?;
+        }
+        let at = put_string(&mut m, at, bytes)?;
+        let end = self.transport.send(&m[..at], out, 0)?;
+        self.window -= bytes.len() as u32;
+        Some(end)
+    }
+
+    /// Ends the line with its status, once all output is sent. `None` if messages can't be sent now, or no line runs.
+    pub fn finish(&mut self, status: u32, out: &mut [u8]) -> Option<usize>
+        ensures known { elim result [ Some _ ↦ self.old.signed ≡ true | None ↦ ⊤ ] }
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.signed || self.stage != Stage::Running {
+            return None;
+        }
+        let mut m = [0u8; 64];
+        let len = self.about(ssh_wire::CHANNEL_REQUEST, &mut m)?;
+        let len = put_string(&mut m, len, b"exit-status")?;
+        let len = put(&mut m, len, &[0])?;
+        let len = put_u32(&mut m, len, status)?;
+        let at = self.transport.send(&m[..len], out, 0)?;
+        let len = self.about(ssh_wire::CHANNEL_EOF, &mut m)?;
+        let at = self.transport.send(&m[..len], out, at)?;
+        let len = self.about(ssh_wire::CHANNEL_CLOSE, &mut m)?;
+        let at = self.transport.send(&m[..len], out, at)?;
+        self.stage = Stage::Closing;
+        Some(at)
+    }
+}
