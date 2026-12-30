@@ -1,0 +1,543 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What a resolver may take from an answer. A server can put any record into any message, so `trim` keeps only those that
+//! this server may tell of, and that have to do with the question (RFC 2181 section 5.4.1, RFC 5452 section 6). The contract of
+//! `trim` says it for each record: its owner is in the zone of the server that was asked, and the record
+//!
+//! - answers the question, or is an alias (CNAME or DNAME) in its way;
+//! - denies something (NSEC and NSEC3, still to be checked against their signatures), or is the SOA record of a zone above;
+//! - belongs to a referral: NS and DS of one zone between the server's and the name, and the addresses, inside that zone, of
+//!   the servers that it names; or
+//! - signs one of these.
+//!
+//! Only the first alias of a chain counts: the rest has to be asked for, as named, Unbound and Knot Resolver do too. What is
+//! unclear is a `Fault`, and nothing is taken from the message. No IO and no heap.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem?, get_or, length, take };
+ghost { from native.Bool use eqb, ltb };
+ghost { from std.Bool use not, ◌&&◌, ◌||◌ };
+
+#[cfg(test)]
+mod tests;
+
+use dnssec::{Name, TYPE_CNAME, TYPE_DNAME, TYPE_DS, TYPE_NSEC, TYPE_NSEC3, TYPE_RRSIG, TYPE_SOA};
+use dnswire::{Record, HEADER_LEN, TYPE_A, TYPE_AAAA, TYPE_NS, TYPE_OPT};
+
+/// The most records in a message. One with more is `Fault::TooMany`, so that a message can't ask for much work: each name in
+/// it may lead through 128 pointers.
+pub const RECORDS_MOST: usize = 512;
+/// The most servers that are kept of a referral.
+pub const SERVERS_MOST: usize = 16;
+
+/// What was asked, and the zone of the server that was: the root for a forwarder's.
+#[derive(Clone, Copy, Drop)]
+pub struct Asked {
+    pub name: Name,
+    pub kind: u16,
+    pub class: u16,
+    pub zone: Name,
+}
+
+/// Why a record is kept.
+#[derive(Clone, Copy, Drop)]
+pub enum Role {
+    /// It has the name and type that were asked for.
+    Answer,
+    /// The CNAME record of the name.
+    Cname,
+    /// A DNAME record above the name.
+    Dname,
+    /// The SOA record of the zone that has nothing under the name: how long to remember that.
+    Soa,
+    /// NSEC or NSEC3.
+    Denial,
+    /// NS or DS of the zone that the server refers to.
+    Cut,
+    /// The address of a server of that zone.
+    Glue,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Kept {
+    pub record: Record,
+    pub role: Role,
+    /// The record's type, or for an RRSIG record the type that it signs.
+    pub covers: u16,
+}
+
+/// Where nothing is kept yet.
+pub const NOTHING: Kept =
+    Kept { record: Record { owner: 0, kind: 0, class: 0, ttl: 0, data: 0, length: 0, end: 0 }, role: Role::Denial, covers: 0 };
+
+/// What the message says.
+#[derive(Clone, Copy, Drop)]
+pub enum Outcome {
+    /// There are records of the name and type.
+    Found,
+    /// The name is another one's alias: ask for that.
+    Alias(Name),
+    /// It is one because of a DNAME record above it.
+    Tree(Name),
+    /// The name has nothing of this type.
+    Nothing,
+    /// There is no such name.
+    NoName,
+    /// Other servers know: those of this zone.
+    Referral(Name),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// It can't be read to its end, or isn't an answer, or there is more after it.
+    Malformed,
+    /// It answers another question.
+    Question,
+    /// It was cut short: ask over TCP.
+    Short,
+    /// The server says that it can't or won't, by this code.
+    Code(u16),
+    /// Too many records, or no room for them.
+    TooMany,
+    /// A record of another class.
+    Class,
+    /// Two different aliases for one name.
+    Aliases,
+    /// There is no such name, and yet it has records.
+    Both,
+    /// What the name's DNAME record makes of it is too long for a name.
+    Long,
+    /// No type that data can have, or a name outside the server's zone: nothing to ask it.
+    Unfit,
+    /// It has no records of the type, and names servers that can't know more: those of its own zone, or of one that isn't above the
+    /// name. That is no denial (RFC 2308 section 2.2), so the server has the zone no longer.
+    Lame,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Trimmed {
+    /// How many records were kept.
+    pub count: usize,
+    pub outcome: Outcome,
+}
+
+/// Two bytes as a number.
+fn two(msg: &[u8], at: usize) -> Option<u16>
+    ensures { elim result [ Some v ↦ (v ≡ specs.word msg.now at) × (at + 1 < length msg.now) | None ↦ ⊤ ] }
+{
+    let after = at.checked_add(1)?;
+    let (Some(hi), Some(lo)) = (msg.get(at), msg.get(after)) else { return None };
+    Some(*hi as u16 * 256 + *lo as u16)
+}
+
+/// The record at `at`, and its owner.
+fn read(msg: &[u8], at: usize) -> Option<(Record, Name)>
+    ensures { elim result [ Some r ↦ specs.Reads msg.now r.0 r.1 | None ↦ ⊤ ] }
+    ensures place { elim result [ Some r ↦ r.0.owner ≡ at | None ↦ ⊤ ] }
+{
+    let (owner, p) = Name::read(msg, at)?;
+    if msg.len() < 10 || p > msg.len() - 10 {
+        return None;
+    }
+    let kind = two(msg, p)?;
+    let class = two(msg, p + 2)?;
+    let ttl = two(msg, p + 4)? as u32 * 65536 + two(msg, p + 6)? as u32;
+    let length = two(msg, p + 8)? as usize;
+    let data = p + 10;
+    if length > msg.len() - data {
+        return None;
+    }
+    Some((Record { owner: at, kind, class, ttl, data, length, end: data + length }, owner))
+}
+
+/// The name that is all of a record's data.
+fn target(msg: &[u8], r: &Record) -> Option<Name>
+    ensures { elim result [ Some n ↦ specs.name_at msg.now r.now.data ≡ Some n | None ↦ ⊤ ] }
+{
+    let (name, end) = Name::read(msg, r.data)?;
+    if end == r.end { Some(name) } else { None }
+}
+
+/// The type that a record is about: its own, or the one that it signs.
+fn covers(msg: &[u8], r: &Record) -> Option<u16>
+    ensures { elim result [ Some c ↦ specs.Covers msg.now r.now c | None ↦ ⊤ ] }
+{
+    if r.kind != TYPE_RRSIG {
+        return Some(r.kind);
+    }
+    if r.length < 18 {
+        return None;
+    }
+    two(msg, r.data)
+}
+
+/// Whether data can have this type, and it can be signed.
+fn is_data(kind: u16) -> bool {
+    kind != 0 && kind != TYPE_OPT && kind != TYPE_RRSIG && !(kind >= 128 && kind < 256)
+}
+
+/// Whether `owner` is above the name that was asked for.
+fn above(asked: &Asked, owner: &Name) -> bool
+    ensures { result ≡ true → specs.Above asked.now.name owner.now }
+{
+    asked.name.within(owner) && owner.labels() < asked.name.labels()
+}
+
+/// What the message has, before anything is kept.
+#[derive(Clone, Copy, Drop)]
+struct Survey {
+    answers: bool,
+    alias: Option<Name>,
+    /// The owner of a DNAME record, and where it leads.
+    tree: Option<(Name, Name)>,
+    /// The SOA record of a zone that the name is in.
+    soa: bool,
+    /// Any NS record in the authority section.
+    ns: bool,
+    cut: Option<Name>,
+    opt: bool,
+    /// The upper bits of the response code.
+    code: u16,
+}
+
+/// Whether it is a record of what was asked for, in the answer section.
+fn is_answer(asked: &Asked, section: u8, r: &Record, owner: &Name) -> bool
+    ensures { result ≡ (eqb section 0 && (eqb r.now.kind asked.now.kind && specs.same_labels owner.now asked.now.name)) }
+{
+    section == 0 && r.kind == asked.kind && owner.same(&asked.name)
+}
+
+/// Whether it is the name's CNAME record, and not what was asked for.
+fn is_alias(asked: &Asked, section: u8, r: &Record, owner: &Name) -> bool
+    ensures {
+        result ≡ (not (eqb asked.now.kind 5) && (eqb section 0 && (eqb r.now.kind 5 && specs.same_labels owner.now asked.now.name)))
+    }
+{
+    asked.kind != TYPE_CNAME && section == 0 && r.kind == TYPE_CNAME && owner.same(&asked.name)
+}
+
+/// Whether it is a DNAME record above the name.
+fn is_tree(asked: &Asked, section: u8, r: &Record, owner: &Name) -> bool
+    ensures {
+        result ≡ (eqb section 0 && (eqb r.now.kind 39 && (specs.within owner.now asked.now.zone
+          && (specs.within asked.now.name owner.now && ltb (length owner.now) (length asked.now.name)))))
+    }
+{
+    section == 0 && r.kind == TYPE_DNAME && owner.within(&asked.zone) && asked.name.within(owner) && owner.labels() < asked.name.labels()
+}
+
+fn is_ns(section: u8, r: &Record) -> bool
+    ensures { result ≡ (eqb section 1 && eqb r.now.kind 2) }
+{
+    section == 1 && r.kind == TYPE_NS
+}
+
+/// Whether it is the SOA record of a zone that the name is in.
+fn is_denial(asked: &Asked, section: u8, r: &Record, owner: &Name) -> bool
+    ensures {
+        result ≡ ((eqb section 1 && eqb r.now.kind 6) && (specs.within owner.now asked.now.zone && specs.within asked.now.name owner.now))
+    }
+{
+    section == 1 && r.kind == TYPE_SOA && owner.within(&asked.zone) && asked.name.within(owner)
+}
+
+/// Whether it refers to the servers of a zone below, which the name is in. A zone's DS records are its parent's to tell, so its own
+/// servers can't help with those.
+fn is_cut(asked: &Asked, section: u8, r: &Record, owner: &Name) -> bool
+    ensures {
+        result ≡ ((eqb section 1 && eqb r.now.kind 2) && (specs.within owner.now asked.now.zone && (specs.within asked.now.name owner.now
+          && (ltb (length asked.now.zone) (length owner.now) && (not (eqb asked.now.kind 43) || not (specs.same_labels owner.now asked.now.name))))))
+    }
+{
+    is_ns(section, r)
+        && owner.within(&asked.zone)
+        && asked.name.within(owner)
+        && asked.zone.labels() < owner.labels()
+        && (asked.kind != TYPE_DS || !owner.same(&asked.name))
+}
+
+/// The alias that is known after a record, which is one if `here`. Two different ones are refused.
+fn next_alias(msg: &[u8], r: &Record, here: bool, old: &Option<Name>) -> Result<Option<Name>, Fault>
+    ensures {
+        elim result [
+          Ok new ↦ (here ≡ false → new ≡ old.now) × (here ≡ true → elim new [ Some to ↦ specs.name_at msg.now r.now.data ≡ Some to | None ↦ ⊥ ])
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !here {
+        return Ok(*old);
+    }
+    let Some(to) = target(msg, r) else { return Err(Fault::Malformed) };
+    if let Some(t) = old {
+        if !t.same(&to) {
+            return Err(Fault::Aliases);
+        }
+    }
+    Ok(Some(to))
+}
+
+/// The same for a DNAME record.
+fn next_tree(msg: &[u8], r: &Record, owner: &Name, here: bool, old: &Option<(Name, Name)>) -> Result<Option<(Name, Name)>, Fault>
+    ensures {
+        elim result [
+          Ok new ↦ (here ≡ false → new ≡ old.now)
+            × (here ≡ true → elim new [ Some t ↦ (t.0 ≡ owner.now) × (specs.name_at msg.now r.now.data ≡ Some t.1) | None ↦ ⊥ ])
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !here {
+        return Ok(*old);
+    }
+    let Some(to) = target(msg, r) else { return Err(Fault::Malformed) };
+    if let Some((o, t)) = old {
+        if !o.same(owner) || !t.same(&to) {
+            return Err(Fault::Aliases);
+        }
+    }
+    Ok(Some((*owner, to)))
+}
+
+/// The first zone that it refers to.
+fn next_cut(owner: &Name, here: bool, old: &Option<Name>) -> Option<Name>
+    ensures { elim old.now [ Some z ↦ result ≡ Some z | None ↦ (here ≡ false → result ≡ None) × (here ≡ true → result ≡ Some owner.now) ] }
+{
+    match old {
+        Some(z) => Some(*z),
+        None => {
+            if here {
+                Some(*owner)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Takes note of one record.
+fn note(msg: &[u8], asked: &Asked, section: u8, r: &Record, owner: &Name, s: &mut Survey) -> Result<(), Fault>
+    ensures {
+        elim result [
+          Ok _ ↦ (row : specs.Row) → specs.IsRow msg.now section r.now owner.now row
+            → (rows : List specs.Row) → specs.Seen asked.now rows s.old → specs.Seen asked.now (rows ++ [ row ]) s.new
+        | Err _ ↦ ⊤
+        ]
+    }
+    ensures class { elim result [ Ok _ ↦ (r.now.kind ≡ 41) ⊎ (r.now.class ≡ asked.now.class) | Err _ ↦ ⊤ ] }
+{
+    if r.kind == TYPE_OPT {
+        if section != 2 || s.opt || owner.labels() != 0 {
+            return Err(Fault::Malformed);
+        }
+        s.opt = true;
+        s.code = (r.ttl >> 24) as u16;
+        return Ok(());
+    }
+    if r.class != asked.class {
+        return Err(Fault::Class);
+    }
+    s.answers = is_answer(asked, section, r, owner) || s.answers;
+    s.ns = is_ns(section, r) || s.ns;
+    s.soa = is_denial(asked, section, r, owner) || s.soa;
+    s.alias = next_alias(msg, r, is_alias(asked, section, r, owner), &s.alias)?;
+    s.tree = next_tree(msg, r, owner, is_tree(asked, section, r, owner), &s.tree)?;
+    s.cut = next_cut(owner, is_cut(asked, section, r, owner), &s.cut);
+    Ok(())
+}
+
+/// Whether `owner` is a server that one of the first `n` records names, inside the zone that it serves.
+fn named(msg: &[u8], out: &[Kept], n: usize, owner: &Name) -> bool
+    ensures { result ≡ true → specs.Named msg.now out.now n owner.now }
+{
+    for i in 0..n {
+        let Some(k) = out.get(i) else { return false };
+        if matches!(k.role, Role::Cut) && k.record.kind == TYPE_NS {
+            if let (Some((zone, _)), Some((server, _))) = (Name::read(msg, k.record.owner), Name::read(msg, k.record.data)) {
+                if server.same(owner) && owner.within(&zone) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Why a record is to be kept, if it is: `owner` is in the server's zone, and `n` records are kept already.
+fn role(msg: &[u8], asked: &Asked, outcome: &Outcome, section: u8, owner: &Name, covers: u16, out: &[Kept], n: usize) -> Option<Role>
+    ensures {
+        elim result [
+          Some why ↦ specs.Fits asked.now owner.now covers why × specs.Backed msg.now out.now n owner.now why
+        | None ↦ ⊤
+        ]
+    }
+{
+    if section == 0 {
+        return match outcome {
+            Outcome::Found if owner.same(&asked.name) && covers == asked.kind => Some(Role::Answer),
+            Outcome::Alias(_) if owner.same(&asked.name) && covers == TYPE_CNAME => Some(Role::Cname),
+            Outcome::Tree(_) if above(asked, owner) && covers == TYPE_DNAME => Some(Role::Dname),
+            _ => None,
+        };
+    }
+    if section == 2 {
+        // Not a referral: then no NS record is kept, and nothing is named.
+        return if (covers == TYPE_A || covers == TYPE_AAAA) && named(msg, out, n, owner) { Some(Role::Glue) } else { None };
+    }
+    if covers == TYPE_NSEC || covers == TYPE_NSEC3 {
+        return Some(Role::Denial);
+    }
+    match outcome {
+        Outcome::Nothing | Outcome::NoName => {
+            if covers == TYPE_SOA && asked.name.within(owner) {
+                return Some(Role::Soa);
+            }
+        }
+        Outcome::Referral(cut) => {
+            if (covers == TYPE_NS || covers == TYPE_DS)
+                && owner.same(cut)
+                && asked.name.within(owner)
+                && asked.zone.labels() < owner.labels()
+            {
+                return Some(Role::Cut);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// What the survey comes to.
+fn judge(asked: &Asked, s: &Survey, rcode: u16) -> Result<Outcome, Fault>
+    ensures {
+        elim result [
+          Ok o ↦ (rows : List specs.Row) → specs.Seen asked.now rows s.now → specs.Judged asked.now rcode rows o
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if s.code != 0 || rcode != 0 && rcode != 3 {
+        return Err(Fault::Code(s.code.saturating_mul(16).saturating_add(rcode)));
+    }
+    if let Some((from, to)) = s.tree {
+        return match asked.name.moved(&from, &to) {
+            Some(name) => Ok(Outcome::Tree(name)),
+            None => Err(Fault::Long),
+        };
+    }
+    if let Some(to) = s.alias {
+        return Ok(Outcome::Alias(to));
+    }
+    if s.answers {
+        return if rcode == 0 { Ok(Outcome::Found) } else { Err(Fault::Both) };
+    }
+    if rcode == 3 {
+        return Ok(Outcome::NoName);
+    }
+    match s.cut {
+        Some(cut) if !s.soa => Ok(Outcome::Referral(cut)),
+        None if !s.soa && s.ns => Err(Fault::Lame),
+        _ => Ok(Outcome::Nothing),
+    }
+}
+
+/// Of the answer `msg` to what was asked, the records that count, into `out`, and what they say.
+pub fn trim(msg: &[u8], asked: &Asked, out: &mut [Kept]) -> Result<Trimmed, Fault>
+    ensures same_length { length out.new ≡ length out.old }
+    ensures only {
+        elim result [
+          Ok t ↦ (t.count ≤ length out.new) × ((i : ℕ) → i < t.count → specs.Allowed msg.now asked.now out.new i)
+        | Err _ ↦ ⊤
+        ]
+    }
+    ensures says { elim result [ Ok t ↦ specs.Says msg.now asked.now t.outcome | Err _ ↦ ⊤ ] }
+{
+    if !is_data(asked.kind) || !asked.name.within(&asked.zone) {
+        return Err(Fault::Unfit);
+    }
+    let Some(h) = dnswire::header(msg) else { return Err(Fault::Malformed) };
+    if !h.is_response() || h.opcode() != 0 {
+        return Err(Fault::Malformed);
+    }
+    if h.questions != 1 {
+        return Err(Fault::Question);
+    }
+    let Some((name, p)) = Name::read(msg, HEADER_LEN) else { return Err(Fault::Malformed) };
+    let (Some(kind), Some(class)) = (two(msg, p), two(msg, p.saturating_add(2))) else { return Err(Fault::Malformed) };
+    if !name.same(&asked.name) || kind != asked.kind || class != asked.class {
+        return Err(Fault::Question);
+    }
+    if h.truncated() {
+        return Err(Fault::Short);
+    }
+    let first = p.saturating_add(4);
+    if h.answers > RECORDS_MOST || h.authority > RECORDS_MOST || h.additional > RECORDS_MOST {
+        return Err(Fault::TooMany);
+    }
+    let (one, two) = (h.answers, h.answers + h.authority);
+    let total = two + h.additional;
+    if total > RECORDS_MOST {
+        return Err(Fault::TooMany);
+    }
+
+    let mut s = Survey { answers: false, alias: None, tree: None, soa: false, ns: false, cut: None, opt: false, code: 0 };
+    let mut at = first;
+    for i in 0..total {
+        let Some((r, owner)) = read(msg, at) else { return Err(Fault::Malformed) };
+        let section = if i < one { 0 } else if i < two { 1 } else { 2 };
+        note(msg, asked, section, &r, &owner, &mut s)?;
+        at = r.end;
+    }
+    if at != msg.len() {
+        return Err(Fault::Malformed);
+    }
+    let outcome = judge(asked, &s, h.rcode())?;
+
+    let mut n: usize = 0;
+    let mut servers: usize = 0;
+    let mut at = first;
+    for j in 0..total {
+        let Some((r, owner)) = read(msg, at) else { return Err(Fault::Malformed) };
+        at = r.end;
+        if r.kind == TYPE_OPT || r.class != asked.class || !owner.within(&asked.zone) {
+            continue;
+        }
+        let Some(covers) = covers(msg, &r) else { return Err(Fault::Malformed) };
+        let section = if j < one { 0 } else if j < two { 1 } else { 2 };
+        let Some(role) = role(msg, asked, &outcome, section, &owner, covers, out, n) else { continue };
+        if matches!(role, Role::Cut) && r.kind == TYPE_NS {
+            if servers >= SERVERS_MOST {
+                continue;
+            }
+            servers += 1;
+        }
+        if n >= out.len() {
+            return Err(Fault::TooMany);
+        }
+        out[n] = Kept { record: r, role, covers };
+        n += 1;
+    }
+    Ok(Trimmed { count: n, outcome })
+}
+
+/// For how many seconds a denial may be remembered: by the SOA record among the first `count` records kept. `None` without one: then it
+/// isn't to be remembered at all, as nothing would say when that ends (RFC 2308 section 5).
+pub fn denial_life(msg: &[u8], kept: &[Kept], count: usize) -> Option<u32>
+    ensures { elim result [ Some life ↦ specs.Lives msg.now kept.now count life | None ↦ ⊤ ] }
+{
+    for i in 0..count {
+        let k = kept.get(i)?;
+        if matches!(k.role, Role::Soa) && k.record.kind == TYPE_SOA {
+            if k.record.length < 20 || k.record.end < 4 {
+                return None;
+            }
+            let (hi, lo) = (two(msg, k.record.end - 4)?, two(msg, k.record.end - 2)?);
+            let minimum = hi as u32 * 65536 + lo as u32;
+            return Some(if k.record.ttl < minimum { k.record.ttl } else { minimum });
+        }
+    }
+    None
+}
