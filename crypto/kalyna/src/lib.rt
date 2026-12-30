@@ -1,0 +1,951 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Kalyna (DSTU 7624:2014), Ukraine's block cipher: blocks of 128, 256 and 512 bits with keys of the same or twice
+//! that length, up to 512 bits. It has all ten modes of the standard (ECB, CTR, CFB, CMAC, CBC, OFB, GCM with GMAC,
+//! CCM, XTS and KW) and `Dstu7624Wrap`, the key wrap of Ukraine's encrypted messages.
+//!
+//! Names follow the standard's: Kalyna-256/512 has blocks of 256 bits and a key of 512. Modes work in place. They
+//! answer false, and leave the data alone, if a length doesn't fit.
+//!
+//! The cipher, its key schedule and the modes ECB, CBC, OFB, CTR, CFB and CMAC are proved to be what the standard defines, written out in
+//! `specs/`, and `proofs/Undo.antt` proves that decryption undoes encryption. GCM with GMAC, CCM, XTS, KW and `Dstu7624Wrap` have no
+//! contracts yet: they are proved never to panic, and tests compare them with published examples.
+//!
+//! No branch or memory address depends on the key or the data, only on lengths and positions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use dsturound::{State, Turn};
+
+/// A key wrapped by `wrap_key`: the random start, the key and its MAC, encrypted twice.
+pub const WRAPPED: usize = 96;
+
+/// The start of the second encryption in `wrap_key`.
+const WRAP_START: [u8; 32] = [
+    0x69, 0x73, 0x27, 0x1d, 0x6e, 0x61, 0x1d, 0x06, 0x61, 0x67, 0x15, 0x04, 0x6c, 0x65, 0x50, 0x4c,
+    0x20, 0x20, 0x00, 0x4f, 0x6d, 0x68, 0x01, 0x1f, 0x65, 0x61, 0x0c, 0x0c, 0x73, 0x73, 0x47, 0x14,
+];
+
+/// How many pieces of `size` bytes hold `length` bytes.
+fn pieces(length: usize, size: usize) -> usize
+    requires { 0 < size }
+    ensures { result ≡ specs.pieces length size }
+{
+    if length % size == 0 { length / size } else { (length / size).wrapping_add(1) }
+}
+
+/// The 128 bytes of `data` from `at` on, with zeros past its end.
+fn load(data: &[u8], at: usize) -> [u8; 128]
+    ensures { at + 128 ≤ 2 ^ 64 → result ≡ specs.cut at 128 data.now }
+{
+    let mut out = [0u8; 128];
+    for i in 0..128usize {
+        let j = at.wrapping_add(i);
+        if j < data.len() {
+            out[i] = data[j];
+        }
+    }
+    out
+}
+
+/// Puts the first `size` bytes back, as far as `data` goes.
+fn store(data: &mut [u8], at: usize, from: &[u8; 128], size: usize)
+    ensures { at + 128 ≤ 2 ^ 64 → size ≤ 128 → data.new ≡ specs.put at size from.now data.old }
+{
+    for i in 0..128usize {
+        let j = at.wrapping_add(i);
+        if i < size && j < data.len() {
+            data[j] = from[i];
+        }
+    }
+}
+
+/// One block of up to 64 bytes from `at` on. If `data` ends inside it, a one bit and zeros follow.
+fn padded(data: &[u8], at: usize, size: usize) -> [u8; 64]
+    ensures { at + 64 ≤ 2 ^ 64 → size ≤ 64 → specs.cut 0 size result ≡ specs.padded_block size at data.now }
+{
+    let mut out = [0u8; 64];
+    for i in 0..64usize {
+        let j = at.wrapping_add(i);
+        if i < size {
+            if j < data.len() {
+                out[i] = data[j];
+            } else if j == data.len() {
+                out[i] = 0x80;
+            }
+        }
+    }
+    out
+}
+
+fn xor(a: &[u8; 64], b: &[u8; 64]) -> [u8; 64]
+    ensures { result ≡ specs.xor_all a.now b.now }
+{
+    let mut out = *a;
+    for i in 0..64usize {
+        out[i] = out[i] ^ b[i];
+    }
+    out
+}
+
+/// The key's words from `from` on, around its end, repeated to fill the state.
+fn key_part(key: &[u8], columns: usize, from: usize) -> State
+    requires { (0 < columns) × (columns ≤ 8) × (8 ≤ length key.now) × (from ≤ 16) }
+    ensures { specs.KeyFits columns key.now → specs.Repeats columns result (specs.key_part columns key.now from) }
+{
+    let words = key.len() / 8;
+    let mut b = [0u8; 128];
+    for i in 0..128usize {
+        b[i] = key[8 * ((i / 8 % columns + from) % words) + i % 8];
+    }
+    State::from_bytes(&b)
+}
+
+/// An expanded key.
+#[derive(Clone, Copy, Drop)]
+pub struct Kalyna {
+    // The block's length in bytes, and the number of rounds.
+    block: usize,
+    count: usize,
+    turn: Turn,
+    back: Turn,
+    // Each round's key, repeated to fill the state, so that several blocks go through at once.
+    keys: [State; 19],
+}
+
+impl Kalyna {
+    /// Kalyna-128/128.
+    pub fn new_128_128(key: &[u8; 16]) -> Kalyna
+        ensures { specs.IsKey result 2 key.now }
+    {
+        Kalyna::build(16, 10, key)
+    }
+
+    /// Kalyna-128/256.
+    pub fn new_128_256(key: &[u8; 32]) -> Kalyna
+        ensures { specs.IsKey result 2 key.now }
+    {
+        Kalyna::build(16, 14, key)
+    }
+
+    /// Kalyna-256/256, which Ukraine's key files and encrypted messages use.
+    pub fn new_256_256(key: &[u8; 32]) -> Kalyna
+        ensures { specs.IsKey result 4 key.now }
+    {
+        Kalyna::build(32, 14, key)
+    }
+
+    /// Kalyna-256/512.
+    pub fn new_256_512(key: &[u8; 64]) -> Kalyna
+        ensures { specs.IsKey result 4 key.now }
+    {
+        Kalyna::build(32, 18, key)
+    }
+
+    /// Kalyna-512/512.
+    pub fn new_512_512(key: &[u8; 64]) -> Kalyna
+        ensures { specs.IsKey result 8 key.now }
+    {
+        Kalyna::build(64, 18, key)
+    }
+
+    /// The length of a block in bytes: 16, 32 or 64.
+    pub fn size(&self) -> usize
+        ensures { (16 ≤ result) × (result ≤ 64) }
+        ensures means { (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key → result ≡ 8 * n }
+    {
+        if self.block == 16 {
+            16
+        } else if self.block == 32 {
+            32
+        } else {
+            64
+        }
+    }
+
+    fn rounds(&self) -> usize
+        ensures { (10 ≤ result) × (result ≤ 18) }
+        ensures means { (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key → result ≡ specs.last_round key }
+    {
+        if self.count == 10 {
+            10
+        } else if self.count == 14 {
+            14
+        } else {
+            18
+        }
+    }
+
+    fn build(block: usize, count: usize, key: &[u8]) -> Kalyna
+        requires { (16 ≤ block) × (block ≤ 64) × (block ≤ length key.now) × (length key.now ≤ 64) }
+        ensures { (n : ℕ) → specs.KeyFits n key.now → block ≡ 8 * n → count ≡ specs.last_round key.now → specs.IsKey result n key.now }
+    {
+        let columns = block / 8;
+        let words = key.len() / 8;
+        let mut by = [0usize; 8];
+        for r in 0..8usize {
+            by[r] = r * columns / 8;
+        }
+        let turn = Turn::new(columns, &by, false);
+        let back = Turn::new(columns, &by, true);
+        let first = key_part(key, columns, 0);
+        let second = key_part(key, columns, words - columns);
+        let mut start = [0u8; 128];
+        for i in 0..128usize {
+            if i % block == 0 {
+                start[i] = ((columns + words + 1) % 256) as u8;
+            }
+        }
+        let middle = State::from_bytes(&start).add(&first).round(&turn).xor(&second).round(&turn).add(&first).round(&turn);
+        let mut keys = [State::zero(); 19];
+        for i in 0..10usize {
+            let step = (0x0001000100010001u64 << i).to_le_bytes();
+            let mut steps = [0u8; 128];
+            for j in 0..128usize {
+                steps[j] = step[j % 8];
+            }
+            let t = middle.add(&State::from_bytes(&steps));
+            let w = if words == columns {
+                key_part(key, columns, i)
+            } else if i % 2 == 0 {
+                key_part(key, columns, i / 2)
+            } else {
+                key_part(key, columns, i / 2 + columns)
+            };
+            let even = w.add(&t).round(&turn).xor(&t).round(&turn).add(&t);
+            keys[2 * i] = even;
+            if i < 9 {
+                // The odd key is the even one before it, turned by some bytes.
+                let b = even.to_bytes();
+                let mut odd = [0u8; 128];
+                for j in 0..128usize {
+                    odd[j] = b[(j % block + 2 * columns + 3) % block];
+                }
+                keys[2 * i + 1] = State::from_bytes(&odd);
+            }
+        }
+        Kalyna { block, count, turn, back, keys }
+    }
+
+    /// Encrypts 128 bytes: eight, four or two blocks, each by itself.
+    fn wide(&self, data: &[u8; 128]) -> [u8; 128]
+        ensures { (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key → specs.Each n (specs.encrypted n key) data.now result }
+    {
+        let last = self.rounds();
+        let mut s = State::from_bytes(data).add(&self.keys[0]);
+        for r in 1..last {
+            s = s.round(&self.turn).xor(&self.keys[r]);
+        }
+        s.round(&self.turn).add(&self.keys[last]).to_bytes()
+    }
+
+    /// Undoes `wide`.
+    fn wide_back(&self, data: &[u8; 128]) -> [u8; 128]
+        ensures { (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key → specs.Each n (specs.decrypted n key) data.now result }
+    {
+        let last = self.rounds();
+        let mut s = State::from_bytes(data).sub(&self.keys[last]);
+        for r in 1..last {
+            s = s.round_back(&self.back).xor(&self.keys[last - r]);
+        }
+        s.round_back(&self.back).sub(&self.keys[0]).to_bytes()
+    }
+
+    /// Encrypts one block, in the first bytes of `b`.
+    fn one(&self, b: &[u8; 64]) -> [u8; 64]
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → specs.cut 0 (8 * n) result ≡ specs.encrypted n key (specs.cut 0 (8 * n) b.now)
+        }
+    {
+        let s = self.wide(&load(b, 0));
+        let mut out = [0u8; 64];
+        for i in 0..64usize {
+            out[i] = s[i];
+        }
+        out
+    }
+
+    /// Encrypts whole blocks, each by itself: equal blocks stay equal, so this is only for keys and other random data.
+    /// False if `data` isn't whole blocks.
+    pub fn encrypt_ecb(&self, data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ eqb (length data.old % (8 * n)) 0)
+                × (data.new ≡ cond result (specs.ecb n (specs.encrypted n key) data.old) data.old)
+        }
+    {
+        if data.len() % self.size() != 0 {
+            return false;
+        }
+        for p in 0..pieces(data.len(), 128) {
+            let at = p.wrapping_mul(128);
+            let b = self.wide(&load(data, at));
+            store(data, at, &b, 128);
+        }
+        true
+    }
+
+    /// Undoes `encrypt_ecb`.
+    pub fn decrypt_ecb(&self, data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ eqb (length data.old % (8 * n)) 0)
+                × (data.new ≡ cond result (specs.ecb n (specs.decrypted n key) data.old) data.old)
+        }
+    {
+        if data.len() % self.size() != 0 {
+            return false;
+        }
+        for p in 0..pieces(data.len(), 128) {
+            let at = p.wrapping_mul(128);
+            let b = self.wide_back(&load(data, at));
+            store(data, at, &b, 128);
+        }
+        true
+    }
+
+    /// Encrypts whole blocks, each mixed with the one before it. `start` is a block of random bytes. False if `start`
+    /// isn't one block or `data` isn't whole blocks: the caller pads it.
+    pub fn encrypt_cbc(&self, start: &[u8], data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ cond (eqb (length start.now) (8 * n)) (eqb (length data.old % (8 * n)) 0) false)
+                × (data.new ≡ cond result (specs.cbc n (specs.encrypted n key) start.now data.old) data.old)
+        }
+    {
+        let size = self.size();
+        if start.len() != size || data.len() % size != 0 {
+            return false;
+        }
+        let mut s = padded(start, 0, size);
+        for p in 0..data.len() / size {
+            let at = p.wrapping_mul(size);
+            s = self.one(&xor(&s, &padded(data, at, size)));
+            store(data, at, &load(&s, 0), size);
+        }
+        true
+    }
+
+    /// Undoes `encrypt_cbc`.
+    pub fn decrypt_cbc(&self, start: &[u8], data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ cond (eqb (length start.now) (8 * n)) (eqb (length data.old % (8 * n)) 0) false)
+                × (data.new ≡ cond result (specs.cbc_back n (specs.decrypted n key) start.now data.old) data.old)
+        }
+    {
+        let size = self.size();
+        if start.len() != size || data.len() % size != 0 {
+            return false;
+        }
+        let mut before = padded(start, 0, size);
+        for p in 0..pieces(data.len(), 128) {
+            let at = p.wrapping_mul(128);
+            let c = load(data, at);
+            let mut b = self.wide_back(&c);
+            for i in 0..128usize {
+                b[i] = b[i] ^ if i < size { before[i] } else { c[i - size] };
+            }
+            for i in 0..size {
+                before[i] = c[128 - size + i];
+            }
+            store(data, at, &b, 128);
+        }
+        true
+    }
+
+    /// The counter mode: encrypts or decrypts `data`. `start` is one block, or it answers false. Never use a `start`
+    /// twice with one key.
+    pub fn ctr(&self, start: &[u8], data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ eqb (length start.now) (8 * n))
+                × (data.new ≡ cond result (specs.ctr n (8 * n) (specs.encrypted n key) start.now data.old) data.old)
+        }
+    {
+        let size = self.size();
+        if start.len() != size {
+            return false;
+        }
+        let mut stream = Stream::new(self, start, size);
+        for i in 0..data.len() {
+            data[i] = data[i] ^ stream.next(self);
+        }
+        true
+    }
+
+    /// The output feedback mode: encrypts or decrypts `data`. `start` is one block, or it answers false. Never use a
+    /// `start` twice with one key.
+    pub fn ofb(&self, start: &[u8], data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ eqb (length start.now) (8 * n))
+                × (data.new ≡ cond result (specs.ofb n (specs.encrypted n key) start.now data.old) data.old)
+        }
+    {
+        let size = self.size();
+        if start.len() != size {
+            return false;
+        }
+        let mut s = padded(start, 0, size);
+        for i in 0..data.len() {
+            let at = i % size;
+            if at == 0 {
+                s = self.one(&s);
+            }
+            data[i] = data[i] ^ s[at];
+        }
+        true
+    }
+
+    /// The feedback mode, `part` bytes at a time; use the block's whole length unless a format says otherwise. False
+    /// if `start` isn't one block, or `part` is 0 or more than one. Never use a `start` twice with one key.
+    pub fn encrypt_cfb(&self, start: &[u8], part: usize, data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ specs.feeds n part start.now)
+                × (result ≡ true → data.old ≡ specs.cfb_back n (specs.encrypted n key) part start.now data.new)
+                × (result ≡ false → data.new ≡ data.old)
+        }
+    {
+        self.cfb(start, part, data, false)
+    }
+
+    /// Undoes `encrypt_cfb`.
+    pub fn decrypt_cfb(&self, start: &[u8], part: usize, data: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ specs.feeds n part start.now)
+                × (data.new ≡ cond result (specs.cfb_back n (specs.encrypted n key) part start.now data.old) data.old)
+        }
+    {
+        self.cfb(start, part, data, true)
+    }
+
+    fn cfb(&self, start: &[u8], part: usize, data: &mut [u8], decrypt: bool) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ specs.feeds n part start.now)
+                × (length data.new ≡ length data.old)
+                × (data.new ≡ cond result (specs.fed_to n (specs.encrypted n key) part start.now (cond decrypt data.old data.new) data.old) data.old)
+        }
+    {
+        let size = self.size();
+        if start.len() != size || part == 0 || part > size {
+            return false;
+        }
+        let mut s = padded(start, 0, size);
+        for i in 0..data.len() {
+            let at = i % part;
+            if at == 0 {
+                s = self.one(&s);
+            }
+            // Each part, a short last one too, takes the block's last bytes, and its cipher text goes back there.
+            let rest = data.len() - i + at;
+            let here = size - (if rest < part { rest } else { part }) + at;
+            let c = data[i] ^ s[here];
+            s[here] = if decrypt { data[i] } else { c };
+            data[i] = c;
+        }
+        true
+    }
+
+    /// The MAC (CMAC) of `data`, as many bytes of it as `mac` has. False if `mac` is empty or longer than a block, or
+    /// if `data` is empty, for which the standard has no MAC. Use 16 bytes or more.
+    pub fn cmac(&self, data: &[u8], mac: &mut [u8]) -> bool
+        ensures {
+            (n : ℕ) (key : List ℕ) → specs.IsKey self.now n key
+              → (result ≡ cond (ltb 0 (length mac.old)) (cond (leb (length mac.old) (8 * n)) (ltb 0 (length data.now)) false) false)
+                × (mac.new ≡ cond result (specs.cut 0 (length mac.old) (specs.cmac n (specs.encrypted n key) data.now)) mac.old)
+        }
+    {
+        let size = self.size();
+        if mac.len() == 0 || mac.len() > size || data.len() == 0 {
+            return false;
+        }
+        let whole = (data.len() - 1) / size;
+        let mut s = [0u8; 64];
+        for p in 0..whole {
+            s = self.one(&xor(&s, &padded(data, p.wrapping_mul(size), size)));
+        }
+        let mut mask = [0u8; 64];
+        if data.len() % size != 0 {
+            mask[0] = 1;
+        }
+        let last = padded(data, whole.wrapping_mul(size), size);
+        s = self.one(&xor(&xor(&s, &last), &self.one(&mask)));
+        store(mac, 0, &load(&s, 0), size);
+        true
+    }
+
+    /// GCM's hash of the associated data and the cipher text, encrypted.
+    fn authenticate(&self, associated: &[u8], data: &[u8]) -> [u8; 64] {
+        let size = self.size();
+        let h = words(&self.one(&[0u8; 64]));
+        let mut s = [0u64; 8];
+        for p in 0..pieces(associated.len(), size) {
+            s = multiply(&s, &words(&padded(associated, p.wrapping_mul(size), size)), &h, size);
+        }
+        for p in 0..pieces(data.len(), size) {
+            s = multiply(&s, &words(&padded(data, p.wrapping_mul(size), size)), &h, size);
+        }
+        let mut b = [0u8; 64];
+        for i in 0..64usize {
+            b[i] = ((s[i / 8] >> (8 * (i % 8))) & 255) as u8;
+        }
+        let first = (associated.len() as u64).wrapping_mul(8).to_le_bytes();
+        let second = (data.len() as u64).wrapping_mul(8).to_le_bytes();
+        for i in 0..8usize {
+            b[i] = b[i] ^ first[i];
+            b[size / 2 + i] = b[size / 2 + i] ^ second[i];
+        }
+        self.one(&b)
+    }
+
+    /// GMAC of `data`, as many bytes of it as `mac` has: from 8 to a block, or it answers false. It has no `start`, so
+    /// equal messages have equal MACs. Empty data has no MAC in the standard, since it would give away the secret that
+    /// the other MACs rest on.
+    pub fn gmac(&self, data: &[u8], mac: &mut [u8]) -> bool {
+        let size = self.size();
+        if data.len() == 0 || mac.len() < 8 || mac.len() > size {
+            return false;
+        }
+        store(mac, 0, &load(&self.authenticate(data, &[]), 0), size);
+        true
+    }
+
+    /// GCM: encrypts `data` and writes the MAC of it and of `associated`, which stays readable. `start` is one block,
+    /// and `mac` has from 8 bytes to a block, or it answers false. Never use a `start` twice with one key. `associated`
+    /// and `data` can't both be empty, for `gmac`'s reason.
+    pub fn seal_gcm(&self, start: &[u8], associated: &[u8], data: &mut [u8], mac: &mut [u8]) -> bool {
+        let size = self.size();
+        if start.len() != size || mac.len() < 8 || mac.len() > size || (associated.len() == 0 && data.len() == 0) {
+            return false;
+        }
+        let mut stream = Stream::new(self, start, size / 2);
+        for i in 0..data.len() {
+            data[i] = data[i] ^ stream.next(self);
+        }
+        store(mac, 0, &load(&self.authenticate(associated, data), 0), size);
+        true
+    }
+
+    /// Checks GCM's MAC and, only if it is right, decrypts `data`.
+    pub fn open_gcm(&self, start: &[u8], associated: &[u8], data: &mut [u8], mac: &[u8]) -> bool {
+        let size = self.size();
+        if start.len() != size || mac.len() < 8 || mac.len() > size || (associated.len() == 0 && data.len() == 0) {
+            return false;
+        }
+        if !same(mac, &self.authenticate(associated, data)) {
+            return false;
+        }
+        let mut stream = Stream::new(self, start, size / 2);
+        for i in 0..data.len() {
+            data[i] = data[i] ^ stream.next(self);
+        }
+        true
+    }
+
+    /// CCM's MAC, or `None` if a length doesn't fit.
+    fn check_ccm(&self, start: &[u8], associated: &[u8], digits: usize, data: &[u8], mac: usize) -> Option<[u8; 64]> {
+        let size = self.size();
+        let code = match mac {
+            8 => 2u8,
+            16 => 3,
+            32 => 4,
+            48 => 5,
+            64 => 6,
+            _ => return None,
+        };
+        if start.len() != size || mac > size || associated.len() == 0 || digits == 0 || digits > 8 {
+            return None;
+        }
+        let length = data.len() as u64;
+        let second = associated.len() as u64;
+        if digits < 8 && ((length >> (8 * digits)) != 0 || (second >> (8 * digits)) != 0) {
+            return None;
+        }
+        let length = length.to_le_bytes();
+        let second = second.to_le_bytes();
+        let mut b = padded(start, 0, size);
+        for i in 0..digits {
+            b[size - 1 - digits + i] = length[i];
+        }
+        b[size - 1] = 0x80 | (code << 4) | ((digits - 1) as u8);
+        b = self.one(&b);
+        // The associated data's length, then zeros, then the data, up to the end of a block.
+        let over = (associated.len() % size + digits) % size;
+        let gap = if over == 0 { digits } else { digits + size - over };
+        for i in 0..gap {
+            if i < digits {
+                b[i % size] = b[i % size] ^ second[i];
+            }
+            if i % size == size - 1 {
+                b = self.one(&b);
+            }
+        }
+        let mut at = gap;
+        for &byte in associated {
+            let i = at % size;
+            b[i] = b[i] ^ byte;
+            if i == size - 1 {
+                b = self.one(&b);
+            }
+            at = at.wrapping_add(1);
+        }
+        for p in 0..pieces(data.len(), size) {
+            b = self.one(&xor(&b, &padded(data, p.wrapping_mul(size), size)));
+        }
+        Some(b)
+    }
+
+    /// CCM: encrypts `data` and writes the encrypted MAC of it and of `associated`, which stays readable. Both sides
+    /// have to agree on `digits`, the bytes that a length takes, from 1 to 8. `start` is one block, of which CCM's MAC
+    /// uses all but the last `digits` + 1 bytes. `mac` has 8, 16, 32, 48 or 64 bytes, up to a block. It answers false if
+    /// a length doesn't fit, or if `associated` is empty: programs differ on what the MAC covers then. Never use a
+    /// `start` twice with one key.
+    pub fn seal_ccm(&self, start: &[u8], associated: &[u8], digits: usize, data: &mut [u8], mac: &mut [u8]) -> bool {
+        let size = self.size();
+        let b = match self.check_ccm(start, associated, digits, data, mac.len()) {
+            Some(b) => b,
+            None => return false,
+        };
+        let mut stream = Stream::new(self, start, size / 2);
+        for i in 0..data.len() {
+            data[i] = data[i] ^ stream.next(self);
+        }
+        for i in 0..mac.len() {
+            if i < 64 {
+                mac[i] = b[i] ^ stream.next(self);
+            }
+        }
+        true
+    }
+
+    /// Undoes `seal_ccm`. If the MAC is wrong, it answers false and `data` is the cipher text again.
+    pub fn open_ccm(&self, start: &[u8], associated: &[u8], digits: usize, data: &mut [u8], mac: &[u8]) -> bool {
+        let size = self.size();
+        if start.len() != size || mac.len() > size {
+            return false;
+        }
+        let first = Stream::new(self, start, size / 2);
+        let mut stream = first;
+        for i in 0..data.len() {
+            data[i] = data[i] ^ stream.next(self);
+        }
+        let mut sent = [0u8; 64];
+        for i in 0..mac.len() {
+            sent[i] = mac[i] ^ stream.next(self);
+        }
+        let right = match self.check_ccm(start, associated, digits, data, mac.len()) {
+            Some(b) => same(&sent[..mac.len()], &b),
+            None => false,
+        };
+        if !right {
+            let mut stream = first;
+            for i in 0..data.len() {
+                data[i] = data[i] ^ stream.next(self);
+            }
+        }
+        right
+    }
+
+    /// XTS, for disk sectors: encrypts one block or more, the last of which may be short. `start` is one block, which
+    /// says where the data is. False if a length doesn't fit. It has no MAC.
+    pub fn encrypt_xts(&self, start: &[u8], data: &mut [u8]) -> bool {
+        self.xts(start, data, false)
+    }
+
+    /// Undoes `encrypt_xts`.
+    pub fn decrypt_xts(&self, start: &[u8], data: &mut [u8]) -> bool {
+        self.xts(start, data, true)
+    }
+
+    fn xts(&self, start: &[u8], data: &mut [u8], decrypt: bool) -> bool {
+        let size = self.size();
+        if start.len() != size || data.len() < size {
+            return false;
+        }
+        let whole = data.len() / size;
+        let tail = data.len() % size;
+        let mut tweak = words(&self.one(&padded(start, 0, size)));
+        // With a short last block, the one before it takes part in the end.
+        let plain = if tail == 0 { whole } else { whole - 1 };
+        for p in 0..plain {
+            tweak = twice(&tweak, size);
+            self.tweaked(&tweak, data, p.wrapping_mul(size), decrypt);
+        }
+        if tail != 0 {
+            let first = twice(&tweak, size);
+            let second = twice(&first, size);
+            let at = plain.wrapping_mul(size);
+            let next = at.wrapping_add(size);
+            self.tweaked(if decrypt { &second } else { &first }, data, at, decrypt);
+            // The short block changes places with the start of the one before it.
+            for i in 0..tail {
+                let a = at.wrapping_add(i);
+                let b = next.wrapping_add(i);
+                if a < data.len() && b < data.len() {
+                    let x = data[a];
+                    data[a] = data[b];
+                    data[b] = x;
+                }
+            }
+            self.tweaked(if decrypt { &first } else { &second }, data, at, decrypt);
+        }
+        true
+    }
+
+    /// One block of XTS.
+    fn tweaked(&self, tweak: &[u64; 8], data: &mut [u8], at: usize, decrypt: bool) {
+        let size = self.size();
+        let mut t = [0u8; 128];
+        for i in 0..64usize {
+            t[i] = ((tweak[i / 8] >> (8 * (i % 8))) & 255) as u8;
+        }
+        let mut b = load(data, at);
+        for i in 0..128usize {
+            b[i] = b[i] ^ t[i];
+        }
+        let mut b = if decrypt { self.wide_back(&b) } else { self.wide(&b) };
+        for i in 0..128usize {
+            b[i] = b[i] ^ t[i];
+        }
+        store(data, at, &b, size);
+    }
+
+    /// The standard's key wrap (KW): encrypts keys in whole blocks, with a check. `data` has the keys and then a block of
+    /// room, which this fills. False if it isn't two whole blocks or more. The standard also pads other lengths, in a
+    /// way that a reader can't tell from data, so a caller who needs that pads by itself.
+    pub fn wrap(&self, data: &mut [u8]) -> bool {
+        let size = self.size();
+        if data.len() % size != 0 || data.len() < 2 * size {
+            return false;
+        }
+        let half = size / 2;
+        for i in 0..size {
+            let j = data.len() - size + i;
+            data[j] = 0;
+        }
+        let parts = data.len() / half - 1;
+        for i in 0..parts.wrapping_mul(6) {
+            let at = (i % parts).wrapping_add(1).wrapping_mul(half);
+            let number = (i as u64).wrapping_add(1).to_le_bytes();
+            let mut b = [0u8; 64];
+            for j in 0..half {
+                b[j] = data[j];
+                b[half + j] = get(data, at.wrapping_add(j));
+            }
+            let b = self.one(&b);
+            for j in 0..half {
+                data[j] = b[half + j] ^ if j < 8 { number[j] } else { 0 };
+                let k = at.wrapping_add(j);
+                if k < data.len() {
+                    data[k] = b[j];
+                }
+            }
+        }
+        true
+    }
+
+    /// Undoes `wrap`. The keys are in `data` before its last block, which is zero again. If the check fails, it answers
+    /// false and `data` is all zeros.
+    pub fn unwrap(&self, data: &mut [u8]) -> bool {
+        let size = self.size();
+        if data.len() % size != 0 || data.len() < 2 * size {
+            return false;
+        }
+        let half = size / 2;
+        let parts = data.len() / half - 1;
+        let steps = parts.wrapping_mul(6);
+        for n in 0..steps {
+            let i = steps - 1 - n;
+            let at = (i % parts).wrapping_add(1).wrapping_mul(half);
+            let number = (i as u64).wrapping_add(1).to_le_bytes();
+            let mut b = [0u8; 128];
+            for j in 0..half {
+                b[j] = get(data, at.wrapping_add(j));
+                b[half + j] = data[j] ^ if j < 8 { number[j] } else { 0 };
+            }
+            let b = self.wide_back(&b);
+            for j in 0..half {
+                data[j] = b[j];
+                let k = at.wrapping_add(j);
+                if k < data.len() {
+                    data[k] = b[half + j];
+                }
+            }
+        }
+        let mut wrong = 0u8;
+        for i in 0..size {
+            wrong = wrong | data[data.len() - size + i];
+        }
+        if wrong != 0 {
+            for i in 0..data.len() {
+                data[i] = 0;
+            }
+            return false;
+        }
+        true
+    }
+}
+
+fn get(data: &[u8], at: usize) -> u8 {
+    if at < data.len() { data[at] } else { 0 }
+}
+
+/// Whether `mac` is the start of `right`, in a time that doesn't depend on where they differ.
+fn same(mac: &[u8], right: &[u8; 64]) -> bool {
+    let mut differ = 0u8;
+    for i in 0..mac.len() {
+        differ = differ | if i < 64 { mac[i] ^ right[i] } else { 1 };
+    }
+    differ == 0
+}
+
+/// The key stream of the counter modes. The first `width` bytes of the block count.
+#[derive(Clone, Copy, Drop)]
+struct Stream {
+    count: [u8; 64],
+    width: usize,
+    ready: [u8; 128],
+    at: usize,
+}
+
+impl Stream {
+    fn new(key: &Kalyna, start: &[u8], width: usize) -> Stream
+        ensures {
+            (n : ℕ) (with : List ℕ) → specs.IsKey key.now n with → length start.now ≡ 8 * n
+              → specs.Streaming n width (specs.encrypted n with) start.now 0 result
+        }
+    {
+        Stream { count: key.one(&padded(start, 0, key.size())), width, ready: [0u8; 128], at: 128 }
+    }
+
+    /// The next byte of the stream. A call encrypts 128 bytes at once, when none are left.
+    fn next(&mut self, key: &Kalyna) -> u8
+        ensures {
+            (n : ℕ) (with : List ℕ) → specs.IsKey key.now n with → (width : ℕ) (start : List ℕ) (k : ℕ) → width ≤ 8 * n
+              → specs.Streaming n width (specs.encrypted n with) start k self.old
+              → (result ≡ specs.stream n width (specs.encrypted n with) start k)
+                × specs.Streaming n width (specs.encrypted n with) start (k + 1) self.new
+        }
+    {
+        if self.at >= 128 {
+            let size = key.size();
+            let mut b = [0u8; 128];
+            for i in 0..128usize {
+                if i % size == 0 {
+                    let mut carry = 1u16;
+                    for j in 0..64usize {
+                        if j < self.width {
+                            let t = (self.count[j] as u16).wrapping_add(carry);
+                            self.count[j] = (t & 255) as u8;
+                            carry = t >> 8;
+                        }
+                    }
+                }
+                b[i] = self.count[i % size];
+            }
+            self.ready = key.wide(&b);
+            self.at = 0;
+        }
+        let at = self.at % 128;
+        self.at = at + 1;
+        self.ready[at]
+    }
+}
+
+/// A block as a polynomial over GF(2), its first byte the lowest.
+fn words(b: &[u8; 64]) -> [u64; 8] {
+    let mut w = [0u64; 8];
+    for i in 0..64usize {
+        w[i / 8] = w[i / 8] | ((b[i] as u64) << (8 * (i % 8)));
+    }
+    w
+}
+
+/// Times x in the field of `size` bytes, modulo x^128 + x^7 + x^2 + x + 1, x^256 + x^10 + x^5 + x^2 + 1 or
+/// x^512 + x^8 + x^5 + x^2 + 1. The words above the field's are left with no meaning.
+fn twice(v: &[u64; 8], size: usize) -> [u64; 8] {
+    let low = if size == 16 { 0x87u64 } else if size == 32 { 0x425 } else { 0x125 };
+    let top = if size == 16 { v[1] } else if size == 32 { v[3] } else { v[7] };
+    let mut out = [0u64; 8];
+    out[0] = (v[0] << 1) ^ (low & (top >> 63).wrapping_neg());
+    for i in 1..8usize {
+        out[i] = (v[i] << 1) | (v[i - 1] >> 63);
+    }
+    out
+}
+
+/// (s + b) times h in the field of `size` bytes, each bit of h chosen by a mask.
+fn multiply(s: &[u64; 8], b: &[u64; 8], h: &[u64; 8], size: usize) -> [u64; 8] {
+    let mut v = *s;
+    for i in 0..8usize {
+        v[i] = v[i] ^ b[i];
+    }
+    let mut out = [0u64; 8];
+    for i in 0..512usize {
+        if i / 8 < size {
+            let take = ((h[i / 64] >> (i % 64)) & 1).wrapping_neg();
+            for j in 0..8usize {
+                out[j] = out[j] ^ (v[j] & take);
+            }
+            v = twice(&v, size);
+        }
+    }
+    out
+}
+
+/// Encrypts a key with another, as Ukraine's encrypted messages do (Dstu7624Wrap, 1.2.804.2.1.1.1.1.1.3.11): the key
+/// and its MAC in the feedback mode, then all of it reversed and encrypted again. `start` must be random.
+pub fn wrap_key(with: &[u8; 32], start: &[u8; 32], key: &[u8; 32]) -> [u8; WRAPPED] {
+    let k = Kalyna::new_256_256(with);
+    let mut inner = [0u8; 64];
+    for i in 0..32usize {
+        inner[i] = key[i];
+    }
+    k.cmac(key, &mut inner[32..]);
+    k.encrypt_cfb(start, 32, &mut inner);
+    let mut out = [0u8; WRAPPED];
+    for i in 0..64usize {
+        out[63 - i] = inner[i];
+    }
+    for i in 0..32usize {
+        out[95 - i] = start[i];
+    }
+    k.encrypt_cfb(&WRAP_START, 32, &mut out);
+    out
+}
+
+/// Undoes `wrap_key`. `None` if the MAC is wrong: the wrong key, or damage.
+pub fn unwrap_key(with: &[u8; 32], wrapped: &[u8; WRAPPED]) -> Option<[u8; 32]> {
+    let k = Kalyna::new_256_256(with);
+    let mut outer = *wrapped;
+    k.decrypt_cfb(&WRAP_START, 32, &mut outer);
+    let mut start = [0u8; 32];
+    for i in 0..32usize {
+        start[i] = outer[95 - i];
+    }
+    let mut inner = [0u8; 64];
+    for i in 0..64usize {
+        inner[i] = outer[63 - i];
+    }
+    k.decrypt_cfb(&start, 32, &mut inner);
+    let mut key = [0u8; 32];
+    for i in 0..32usize {
+        key[i] = inner[i];
+    }
+    let mut mac = [0u8; 64];
+    k.cmac(&key, &mut mac[..32]);
+    if !same(&inner[32..], &mac) {
+        return None;
+    }
+    Some(key)
+}
