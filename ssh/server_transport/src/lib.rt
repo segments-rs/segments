@@ -1,0 +1,589 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The server's side of SSH's transport (RFC 4253): the versions, the key exchange, sealed packets and new keys. It does no
+//! IO: the caller reads as many bytes as `want` says, gives them to `receive`, and sends what that writes. It doesn't hold
+//! the server's private key either: at `Step::Sign` the caller signs what `to_sign` gives, and calls `reply`.
+//!
+//! What is proved is the order that matters. A `Transport` is seen as the connection's name, which is the hash of its first key
+//! exchange, or as nothing before that is over. `start` gives one without a name, `receive` gives a message of the layers above
+//! only where there is one, and `send` writes one only where there is one. The name never changes. So nothing that a user says
+//! or gets is ever in the clear, whatever the client does.
+//!
+//! | | |
+//! |---|---|
+//! | Key exchange | what `ssh_exchange` has, with OpenSSH's strict mode against the Terrapin attack |
+//! | Packets | what `ssh_cipher` has; no compression |
+//! | Extensions | `server-sig-algs` (RFC 8308), if the client asks for extensions |
+//!
+//! The client's side is `ssh_transport`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub use ssh_exchange::{Fault, Offer};
+
+use hashes::Hasher;
+use ssh_cipher::{Kind, Way, PACKET_MOST, PADDING_MOST};
+use ssh_exchange::{
+    agree, hash_string, keys, lists, write_init, Exchange, Pool, BYTES_PER_KEY, INIT_MOST, PACKETS_PER_KEY, SECRET_MOST,
+    SHARE_MOST, STRICT_CLIENT, VERSION, VERSION_MOST,
+};
+use std::marker::Model;
+use ssh_wire::{byte, four, has, put, put_string, put_u32, string, u32_of};
+
+/// Room for all that `start`, `receive`, `reply`, `renew` or `close` writes at once.
+pub const OUT_MOST: usize = 8192;
+/// Room for what `want` asks for.
+pub const UNIT_MOST: usize = PACKET_MOST;
+/// The longest public key of the server, as SSH sends it, and the longest signature.
+pub const KEY_MOST: usize = 2048;
+
+/// The signatures that a user's key may sign in with, as the client is told.
+pub const SIGNATURES: &[u8] =
+    b"ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256";
+
+/// All that this crate can offer, the best first.
+pub const EXCHANGES: &[u8] = ssh_exchange::EXCHANGES;
+pub const CIPHERS: &[u8] = ssh_exchange::CIPHERS;
+pub const MACS: &[u8] = ssh_exchange::MACS;
+
+/// What our list of exchanges has besides them: that we do strict key exchange.
+const ALSO: &[u8] = b",kex-strict-s-v00@openssh.com";
+
+/// What came. A range is of the bytes that `receive` got.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Step {
+    /// Nothing that the caller has to know. `receive` may have written an answer.
+    Going,
+    /// The server's key has to sign: sign what `to_sign` gives with the algorithm that `algorithm` names, and call `reply`.
+    Sign,
+    /// Packets can be sent: the first time, and after each exchange of new keys.
+    Open,
+    /// A message for the layers above.
+    Message(usize, usize),
+    /// The client ended the connection: its reason's number, and its text, which anybody may have written.
+    Closed(u32, usize, usize),
+    Failed(Fault),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Stage {
+    /// Waits for the client's version.
+    Version,
+    /// Our KEXINIT is out, and the client's isn't here.
+    Init,
+    /// Waits for the client's half of the secret.
+    Share,
+    /// Waits for the caller's `reply`.
+    Signing,
+    /// Our half, our signature and our NEWKEYS are out.
+    NewKeys,
+    Open,
+    Over,
+}
+
+/// A cipher for each direction.
+#[derive(Clone, Copy, Drop)]
+struct Pair {
+    out: Way,
+    incoming: Way,
+}
+
+#[derive(Drop)]
+pub struct Transport {
+    /// Whether the first exchange is over, with the client's NEWKEYS.
+    begun: bool,
+    stage: Stage,
+    pool: Pool,
+    out: Way,
+    incoming: Way,
+    /// The keys that come into use with NEWKEYS.
+    next: Pair,
+    /// Bytes under these keys.
+    bytes: u64,
+    client: [u8; VERSION_MOST],
+    client_len: usize,
+    init: [u8; INIT_MOST],
+    init_len: usize,
+    /// The server's public key.
+    key: [u8; KEY_MOST],
+    key_len: usize,
+    strict: bool,
+    /// Whether the client takes EXT_INFO.
+    extensions: bool,
+    /// The next packet is a guess that was wrong (RFC 4253 section 7).
+    skip: bool,
+    exchange: Option<Exchange>,
+    hasher: Option<Hasher>,
+    /// The name of the algorithm that the server's key signs with.
+    key_name: [u8; 64],
+    key_name_len: usize,
+    to_server: Kind,
+    to_client: Kind,
+    /// Our half of the secret, which `reply` sends.
+    share: [u8; SHARE_MOST],
+    share_len: usize,
+    /// The hash of this exchange, which the server's key signs.
+    hash: [u8; 64],
+    hash_len: usize,
+    session: [u8; 64],
+    /// 0 before the first exchange.
+    session_len: usize,
+    ghost short: { session_len ≤ 64 },
+}
+
+/// A transport is seen as the connection's name, once the first key exchange is over.
+impl Model for Transport {
+    ghost Value = { Option (List ℕ) };
+    ghost Transport = {
+        λ begun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ session session_len. specs.named begun session_len session
+    };
+}
+
+impl Transport {
+    /// Starts a connection, and writes our version and our lists of algorithms. `key` is the server's public key as SSH sends
+    /// it, and `offer.keys` the algorithms that it signs with. The seed has to come from the system's random numbers. `None`
+    /// if something is too long.
+    pub fn start(offer: &Offer, key: &[u8], seed: &[u8; 32], out: &mut [u8]) -> Option<(Transport, usize)>
+        ensures { elim result [ Some r ↦ (r.0 ≡ None) × (r.1 ≤ length out.new) | None ↦ ⊤ ] }
+    {
+        if key.len() > KEY_MOST {
+            return None;
+        }
+        let mut pool = Pool::new(seed);
+        let mut cookie = [0u8; 16];
+        pool.fill(&mut cookie);
+        let mut init = [0u8; INIT_MOST];
+        let init_len = write_init(offer, ALSO, &cookie, &mut init)?;
+        let mut blob = [0u8; KEY_MOST];
+        for i in 0..key.len() {
+            blob[i] = key[i];
+        }
+        let mut transport = Transport {
+            begun: false,
+            stage: Stage::Version,
+            pool,
+            out: Way::plain(),
+            incoming: Way::plain(),
+            next: Pair { out: Way::plain(), incoming: Way::plain() },
+            bytes: 0,
+            client: [0; VERSION_MOST],
+            client_len: 0,
+            init,
+            init_len,
+            key: blob,
+            key_len: key.len(),
+            strict: false,
+            extensions: false,
+            skip: false,
+            exchange: None,
+            hasher: None,
+            key_name: [0; 64],
+            key_name_len: 0,
+            to_server: Kind::Aes256Gcm,
+            to_client: Kind::Aes256Gcm,
+            share: [0; SHARE_MOST],
+            share_len: 0,
+            hash: [0; 64],
+            hash_len: 0,
+            session: [0; 64],
+            session_len: 0,
+        };
+        let at = put(out, 0, VERSION)?;
+        let at = put(out, at, b"\r\n")?;
+        let end = transport.seal(&init[..init_len], out, at)?;
+        Some((transport, end))
+    }
+
+    /// Whether the first key exchange is over.
+    pub fn is_begun(&self) -> bool
+        ensures { result ≡ specs.is_begun self.now }
+    {
+        self.begun
+    }
+
+    /// The first exchange's hash, which names the connection: a user's key signs it. Empty before the first exchange is over.
+    pub fn session(&self) -> &[u8]
+        ensures { (name : List ℕ) → self.now ≡ Some name → result.now ≡ name }
+    {
+        if self.begun { &self.session[..self.session_len] } else { &self.session[..0] }
+    }
+
+    /// How many bytes `receive` needs, those included that the caller already has of them: call it again when they are there,
+    /// until it gives just as many. `None` if what is there can't be SSH.
+    pub fn want(&self, have: &[u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ types.UNIT_MOST | None ↦ ⊤ ] }
+    {
+        if self.stage == Stage::Version {
+            if have.len() > 0 && have[have.len() - 1] == b'\n' && have.len() <= VERSION_MOST {
+                return Some(have.len());
+            }
+            return if have.len() < VERSION_MOST { Some(have.len() + 1) } else { None };
+        }
+        if have.len() < 4 {
+            return Some(4);
+        }
+        self.incoming.length(&[have[0], have[1], have[2], have[3]])
+    }
+
+    fn seal(&mut self, payload: &[u8], out: &mut [u8], at: usize) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ (n ≤ length out.new) × (at ≤ n) | None ↦ ⊤ ] }
+        ensures same_size { length out.new ≡ length out.old }
+    {
+        let mut padding = [0u8; PADDING_MOST];
+        self.pool.fill(&mut padding);
+        let end = self.out.seal(payload, &padding, out, at)?;
+        self.bytes = self.bytes.saturating_add(payload.len() as u64);
+        Some(end)
+    }
+
+    /// Whether a message can be sent now. While keys are exchanged, none can.
+    pub fn is_open(&self) -> bool {
+        self.begun && self.stage == Stage::Open
+    }
+
+    /// Writes a message of the layers above as a packet at `at`, and says where it ends. `None` if `is_open` says no, or if
+    /// there is no room.
+    pub fn send(&mut self, message: &[u8], out: &mut [u8], at: usize) -> Option<usize>
+        ensures sealed { elim result [ Some _ ↦ specs.is_begun self.old ≡ true | None ↦ ⊤ ] }
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ (n ≤ length out.new) × (at ≤ n) | None ↦ ⊤ ] }
+        ensures same_size { length out.new ≡ length out.old }
+    {
+        if !self.begun || self.stage != Stage::Open {
+            return None;
+        }
+        self.seal(message, out, at)
+    }
+
+    /// Whether it is time for new keys.
+    pub fn is_due(&self) -> bool {
+        self.is_open()
+            && (self.bytes >= BYTES_PER_KEY || self.out.packets() >= PACKETS_PER_KEY || self.incoming.packets() >= PACKETS_PER_KEY)
+    }
+
+    /// Starts to exchange new keys, and writes our lists. Messages can be sent again after `Step::Open`.
+    pub fn renew(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if !self.is_open() {
+            return None;
+        }
+        self.init_again(out)
+    }
+
+    /// Sends our lists again, with another cookie.
+    fn init_again(&mut self, out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+        ensures same_size { length out.new ≡ length out.old }
+    {
+        let mut cookie = [0u8; 16];
+        self.pool.fill(&mut cookie);
+        for i in 0..16 {
+            self.init[1 + i] = cookie[i];
+        }
+        self.stage = Stage::Init;
+        let init = self.init;
+        let len = self.init_len;
+        if len > init.len() {
+            return None;
+        }
+        self.seal(&init[..len], out, 0)
+    }
+
+    /// The algorithm that the server's key has to sign with, after `Step::Sign`: one of `offer.keys`.
+    pub fn algorithm(&self) -> &[u8] {
+        if self.key_name_len <= 64 { &self.key_name[..self.key_name_len] } else { &self.key_name[..0] }
+    }
+
+    /// What the server's key has to sign, after `Step::Sign`: the hash of all that both sides said.
+    pub fn to_sign(&self) -> &[u8] {
+        if self.hash_len <= 64 { &self.hash[..self.hash_len] } else { &self.hash[..0] }
+    }
+
+    /// Writes our half of the secret with the signature, as SSH sends it, and our NEWKEYS, after `Step::Sign` and never
+    /// otherwise.
+    pub fn reply(&mut self, signature: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if self.stage != Stage::Signing || self.key_len > KEY_MOST || self.share_len > SHARE_MOST {
+            return None;
+        }
+        let mut message = [0u8; 2 * KEY_MOST + SHARE_MOST + 16];
+        let at = put(&mut message, 0, &[ssh_wire::KEX_ECDH_REPLY])?;
+        let at = put_string(&mut message, at, &self.key[..self.key_len])?;
+        let at = put_string(&mut message, at, &self.share[..self.share_len])?;
+        let at = put_string(&mut message, at, signature)?;
+        let end = self.seal(&message[..at], out, 0)?;
+        let end = self.seal(&[ssh_wire::NEWKEYS], out, end)?;
+        self.out = if self.strict { self.next.out } else { self.next.out.after(&self.out) };
+        self.stage = Stage::NewKeys;
+        if self.begun || !self.extensions {
+            return Some(end);
+        }
+        // The first message under the first keys (RFC 8308 section 2.4).
+        let mut message = [0u8; 256];
+        let at = put(&mut message, 0, &[ssh_wire::EXT_INFO])?;
+        let at = put_u32(&mut message, at, 1)?;
+        let at = put_string(&mut message, at, b"server-sig-algs")?;
+        let at = put_string(&mut message, at, SIGNATURES)?;
+        self.seal(&message[..at], out, end)
+    }
+
+    /// Writes a DISCONNECT with a reason of RFC 4253 section 11.1, such as 11 when all is done. Nothing can be sent after it.
+    pub fn close(&mut self, reason: u32, out: &mut [u8]) -> Option<usize>
+        ensures same { self.new ≡ self.old }
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if self.stage == Stage::Version || self.stage == Stage::Over {
+            return None;
+        }
+        let mut message = [0u8; 16];
+        let at = put(&mut message, 0, &[ssh_wire::DISCONNECT])?;
+        let at = put_u32(&mut message, at, reason)?;
+        let at = put_string(&mut message, at, b"")?;
+        let at = put_string(&mut message, at, b"")?;
+        self.stage = Stage::Over;
+        self.seal(&message[..at], out, 0)
+    }
+
+    /// Takes what `want` asked for, which it decrypts in place, and says what it was and how many bytes it wrote to `out`,
+    /// which the caller sends. After `Step::Failed`, nothing works any more.
+    pub fn receive(&mut self, unit: &mut [u8], out: &mut [u8]) -> (Step, usize)
+        ensures stays { specs.is_begun self.old ≡ true → self.new ≡ self.old }
+        ensures wrote { result.1 ≤ length out.new }
+        ensures {
+            elim result.0 [
+              types.Message a b ↦ (a < b) × (b ≤ length unit.new) × (specs.is_begun self.old ≡ true) × (self.new ≡ self.old)
+            | types.Closed _ a b ↦ (a ≤ b) × (b ≤ length unit.new)
+            | _ ↦ ⊤
+            ]
+        }
+    {
+        match self.take(unit, out) {
+            Ok(done) => done,
+            Err(fault) => {
+                self.stage = Stage::Over;
+                (Step::Failed(fault), 0)
+            }
+        }
+    }
+
+    fn take(&mut self, unit: &mut [u8], out: &mut [u8]) -> Result<(Step, usize), Fault>
+        ensures stays { specs.is_begun self.old ≡ true → self.new ≡ self.old }
+        ensures {
+            elim result [
+              Err _ ↦ ⊤
+            | Ok r ↦
+                (r.1 ≤ length out.new)
+                  × elim r.0 [
+                      types.Message a b ↦ (a < b) × (b ≤ length unit.new) × (specs.is_begun self.old ≡ true) × (self.new ≡ self.old)
+                    | types.Closed _ a b ↦ (a ≤ b) × (b ≤ length unit.new)
+                    | _ ↦ ⊤
+                    ]
+            ]
+        }
+    {
+        match self.stage {
+            Stage::Version => {
+                self.version(unit)?;
+                return Ok((Step::Going, 0));
+            }
+            Stage::Signing | Stage::Over => return Err(Fault::Protocol),
+            _ => {}
+        }
+        let Some((from, to)) = self.incoming.open(unit) else { return Err(Fault::Packet) };
+        self.bytes = self.bytes.saturating_add(unit.len() as u64);
+        if self.skip {
+            self.skip = false;
+            return Ok((Step::Going, 0));
+        }
+        let payload = &unit[from..to];
+        let number = payload[0];
+        if number == ssh_wire::DISCONNECT {
+            let mut reason = 0;
+            let mut range = (from, from);
+            if let Some((why, rest)) = u32_of(&payload[1..]) {
+                reason = why;
+                if let Some((text, _)) = string(rest) {
+                    let start = from + 9;
+                    if start + text.len() <= to {
+                        range = (start, start + text.len());
+                    }
+                }
+            }
+            self.stage = Stage::Over;
+            return Ok((Step::Closed(reason, range.0, range.1), 0));
+        }
+        if number == ssh_wire::IGNORE || number == ssh_wire::DEBUG || number == ssh_wire::UNIMPLEMENTED {
+            // In the first exchange, strict mode allows only what has to come. The client's first packet has to be its
+            // KEXINIT, which is what turns strict mode on, so `init` checks that itself.
+            if !self.begun && self.strict {
+                return Err(Fault::Protocol);
+            }
+            return Ok((Step::Going, 0));
+        }
+        if number == ssh_wire::KEXINIT {
+            let wrote = match self.stage {
+                Stage::Open => self.init_again(out).ok_or(Fault::Room)?,
+                Stage::Init => 0,
+                _ => return Err(Fault::Protocol),
+            };
+            self.init(payload)?;
+            return Ok((Step::Going, wrote));
+        }
+        if number == ssh_wire::KEX_ECDH_INIT && self.stage == Stage::Share {
+            self.share(payload)?;
+            return Ok((Step::Sign, 0));
+        }
+        if number == ssh_wire::NEWKEYS && self.stage == Stage::NewKeys && payload.len() == 1 {
+            self.incoming = if self.strict { self.next.incoming } else { self.next.incoming.after(&self.incoming) };
+            self.stage = Stage::Open;
+            self.begun = true;
+            self.bytes = 0;
+            return Ok((Step::Open, 0));
+        }
+        // Once the client has sent its lists, nothing else may come before its NEWKEYS.
+        if !self.begun || (self.stage != Stage::Open && self.stage != Stage::Init) {
+            return Err(Fault::Protocol);
+        }
+        if number >= 50 || number == ssh_wire::SERVICE_REQUEST {
+            return Ok((Step::Message(from, to), 0));
+        }
+        if number == ssh_wire::EXT_INFO || self.stage != Stage::Open {
+            return Ok((Step::Going, 0));
+        }
+        let which = four(self.incoming.last());
+        let answer = [ssh_wire::UNIMPLEMENTED, which[0], which[1], which[2], which[3]];
+        let wrote = self.seal(&answer, out, 0).ok_or(Fault::Room)?;
+        Ok((Step::Going, wrote))
+    }
+
+    /// Takes the client's version (RFC 4253 section 4.2). It is the client's first line, and nothing may come before it.
+    fn version(&mut self, line: &[u8]) -> Result<(), Fault>
+        ensures { self.new ≡ self.old }
+    {
+        let mut len = line.len();
+        if len == 0 || line[len - 1] != b'\n' {
+            return Err(Fault::Protocol);
+        }
+        len -= 1;
+        if len > 0 && line[len - 1] == b'\r' {
+            len -= 1;
+        }
+        let line = &line[..len];
+        if line.len() > VERSION_MOST || !line.starts_with(b"SSH-") {
+            return Err(Fault::Protocol);
+        }
+        for i in 0..line.len() {
+            if line[i] < b' ' || line[i] > b'~' {
+                return Err(Fault::Protocol);
+            }
+        }
+        if !line.starts_with(b"SSH-2.0-") {
+            return Err(Fault::Version);
+        }
+        for i in 0..line.len() {
+            self.client[i] = line[i];
+        }
+        self.client_len = line.len();
+        self.stage = Stage::Init;
+        Ok(())
+    }
+
+    /// Agrees on algorithms, from the client's lists.
+    fn init(&mut self, payload: &[u8]) -> Result<(), Fault>
+        ensures { self.new ≡ self.old }
+    {
+        let ours = self.init;
+        if self.init_len > ours.len() || self.client_len > VERSION_MOST {
+            return Err(Fault::Protocol);
+        }
+        let ours = &ours[..self.init_len];
+        let mine = lists(ours).ok_or(Fault::Protocol)?;
+        let theirs = lists(payload).ok_or(Fault::Protocol)?;
+        if !self.begun {
+            self.strict = has(theirs.exchanges, STRICT_CLIENT);
+            self.extensions = has(theirs.exchanges, b"ext-info-c");
+            // The KEXINIT is the first packet, or something was put before it.
+            if self.strict && self.incoming.last() != 0 {
+                return Err(Fault::Protocol);
+            }
+        }
+        let agreed = agree(&theirs, &mine)?;
+        let exchange = Exchange::new(agreed.exchange).ok_or(Fault::NoExchange)?;
+        let key = agreed.key;
+        if key.len() > self.key_name.len() {
+            return Err(Fault::NoKey);
+        }
+        for i in 0..key.len() {
+            self.key_name[i] = key[i];
+        }
+        self.key_name_len = key.len();
+        self.to_server = agreed.to_server;
+        self.to_client = agreed.to_client;
+        self.skip = theirs.guess && agreed.differs;
+
+        let mut hasher = Hasher::new(exchange.hash());
+        hash_string(&mut hasher, &self.client[..self.client_len]);
+        hash_string(&mut hasher, VERSION);
+        hash_string(&mut hasher, payload);
+        hash_string(&mut hasher, ours);
+        self.hasher = Some(hasher);
+        self.exchange = Some(exchange);
+        self.stage = Stage::Share;
+        Ok(())
+    }
+
+    /// Takes the client's half of the secret, makes ours, and the new keys, and the hash that the server's key has to sign.
+    fn share(&mut self, payload: &[u8]) -> Result<(), Fault>
+        ensures { self.new ≡ self.old }
+    {
+        let (_, rest) = byte(payload).ok_or(Fault::Protocol)?;
+        let (theirs, rest) = string(rest).ok_or(Fault::Protocol)?;
+        if !rest.is_empty() || self.key_len > KEY_MOST {
+            return Err(Fault::Protocol);
+        }
+        let Some(mut exchange) = self.exchange else { return Err(Fault::Protocol) };
+        let Some(mut hasher) = self.hasher else { return Err(Fault::Protocol) };
+        self.exchange = None;
+        self.hasher = None;
+        let mut share = [0u8; SHARE_MOST];
+        let mut secret = [0u8; SECRET_MOST];
+        let (len, size) = exchange.answer(&mut self.pool, theirs, &mut share, &mut secret).ok_or(Fault::Protocol)?;
+        let secret = &secret[..size];
+        hash_string(&mut hasher, &self.key[..self.key_len]);
+        hash_string(&mut hasher, theirs);
+        hash_string(&mut hasher, &share[..len]);
+        hasher.update(secret);
+        let digest = hasher.finish();
+        let hash = digest.bytes();
+        self.share = share;
+        self.share_len = len;
+        self.hash_len = hash.len();
+        for i in 0..hash.len() {
+            if i < 64 {
+                self.hash[i] = hash[i];
+            }
+        }
+        if !self.begun && hash.len() <= 64 {
+            self.session = self.hash;
+            self.session_len = hash.len();
+        }
+        let session = self.session;
+        let session = &session[..self.session_len];
+        let incoming = keys(exchange.hash(), secret, hash, session, self.to_server, b"ACE").ok_or(Fault::Protocol)?;
+        let out = keys(exchange.hash(), secret, hash, session, self.to_client, b"BDF").ok_or(Fault::Protocol)?;
+        self.next = Pair { out, incoming };
+        self.stage = Stage::Signing;
+        Ok(())
+    }
+}
