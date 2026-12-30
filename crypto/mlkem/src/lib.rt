@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ML-KEM (FIPS 203): ML-KEM-512, ML-KEM-768 and ML-KEM-1024, the key-encapsulation mechanism TLS 1.3 combines
+//! with x25519 in `X25519MLKEM768` and that CNSA 2.0 names at 1024.
+//!
+//! The randomness comes in as arguments (the seeds d and z of key generation, the message m of encapsulation),
+//! as FIPS 203's internal functions take it, so tests reproduce OpenSSL byte for byte; the caller draws them
+//! from `getrandom`.
+//!
+//! Constant time: no branch or index depends on a secret. Reduction mod q is a Barrett multiplication and a
+//! masked subtraction, and Compress divides by q with a multiplication, never a division instruction, so
+//! decapsulation has no secret-dependent division (KyberSlash, 2024). Decapsulation's choice between the real
+//! key and the rejection key is a mask. Rejection sampling of the public matrix branches on public bytes only.
+//!
+//! Positions are reduced or checked before they index, and the arithmetic wraps, so the proof that nothing
+//! panics or indexes out of bounds needs no invariant about the parameters. That the coefficients stay below q
+//! is checked by tests, not proved.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use keccak::{sha3_256, Sha3_512, Shake128Four, Shake256, Shake256Four};
+
+/// A shared secret's length, and each seed's.
+pub const SS: usize = 32;
+
+/// Encapsulation key, decapsulation key and ciphertext lengths of each parameter set (FIPS 203 section 8).
+pub const EK512: usize = 800;
+pub const DK512: usize = 1632;
+pub const CT512: usize = 768;
+pub const EK768: usize = 1184;
+pub const DK768: usize = 2400;
+pub const CT768: usize = 1088;
+pub const EK1024: usize = 1568;
+pub const DK1024: usize = 3168;
+pub const CT1024: usize = 1568;
+
+const Q: u32 = 3329;
+/// floor(2^27 / q), for Barrett reduction in 32 bits: for every x below 2^24, (x >> 8)·BARRETT >> 19 is x / q or one less.
+const BARRETT: u32 = 40317;
+/// 128^-1 mod q, the inverse NTT's final scale.
+const INV128: u32 = 3303;
+/// How many 168-byte SHAKE128 blocks SampleNTT reads at most. It needs about 3; running out of 64 has
+/// probability far below 2^-1000, and would leave the remaining coefficients zero.
+const MOST_BLOCKS: usize = 64;
+/// How many blocks SampleNTT always reads: 4, 448 candidates, of which fewer than 256 are kept with probability
+/// 2^-105.
+const NTT_BLOCKS: usize = 4;
+/// The most bytes the CBD sampler uses: 64η for η up to 3.
+const PRF_LEN: usize = 192;
+
+/// 17^BitRev7(i) mod q (FIPS 203 appendix A).
+const ZETAS: [u32; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+];
+
+/// 17^(2 BitRev7(i) + 1) mod q, for multiplying in the NTT domain.
+const GAMMAS: [u32; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+];
+
+/// A parameter set: k, η1, η2, du and dv (FIPS 203 section 8).
+#[derive(Clone, Copy, Drop)]
+struct Params {
+    k: usize,
+    eta1: usize,
+    eta2: usize,
+    du: usize,
+    dv: usize,
+}
+
+const P512: Params = Params { k: 2, eta1: 3, eta2: 2, du: 10, dv: 4 };
+const P768: Params = Params { k: 3, eta1: 2, eta2: 2, du: 10, dv: 4 };
+const P1024: Params = Params { k: 4, eta1: 2, eta2: 2, du: 11, dv: 5 };
+
+type Poly = [u32; 256];
+
+/// r mod q for r < 2q, by a masked subtraction.
+#[inline(always)]
+fn csub(r: u32) -> u32 {
+    let t = r.wrapping_sub(Q);
+    let mask = (t >> 31).wrapping_neg();
+    t.wrapping_add(Q & mask)
+}
+
+/// x / q or one less, for x below 2^24. It stays in 32 bits, so that loops over coefficients run in vectors.
+#[inline(always)]
+fn quotient(x: u32) -> u32 {
+    (x >> 8).wrapping_mul(BARRETT) >> 19
+}
+
+/// x mod q for x below 2^24, which a product of two reduced numbers is.
+#[inline(always)]
+fn reduce(x: u32) -> u32 {
+    csub(x.wrapping_sub(quotient(x).wrapping_mul(Q)))
+}
+
+#[inline(always)]
+fn add(a: u32, b: u32) -> u32 {
+    csub(a.wrapping_add(b))
+}
+
+#[inline(always)]
+fn sub(a: u32, b: u32) -> u32 {
+    csub(a.wrapping_add(Q).wrapping_sub(b))
+}
+
+#[inline(always)]
+fn mul(a: u32, b: u32) -> u32 {
+    reduce(a.wrapping_mul(b))
+}
+
+/// Compress_d (FIPS 203 section 4.2.1): round(2^d x / q) mod 2^d, as floor((2^d x + (q - 1)/2) / q).
+#[inline(always)]
+fn compress(x: u32, d: usize) -> u32 {
+    let n = (x << (d % 32)).wrapping_add(1664);
+    let low = quotient(n);
+    // One more when the remainder isn't below q, by its sign and without a division.
+    let more = (n.wrapping_sub(low.wrapping_mul(Q)).wrapping_sub(Q) >> 31) ^ 1;
+    low.wrapping_add(more) & (1u32 << (d % 32)).wrapping_sub(1)
+}
+
+/// Decompress_d: round(q y / 2^d).
+#[inline(always)]
+fn decompress(y: u32, d: usize) -> u32 {
+    y.wrapping_mul(Q).wrapping_add(1u32 << (d.wrapping_sub(1) % 32)) >> (d % 32)
+}
+
+/// One layer of the NTT: groups of 2·`$len` coefficients, the first with zeta number 128 / `$len`. The length is a
+/// literal, so that each layer is a loop of its own over neighbouring coefficients.
+macro_rules! layer {
+    ($f: ident, $len: literal, $groups: literal) => {
+        for group in 0..$groups {
+            let zeta = ZETAS[$groups + group];
+            for j in 0..$len {
+                let at = 2 * $len * group + j;
+                let t = mul(zeta, $f[at + $len]);
+                $f[at + $len] = sub($f[at], t);
+                $f[at] = add($f[at], t);
+            }
+        }
+    };
+}
+
+/// One layer of the inverse NTT, its zetas counting down.
+macro_rules! inverse_layer {
+    ($f: ident, $len: literal, $groups: literal) => {
+        for group in 0..$groups {
+            let zeta = ZETAS[2 * $groups - 1 - group];
+            for j in 0..$len {
+                let at = 2 * $len * group + j;
+                let t = $f[at];
+                $f[at] = add(t, $f[at + $len]);
+                $f[at + $len] = mul(zeta, sub($f[at + $len], t));
+            }
+        }
+    };
+}
+
+/// The NTT (FIPS 203 algorithm 9).
+fn ntt(f: &mut Poly) {
+    layer!(f, 128, 1);
+    layer!(f, 64, 2);
+    layer!(f, 32, 4);
+    layer!(f, 16, 8);
+    layer!(f, 8, 16);
+    layer!(f, 4, 32);
+    layer!(f, 2, 64);
+}
+
+/// The inverse NTT (FIPS 203 algorithm 10): the layers in reverse.
+fn intt(f: &mut Poly) {
+    inverse_layer!(f, 2, 64);
+    inverse_layer!(f, 4, 32);
+    inverse_layer!(f, 8, 16);
+    inverse_layer!(f, 16, 8);
+    inverse_layer!(f, 32, 4);
+    inverse_layer!(f, 64, 2);
+    inverse_layer!(f, 128, 1);
+    for i in 0..256 {
+        f[i] = mul(f[i], INV128);
+    }
+}
+
+/// Multiplication in the NTT domain (FIPS 203 algorithms 11 and 12): 128 products of degree-one polynomials.
+fn mul_ntt(a: &Poly, b: &Poly) -> Poly {
+    let mut c = [0u32; 256];
+    for i in 0..128 {
+        let a0 = a[2 * i];
+        let a1 = a[2 * i + 1];
+        let b0 = b[2 * i];
+        let b1 = b[2 * i + 1];
+        c[2 * i] = add(mul(a0, b0), mul(mul(a1, b1), GAMMAS[i]));
+        c[2 * i + 1] = add(mul(a0, b1), mul(a1, b0));
+    }
+    c
+}
+
+fn add_poly(a: &Poly, b: &Poly) -> Poly {
+    let mut c = [0u32; 256];
+    for i in 0..256 {
+        c[i] = add(a[i], b[i]);
+    }
+    c
+}
+
+fn compress_poly(f: &Poly, d: usize) -> Poly {
+    let mut c = [0u32; 256];
+    for i in 0..256 {
+        c[i] = compress(f[i], d);
+    }
+    c
+}
+
+fn decompress_poly(f: &Poly, d: usize) -> Poly {
+    let mut c = [0u32; 256];
+    for i in 0..256 {
+        c[i] = decompress(f[i], d);
+    }
+    c
+}
+
+/// ByteEncode_d (FIPS 203 algorithm 5): the low d bits of each coefficient, little-endian, into the 32d bytes
+/// of `out` from `at`. Bytes past the end of `out` are dropped. Eight coefficients fill d whole bytes, and d is at most 12.
+fn encode(f: &Poly, d: usize, out: &mut [u8], at: usize) {
+    let mask = (1u32 << (d % 32)).wrapping_sub(1);
+    for i in 0..32usize {
+        let mut v = 0u128;
+        for j in 0..8usize {
+            v = v | (((f[8 * i + j] & mask) as u128) << (d.wrapping_mul(j) % 128));
+        }
+        let bytes = v.to_le_bytes();
+        for b in 0..d {
+            let idx = at.wrapping_add(i.wrapping_mul(d)).wrapping_add(b);
+            if idx < out.len() {
+                out[idx] = bytes[b % 16];
+            }
+        }
+    }
+}
+
+/// ByteDecode_d (FIPS 203 algorithm 6), without reduction: d-bit integers from the 32d bytes of `b` from `at`.
+/// Bytes past the end of `b` read as zero.
+fn decode(b: &[u8], at: usize, d: usize) -> Poly {
+    let mask = (1u32 << (d % 32)).wrapping_sub(1);
+    let mut f = [0u32; 256];
+    for i in 0..32usize {
+        let mut v = 0u128;
+        for j in 0..d {
+            let byte = match b.get(at.wrapping_add(i.wrapping_mul(d)).wrapping_add(j)) {
+                Some(x) => *x,
+                None => 0,
+            };
+            v = v | ((byte as u128) << (8 * (j % 16)));
+        }
+        for j in 0..8usize {
+            f[8 * i + j] = ((v >> (d.wrapping_mul(j) % 128)) & 0xffffffff) as u32 & mask;
+        }
+    }
+    f
+}
+
+/// ByteDecode_12, reduced mod q: a 12-bit integer is below 2q, so one masked subtraction does.
+fn decode12(b: &[u8], at: usize) -> Poly {
+    let mut f = decode(b, at, 12);
+    for i in 0..256 {
+        f[i] = csub(f[i]);
+    }
+    f
+}
+
+/// Copies `src` into `dst` from `at`, dropping what would fall past the end.
+fn put(dst: &mut [u8], at: usize, src: &[u8]) {
+    for i in 0..src.len() {
+        let idx = at.wrapping_add(i);
+        if idx < dst.len() {
+            dst[idx] = src[i];
+        }
+    }
+}
+
+/// 32 bytes of `src` from `at`, zeros past its end.
+fn take32(src: &[u8], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = match src.get(at.wrapping_add(i)) {
+            Some(x) => *x,
+            None => 0,
+        };
+    }
+    out
+}
+
+/// SampleNTT (FIPS 203 algorithm 7), four at once: NTT-domain polynomials from SHAKE128(ρ ‖ x ‖ y), by rejection, for
+/// each pair of x and y. Only the first `count` are sampled, and the others are zero.
+///
+/// ρ is public, but neither the number of blocks nor which candidates are kept follows it: with a branch per
+/// candidate and reading until 256 were kept, a fixed ρ made key generation measurably faster
+/// (tools/ctime/README.md). It always reads NTT_BLOCKS blocks, and a fifth only in the 2^-105 case that they keep
+/// fewer than 256, so the output is FIPS 203's for every ρ.
+fn sample_ntt(rho: &[u8; 32], pairs: [[u8; 2]; 4], count: usize) -> [Poly; 4] {
+    let seeds = [seed(rho, pairs[0]), seed(rho, pairs[1]), seed(rho, pairs[2]), seed(rho, pairs[3])];
+    let mut h = Shake128Four::new(&seeds[0], &seeds[1], &seeds[2], &seeds[3]);
+    let mut a = [[0u32; 257]; 4];
+    // Those that are not wanted count as full.
+    let mut n = [256usize; 4];
+    for k in 0..count {
+        n[k % 4] = 0;
+    }
+    for b in 0..MOST_BLOCKS {
+        if b < NTT_BLOCKS || n[0] < 256 || n[1] < 256 || n[2] < 256 || n[3] < 256 {
+            let blocks = h.next();
+            for k in 0..count {
+                n[k % 4] = keep(&blocks[k % 4], &mut a[k % 4], n[k % 4]);
+            }
+        }
+    }
+    [cleared(&a[0], n[0]), cleared(&a[1], n[1]), cleared(&a[2], n[2]), cleared(&a[3], n[3])]
+}
+
+/// ρ ‖ x ‖ y.
+fn seed(rho: &[u8; 32], pair: [u8; 2]) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    for i in 0..32 {
+        out[i] = rho[i];
+    }
+    out[32] = pair[0];
+    out[33] = pair[1];
+    out
+}
+
+/// Adds a block's candidates to the `n` kept in `a`, and gives the new count. Each candidate is stored at a[n] and n
+/// advances by a mask, so a rejected one is overwritten by the next. Storing without reading a[n] back matters too:
+/// with a masked read-modify-write, a fixed ρ still made ML-KEM-512 key generation measurably different on a quiet
+/// machine. After 256 are kept, the rest land in the spare a[256].
+fn keep(block: &[u8; 168], a: &mut [u32; 257], n: usize) -> usize {
+    let mut n = n;
+    for t in 0..56 {
+        let b0 = block[3 * t] as u32;
+        let b1 = block[3 * t + 1] as u32;
+        let b2 = block[3 * t + 2] as u32;
+        let d1 = b0 | ((b1 & 15) << 8);
+        let d2 = (b1 >> 4) | (b2 << 4);
+        a[n % 257] = d1;
+        n = n.wrapping_add(((d1.wrapping_sub(Q) >> 31) & (((n % 512) as u32).wrapping_sub(256) >> 31)) as usize);
+        a[n % 257] = d2;
+        n = n.wrapping_add(((d2.wrapping_sub(Q) >> 31) & (((n % 512) as u32).wrapping_sub(256) >> 31)) as usize);
+    }
+    n
+}
+
+/// The first 256, with zeros from `n` on.
+fn cleared(a: &[u32; 257], n: usize) -> Poly {
+    let mut out = [0u32; 256];
+    for i in 0..256usize {
+        out[i] = a[i] & ((i as u32).wrapping_sub((n % 512) as u32) >> 31).wrapping_neg();
+    }
+    out
+}
+
+/// SamplePolyCBD_η (FIPS 203 algorithm 8) of PRF_η(s, n) = SHAKE256(s ‖ n), four at once, for n and the three numbers
+/// after it. It reads two blocks whatever η is; the first 64η bytes are PRF_η's output.
+fn sample_cbd(s: &[u8; 32], n: u8, eta: usize) -> [Poly; 4] {
+    let mut seeds = [[0u8; 33]; 4];
+    for k in 0..4usize {
+        for i in 0..32 {
+            seeds[k][i] = s[i];
+        }
+        seeds[k][32] = n.wrapping_add(k as u8);
+    }
+    let mut h = Shake256Four::new(&seeds[0], &seeds[1], &seeds[2], &seeds[3]);
+    let first = h.next();
+    let second = h.next();
+    [
+        cbd(&first[0], &second[0], eta), cbd(&first[1], &second[1], eta), cbd(&first[2], &second[2], eta),
+        cbd(&first[3], &second[3], eta),
+    ]
+}
+
+/// The polynomial from PRF_η's output, whose first 136 bytes are in one block and the rest in the next. Each coefficient
+/// is the sum of η bits less the sum of the next η, and the sums are made in place, for many coefficients at once.
+fn cbd(first: &[u8; 136], second: &[u8; 136], eta: usize) -> Poly {
+    let mut f = [0u32; 256];
+    if eta == 2 {
+        for i in 0..128usize {
+            let b = first[i] as u32;
+            let sums = (b & 0x55).wrapping_add((b >> 1) & 0x55);
+            f[2 * i] = difference(sums & 3, (sums >> 2) & 3);
+            f[2 * i + 1] = difference((sums >> 4) & 3, (sums >> 6) & 3);
+        }
+    } else {
+        let mut buf = [0u8; PRF_LEN];
+        for i in 0..136 {
+            buf[i] = first[i];
+        }
+        for i in 136..PRF_LEN {
+            buf[i] = second[i - 136];
+        }
+        for i in 0..64usize {
+            let b = (buf[3 * i] as u32) | ((buf[3 * i + 1] as u32) << 8) | ((buf[3 * i + 2] as u32) << 16);
+            let sums = (b & 0x249249).wrapping_add((b >> 1) & 0x249249).wrapping_add((b >> 2) & 0x249249);
+            f[4 * i] = difference(sums & 7, (sums >> 3) & 7);
+            f[4 * i + 1] = difference((sums >> 6) & 7, (sums >> 9) & 7);
+            f[4 * i + 2] = difference((sums >> 12) & 7, (sums >> 15) & 7);
+            f[4 * i + 3] = difference((sums >> 18) & 7, (sums >> 21) & 7);
+        }
+    }
+    f
+}
+
+/// x - y mod q, for x and y up to 3.
+#[inline(always)]
+fn difference(x: u32, y: u32) -> u32 {
+    csub(x.wrapping_add(Q).wrapping_sub(y))
+}
+
+/// G (FIPS 203 section 4.1): SHA3-512 of `a ‖ b`, as two halves.
+fn g(a: &[u8], b: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let mut h = Sha3_512::new();
+    h.update(a);
+    h.update(b);
+    let out = h.finish();
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    for i in 0..32 {
+        first[i] = out[i];
+        second[i] = out[32 + i];
+    }
+    (first, second)
+}
+
+/// K-PKE.KeyGen (FIPS 203 algorithm 13): writes ek_PKE to `ek` and dk_PKE to `dk`, both from 0.
+fn pke_keygen(p: Params, d: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
+    let (rho, sigma) = g(d, &[(p.k % 256) as u8]);
+    // Four at a time, though ML-KEM-512 and -768 need two or three: the rest are not used.
+    let mut s = sample_cbd(&sigma, 0, p.eta1);
+    let mut e = sample_cbd(&sigma, (p.k % 256) as u8, p.eta1);
+    for i in 0..p.k {
+        ntt(&mut s[i % 4]);
+        ntt(&mut e[i % 4]);
+    }
+    for i in 0..p.k {
+        let mut t = e[i % 4];
+        let y = (i % 256) as u8;
+        let a = sample_ntt(&rho, [[0, y], [1, y], [2, y], [3, y]], p.k);
+        for j in 0..p.k {
+            t = add_poly(&t, &mul_ntt(&a[j % 4], &s[j % 4]));
+        }
+        encode(&t, 12, ek, i.wrapping_mul(384));
+        encode(&s[i % 4], 12, dk, i.wrapping_mul(384));
+    }
+    put(ek, p.k.wrapping_mul(384), &rho);
+}
+
+/// K-PKE.Encrypt (FIPS 203 algorithm 14): encrypts `m` under the ek_PKE in `ek` from `at`, with randomness `r`,
+/// writing the ciphertext to `c` from 0.
+fn pke_encrypt(p: Params, ek: &[u8], at: usize, m: &[u8; 32], r: &[u8; 32], c: &mut [u8]) {
+    let rho = take32(ek, at.wrapping_add(p.k.wrapping_mul(384)));
+    let k = (p.k % 256) as u8;
+    // As in key generation, four at a time. The polynomial e2 has the number after e1's, 2k.
+    let mut y = sample_cbd(r, 0, p.eta1);
+    let e1 = sample_cbd(r, k, p.eta2);
+    let e2 = if p.k < 4 { e1[p.k % 4] } else { sample_cbd(r, k.wrapping_mul(2), p.eta2)[0] };
+    for i in 0..p.k {
+        ntt(&mut y[i % 4]);
+    }
+    for i in 0..p.k {
+        let mut u = [0u32; 256];
+        let x = (i % 256) as u8;
+        let a = sample_ntt(&rho, [[x, 0], [x, 1], [x, 2], [x, 3]], p.k);
+        for j in 0..p.k {
+            u = add_poly(&u, &mul_ntt(&a[j % 4], &y[j % 4]));
+        }
+        intt(&mut u);
+        let u = add_poly(&u, &e1[i % 4]);
+        encode(&compress_poly(&u, p.du), p.du, c, i.wrapping_mul(32).wrapping_mul(p.du));
+    }
+    let mut v = [0u32; 256];
+    for j in 0..p.k {
+        let t = decode12(ek, at.wrapping_add(j.wrapping_mul(384)));
+        v = add_poly(&v, &mul_ntt(&t, &y[j % 4]));
+    }
+    intt(&mut v);
+    let mu = decompress_poly(&decode(m, 0, 1), 1);
+    let v = add_poly(&add_poly(&v, &e2), &mu);
+    encode(&compress_poly(&v, p.dv), p.dv, c, p.k.wrapping_mul(32).wrapping_mul(p.du));
+}
+
+/// K-PKE.Decrypt (FIPS 203 algorithm 15): the message in `c` under the dk_PKE in `dk` from 0.
+fn pke_decrypt(p: Params, dk: &[u8], c: &[u8]) -> [u8; 32] {
+    let mut product = [0u32; 256];
+    for i in 0..p.k {
+        let mut u = decompress_poly(&decode(c, i.wrapping_mul(32).wrapping_mul(p.du), p.du), p.du);
+        ntt(&mut u);
+        let s = decode12(dk, i.wrapping_mul(384));
+        product = add_poly(&product, &mul_ntt(&s, &u));
+    }
+    intt(&mut product);
+    let v = decompress_poly(&decode(c, p.k.wrapping_mul(32).wrapping_mul(p.du), p.dv), p.dv);
+    let mut w = [0u32; 256];
+    for i in 0..256 {
+        w[i] = sub(v[i], product[i]);
+    }
+    let mut m = [0u8; 32];
+    encode(&compress_poly(&w, 1), 1, &mut m, 0);
+    m
+}
+
+/// ML-KEM.KeyGen_internal (FIPS 203 algorithm 16): dk is dk_PKE ‖ ek ‖ H(ek) ‖ z.
+fn keygen(p: Params, d: &[u8; 32], z: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
+    pke_keygen(p, d, ek, dk);
+    let at = p.k.wrapping_mul(384);
+    put(dk, at, ek);
+    let h = sha3_256(ek);
+    let at = at.wrapping_add(ek.len());
+    put(dk, at, &h);
+    put(dk, at.wrapping_add(32), z);
+}
+
+/// The encapsulation key check (FIPS 203 section 7.2): every 12-bit integer of the vector is below q.
+fn ek_ok(p: Params, ek: &[u8]) -> bool {
+    let mut ok = true;
+    for i in 0..p.k {
+        let f = decode(ek, i.wrapping_mul(384), 12);
+        for j in 0..256 {
+            if f[j] >= Q {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+/// ML-KEM.Encaps_internal (FIPS 203 algorithm 17), after the key check: the shared secret, and the ciphertext
+/// in `c`. None if `ek` fails the check.
+fn encaps(p: Params, ek: &[u8], m: &[u8; 32], c: &mut [u8]) -> Option<[u8; 32]> {
+    if !ek_ok(p, ek) {
+        return None;
+    }
+    let h = sha3_256(ek);
+    let (key, r) = g(m, &h);
+    pke_encrypt(p, ek, 0, m, &r, c);
+    Some(key)
+}
+
+/// ML-KEM.Decaps_internal (FIPS 203 algorithm 18), after the hash check: the shared secret, or the implicit
+/// rejection key J(z ‖ c) if `c` doesn't re-encrypt to itself, chosen by a mask. None if `dk`'s stored H(ek)
+/// isn't the hash of its ek.
+fn decaps(p: Params, dk: &[u8], c: &[u8]) -> Option<[u8; 32]> {
+    let ek_at = p.k.wrapping_mul(384);
+    let ek_len = ek_at.wrapping_add(32);
+    let h_at = ek_at.wrapping_add(ek_len);
+    let mut hasher = keccak::Sha3_256::new();
+    if ek_at <= h_at && h_at <= dk.len() {
+        hasher.update(&dk[ek_at..h_at]);
+    }
+    let h = take32(dk, h_at);
+    let z = take32(dk, h_at.wrapping_add(32));
+    let mut diff = 0u8;
+    let computed = hasher.finish();
+    for i in 0..32 {
+        diff = diff | (computed[i] ^ h[i]);
+    }
+    if diff != 0 {
+        return None;
+    }
+    let m = pke_decrypt(p, dk, c);
+    let (key, r) = g(&m, &h);
+    let mut again = [0u8; CT1024];
+    pke_encrypt(p, dk, ek_at, &m, &r, &mut again);
+    let mut differ = 0u8;
+    for i in 0..c.len() {
+        let mine = match again.get(i) {
+            Some(x) => *x,
+            None => 0,
+        };
+        differ = differ | (c[i] ^ mine);
+    }
+    let mut j = Shake256::new();
+    j.update(&z);
+    j.update(c);
+    let mut reader = j.finish();
+    let mut reject = [0u8; 32];
+    reader.read(&mut reject);
+    // 1 when the ciphertexts are equal: differ - 1 underflows only from 0.
+    let equal = (((differ as u32).wrapping_sub(1)) >> 8) & 1;
+    let keep = (equal as u8).wrapping_neg();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (key[i] & keep) | (reject[i] & !keep);
+    }
+    Some(out)
+}
+
+/// ML-KEM-512 key generation from the seeds d and z, each 32 bytes from the caller's random source.
+pub fn keygen512(d: &[u8; 32], z: &[u8; 32], ek: &mut [u8; EK512], dk: &mut [u8; DK512]) {
+    keygen(P512, d, z, ek, dk);
+}
+
+/// ML-KEM-512 encapsulation with the 32 random bytes `m`: the shared secret, and the ciphertext in `c`. None if
+/// `ek` holds an integer not below q.
+pub fn encaps512(ek: &[u8; EK512], m: &[u8; 32], c: &mut [u8; CT512]) -> Option<[u8; SS]> {
+    encaps(P512, ek, m, c)
+}
+
+/// ML-KEM-512 decapsulation. None if `dk` fails its hash check.
+pub fn decaps512(dk: &[u8; DK512], c: &[u8; CT512]) -> Option<[u8; SS]> {
+    decaps(P512, dk, c)
+}
+
+/// ML-KEM-768 key generation.
+pub fn keygen768(d: &[u8; 32], z: &[u8; 32], ek: &mut [u8; EK768], dk: &mut [u8; DK768]) {
+    keygen(P768, d, z, ek, dk);
+}
+
+/// ML-KEM-768 encapsulation.
+pub fn encaps768(ek: &[u8; EK768], m: &[u8; 32], c: &mut [u8; CT768]) -> Option<[u8; SS]> {
+    encaps(P768, ek, m, c)
+}
+
+/// ML-KEM-768 decapsulation.
+pub fn decaps768(dk: &[u8; DK768], c: &[u8; CT768]) -> Option<[u8; SS]> {
+    decaps(P768, dk, c)
+}
+
+/// ML-KEM-1024 key generation.
+pub fn keygen1024(d: &[u8; 32], z: &[u8; 32], ek: &mut [u8; EK1024], dk: &mut [u8; DK1024]) {
+    keygen(P1024, d, z, ek, dk);
+}
+
+/// ML-KEM-1024 encapsulation.
+pub fn encaps1024(ek: &[u8; EK1024], m: &[u8; 32], c: &mut [u8; CT1024]) -> Option<[u8; SS]> {
+    encaps(P1024, ek, m, c)
+}
+
+/// ML-KEM-1024 decapsulation.
+pub fn decaps1024(dk: &[u8; DK1024], c: &[u8; CT1024]) -> Option<[u8; SS]> {
+    decaps(P1024, dk, c)
+}
