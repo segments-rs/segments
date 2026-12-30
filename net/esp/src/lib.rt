@@ -1,0 +1,304 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ESP, the packets of an IPsec tunnel (RFC 4303), encrypted with AES-GCM (RFC 4106).
+//!
+//! `Outgoing` is one direction of a tunnel at the end that sends, and `Incoming` the same direction at the other end.
+//! Both work in the caller's buffer and do no IO. Where the keys come from is not their business: IKEv2 or a file.
+//!
+//! It is proved that each packet gets a number and an initialization vector that none before it had, that no number is
+//! accepted twice, and that the padding and the trailer read back as they were written. That AES-GCM keeps the content
+//! secret, and that nobody forges a packet, is not proved here or anywhere: it is what the world expects of AES-GCM.
+//!
+//! **A key must never be used with the same vector twice.** The vectors count up from the `start` that a sender is given,
+//! so a program that starts again with an old key has to give a `start` above all that it used before, such as the time in
+//! nanoseconds. Each direction needs a key of its own.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use aes::{Gcm, NONCE, TAG};
+use replay_window::ReplayWindow;
+
+ghost { use Rattle.replay_window.specs as replay };
+
+/// Where the payload begins in a packet: after the SPI, the number and the initialization vector.
+pub const PAYLOAD: usize = 16;
+
+/// The longest payload that fits an IP packet.
+const LONGEST: usize = 65535;
+
+fn two(bytes: &[u8], at: usize) -> u32
+    requires { at + 2 ≤ length bytes.now }
+    ensures { result ≡ specs.two bytes.now at }
+{
+    bytes[at] as u32 * 256 + bytes[at + 1] as u32
+}
+
+fn four(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.four bytes.now at }
+{
+    two(bytes, at) * 65536 + two(bytes, at + 2)
+}
+
+fn bytes_of(n: u32) -> [u8; 4]
+    ensures { result ≡ specs.bytes_of n }
+{
+    [(n / 16777216) as u8, (n / 65536 % 256) as u8, (n / 256 % 256) as u8, (n % 256) as u8]
+}
+
+/// How long the packet is that carries `size` bytes: with the header, 0 to 3 bytes of padding, the trailer and the tag.
+pub fn sealed_size(size: usize) -> usize
+    requires { size ≤ 65535 }
+    ensures { result ≡ specs.sealed_size size }
+{
+    (size + 5) / 4 * 4 + 32
+}
+
+/// The key and the salt in what RFC 4106 calls KEYMAT: 20 bytes for AES-128, or 36 for AES-256.
+fn keyed(keys: &[u8]) -> Option<(Gcm, [u8; 4])> {
+    if keys.len() == 20 {
+        let mut key = [0; 16];
+        key.copy_from_slice(&keys[..16]);
+        return Some((Gcm::new128(&key), [keys[16], keys[17], keys[18], keys[19]]));
+    }
+    if keys.len() == 36 {
+        let mut key = [0; 32];
+        key.copy_from_slice(&keys[..32]);
+        return Some((Gcm::new256(&key), [keys[32], keys[33], keys[34], keys[35]]));
+    }
+    None
+}
+
+/// RFC 4106, 4: the salt and the packet's initialization vector.
+fn nonce(salt: &[u8; 4], packet: &[u8]) -> [u8; NONCE]
+    requires { 16 ≤ length packet.now }
+{
+    let mut out = [0; NONCE];
+    out[..4].copy_from_slice(salt);
+    out[4..].copy_from_slice(&packet[8..16]);
+    out
+}
+
+/// RFC 4106, 5: what is authenticated but not encrypted. Extended numbers are there with all 64 bits.
+fn associated(spi: u32, number: u64) -> [u8; 12] {
+    let spi = bytes_of(spi);
+    let high = bytes_of((number / 4294967296) as u32);
+    let low = bytes_of((number % 4294967296) as u32);
+    [spi[0], spi[1], spi[2], spi[3], high[0], high[1], high[2], high[3], low[0], low[1], low[2], low[3]]
+}
+
+/// The 8 bytes of a plain number's associated data are the packet's own first 8.
+fn short(packet: &[u8]) -> [u8; 8]
+    requires { 8 ≤ length packet.now }
+{
+    let mut out = [0; 8];
+    out.copy_from_slice(&packet[..8]);
+    out
+}
+
+/// Writes the padding and the trailer after `size` bytes of payload: 1, 2 and 3 as far as needed, how many those are, and
+/// the next header (RFC 4303, 2.4 to 2.6).
+fn close(content: &mut [u8], size: usize, next: u8)
+    requires { (size ≤ 65535) × (length content.old ≡ (size + 5) / 4 * 4) }
+    ensures back { specs.trailer content.new ≡ Some (size, next) }
+    ensures kept { take size content.new ≡ take size content.old }
+{
+    let end = content.len();
+    let padding = end - 2 - size;
+    if padding > 0 {
+        content[size] = 1;
+    }
+    if padding > 1 {
+        content[size + 1] = 2;
+    }
+    if padding > 2 {
+        content[size + 2] = 3;
+    }
+    content[end - 2] = padding as u8;
+    content[end - 1] = next;
+}
+
+/// The payload's size and the next header, from the end of what was decrypted.
+fn trailer(content: &[u8]) -> Option<(usize, u8)>
+    ensures { result ≡ specs.trailer content.now }
+{
+    let end = content.len();
+    if end < 2 {
+        return None;
+    }
+    let padding = content[end - 2] as usize;
+    if padding > end - 2 {
+        return None;
+    }
+    Some((end - 2 - padding, content[end - 1]))
+}
+
+/// The sending end of one direction, a security association in RFC 4301's words.
+#[derive(Drop)]
+pub struct Outgoing {
+    gcm: Gcm,
+    salt: [u8; 4],
+    spi: u32,
+    extended: bool,
+    start: u64,
+    /// The number of the last packet, and so how many there were.
+    number: u64,
+}
+
+impl Outgoing {
+    /// `keys` is 20 bytes for AES-128-GCM or 36 for AES-256-GCM, whose last 4 are the salt. None for any other length.
+    ///
+    /// With `extended` numbers go on after 4294967295. Both ends have to agree on that. `start` is for the vectors: if
+    /// this key was ever used before, give one above `start` and the number of packets of then.
+    pub fn new(spi: u32, keys: &[u8], extended: bool, start: u64) -> Option<Outgoing>
+        ensures { (made : _) → result ≡ Some made → (made.number ≡ 0) × (made.start ≡ start) × (made.spi ≡ spi) }
+    {
+        let (gcm, salt) = keyed(keys)?;
+        Some(Outgoing { gcm, salt, spi, extended, start, number: 0 })
+    }
+
+    /// How many packets there were.
+    pub fn number(&self) -> u64
+        ensures { result ≡ self.now.number }
+    {
+        self.number
+    }
+
+    /// Makes a packet of the `size` bytes at `packet[PAYLOAD..]`, and returns its length, `sealed_size(size)`. `next` says
+    /// what they are: 4 for an IPv4 packet, 41 for IPv6, 59 for nothing, 144 for IP-TFS.
+    ///
+    /// None, and nothing is sent, if all numbers are used up. Then the tunnel needs new keys.
+    pub fn seal(&mut self, next: u8, size: usize, packet: &mut [u8]) -> Option<usize>
+        requires { (size ≤ 65535) × (specs.sealed_size size ≤ length packet.old) }
+        ensures sealed {
+            (long : ℕ) → result ≡ Some long
+            → (long ≡ specs.sealed_size size) × (self.new.number ≡ self.old.number + 1) × specs.Headed self.new packet.new
+        }
+        ensures used_up { result ≡ None → (self.new ≡ self.old) × (packet.new ≡ packet.old) }
+        ensures same { (self.new.start ≡ self.old.start) × (self.new.spi ≡ self.old.spi) }
+    {
+        let last = if self.extended { 18446744073709551615 } else { 4294967295 };
+        if self.number >= last {
+            return None;
+        }
+        self.number += 1;
+        let number = self.number;
+        let vector = self.start.wrapping_add(number);
+        let spi = bytes_of(self.spi);
+        let low = bytes_of((number % 4294967296) as u32);
+        let front = bytes_of((vector / 4294967296) as u32);
+        let back = bytes_of((vector % 4294967296) as u32);
+        packet[..PAYLOAD].copy_from_slice(&[
+            spi[0], spi[1], spi[2], spi[3], low[0], low[1], low[2], low[3], front[0], front[1], front[2], front[3],
+            back[0], back[1], back[2], back[3],
+        ]);
+        let long = sealed_size(size);
+        let nonce = nonce(&self.salt, packet);
+        let first = short(packet);
+        let content = &mut packet[PAYLOAD..long - TAG];
+        close(content, size, next);
+        let tag = if self.extended {
+            self.gcm.seal(&nonce, &associated(self.spi, number), content)
+        } else {
+            self.gcm.seal(&nonce, &first, content)
+        };
+        packet[long - TAG..long].copy_from_slice(&tag);
+        Some(long)
+    }
+}
+
+/// What `Incoming::open` found. The payload is at `packet[PAYLOAD..PAYLOAD + size]`.
+#[derive(Clone, Copy, Drop)]
+pub struct Opened {
+    /// The packet's number, with all 64 bits if they are extended.
+    pub number: u64,
+    /// What the payload is, as in `Outgoing::seal`.
+    pub next: u8,
+    pub size: usize,
+}
+
+/// The receiving end of one direction.
+#[derive(Drop)]
+pub struct Incoming {
+    gcm: Gcm,
+    salt: [u8; 4],
+    spi: u32,
+    extended: bool,
+    window: ReplayWindow,
+}
+
+/// The number that ends in these 32 bits and is the lowest that the replay window can still take (RFC 4303, A2.2). None
+/// if there is none in 64 bits.
+fn whole_number(highest: Option<u64>, low: u32) -> Option<u64>
+    ensures {
+        (number : ℕ) → result ≡ Some number
+        → (number % 2 ^ 32 ≡ low) × (specs.lowest highest ≤ number) × (number < specs.lowest highest + 2 ^ 32)
+    }
+{
+    let bottom = match highest {
+        Some(highest) if highest > 63 => highest - 63,
+        _ => 0,
+    };
+    let high = bottom / 4294967296;
+    let number = high * 4294967296 + low as u64;
+    if number >= bottom {
+        return Some(number);
+    }
+    if high >= 4294967295 { None } else { Some(number + 4294967296) }
+}
+
+impl Incoming {
+    /// The other end's `Outgoing` with the same SPI, keys and `extended`.
+    pub fn new(spi: u32, keys: &[u8], extended: bool) -> Option<Incoming>
+        ensures { (made : _) → result ≡ Some made → replay.Remembers made.window [] }
+    {
+        let (gcm, salt) = keyed(keys)?;
+        Some(Incoming { gcm, salt, spi, extended, window: ReplayWindow::new() })
+    }
+
+    /// Checks a packet and decrypts it in place. None if it is not for this direction, was changed on the way, came
+    /// before, or is more than 63 behind the highest number that came.
+    pub fn open(&mut self, packet: &mut [u8]) -> Option<Opened>
+        ensures opened {
+            (it : _) (marked : List ℕ) → result ≡ Some it → replay.Remembers self.old.window marked
+            → replay.Fresh marked it.number × replay.Remembers self.new.window (it.number ∷ marked)
+        }
+        ensures inside { (it : _) → result ≡ Some it → it.size + 34 ≤ length packet.new }
+        ensures refused {
+            (marked : List ℕ) → result ≡ None → replay.Remembers self.old.window marked
+            → replay.Remembers self.new.window marked
+              ⊎ ((number : ℕ) × replay.Fresh marked number × replay.Remembers self.new.window (number ∷ marked))
+        }
+    {
+        let long = packet.len();
+        if long < 36 || long > LONGEST || long % 4 != 0 || four(packet, 0) != self.spi {
+            return None;
+        }
+        let low = four(packet, 4);
+        let number = if self.extended { whole_number(self.window.highest(), low)? } else { low as u64 };
+        if !self.window.fresh(number) {
+            return None;
+        }
+        let nonce = nonce(&self.salt, packet);
+        let first = short(packet);
+        let mut tag = [0; TAG];
+        tag.copy_from_slice(&packet[long - TAG..]);
+        let content = &mut packet[PAYLOAD..long - TAG];
+        let right = if self.extended {
+            self.gcm.open(&nonce, &associated(self.spi, number), content, &tag)
+        } else {
+            self.gcm.open(&nonce, &first, content, &tag)
+        };
+        if !right {
+            return None;
+        }
+        self.window.mark(number);
+        let (size, next) = trailer(content)?;
+        Some(Opened { number, next, size })
+    }
+}
