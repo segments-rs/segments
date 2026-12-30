@@ -1,0 +1,365 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reading a stream that isn't in memory, piece by piece.
+
+use crate::Error;
+use crate::decoder::{Decoder, Phase, ROOM};
+use byte_source::{Fault, Feed, Source, read_up_to};
+
+ghost { use Rattle.byte_source.types as faults };
+ghost { from Rattle.brotli.types use Invalid, NoMemory, TooLong, Window };
+ghost { from native.List use drop, length, take };
+ghost { from std.List use [] };
+
+/// How much is read at once
+const PART: usize = 131072;
+/// For how much data there is room at least when the decoder goes on
+const PIECE: usize = 65536;
+
+/// A part of the stream, and the data that it stands for.
+#[derive(Drop)]
+pub(crate) struct Pieces {
+    /// The place in the stream where `bytes` starts
+    at: usize,
+    /// What was read of the stream and not used yet, but for what the decoder says
+    bytes: Vec<u8>,
+    /// Whether the stream ends there
+    all: bool,
+    /// Whether the decoder needs more bytes than these
+    hungry: bool,
+    decoder: Decoder,
+    /// The dictionary
+    lent: Vec<u8>,
+    /// Why it can't go on
+    stopped: Option<Error>,
+    /// The largest window that it takes, if the data is longer than that
+    most_window: usize,
+    /// The data made last, and as much before it as a copy can reach. Of the first `made` bytes, `taken` were taken.
+    out: Vec<u8>,
+    made: usize,
+    taken: usize,
+    /// How much data was taken, with what isn't kept any more
+    given: usize,
+}
+
+/// The data of a Brotli stream, piece by piece.
+///
+/// ```
+/// let mut reader = brotli::Reader::new(Disk::open(path)?, 16 << 20);
+/// let mut out = [0; 4096];
+/// loop {
+///     let n = reader.next(&mut out)?;
+///     if n == 0 {
+///         break;
+///     }
+///     ..
+/// }
+/// ```
+///
+/// **It keeps as much data as the stream asks for,** which is its window: 1 KB to 16 MB. A quarter of it and up to 128 KB come on
+/// top. The second argument of `new` is the most that it keeps for a window, and `Error::Window` is the answer to a stream with a larger one,
+/// once its data is longer than that. The `brotli` program chooses 4 MB for short files and 16 MB for long ones.
+///
+/// `with_dictionary` reads a stream that was made with a dictionary.
+///
+/// **A stream has no checksum,** and it is only known to be right once `next` says `Ok(0)`.
+///
+/// It is a `Feed` too, so a tar archive in a stream is `tar::open(&mut Forward::new(brotli::Reader::new(file, 16 << 20)))`.
+#[derive(Drop)]
+pub struct Reader<S> {
+    source: S,
+    pieces: Pieces,
+}
+
+impl Pieces {
+    /// Whether nothing waits and more may come
+    fn is_idle(&self) -> bool
+        ensures { result ≡ specs.idle self.now }
+    {
+        self.taken >= self.made && self.decoder.now.phase != Phase::Over
+    }
+
+    /// Lets go of the bytes that were used.
+    fn forget(&mut self)
+        requires { specs.Fine self.old × (self.old.stopped ≡ None) }
+        ensures is { self.new ≡ specs.forgotten self.old }
+    {
+        let n = self.decoder.at / 8;
+        let len = self.bytes.len();
+        self.bytes.copy_within(n..len, 0);
+        self.bytes.truncate(len - n);
+        self.at += n;
+        self.decoder.at %= 8;
+    }
+
+    /// Takes the next part of the stream.
+    fn add(&mut self, more: &[u8]) -> Result<(), Error>
+        requires { specs.Fine self.old }
+        ensures is { result ≡ Ok tt → self.new ≡ specs.grown self.old more.now }
+        ensures place { result ≡ Ok tt → self.old.at + (length self.old.bytes + length more.now) < 2 ^ 64 }
+        ensures errors { (e : _) → result ≡ Err e → (e ≡ NoMemory) × (self.new ≡ self.old) }
+    {
+        // No stream is so long.
+        if more.len() > usize::MAX - self.at - self.bytes.len() {
+            return Err(Error::NoMemory);
+        }
+        if self.bytes.try_extend_from_copies(more).is_err() {
+            return Err(Error::NoMemory);
+        }
+        self.all = more.len() < PART;
+        self.hungry = false;
+        Ok(())
+    }
+
+    /// Makes room for some more data. All data was taken, so what no copy can reach may go.
+    fn room(&mut self) -> Result<(), Error>
+        requires { specs.Fine self.old × (self.old.stopped ≡ None) × (self.old.made ≤ self.old.taken) }
+        ensures good { specs.Fine self.new }
+        ensures same { self.new ≡ record self.old { out = self.new.out; made = self.new.made; taken = self.new.taken } }
+        ensures taken { self.new.taken ≡ self.new.made }
+        ensures room { result ≡ Ok tt → self.new.made + 64 ≤ length self.new.out }
+        ensures stands { (stream : List ℕ) → specs.Stands self.old stream → specs.Stands self.new stream }
+        ensures errors {
+            (e : _) → result ≡ Err e → (e ≡ NoMemory) ⊎ ((e ≡ Window) × ((stream : List ℕ) → specs.Stands self.new stream → specs.Tells self.old.most_window self.old.lent stream e))
+        }
+    {
+        if self.out.len() - self.made >= PIECE {
+            return Ok(());
+        }
+        let window = self.decoder.now.window;
+        if window > self.most_window && self.made > self.most_window {
+            return Err(Error::Window);
+        }
+        let spare = if window / 4 < PIECE { PIECE } else { window / 4 };
+        if self.made > window && self.made - window > spare {
+            let gone = self.made - window;
+            self.out.copy_within(gone..self.made, 0);
+            self.made = window;
+            self.taken = window;
+        }
+        if self.out.len() - self.made < PIECE && self.out.try_resize(self.made + PIECE, 0).is_err() {
+            return Err(Error::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// Makes some more data, or says that it needs more bytes.
+    fn make(&mut self) -> Result<(), Error>
+        requires { specs.Fine self.old × (self.old.stopped ≡ None) }
+        requires room { (self.old.taken ≡ self.old.made) × (self.old.made + 64 ≤ length self.old.out) }
+        ensures good { specs.Fine self.new }
+        ensures same {
+            (self.new.at ≡ self.old.at) × (self.new.bytes ≡ self.old.bytes) × (self.new.all ≡ self.old.all) × (self.new.most_window ≡ self.old.most_window)
+            × (self.new.given ≡ self.old.given) × (self.new.lent ≡ self.old.lent)
+        }
+        ensures goes {
+            result ≡ Ok tt → (self.new.stopped ≡ None) × ((stream : List ℕ) → specs.Stands self.old stream → specs.Stands self.new stream)
+        }
+        ensures more { result ≡ Ok tt → (self.new.hungry ≡ true) ⊎ (specs.idle self.new ≡ false) }
+        ensures errors {
+            (e : _) → result ≡ Err e
+              → (self.new.stopped ≡ Some e) × (self.new.taken ≡ self.new.made) × ((e ≡ NoMemory) ⊎ (e ≡ Invalid) ⊎ (e ≡ TooLong))
+                × ((stream : List ℕ) → specs.Stands self.old stream → specs.Tells self.old.most_window self.old.lent stream e)
+        }
+    {
+        let error = match self.decoder.go(&self.bytes, self.all, &self.lent, self.out.as_mut_slice(), self.made) {
+            Ok((made, is_short)) => {
+                if is_short && self.all {
+                    Error::Invalid
+                } else if made - self.taken > usize::MAX - self.given {
+                    Error::TooLong
+                } else {
+                    self.made = made;
+                    self.hungry = is_short;
+                    return Ok(());
+                }
+            }
+            Err(error) => error,
+        };
+        self.stopped = Some(error);
+        Err(error)
+    }
+}
+
+impl<S: Source + Drop> Reader<S> {
+    /// Reads nothing yet, and takes no memory.
+    pub fn new(source: S, most_window: usize) -> Reader<S>
+        requires { S-Source.ready source }
+        ensures good { specs.Good S-Source.ready S-Source.agrees result.source result.pieces }
+        ensures starts { (result.source ≡ source) × (result.pieces.most_window ≡ most_window) × (result.pieces.given ≡ 0) }
+        ensures plain { result.pieces.lent ≡ [] }
+    {
+        Reader::with_dictionary(source, most_window, Vec::new())
+    }
+
+    /// The same for a stream that was made with a dictionary, as `read_with` reads it. Reads nothing yet.
+    pub fn with_dictionary(source: S, most_window: usize, dictionary: Vec<u8>) -> Reader<S>
+        requires { S-Source.ready source }
+        ensures good { specs.Good S-Source.ready S-Source.agrees result.source result.pieces }
+        ensures starts { (result.source ≡ source) × (result.pieces.most_window ≡ most_window) × (result.pieces.given ≡ 0) }
+        ensures lent { result.pieces.lent ≡ dictionary }
+    {
+        let pieces = Pieces {
+            at: 0,
+            bytes: Vec::new(),
+            all: false,
+            hungry: true,
+            decoder: Decoder::new(),
+            lent: dictionary,
+            stopped: None,
+            most_window,
+            out: Vec::new(),
+            made: 0,
+            taken: 0,
+            given: 0,
+        };
+        Reader { source, pieces }
+    }
+
+    /// Reads the next part of the stream.
+    fn more(&mut self) -> Result<(), Error>
+        requires { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.pieces × (self.old.pieces.stopped ≡ None) }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.pieces }
+        ensures keeps { (stream : List ℕ) → S-Source.agrees self.new.source stream → S-Source.agrees self.old.source stream }
+        ensures same {
+            (self.new.pieces.stopped ≡ None) × (self.new.pieces.most_window ≡ self.old.pieces.most_window) × (self.new.pieces.given ≡ self.old.pieces.given)
+            × (self.new.pieces.made ≡ self.old.pieces.made) × (self.new.pieces.taken ≡ self.old.pieces.taken) × (self.new.pieces.lent ≡ self.old.pieces.lent)
+        }
+        ensures left { result ≡ Ok tt → specs.unread self.new.pieces < specs.unread self.old.pieces ⊎ (self.old.pieces.all ≡ true) }
+        ensures errors { (e : _) → result ≡ Err e → (e ≡ NoMemory) ⊎ ((fault : _) × (e ≡ types.Error.Unread fault) × S-Source.fails fault) }
+    {
+        self.pieces.forget();
+        let there = match read_up_to(&mut self.source, self.pieces.at + self.pieces.bytes.len(), PART) {
+            Ok(there) => there,
+            Err(Fault::NoMemory) => return Err(Error::NoMemory),
+            Err(fault) => return Err(Error::Unread(fault)),
+        };
+        self.pieces.add(&there)
+    }
+
+    /// Sees to it that some of the data waits, and says how many bytes that is. It is 0 only at the end of the stream.
+    pub fn fill(&mut self) -> Result<usize, Error>
+        requires { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.pieces }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.pieces }
+        ensures keeps { (stream : List ℕ) → S-Source.agrees self.new.source stream → S-Source.agrees self.old.source stream }
+        ensures same { (self.new.pieces.given ≡ self.old.pieces.given) × (self.new.pieces.most_window ≡ self.old.pieces.most_window) }
+        ensures lent { self.new.pieces.lent ≡ self.old.pieces.lent }
+        ensures waits { (n : ℕ) → result ≡ Ok n → n ≡ length (specs.waits self.new.pieces) }
+        ensures ends {
+            result ≡ Ok 0
+            → (stream : List ℕ)
+            → S-Source.agrees self.new.source stream
+            → (content : List ℕ) × specs.Decodes self.new.pieces.lent stream content × (length content ≡ self.new.pieces.given)
+        }
+        ensures errors {
+            (e : _) → result ≡ Err e → specs.Why S-Source.fails S-Source.agrees self.new.source self.old.pieces.most_window self.old.pieces.lent e
+        }
+    {
+        if let Some(error) = self.pieces.stopped {
+            return Err(error);
+        }
+        'steps: while self.pieces.is_idle() {
+            if self.pieces.hungry {
+                self.more()?;
+            }
+            self.pieces.room()?;
+            self.pieces.make()?;
+        }
+        Ok(self.pieces.made - self.pieces.taken)
+    }
+
+    /// The data that waits.
+    pub fn waiting(&self) -> &[u8]
+        requires { specs.Good S-Source.ready S-Source.agrees self.now.source self.now.pieces }
+        ensures { result.now ≡ specs.waits self.now.pieces }
+        ensures reads {
+            (content : List ℕ)
+            → specs.Makes S-Source.agrees self.now.source self.now.pieces.lent content
+            → result.now ≡ take (length result.now) (drop self.now.pieces.given content)
+        }
+    {
+        self.pieces.out.split_at(self.pieces.made).0.split_at(self.pieces.taken).1
+    }
+
+    /// Takes the first `n` bytes of the data that waits.
+    pub fn consume(&mut self, n: usize)
+        requires good { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.pieces }
+        requires there { n ≤ length (specs.waits self.old.pieces) }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.pieces }
+        ensures source { self.new.source ≡ self.old.source }
+        ensures same { (self.new.pieces.most_window ≡ self.old.pieces.most_window) × (self.new.pieces.lent ≡ self.old.pieces.lent) }
+        ensures rest { specs.waits self.new.pieces ≡ drop n (specs.waits self.old.pieces) }
+        ensures given { self.new.pieces.given ≡ self.old.pieces.given + n }
+    {
+        self.pieces.taken += n;
+        self.pieces.given += n;
+    }
+
+    /// Fills the start of `out` with the data that comes next, and says how many bytes that was. It is 0 only if `out` is
+    /// empty or the stream is over.
+    pub fn next(&mut self, out: &mut [u8]) -> Result<usize, Error>
+        requires { specs.Good S-Source.ready S-Source.agrees self.old.source self.old.pieces }
+        ensures good { specs.Good S-Source.ready S-Source.agrees self.new.source self.new.pieces }
+        ensures keeps { (stream : List ℕ) → S-Source.agrees self.new.source stream → S-Source.agrees self.old.source stream }
+        ensures reads {
+            (n : ℕ)
+            → result ≡ Ok n
+            → (content : List ℕ)
+            → specs.Makes S-Source.agrees self.new.source self.new.pieces.lent content
+            → take n out.new ≡ take n (drop self.old.pieces.given content)
+        }
+        ensures given { (n : ℕ) → result ≡ Ok n → self.new.pieces.given ≡ self.old.pieces.given + n }
+        ensures ends {
+            result ≡ Ok 0
+            → 0 < length out.old
+            → (stream : List ℕ)
+            → S-Source.agrees self.new.source stream
+            → (content : List ℕ) × specs.Decodes self.new.pieces.lent stream content × (length content ≡ self.new.pieces.given)
+        }
+        ensures at_most { (n : ℕ) → result ≡ Ok n → n ≤ length out.old }
+        ensures same_length { length out.new ≡ length out.old }
+        ensures most { self.new.pieces.most_window ≡ self.old.pieces.most_window }
+        ensures lent { self.new.pieces.lent ≡ self.old.pieces.lent }
+        ensures errors {
+            (e : _) → result ≡ Err e → specs.Why S-Source.fails S-Source.agrees self.new.source self.old.pieces.most_window self.old.pieces.lent e
+        }
+        ensures stays { (e : _) → result ≡ Err e → self.new.pieces.given ≡ self.old.pieces.given }
+    {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let there = self.fill()?;
+        let n = if there < out.len() { there } else { out.len() };
+        out.split_at_mut(n).0.copy_from_slice(self.waiting().split_at(n).0);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+/// This crate's error as that of a source.
+fn as_fault(error: Error) -> Fault
+    ensures {
+        (result ≡ faults.Invalid) ⊎ ((result ≡ faults.NoMemory) × (error ≡ NoMemory)) ⊎ (error ≡ types.Error.Unread result)
+    }
+{
+    match error {
+        Error::Invalid | Error::TooLong | Error::Window => Fault::Invalid,
+        Error::NoMemory => Fault::NoMemory,
+        Error::Unread(fault) => fault,
+    }
+}
+
+impl<S: Source + Drop> Feed for Reader<S> {
+    ghost ready = { λ it. specs.Good S-Source.ready S-Source.agrees it.source it.pieces };
+    ghost agrees = { λ it content. specs.Makes S-Source.agrees it.source it.pieces.lent content };
+    ghost given = { λ it. it.pieces.given };
+    ghost fails = { λ fault. (fault ≡ faults.Invalid) ⊎ (fault ≡ faults.NoMemory) ⊎ S-Source.fails fault };
+
+    fn next_some(&mut self, out: &mut [u8]) -> Result<usize, Fault> {
+        match self.next(out) {
+            Ok(n) => Ok(n),
+            Err(error) => Err(as_fault(error)),
+        }
+    }
+}
