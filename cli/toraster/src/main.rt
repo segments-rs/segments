@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `toraster`: turns the pages that a renderer writes, PGM or PPM pictures one after another on standard input, into
+//! PWG Raster or Apple Raster on standard output. Nearly every printer without a driver takes one of the two, also those
+//! that take no PDF. `ippprint send` prints the result.
+//!
+//! ```text
+//! gs -q -sDEVICE=pgmraw -r600 -o - letter.pdf | toraster --format urf --dpi 600 --pages 1 > letter.urf
+//! ```
+//!
+//! A page's pixels and `--dpi` have to make the paper's size: nothing is scaled here. Pages go through row by row, so a
+//! large one takes no more memory than a small one. If the input is damaged, what was written before that is no whole file,
+//! and the exit status is 1.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): this program reads and writes what it is given, and opens
+//! nothing.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Takes};
+use print_pixels::{Next, Pictures};
+use print_raster::{start_file, start_page, Error, Format, Kind, Page, Sides, Writer, MAX_DPI};
+
+const HELP: usize = 0;
+const FORMAT: usize = 1;
+const DPI: usize = 2;
+const PAGES: usize = 3;
+const GRAY: usize = 4;
+const SIDES: usize = 5;
+const QUALITY: usize = 6;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-f", b"--format"], takes: Takes::Value(b"FORMAT"), check: Check::OneOf(&[b"pwg", b"urf"]), required: true, repeats: false, stops: false, help: b"pwg for PWG Raster, urf for Apple Raster: whichever the printer lists (ippprint look)" },
+    Opt { names: &[b"-r", b"--dpi"], takes: Takes::Value(b"N"), check: Check::Any, required: true, repeats: false, stops: false, help: b"how many pixels make an inch. The printer works out the paper from that" },
+    Opt { names: &[b"-n", b"--pages"], takes: Takes::Value(b"N"), check: Check::Any, required: false, repeats: false, stops: false, help: b"how many pages will come. Apple Raster has to say it first, so urf needs this" },
+    Opt { names: &[b"-g", b"--gray"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: false, stops: false, help: b"make gray of color" },
+    Opt { names: &[b"--sides"], takes: Takes::Value(b"SIDES"), check: Check::OneOf(&[b"one", b"long", b"short"]), required: false, repeats: false, stops: false, help: b"what to say of the sides: one, or both, for turning over the long or the short edge. Pages for the back have to come as the printer wants them" },
+    Opt { names: &[b"--quality"], takes: Takes::Value(b"QUALITY"), check: Check::OneOf(&[b"draft", b"normal", b"high"]), required: false, repeats: false, stops: false, help: b"what to say of the quality" },
+];
+
+const POSITIONALS: &[Positional] = &[];
+
+const COMMAND: Command = Command {
+    program: b"toraster",
+    summary: b"Turns PGM or PPM pages on standard input into raster for a printer, on standard output.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"toraster --help",
+};
+
+/// How much of the input is held: more than the longest row or head and a piece.
+const HELD: usize = 262144;
+
+/// How much is gathered before it is written.
+const PIECE: usize = 65536;
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let n = sys::write(fd, rest);
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        rest = &rest[n as usize..];
+    }
+    true
+}
+
+fn complain(text: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(2, b"toraster: ");
+    let _ = write_all(2, text);
+    let _ = write_all(2, b"\n");
+}
+
+/// What the person said of the file and its pages.
+#[derive(Clone, Copy, Drop)]
+struct Wants {
+    format: Format,
+    dpi: u32,
+    /// 0 if it isn't known.
+    pages: u32,
+    is_gray: bool,
+    sides: Sides,
+    quality: u32,
+}
+
+/// Bytes, all zero.
+fn zeros(len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if out.try_resize(len, 0u8).is_err() { None } else { Some(out) }
+}
+
+/// The bytes that are read and not used yet: those of `bytes` from `from` to `to`.
+#[derive(Drop)]
+struct Input {
+    bytes: Vec<u8>,
+    from: usize,
+    to: usize,
+}
+
+/// Moves what isn't used to the front.
+fn settle(input: &mut Input) {
+    let count = input.to.saturating_sub(input.from);
+    'bytes: for i in 0..count {
+        let b = match input.from.checked_add(i) {
+            Some(at) => match input.bytes.get(at) {
+                Some(b) => *b,
+                None => 0,
+            },
+            None => 0,
+        };
+        if let Some(place) = input.bytes.get_mut(i) {
+            *place = b;
+        }
+    }
+    input.from = 0;
+    input.to = count;
+}
+
+/// Reads more. `Some(false)` says that the input has ended, and `None` that it can't be read.
+fn more(input: &mut Input) -> Option<bool>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    settle(input);
+    let to = input.to;
+    let room = input.bytes.get_mut(to..)?;
+    if room.is_empty() {
+        return None;
+    }
+    let most = room.len();
+    let n = sys::read(0, room);
+    if n < 0 || n as usize > most {
+        return None;
+    }
+    input.to = to.checked_add(n as usize)?;
+    Some(n > 0)
+}
+
+fn why(error: Error) -> &'static [u8] {
+    match error {
+        Error::NoMemory => b"there isn't enough memory",
+        Error::Unsupported => b"this format has no such page: one of the numbers is too large for it",
+        _ => b"the rows don't fit the page",
+    }
+}
+
+/// Turns the whole input. What it returns is what went wrong.
+fn turn(wants: &Wants) -> Result<(), &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(bytes) = zeros(HELD) else { return Err(b"there isn't enough memory") };
+    let mut input = Input { bytes, from: 0, to: 0 };
+    let mut pictures = Pictures::new();
+    let mut out = Vec::new();
+    let mut gray = Vec::new();
+    let mut writer: Option<Writer> = None;
+    let mut is_color = false;
+    let mut count: u32 = 0;
+    if let Err(error) = start_file(&mut out, wants.format, wants.pages) {
+        return Err(why(error));
+    }
+    loop {
+        let found = match input.bytes.get(input.from..input.to) {
+            Some(held) => pictures.next(held),
+            None => return Err(b"there isn't enough memory"),
+        };
+        let used = match found {
+            Err(print_pixels::Error::Unsupported) => return Err(b"a picture is too large, or its brightest value isn't 255"),
+            Err(_) => return Err(b"the input isn't PGM (P5) or PPM (P6) pictures"),
+            Ok(None) => {
+                match more(&mut input) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return Err(b"the input can't be read"),
+                }
+                if pictures.left() > 0 || input.from != input.to {
+                    return Err(b"the input ends within a picture");
+                }
+                break;
+            }
+            Ok(Some(Next::Head(picture, used))) => {
+                if let Some(done) = writer {
+                    if let Err(error) = done.finish(&mut out) {
+                        return Err(why(error));
+                    }
+                }
+                is_color = picture.size == 3;
+                let kind = if is_color && !wants.is_gray { Kind::Color } else { Kind::Gray };
+                let mut page = Page::new(kind, picture.width, picture.height, wants.dpi);
+                page.sides = wants.sides;
+                page.quality = wants.quality;
+                page.pages = wants.pages;
+                if is_color && wants.is_gray {
+                    match zeros(picture.width as usize) {
+                        Some(row) => gray = row,
+                        None => return Err(b"there isn't enough memory"),
+                    }
+                }
+                writer = match start_page(&mut out, wants.format, &page) {
+                    Ok(writer) => Some(writer),
+                    Err(error) => return Err(why(error)),
+                };
+                count = count.saturating_add(1);
+                if wants.pages > 0 && count > wants.pages {
+                    return Err(b"there are more pages than --pages says");
+                }
+                used
+            }
+            Ok(Some(Next::Row(row, used))) => {
+                let Some(writer) = &mut writer else { return Err(b"the rows don't fit the page") };
+                let pixels = if is_color && wants.is_gray {
+                    if !print_pixels::gray(row, &mut gray) {
+                        return Err(b"the rows don't fit the page");
+                    }
+                    gray.as_slice()
+                } else {
+                    row
+                };
+                if let Err(error) = writer.row(&mut out, pixels) {
+                    return Err(why(error));
+                }
+                used
+            }
+        };
+        input.from = input.from.saturating_add(used);
+        if out.len() >= PIECE {
+            if !write_all(1, &out) {
+                return Err(b"the output can't be written");
+            }
+            out.clear();
+        }
+    }
+    let Some(done) = writer else { return Err(b"the input is empty") };
+    if let Err(error) = done.finish(&mut out) {
+        return Err(why(error));
+    }
+    if wants.pages > 0 && count != wants.pages {
+        return Err(b"there are fewer pages than --pages says");
+    }
+    if !write_all(1, &out) {
+        return Err(b"the output can't be written");
+    }
+    Ok(())
+}
+
+/// The first letter of a word, as a small one. `parse` took only the words of the table, in any case.
+fn letter(word: Option<&[u8]>) -> u8 {
+    match word {
+        Some(word) if word.len() > 0 => word[0] | 0x20,
+        _ => 0,
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return 0;
+    }
+    let format = if letter(m.value(FORMAT)) == b'u' { Format::Urf } else { Format::Pwg };
+    let dpi = match m.value(DPI) {
+        Some(text) => print_job::count(text),
+        None => None,
+    };
+    let Some(dpi) = dpi else {
+        complain(b"--dpi takes a number from 1 on");
+        return 2;
+    };
+    if dpi > MAX_DPI {
+        complain(b"--dpi is at most 9600");
+        return 2;
+    }
+    let mut pages = 0;
+    if let Some(text) = m.value(PAGES) {
+        pages = match print_job::count(text) {
+            Some(n) => n,
+            None => {
+                complain(b"--pages takes a number from 1 on");
+                return 2;
+            }
+        };
+    } else if format == Format::Urf {
+        complain(b"--format urf needs --pages: the file says first how many there are");
+        return 2;
+    }
+    let sides = match letter(m.value(SIDES)) {
+        b'l' => Sides::LongEdge,
+        b's' => Sides::ShortEdge,
+        _ => Sides::One,
+    };
+    let quality = match letter(m.value(QUALITY)) {
+        b'd' => 3,
+        b'n' => 4,
+        b'h' => 5,
+        _ => 0,
+    };
+    let wants = Wants { format, dpi, pages, is_gray: m.has(GRAY), sides, quality };
+    if let Err(what) = turn(&wants) {
+        complain(what);
+        return 1;
+    }
+    0
+}
