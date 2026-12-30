@@ -3,8 +3,7 @@
 
 # Contributing
 
-**Contributions are welcome, and so are bug reports.** The code comes here with the next release of segments.rs. Until
-then, open an issue to say what you would like to change.
+**Contributions are welcome, and so are bug reports.**
 
 ## Contributing code
 
