@@ -1,0 +1,4 @@
+10 REM foreign bytes from PC-BASIC
+20 DEF FNA(Q)=Q*1.5
+30 PRINT FNA(2), 1E7, &HFF
+40 IF 1 THEN PRINT "T" ELSE PRINT "F"
