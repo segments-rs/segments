@@ -1,0 +1,585 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! From bytes to nodes. Everything is looked at once, from the front to the end, and nothing is repaired.
+
+use crate::names::{first, is_character, length};
+use crate::{push, put, Attribute, Declared, Document, Kind, Name, Node, Span, Trouble, What};
+use crate::{ATTRIBUTES_MOST, DEEPEST, MOST, SPACES_MOST};
+
+/// The namespace that `xml:` stands for in every document, and the one that is only for declarations.
+const XML: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+const XMLNS: &[u8] = b"http://www.w3.org/2000/xmlns/";
+
+/// How many declarations of namespaces may be in force at one place.
+const SCOPE_MOST: usize = 1024;
+
+/// What characters mean where they are.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub(crate) enum How {
+    /// `&` begins something that stands for a character.
+    Text,
+    /// The same, and a line break or a tab is a space.
+    Attribute,
+    /// Every character is itself, as in a CDATA section, a comment and an instruction.
+    Plain,
+}
+
+/// The next character that a text means, and how many bytes are written for it. Ends of lines of all kinds are a 10 here.
+pub(crate) fn piece(text: &[u8], how: How) -> Result<(u32, usize), What> {
+    let (c, bytes) = match text {
+        [13, 10, ..] => (10, 2),
+        [13, ..] => (10, 1),
+        [b'&', rest @ ..] if how != How::Plain => return reference(rest),
+        [b'<', ..] if how == How::Attribute => return Err(What::Syntax),
+        _ => match first(text) {
+            Some((c, _)) if !is_character(c) => return Err(What::Character),
+            Some(own) => own,
+            None => return Err(What::Encoding),
+        },
+    };
+    if how == How::Attribute && (c == 9 || c == 10) { Ok((32, bytes)) } else { Ok((c, bytes)) }
+}
+
+/// The character that `&…;` stands for. `rest` is what comes after the `&`, and the answer counts that byte too.
+fn reference(rest: &[u8]) -> Result<(u32, usize), What> {
+    match rest {
+        [b'a', b'm', b'p', b';', ..] => return Ok((b'&' as u32, 5)),
+        [b'l', b't', b';', ..] => return Ok((b'<' as u32, 4)),
+        [b'g', b't', b';', ..] => return Ok((b'>' as u32, 4)),
+        [b'q', b'u', b'o', b't', b';', ..] => return Ok((b'"' as u32, 6)),
+        [b'a', b'p', b'o', b's', b';', ..] => return Ok((b'\'' as u32, 6)),
+        [b'#', ..] => {}
+        _ => return Err(What::Entity),
+    }
+    let (base, from) = match rest.get(1) {
+        Some(b'x') => (16u32, 2usize),
+        _ => (10, 1),
+    };
+    let mut c = 0u32;
+    // Zeros may stand in front, but nobody writes hundreds of them.
+    for n in from..64 {
+        let digit = match rest.get(n) {
+            Some(b @ b'0'..=b'9') => b.wrapping_sub(b'0') as u32,
+            Some(b @ b'a'..=b'f') if base == 16 => b.wrapping_sub(b'a').wrapping_add(10) as u32,
+            Some(b @ b'A'..=b'F') if base == 16 => b.wrapping_sub(b'A').wrapping_add(10) as u32,
+            Some(b';') if n > from => return if is_character(c) { Ok((c, n.saturating_add(2))) } else { Err(What::Character) },
+            _ => return Err(What::Entity),
+        };
+        c = c.saturating_mul(base).saturating_add(digit);
+    }
+    Err(What::Entity)
+}
+
+/// Adds a character to a text, as UTF-8.
+pub(crate) fn put_character(out: &mut Vec<u8>, c: u32) -> Result<(), Trouble> {
+    let low = |c: u32| 0x80 | (c & 0x3f) as u8;
+    if c < 0x80 {
+        put(out, &[c as u8])
+    } else if c < 0x800 {
+        put(out, &[0xc0 | (c >> 6 & 0x1f) as u8, low(c)])
+    } else if c < 0x10000 {
+        put(out, &[0xe0 | (c >> 12 & 0xf) as u8, low(c >> 6), low(c)])
+    } else {
+        put(out, &[0xf0 | (c >> 18 & 7) as u8, low(c >> 12), low(c >> 6), low(c)])
+    }
+}
+
+/// Adds what a text means to `out`. `at` is where the text is in the document.
+pub(crate) fn decode(text: &[u8], at: usize, how: How, out: &mut Vec<u8>) -> Result<(), Trouble> {
+    let mut from = 0usize;
+    for _ in 0..text.len() {
+        if from >= text.len() {
+            break;
+        }
+        match piece(text.get(from..).unwrap_or(b""), how) {
+            Ok((c, bytes)) => {
+                put_character(out, c)?;
+                from = from.saturating_add(bytes);
+            }
+            Err(what) => return Err(Trouble { what, at: at.saturating_add(from) }),
+        }
+    }
+    Ok(())
+}
+
+/// An attribute as it is written, before anybody knows what its prefix stands for.
+#[derive(Clone, Copy, Drop)]
+struct Raw {
+    whole: Span,
+    local: usize,
+    value: Span,
+}
+
+/// A declaration that is in force, and the element that has it.
+#[derive(Clone, Copy, Drop)]
+struct Scope {
+    prefix: Span,
+    space: u32,
+    owner: u32,
+}
+
+#[derive(Drop)]
+struct Parser<'a> {
+    file: Document<'a>,
+    at: usize,
+    open: Vec<u32>,
+    scope: Vec<Scope>,
+    raw: Vec<Raw>,
+    has_root: bool,
+}
+
+pub(crate) fn read<'a>(source: &'a [u8]) -> Result<Document<'a>, Trouble> {
+    if source.len() > MOST {
+        return Err(Trouble { what: What::TooLarge, at: 0 });
+    }
+    let file = Document { source, nodes: Vec::new(), attributes: Vec::new(), declared: Vec::new(), pool: Vec::new(), spaces: Vec::new(), root: 0 };
+    let mut own = Parser { file, at: 0, open: Vec::new(), scope: Vec::new(), raw: Vec::new(), has_root: false };
+    push(&mut own.file.spaces, (0, 0))?;
+    own.space(XML)?;
+    if own.begins(b"\xef\xbb\xbf") {
+        own.at = 3;
+    }
+    if own.begins(b"\xfe\xff") || own.begins(b"\xff\xfe") {
+        return own.wrong(What::Encoding);
+    }
+    if own.begins(b"<?xml") && is_space(own.peek(5)) {
+        own.declaration()?;
+    }
+    // Each round takes a byte at least.
+    for _ in 0..source.len() {
+        if own.at >= source.len() {
+            break;
+        }
+        own.step()?;
+    }
+    if !own.open.is_empty() || own.at < source.len() {
+        return own.wrong(What::End);
+    }
+    if !own.has_root {
+        return own.wrong(What::Syntax);
+    }
+    Ok(own.file)
+}
+
+fn is_space(b: Option<u8>) -> bool {
+    match b {
+        Some(9 | 10 | 13 | 32) => true,
+        _ => false,
+    }
+}
+
+fn small(n: usize) -> Result<u32, Trouble> {
+    match u32::try_from(n) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(Trouble { what: What::TooLarge, at: 0 }),
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn wrong<T>(&self, what: What) -> Result<T, Trouble> {
+        Err(Trouble { what, at: self.at })
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        self.file.source.get(self.at..).unwrap_or(b"")
+    }
+
+    fn begins(&self, with: &[u8]) -> bool {
+        self.rest().starts_with(with)
+    }
+
+    fn peek(&self, further: usize) -> Option<u8> {
+        self.file.source.get(self.at.saturating_add(further)).copied()
+    }
+
+    fn skip(&mut self, bytes: usize) {
+        self.at = self.at.saturating_add(bytes);
+    }
+
+    /// Goes past spaces, and says whether there were any.
+    fn spaces(&mut self) -> bool {
+        let from = self.at;
+        for _ in 0..self.file.source.len() {
+            if !is_space(self.peek(0)) {
+                break;
+            }
+            self.skip(1);
+        }
+        self.at > from
+    }
+
+    /// Goes past this, or refuses.
+    fn expect(&mut self, text: &[u8], what: What) -> Result<(), Trouble> {
+        if !self.begins(text) {
+            return self.wrong(what);
+        }
+        self.skip(text.len());
+        Ok(())
+    }
+
+    /// Where the next `mark` is, from here on. `End` if there is none.
+    fn until(&self, mark: &[u8]) -> Result<Span, Trouble> {
+        for to in self.at..self.file.source.len() {
+            if self.file.source.get(to..).unwrap_or(b"").starts_with(mark) {
+                return Ok(Span { from: self.at, to });
+            }
+        }
+        self.wrong(What::End)
+    }
+
+    /// Whether every character of a part is one that may be there.
+    fn check(&self, part: Span, how: How) -> Result<(), Trouble> {
+        let mut at = part.from;
+        for _ in part.from..part.to {
+            if at >= part.to {
+                break;
+            }
+            match piece(self.file.part(Span { from: at, to: part.to }), how) {
+                Ok((_, bytes)) => at = at.saturating_add(bytes),
+                Err(what) => return Err(Trouble { what, at }),
+            }
+        }
+        Ok(())
+    }
+
+    fn quoted(&mut self) -> Result<Span, Trouble> {
+        let mark: &[u8] = match self.peek(0) {
+            Some(b'"') => b"\"",
+            Some(b'\'') => b"'",
+            _ => return self.wrong(What::Syntax),
+        };
+        self.skip(1);
+        let own = self.until(mark)?;
+        self.at = own.to.saturating_add(1);
+        Ok(own)
+    }
+
+    /// `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`, of which the last two may be missing.
+    fn declaration(&mut self) -> Result<(), Trouble> {
+        self.skip(5);
+        for (n, name) in [b"version".as_slice(), b"encoding", b"standalone"].iter().enumerate() {
+            let from = self.at;
+            if !self.spaces() || !self.begins(name) {
+                if n == 0 {
+                    return self.wrong(What::Declaration);
+                }
+                self.at = from;
+                continue;
+            }
+            self.skip(name.len());
+            self.spaces();
+            self.expect(b"=", What::Declaration)?;
+            self.spaces();
+            let begins = self.at;
+            let value = self.quoted()?;
+            let value = self.file.part(value);
+            let is_known = match n {
+                0 => value == b"1.0",
+                1 => value.eq_ignore_ascii_case(b"UTF-8"),
+                _ => value == b"yes" || value == b"no",
+            };
+            if !is_known {
+                return Err(Trouble { what: if n == 1 { What::Encoding } else { What::Declaration }, at: begins });
+            }
+        }
+        self.spaces();
+        self.expect(b"?>", What::Declaration)
+    }
+
+    /// The next thing in the document, whatever it is.
+    fn step(&mut self) -> Result<(), Trouble> {
+        if self.peek(0) != Some(b'<') {
+            return self.words();
+        }
+        match self.peek(1) {
+            Some(b'/') => self.close(),
+            Some(b'?') => self.instruction(),
+            Some(b'!') if self.begins(b"<!--") => self.comment(),
+            Some(b'!') if self.begins(b"<![CDATA[") => self.plain(),
+            Some(b'!') if self.begins(b"<!DOCTYPE") => self.wrong(What::Doctype),
+            _ => self.element(),
+        }
+    }
+
+    /// The number of the element that is open here.
+    fn above(&self) -> Option<u32> {
+        self.open.last().copied()
+    }
+
+    /// Adds a node that has no others in it.
+    fn leaf(&mut self, kind: Kind, span: Span) -> Result<(), Trouble> {
+        let number = small(self.file.nodes.len())?;
+        let parent = self.above().unwrap_or(number);
+        push(&mut self.file.nodes, Node { kind, span, parent, end: number.saturating_add(1) })
+    }
+
+    fn words(&mut self) -> Result<(), Trouble> {
+        let mut to = self.at;
+        for n in self.at..self.file.source.len() {
+            if self.file.source.get(n) == Some(&b'<') {
+                break;
+            }
+            to = n.saturating_add(1);
+        }
+        let own = Span { from: self.at, to };
+        if self.open.is_empty() {
+            // Around the outermost element there are only spaces.
+            self.spaces();
+            return if self.at >= to { Ok(()) } else { self.wrong(What::Syntax) };
+        }
+        self.check(own, How::Text)?;
+        for n in own.from..own.to {
+            if self.file.part(Span { from: n, to: own.to }).starts_with(b"]]>") {
+                return Err(Trouble { what: What::Syntax, at: n });
+            }
+        }
+        self.leaf(Kind::Text, own)?;
+        self.at = to;
+        Ok(())
+    }
+
+    fn plain(&mut self) -> Result<(), Trouble> {
+        if self.open.is_empty() {
+            return self.wrong(What::Syntax);
+        }
+        self.skip(9);
+        let own = self.until(b"]]>")?;
+        self.check(own, How::Plain)?;
+        self.leaf(Kind::Plain, own)?;
+        self.at = own.to.saturating_add(3);
+        Ok(())
+    }
+
+    fn comment(&mut self) -> Result<(), Trouble> {
+        self.skip(4);
+        let own = self.until(b"--")?;
+        self.check(own, How::Plain)?;
+        self.leaf(Kind::Comment, own)?;
+        self.at = own.to;
+        self.expect(b"-->", What::Syntax)
+    }
+
+    fn instruction(&mut self) -> Result<(), Trouble> {
+        self.skip(2);
+        let bytes = length(self.rest());
+        let target = Span { from: self.at, to: self.at.saturating_add(bytes) };
+        if bytes == 0 || self.file.part(target).eq_ignore_ascii_case(b"xml") {
+            return self.wrong(What::Name);
+        }
+        self.at = target.to;
+        if !self.spaces() && !self.begins(b"?>") {
+            return self.wrong(What::Syntax);
+        }
+        let own = self.until(b"?>")?;
+        self.check(own, How::Plain)?;
+        self.leaf(Kind::Instruction { target }, own)?;
+        self.at = own.to.saturating_add(2);
+        Ok(())
+    }
+
+    /// A name with a prefix or without: all of it, and where its local part begins.
+    fn name(&mut self) -> Result<(Span, usize), Trouble> {
+        let from = self.at;
+        let bytes = length(self.rest());
+        if bytes == 0 {
+            return self.wrong(What::Name);
+        }
+        self.skip(bytes);
+        let mut local = from;
+        if self.peek(0) == Some(b':') {
+            self.skip(1);
+            local = self.at;
+            let bytes = length(self.rest());
+            if bytes == 0 {
+                return self.wrong(What::Name);
+            }
+            self.skip(bytes);
+        }
+        Ok((Span { from, to: self.at }, local))
+    }
+
+    fn close(&mut self) -> Result<(), Trouble> {
+        let from = self.at;
+        self.skip(2);
+        let (own, _) = self.name()?;
+        let Some(number) = self.open.pop() else { return Err(Trouble { what: What::End, at: from }) };
+        let is_same = match self.file.nodes.get(number as usize) {
+            Some(Node { kind: Kind::Element { name, .. }, .. }) => self.file.part(name.whole) == self.file.part(own),
+            _ => false,
+        };
+        if !is_same {
+            return Err(Trouble { what: What::End, at: from });
+        }
+        self.spaces();
+        self.expect(b">", What::Syntax)?;
+        self.done(number)
+    }
+
+    /// An element ends here, and with it what it declared.
+    fn done(&mut self, number: u32) -> Result<(), Trouble> {
+        let end = small(self.file.nodes.len())?;
+        if let Some(node) = self.file.nodes.get_mut(number as usize) {
+            node.end = end;
+            node.span.to = self.at;
+        }
+        for _ in 0..SCOPE_MOST {
+            match self.scope.last() {
+                Some(own) if own.owner == number => self.scope.pop(),
+                _ => break,
+            };
+        }
+        Ok(())
+    }
+
+    /// The number of a namespace, which is a new one if this wasn't seen before.
+    fn space(&mut self, uri: &[u8]) -> Result<u32, Trouble> {
+        for n in 0..self.file.spaces.len() {
+            let own = small(n)?;
+            if self.file.uri(own) == uri {
+                return Ok(own);
+            }
+        }
+        if self.file.spaces.len() >= SPACES_MOST {
+            return self.wrong(What::TooLarge);
+        }
+        let number = small(self.file.spaces.len())?;
+        let from = self.file.pool.len();
+        put(&mut self.file.pool, uri)?;
+        push(&mut self.file.spaces, (from, self.file.pool.len()))?;
+        Ok(number)
+    }
+
+    /// What a prefix stands for here. Without one it is the default, and 0 if there is none.
+    fn meaning(&self, prefix: Span) -> Result<u32, Trouble> {
+        let own = self.file.part(prefix);
+        if own == b"xml" {
+            return Ok(1);
+        }
+        let mut n = self.scope.len();
+        for _ in 0..self.scope.len() {
+            n = n.saturating_sub(1);
+            if let Some(scope) = self.scope.get(n) {
+                if self.file.part(scope.prefix) == own {
+                    return Ok(scope.space);
+                }
+            }
+        }
+        if own.is_empty() { Ok(0) } else { Err(Trouble { what: What::Space, at: prefix.from }) }
+    }
+
+    /// `xmlns:prefix="value"`, or `xmlns="value"`, for which the prefix is empty.
+    fn declare(&mut self, prefix: Span, value: Span, owner: u32, before: usize) -> Result<(), Trouble> {
+        let wrong = Err(Trouble { what: What::Space, at: prefix.from });
+        let mut uri = Vec::new();
+        decode(self.file.part(value), value.from, How::Attribute, &mut uri)?;
+        let name = self.file.part(prefix);
+        if name == b"xml" {
+            // This says only what is so anyway, and canonical forms leave it out.
+            return if uri.as_slice() == XML { Ok(()) } else { wrong };
+        }
+        if name == b"xmlns" || uri.as_slice() == XML || uri.as_slice() == XMLNS || uri.is_empty() && !name.is_empty() {
+            return wrong;
+        }
+        for n in before..self.scope.len() {
+            if let Some(own) = self.scope.get(n) {
+                if self.file.part(own.prefix) == name {
+                    return Err(Trouble { what: What::Twice, at: prefix.from });
+                }
+            }
+        }
+        if self.scope.len() >= SCOPE_MOST {
+            return self.wrong(What::TooLarge);
+        }
+        let space = self.space(uri.as_slice())?;
+        push(&mut self.scope, Scope { prefix, space, owner })?;
+        push(&mut self.file.declared, Declared { prefix, space })
+    }
+
+    fn element(&mut self) -> Result<(), Trouble> {
+        let from = self.at;
+        if self.open.is_empty() && self.has_root {
+            return self.wrong(What::Twice);
+        }
+        if self.open.len() >= DEEPEST {
+            return self.wrong(What::TooDeep);
+        }
+        self.skip(1);
+        let (whole, local) = self.name()?;
+        self.raw.truncate(0);
+        let mut is_empty = None;
+        for _ in 0..=ATTRIBUTES_MOST {
+            let spaced = self.spaces();
+            if self.begins(b"/>") {
+                self.skip(2);
+                is_empty = Some(true);
+                break;
+            }
+            if self.begins(b">") {
+                self.skip(1);
+                is_empty = Some(false);
+                break;
+            }
+            if !spaced {
+                return self.wrong(if self.rest().is_empty() { What::End } else { What::Syntax });
+            }
+            let (whole, local) = self.name()?;
+            self.spaces();
+            self.expect(b"=", What::Syntax)?;
+            self.spaces();
+            let value = self.quoted()?;
+            self.check(value, How::Attribute)?;
+            push(&mut self.raw, Raw { whole, local, value })?;
+        }
+        let Some(is_empty) = is_empty else { return self.wrong(What::TooLarge) };
+        let number = small(self.file.nodes.len())?;
+        let spaces = small(self.file.declared.len())?;
+        let before = self.scope.len();
+        // Declarations count for the whole element, also for what stands before them.
+        for n in 0..self.raw.len() {
+            let Some(own) = self.raw.get(n).copied() else { break };
+            if self.file.part(own.whole) == b"xmlns" {
+                self.declare(Span { from: own.whole.to, to: own.whole.to }, own.value, number, before)?;
+            } else if self.file.part(own.whole).starts_with(b"xmlns:") {
+                self.declare(Span { from: own.local, to: own.whole.to }, own.value, number, before)?;
+            }
+        }
+        let first = self.file.attributes.len();
+        for n in 0..self.raw.len() {
+            let Some(own) = self.raw.get(n).copied() else { break };
+            let text = self.file.part(own.whole);
+            if text == b"xmlns" || text.starts_with(b"xmlns:") {
+                continue;
+            }
+            // An attribute without a prefix is in no namespace, whatever the default is.
+            let space = if own.local == own.whole.from { 0 } else { self.meaning(prefix(own.whole, own.local))? };
+            let name = Name { whole: own.whole, local: own.local, space };
+            for k in first..self.file.attributes.len() {
+                if let Some(other) = self.file.attributes.get(k) {
+                    if other.name.space == space && self.file.part(other.name.local_part()) == self.file.part(name.local_part()) {
+                        return Err(Trouble { what: What::Twice, at: own.whole.from });
+                    }
+                }
+            }
+            push(&mut self.file.attributes, Attribute { name, value: own.value })?;
+        }
+        // `xmlns` itself stands for nothing, so no element has it.
+        let space = self.meaning(prefix(whole, local))?;
+        let kind = Kind::Element {
+            name: Name { whole, local, space },
+            attributes: (small(first)?, small(self.file.attributes.len())?),
+            spaces: (spaces, small(self.file.declared.len())?),
+        };
+        if self.open.is_empty() {
+            self.has_root = true;
+            self.file.root = number as usize;
+        }
+        self.leaf(kind, Span { from, to: self.at })?;
+        if is_empty { self.done(number) } else { push(&mut self.open, number) }
+    }
+}
+
+/// The prefix of a name, which is empty if it has none.
+pub(crate) fn prefix(whole: Span, local: usize) -> Span {
+    Span { from: whole.from, to: if local > whole.from { local.saturating_sub(1) } else { whole.from } }
+}
