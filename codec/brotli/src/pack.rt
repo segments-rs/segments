@@ -1,0 +1,566 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Compressed meta-blocks: which codes to use, and how to write the data with them (RFC 7932, 9).
+
+use crate::decoder::{COPY_BASES, COPY_CELLS, COPY_EXTRAS, INSERT_BASES, INSERT_CELLS, INSERT_EXTRAS};
+use crate::search::{Command, Effort, Finder, Kind, MOST_LENT};
+use crate::sink::{Sink, at};
+use crate::tables::{LAST_IN_TEXT, MAGNITUDES, SECOND_IN_TEXT};
+use crate::tree::Tree;
+use std::vec::Vec;
+
+
+/// Log2 of a number from 1 to 2^24, times 65536, a little less than exact.
+#[inline(always)]
+fn log(x: usize) -> usize {
+    let x = (x % 33554432) as u32;
+    if x < 2 {
+        return 0;
+    }
+    let whole = x.ilog2() % 32;
+    let part = ((x << (31 - whole)) as usize >> 15) % 65536;
+    whole as usize * 65536 + part + ((part * (65536 - part) >> 16) * 22485 >> 16)
+}
+
+/// `x` times its log2
+#[inline(always)]
+fn weight(x: usize) -> usize {
+    (x % 33554432).wrapping_mul(log(x)) >> 8
+}
+
+/// How many of these bytes are neither letters nor signs. Text has few.
+fn others(counts: &[u32]) -> usize {
+    let mut others = 0usize;
+    for x in 0..counts.len() {
+        if x < 9 || x > 13 && x < 32 || x > 244 {
+            others = others.wrapping_add(counts[x] as usize);
+        }
+    }
+    others
+}
+
+/// What this data is like, by how often each byte comes in it. It looks at 65536 bytes at most.
+///
+/// No code has less than 1 bit. In text the bytes before choose the code, so a literal takes 4 bits at most, but not if there are few
+/// literals: with a dictionary. A repeat of 2 or 3 bytes costs as much as they do there, and less in other data. What needs 6 bits or
+/// more for a literal isn't text, but may be the colors of a picture.
+fn kind(raw: &[u8], is_lent: bool) -> Kind {
+    let step = raw.len() / 65536 * 2 + 1;
+    let many = raw.len() / step;
+    let mut counts = [0u32; 256];
+    for k in 0..many {
+        let x = at(raw, k.wrapping_mul(step)) % 256;
+        counts[x] = counts[x].wrapping_add(1);
+    }
+    let mut bits = weight(many);
+    for n in counts {
+        bits = bits.saturating_sub(weight(n as usize));
+    }
+    let mean = if many > 0 { bits / 16 / many } else { 64 };
+    let is_text = mean < 96 && others(&counts).wrapping_mul(64) < many;
+    let most = if is_text && !is_lent { 64 } else { 128 };
+    let price = if mean < 16 { 16 } else if mean < most { mean } else { most };
+    Kind { price, shortest: if is_text { 4 } else { 2 } }
+}
+
+/// How many bits, times 256, it takes to say symbols that come so often, and their code. `more` is added to the counts.
+fn price(counts: &[u32], more: &[u32]) -> usize {
+    let (mut sum, mut each, mut used) = (0usize, 0usize, 0usize);
+    for s in 0..counts.len() {
+        let n = (counts[s] as usize).wrapping_add(at(more, s));
+        if n > 0 {
+            sum = sum.wrapping_add(n);
+            each = each.wrapping_add(weight(n));
+            used = used.wrapping_add(1);
+        }
+    }
+    // About five bits for the length of each code
+    weight(sum).saturating_sub(each).saturating_add(if used < 2 { 3072 } else { 10240 + used % 1024 * 1280 })
+}
+
+/// A command as a stream has it: symbols, and numbers behind them.
+#[derive(Clone, Copy, Drop)]
+struct Said {
+    symbol: u16,
+    /// More than any symbol if there is no distance
+    distance: u16,
+    /// What stands behind the command, and in how many bits: more on its literals, and on its copy
+    insert: u32,
+    copy: u32,
+    insert_bits: u8,
+    copy_bits: u8,
+    /// The same behind the distance
+    bits: u8,
+    extra: u32,
+}
+
+/// The last one of these numbers that isn't larger than `n`
+#[inline(always)]
+fn last_below(bases: &[u16; 24], n: usize) -> usize {
+    let mut code = 0;
+    for step in [16, 8, 4, 2, 1] {
+        let next = usize::wrapping_add(code, step);
+        if next < 24 && bases[next] as usize <= n {
+            code = next;
+        }
+    }
+    code
+}
+
+/// The symbol for a distance if the last ones were these, the number behind it, and in how many bits that is
+#[inline(always)]
+fn distance_symbol(distance: usize, near: [usize; 4]) -> (usize, usize, usize) {
+    for i in 0..4 {
+        if near[i] == distance {
+            return (i, 0, 0);
+        }
+    }
+    for of in 0..2 {
+        for by in 1..4 {
+            if distance.wrapping_add(by) == near[of] {
+                return (2 + 2 * by + 6 * of, 0, 0);
+            }
+            if distance == near[of].wrapping_add(by) {
+                return (3 + 2 * by + 6 * of, 0, 0);
+            }
+        }
+    }
+    let x = (distance % 67108864).wrapping_add(3);
+    let bits = (if x < 4 { 1 } else { x.ilog2() as usize - 1 }) % 32;
+    (14 + 2 * bits + (x >> bits) % 2, x % (1 << bits), bits)
+}
+
+const NO_DISTANCE: usize = 1000;
+
+fn said(command: Command, near: [usize; 4]) -> Said {
+    let Command { taken, said, distance, .. } = command;
+    let insert = last_below(&INSERT_BASES, taken);
+    let copy = last_below(&COPY_BASES, said);
+    let (symbol, extra, bits) = if said == 0 { (NO_DISTANCE, 0, 0) } else { distance_symbol(distance, near) };
+    let low = 8 * (insert % 8) + copy % 8;
+    let is_near = symbol == 0 && insert < 8 && copy < 16;
+    let mut cell = if copy < 8 { 0 } else { 1 };
+    if !is_near {
+        for i in 2..11 {
+            if INSERT_CELLS[i] as usize == insert / 8 * 8 && COPY_CELLS[i] as usize == copy / 8 * 8 {
+                cell = i;
+            }
+        }
+    }
+    Said {
+        symbol: (64 * (cell % 11) + low) as u16,
+        insert_bits: INSERT_EXTRAS[insert % 24],
+        copy_bits: COPY_EXTRAS[copy % 24],
+        insert: (taken.saturating_sub(INSERT_BASES[insert % 24] as usize) % 4294967296) as u32,
+        copy: (said.saturating_sub(COPY_BASES[copy % 24] as usize) % 4294967296) as u32,
+        distance: (if is_near { NO_DISTANCE } else { symbol % 65536 }) as u16,
+        extra: (extra % 4294967296) as u32,
+        bits: (bits % 256) as u8,
+    }
+}
+
+/// The distances of the next command. A copy starts in the data or in the dictionary, which has `lent` bytes, and a word is farther
+/// away.
+fn moved(command: Command, place: usize, window: usize, lent: usize, near: [usize; 4]) -> [usize; 4] {
+    let distance = command.distance;
+    let reach = if place < window { place } else { window };
+    if command.said == 0 || distance == near[0] || distance > reach.saturating_add(lent) {
+        return near;
+    }
+    [distance, near[0], near[1], near[2]]
+}
+
+/// How the last two bytes choose one of 64 cases
+#[inline(always)]
+fn case(mode: usize, last: usize, second: usize) -> usize {
+    (match mode {
+        2 => LAST_IN_TEXT[last % 256] as usize | SECOND_IN_TEXT[second % 256] as usize,
+        _ => 8 * MAGNITUDES[last % 256] as usize + MAGNITUDES[second % 256] as usize,
+    }) % 64
+}
+
+/// The commands of a meta-block, and where its data stands
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    raw: &'a [u8],
+    start: usize,
+    end: usize,
+    commands: &'a [Command],
+}
+
+/// Which code literals get in each of the 64 cases, how often each byte comes in each code, and what all of that costs
+#[derive(Drop)]
+struct Split {
+    mode: usize,
+    which: [u8; 64],
+    many: usize,
+    counts: Vec<u32>,
+    price: usize,
+}
+
+fn row(counts: &[u32], i: usize) -> &[u32] {
+    if counts.len() < 256 || i > (counts.len() - 256) / 256 {
+        return &[];
+    }
+    counts.split_at(256 * i).1.split_at(256).0
+}
+
+fn add_row(counts: &mut [u32], i: usize, more: &[u32]) {
+    for s in 0..more.len() {
+        let j = (i % 65536 * 256).wrapping_add(s);
+        if j < counts.len() {
+            counts[j] = counts[j].wrapping_add(more[s]);
+        }
+    }
+}
+
+/// One code for all literals
+fn whole(part: Part) -> Option<Split> {
+    let mut counts: Vec<u32> = Vec::new();
+    if counts.try_resize(256, 0).is_err() {
+        return None;
+    }
+    let mut i = part.start;
+    for command in part.commands {
+        for _ in 0..command.taken {
+            if i < part.raw.len() {
+                let x = part.raw[i] as usize;
+                if x < counts.len() {
+                    counts[x] = counts[x].wrapping_add(1);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        i = i.wrapping_add(command.len);
+    }
+    let price = price(&counts, &[]);
+    Some(Split { mode: 2, which: [0; 64], many: 1, counts, price })
+}
+
+/// Up to `most` codes for the cases of a mode. The cases with the most literals choose first.
+fn split(part: Part, mode: usize, most: usize) -> Option<Split> {
+    let mut cases: Vec<u32> = Vec::new();
+    if cases.try_resize(16384, 0).is_err() {
+        return None;
+    }
+    let mut sums = [0usize; 64];
+    let mut i = part.start;
+    for command in part.commands {
+        for _ in 0..command.taken {
+            let last = if i > 0 { at(part.raw, i - 1) } else { 0 };
+            let second = if i > 1 { at(part.raw, i - 2) } else { 0 };
+            let c = case(mode, last, second);
+            let j = 256 * (c % 64) + at(part.raw, i) % 256;
+            if j < cases.len() {
+                cases[j] = cases[j].wrapping_add(1);
+            }
+            sums[c % 64] = sums[c % 64].wrapping_add(1);
+            i = i.wrapping_add(1);
+        }
+        i = i.wrapping_add(command.len);
+    }
+    let mut counts: Vec<u32> = Vec::new();
+    let mut prices = [0usize; 64];
+    let mut which = [0u8; 64];
+    let mut many = 0usize;
+    for _ in 0..64 {
+        let mut c = 0;
+        for k in 0..64 {
+            if sums[k] > sums[c % 64] {
+                c = k;
+            }
+        }
+        let c = c % 64;
+        if sums[c] == 0 {
+            break;
+        }
+        sums[c] = 0;
+        let here = row(&cases, c);
+        // A code of its own, or one that is there
+        let alone = price(here, &[]);
+        let (mut best, mut to, mut new) = (if many < most && many < 64 { alone } else { usize::MAX }, many, alone);
+        for k in 0..many {
+            if k < 64 {
+                let joint = price(here, row(&counts, k));
+                let more = joint.saturating_sub(prices[k]);
+                if more < best {
+                    best = more;
+                    to = k;
+                    new = joint;
+                }
+            }
+        }
+        if to == many {
+            if counts.try_resize(counts.len().saturating_add(256), 0).is_err() {
+                return None;
+            }
+            many = many.wrapping_add(1);
+        }
+        add_row(&mut counts, to, here);
+        prices[to % 64] = new;
+        which[c] = (to % 64) as u8;
+    }
+    if many == 0 {
+        return whole(part);
+    }
+    // The cases get their numbers in the order in which they come.
+    let mut names = [64u8; 64];
+    let mut next = 0u8;
+    let mut sorted: Vec<u32> = Vec::new();
+    if sorted.try_resize(counts.len(), 0).is_err() {
+        return None;
+    }
+    let mut price = 2560;
+    for c in 0..64 {
+        let old = (which[c] % 64) as usize;
+        if names[old] == 64 {
+            names[old] = next % 64;
+            add_row(&mut sorted, (next % 64) as usize, row(&counts, old));
+            price = usize::saturating_add(price, prices[old]);
+            next = next.wrapping_add(1);
+        }
+        which[c] = names[old];
+    }
+    // About three bits for each case
+    price = price.saturating_add(if many > 1 { 64 * 768 } else { 0 });
+    Some(Split { mode, which, many: next as usize, counts: sorted, price })
+}
+
+/// A number from 1 to 256
+fn put_count(n: usize, sink: &mut Sink) {
+    if n < 2 {
+        return sink.put(1, 0);
+    }
+    let bits = (n - 1).ilog2() as usize % 8;
+    sink.put(4, 1 + 2 * bits);
+    sink.put(bits, (n - 1) % (1 << bits));
+}
+
+/// Which code each of these cases has
+fn put_map(which: &[u8; 64], many: usize, sink: &mut Sink) -> Option<()> {
+    put_count(many, sink);
+    if many < 2 {
+        return Some(());
+    }
+    // Each number as the place in a list where its value stands, which then moves to the front
+    let mut order = [0u8; 64];
+    for i in 0..64 {
+        order[i] = i as u8;
+    }
+    let mut places = [0u8; 64];
+    for i in 0..64 {
+        let mut place = 0;
+        for k in 0..64 {
+            if order[k] == which[i] {
+                place = k;
+            }
+        }
+        places[i] = (place % 64) as u8;
+        for k in 0..place {
+            order[(place - k) % 64] = order[(place - k - 1) % 64];
+        }
+        order[0] = which[i];
+    }
+    // Runs of zeros: a symbol up to 6 stands for as many as the power of two, and more in as many bits.
+    let mut tokens: Vec<(u8, u8)> = Vec::new();
+    let mut run = 0usize;
+    for i in 0..65 {
+        let place = at(&places, i);
+        if i < 64 && place == 0 {
+            run = run.wrapping_add(1);
+        } else {
+            if run > 0 {
+                // At most 64
+                let bits = run.ilog2() % 7;
+                if tokens.try_push((bits as u8, (run % (1 << bits)) as u8)).is_err() {
+                    return None;
+                }
+                run = 0;
+            }
+            if i < 64 && tokens.try_push(((place % 64) as u8 + 6, 0)).is_err() {
+                return None;
+            }
+        }
+    }
+    let mut counts: Vec<u32> = Vec::new();
+    if counts.try_resize(many.saturating_add(6), 0).is_err() {
+        return None;
+    }
+    for &(symbol, _) in &tokens {
+        let s = symbol as usize;
+        if s < counts.len() {
+            counts[s] = counts[s].wrapping_add(1);
+        }
+    }
+    sink.put(5, 1 + 2 * 5);
+    let tree = Tree::new(&counts, sink)?;
+    for &(symbol, extra) in &tokens {
+        tree.put(symbol as usize, sink);
+        if symbol <= 6 {
+            sink.put(symbol as usize, extra as usize);
+        }
+    }
+    sink.put(1, 1);
+    Some(())
+}
+
+/// The bits in front of the data of a meta-block that isn't the last one
+fn put_length(len: usize, is_stored: bool, sink: &mut Sink) {
+    let bits = if len <= 65536 {
+        4
+    } else if len <= 1048576 {
+        5
+    } else {
+        6
+    };
+    sink.put(3, 2 * (bits - 4));
+    sink.put(4 * bits, len.saturating_sub(1));
+    sink.put(1, if is_stored { 1 } else { 0 });
+}
+
+/// Adds a meta-block with this part of the data. `near` are the last distances before it.
+fn block(part: Part, near: [usize; 4], window: usize, lent: usize, codes: usize, sink: &mut Sink) -> Option<()> {
+    let len = part.end.saturating_sub(part.start);
+    let mut all: Vec<Said> = Vec::new();
+    let mut commands = Vec::new();
+    let mut distances = Vec::new();
+    if all.try_reserve(part.commands.len()).is_err() || commands.try_resize(704, 0u32).is_err() || distances.try_resize(64, 0u32).is_err() {
+        return None;
+    }
+    let mut near = near;
+    let mut i = part.start;
+    let mut extra = 0usize;
+    for &command in part.commands {
+        i = i.wrapping_add(command.taken);
+        let it = said(command, near);
+        near = moved(command, i, window, lent, near);
+        i = i.wrapping_add(command.len);
+        let (s, d) = (it.symbol as usize, it.distance as usize);
+        if s < commands.len() {
+            commands[s] = commands[s].wrapping_add(1);
+        }
+        if d < distances.len() {
+            distances[d] = distances[d].wrapping_add(1);
+        }
+        extra = extra.wrapping_add(it.bits as usize + it.insert_bits as usize + it.copy_bits as usize);
+        if all.try_push(it).is_err() {
+            return None;
+        }
+    }
+    let mut literals = whole(part)?;
+    if codes > 1 && literals.price > 65536 {
+        let is_text = others(&literals.counts) < part.end.saturating_sub(part.start) / 64;
+        for mode in if is_text { 2..3 } else if codes < 32 { 3..4 } else { 2..4 } {
+            let it = split(part, mode, codes)?;
+            if it.price < literals.price {
+                literals = it;
+            }
+        }
+    }
+    let price = literals.price.saturating_add(price(&commands, &[])).saturating_add(price(&distances, &[])) / 256;
+    if price.saturating_add(extra) / 8 >= len {
+        put_length(len, true, sink);
+        if part.end > part.raw.len() || part.start > part.end {
+            return None;
+        }
+        sink.add(part.raw.split_at(part.end).0.split_at(part.start).1);
+        return Some(());
+    }
+    put_length(len, false, sink);
+    // One type of blocks each, no direct distances, and how the last bytes choose a code
+    sink.put(3, 0);
+    sink.put(6, 0);
+    sink.put(2, literals.mode);
+    put_map(&literals.which, literals.many, sink)?;
+    put_count(1, sink);
+    let mut trees: Vec<Tree> = Vec::new();
+    for k in 0..literals.many {
+        let tree = Tree::new(row(&literals.counts, k), sink)?;
+        if trees.try_push(tree).is_err() {
+            return None;
+        }
+    }
+    let command_tree = Tree::new(&commands, sink)?;
+    let distance_tree = Tree::new(&distances, sink)?;
+    let mut i = part.start;
+    for k in 0..all.len() {
+        if k >= part.commands.len() {
+            return None;
+        }
+        let it = all[k];
+        let Command { taken, len, .. } = part.commands[k];
+        command_tree.put(it.symbol as usize, sink);
+        sink.put(it.insert_bits as usize, it.insert as usize);
+        sink.put(it.copy_bits as usize, it.copy as usize);
+        for _ in 0..taken {
+            let last = if i > 0 { at(part.raw, i - 1) } else { 0 };
+            let second = if i > 1 { at(part.raw, i - 2) } else { 0 };
+            let which = if literals.many < 2 { 0 } else { literals.which[case(literals.mode, last, second) % 64] as usize };
+            if which < trees.len() {
+                trees[which].put(at(part.raw, i), sink);
+            }
+            i = i.wrapping_add(1);
+        }
+        i = i.wrapping_add(len);
+        if (it.distance as usize) < NO_DISTANCE {
+            distance_tree.put(it.distance as usize, sink);
+            sink.put(it.bits as usize, it.extra as usize);
+        }
+    }
+    Some(())
+}
+
+/// The bits that say how far back copies can reach: up to 16 less than this power of two, from 10 to 24
+fn put_window(log: usize, sink: &mut Sink) {
+    match log {
+        16 => sink.put(1, 0),
+        17 => sink.put(7, 1),
+        18..25 => sink.put(4, 1 + 2 * (log - 17)),
+        _ => sink.put(7, 1 + 16 * (log.saturating_sub(8) % 8)),
+    }
+}
+
+/// A stream with this data for a reader that has this dictionary, if there is memory for it.
+pub(crate) fn pack(raw: &[u8], lent: &[u8], level: u8) -> Option<Vec<u8>> {
+    let effort = Effort::of(level);
+    let mut log = 10;
+    for _ in 10..24 {
+        if log < effort.window_log && log < 24 && (1usize << log).saturating_sub(16) < raw.len() {
+            log += 1;
+        }
+    }
+    let window = (1usize << (log % 25)).saturating_sub(16);
+    let mut sink = Sink::new();
+    put_window(log, &mut sink);
+    // The data behind the dictionary, or behind the end of a long one
+    let kept = lent.split_at(lent.len().saturating_sub(MOST_LENT)).1;
+    let mut joint: Vec<u8> = Vec::new();
+    if !kept.is_empty() && (joint.try_extend_from_copies(kept).is_err() || joint.try_extend_from_copies(raw).is_err()) {
+        return None;
+    }
+    let mut finder = Finder::new(effort, kind(raw, !lent.is_empty()), window, kept.len(), lent.len())?;
+    let commands = finder.commands(if kept.is_empty() { raw } else { &joint })?;
+    let mut near = [4, 11, 15, 16];
+    let (mut from, mut start, mut end) = (0, 0usize, 0usize);
+    let mut near_now = near;
+    for k in 0..commands.len() {
+        let command = commands[k];
+        near_now = moved(command, end.wrapping_add(command.taken), window, lent.len(), near_now);
+        end = end.wrapping_add(command.taken).wrapping_add(command.len);
+        if end.wrapping_sub(start) >= effort.part || command.len == 0 || k + 1 == commands.len() {
+            if from > k {
+                return None;
+            }
+            let these = commands.split_at(k + 1).0.split_at(from).1;
+            block(Part { raw, start, end, commands: these }, near, window, lent.len(), effort.codes, &mut sink)?;
+            from = k + 1;
+            start = end;
+            near = near_now;
+        }
+    }
+    // An empty meta-block ends it.
+    sink.put(2, 3);
+    sink.close();
+    if sink.failed { None } else { Some(sink.out) }
+}

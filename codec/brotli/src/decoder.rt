@@ -1,0 +1,769 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A stream, step by step.
+
+use crate::bits::{Input, ahead, align, bits, two};
+use crate::code::{Code, look, look_wide};
+use crate::header::{Kind, Meta, Turns, block_length, head, size, skipped, window};
+use crate::tables::{LAST_IN_TEXT, MAGNITUDES, SECOND_IN_TEXT};
+use crate::word::word;
+use crate::{Error, Stop};
+use core::slice::chunk_at_mut;
+
+ghost { from native.List use get_elem?, length, take };
+ghost { from Rattle.brotli.types use Borrowing, Copying, Literals, Over, Skipping, Storing };
+ghost { from std.List use [] };
+ghost { from std.Option use some };
+
+/// No step makes more bytes at once.
+pub(crate) const ROOM: usize = 64;
+
+/// How many bytes a command puts in: a base, plus the number in so many bits.
+pub(crate) const INSERT_BASES: [u16; 24] =
+    [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
+pub(crate) const INSERT_EXTRAS: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
+/// How many bytes it copies then
+pub(crate) const COPY_BASES: [u16; 24] =
+    [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
+pub(crate) const COPY_EXTRAS: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+/// Each 64 symbols of a command have eight numbers for the one and eight for the other, from these on.
+pub(crate) const INSERT_CELLS: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+pub(crate) const COPY_CELLS: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
+
+/// What comes next in a stream
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub(crate) enum Phase {
+    /// The window, at the start of the stream
+    Front,
+    /// A meta-block's length, and its codes
+    Heading,
+    /// Bytes that aren't data
+    Skipping,
+    /// Data as it is
+    Storing,
+    Command,
+    Literals,
+    Distance,
+    Copying,
+    /// The same from the dictionary
+    Borrowing,
+    /// Only zeros up to the end of the last byte
+    Closing,
+    Over,
+}
+
+/// Where a reader is in a stream
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Now {
+    pub phase: Phase,
+    /// The largest distance
+    pub window: usize,
+    /// Whether this is the last meta-block
+    pub is_last: bool,
+    /// How much of the meta-block's data no command has said yet
+    pub left: usize,
+    /// How many bytes are still to be skipped, stored, read as literals or copied
+    pub count: usize,
+    /// How many bytes to copy behind the literals
+    pub copy: usize,
+    /// Whether that is from the last distance
+    pub is_near: bool,
+    /// How far back the bytes are that are copied, or where they are in the dictionary
+    pub far: usize,
+    /// The last four distances, the last one first
+    pub first: usize,
+    pub second: usize,
+    pub third: usize,
+    pub fourth: usize,
+    pub literals: Turns,
+    pub commands: Turns,
+    pub distances: Turns,
+}
+
+/// Before each symbol: if its block is over, the next one starts.
+#[inline(always)]
+fn turn(kind: &Kind, turns: Turns, at: usize, input: Input) -> Result<(Turns, usize), Stop>
+    requires inside { at ≤ input.total }
+    ensures { specs.Says specs.same (specs.turn kind.now turns at input.bytes.now) result }
+    ensures inside { (it : _) → result ≡ Ok it → it.1 ≤ input.total }
+{
+    if turns.left == 0 {
+        return next_block(kind, turns, at, input);
+    }
+    Ok((Turns { this: turns.this, before: turns.before, left: turns.left - 1 }, at))
+}
+
+#[inline(never)]
+fn next_block(kind: &Kind, turns: Turns, at: usize, input: Input) -> Result<(Turns, usize), Stop>
+    requires inside { at ≤ input.total }
+    ensures { specs.Says specs.same (specs.next_block kind.now turns at input.bytes.now) result }
+    ensures inside { (it : _) → result ≡ Ok it → it.1 ≤ input.total }
+{
+    let Some((types, lengths)) = &kind.codes else {
+        return Ok((turns, at));
+    };
+    let (symbol, at) = types.symbol(at, input)?;
+    let this = match symbol {
+        0 => turns.before,
+        1 => if turns.this as usize + 1 >= kind.many { 0 } else { ((turns.this as usize + 1) % 256) as u8 },
+        _ => ((symbol - 2) % 256) as u8,
+    };
+    let (left, at) = block_length(lengths, at, input)?;
+    Ok((Turns { this, before: turns.this, left: left.saturating_sub(1) }, at))
+}
+
+/// Which of 64 codes a literal has, by the last byte and the one before it.
+#[inline(always)]
+fn context(mode: usize, last: usize, second: usize) -> usize
+    requires { (last < 256) × (second < 256) }
+    ensures { result ≡ specs.context mode last second }
+    ensures small { result < 2 ^ 32 }
+{
+    match mode {
+        0 => last % 64,
+        1 => last / 4,
+        2 => look(&LAST_IN_TEXT, last) | look(&SECOND_IN_TEXT, second),
+        _ => 8 * look(&MAGNITUDES, last) + look(&MAGNITUDES, second),
+    }
+}
+
+/// Reads literals that all have the same code, up to `end`, as long as each is in the quick table and eight bytes are there.
+#[inline(never)]
+fn run_plain(code: &Code, input: Input, out: &mut [u8], i: usize, end: usize, at: usize) -> (usize, usize)
+    requires { (i ≤ end) × (end ≤ length out.old) × (at ≤ input.total) }
+    ensures inside { (i ≤ result.0) × (result.0 ≤ end) × (result.1 ≤ input.total) }
+    ensures {
+        (meta : _) (this : ℕ) → meta.literal_map ≡ [] → get_elem? meta.literal_codes 0 ≡ some code.now
+        → specs.letters_on (result.0 - i) meta this (take i out.old) at input.bytes.now ≡ specs.got (take result.0 out.new) result.1
+    }
+{
+    let mut i = i;
+    let mut at = at;
+    while i < end && at / 8 + 8 <= input.bytes.len() {
+        let word = ahead(at, input);
+        let entry = code.entry(word);
+        if entry % 2 == 1 {
+            break;
+        }
+        out[i] = (entry / 32 % 256) as u8;
+        i += 1;
+        at += entry / 2 % 16;
+    }
+    (i, at)
+}
+
+/// The same for literals whose code depends on the two bytes before.
+#[inline(never)]
+fn run(meta: &Meta, this: usize, input: Input, out: &mut [u8], i: usize, end: usize, at: usize) -> (usize, usize)
+    requires { (i ≤ end) × (end ≤ length out.old) × (at ≤ input.total) × (this < 256) }
+    ensures inside { (i ≤ result.0) × (result.0 ≤ end) × (result.1 ≤ input.total) }
+    ensures {
+        specs.letters_on (result.0 - i) meta.now this (take i out.old) at input.bytes.now ≡ specs.got (take result.0 out.new) result.1
+    }
+{
+    let mode = look(&meta.modes, this);
+    let map = meta.literal_map.as_slice();
+    let codes = meta.literal_codes.as_slice();
+    let mut last = if i > 0 { out[i - 1] as usize } else { 0 };
+    let mut second = if i > 1 { out[i - 2] as usize } else { 0 };
+    let mut i = i;
+    let mut at = at;
+    while i < end && at / 8 + 8 <= input.bytes.len() {
+        let tree = look(map, 64 * this + context(mode, last, second));
+        if tree >= codes.len() {
+            break;
+        }
+        let word = ahead(at, input);
+        let entry = codes[tree].entry(word);
+        if entry % 2 == 1 {
+            break;
+        }
+        second = last;
+        last = entry / 32 % 256;
+        out[i] = last as u8;
+        i += 1;
+        at += entry / 2 % 16;
+    }
+    (i, at)
+}
+
+/// Where a reader is in a stream, and what it needs there
+#[derive(Drop)]
+pub(crate) struct Decoder {
+    pub now: Now,
+    pub meta: Meta,
+    /// How many bits were used
+    pub at: usize,
+}
+
+fn no_kind() -> Kind
+    ensures { result ≡ specs.nothing_yet }
+{
+    Kind { many: 1, codes: None }
+}
+
+impl Decoder {
+    /// At the start of a stream. It takes no memory.
+    pub fn new() -> Decoder
+        ensures { (lent out : List ℕ) → specs.place lent result out 0 ≡ specs.got (specs.start lent) 0 }
+    {
+        let turns = Turns { this: 0, before: 1, left: 0 };
+        Decoder {
+            now: Now {
+                phase: Phase::Front,
+                window: 0,
+                is_last: false,
+                left: 0,
+                count: 0,
+                copy: 0,
+                is_near: false,
+                far: 0,
+                first: 4,
+                second: 11,
+                third: 15,
+                fourth: 16,
+                literals: turns,
+                commands: turns,
+                distances: turns,
+            },
+            meta: Meta {
+                literals: no_kind(),
+                commands: no_kind(),
+                distances: no_kind(),
+                postfix: 0,
+                direct: 0,
+                modes: Vec::new(),
+                literal_map: Vec::new(),
+                distance_map: Vec::new(),
+                literal_codes: Vec::new(),
+                command_codes: Vec::new(),
+                distance_codes: Vec::new(),
+            },
+            at: 0,
+        }
+    }
+
+    /// Goes on as long as there are enough bytes, and room for any step. The data so far ends at `n` in `out`, and as much of it
+    /// stands there as a copy can reach; `lent` is the dictionary. It says where the data ends then, and whether more bytes are needed.
+    pub fn go(&mut self, bytes: &[u8], all: bool, lent: &[u8], out: &mut [u8], n: usize) -> Result<(usize, bool), Error>
+        requires { specs.Sound (specs.state lent.now self.old out.old n) self.old.at (8 * length bytes.now) × (n ≤ length out.old) }
+        ensures {
+            (it : _) → result ≡ Ok it → specs.Stops all bytes.now (specs.place lent.now self.old out.old n) (specs.place lent.now self.new out.new it.0) it.1
+        }
+        ensures room { (it : _) → result ≡ Ok it → (it.0 ≤ length out.old) × (it.1 ≡ false → (self.new.now.phase ≡ Over) ⊎ (length out.old < it.0 + 64)) }
+        ensures errors { (it : _) → result ≡ Err it → specs.Fails all bytes.now (specs.place lent.now self.old out.old n) it }
+    {
+        let Some(input) = Input::new(bytes) else {
+            return Err(Error::NoMemory);
+        };
+        let mut n = n;
+        while self.now.phase != Phase::Over && out.len() - n >= ROOM {
+            let done = match self.now.phase {
+                Phase::Command | Phase::Literals | Phase::Distance | Phase::Copying => self.data(input, lent, out, &mut n),
+                _ => self.other(input, all, lent, out, &mut n),
+            };
+            match done {
+                Ok(()) => {}
+                Err(Stop::Short) => return Ok((n, true)),
+                Err(Stop::Invalid) => return Err(Error::Invalid),
+                Err(Stop::NoMemory) => return Err(Error::NoMemory),
+            }
+        }
+        Ok((n, false))
+    }
+
+    /// One command, or the rest of it, as far as there is room
+    #[inline(always)]
+    fn data(&mut self, input: Input, lent: &[u8], out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { specs.Sound (specs.state lent.now self.old out.old n.old) self.old.at input.total }
+        requires room { n.old + 64 ≤ length out.old }
+        requires here { specs.is_data self.old.now.phase ≡ true }
+        ensures {
+            (all : _) → specs.Went 1 all input.bytes.now (specs.place lent.now self.old out.old n.old) (specs.place lent.now self.new out.new n.new) result
+        }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        if self.now.phase == Phase::Command {
+            self.command(input)?;
+        }
+        if self.now.phase == Phase::Literals {
+            self.literals(input, out, n)?;
+        }
+        if out.len() - *n < ROOM {
+            return Ok(());
+        }
+        if self.now.phase == Phase::Distance {
+            self.distance(input, lent, out, n)?;
+        }
+        if self.now.phase == Phase::Copying {
+            self.copy(out, n);
+        }
+        Ok(())
+    }
+
+    /// A step of any other kind
+    #[inline(never)]
+    fn other(&mut self, input: Input, all: bool, lent: &[u8], out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { specs.Sound (specs.state lent.now self.old out.old n.old) self.old.at input.total }
+        requires room { n.old + 64 ≤ length out.old }
+        requires here { specs.is_data self.old.now.phase ≡ false }
+        ensures { specs.Went 1 all input.bytes.now (specs.place lent.now self.old out.old n.old) (specs.place lent.now self.new out.new n.new) result }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        match self.now.phase {
+            Phase::Front => {
+                let (window, at) = window(self.at, input)?;
+                self.now.window = window;
+                self.now.phase = Phase::Heading;
+                self.at = at;
+                Ok(())
+            }
+            Phase::Heading => self.heading(input),
+            Phase::Skipping => self.skip(input),
+            Phase::Storing => self.store(input, out, n),
+            Phase::Borrowing => {
+                self.borrow(lent, out, n);
+                Ok(())
+            }
+            Phase::Closing => self.close(input, all),
+            _ => Ok(()),
+        }
+    }
+
+    /// Behind a meta-block
+    fn behind(&mut self)
+        ensures { (lent out : List ℕ) (n : ℕ) → specs.place lent self.new out n ≡ specs.got (specs.ended (specs.state lent self.old out n)) self.old.at }
+    {
+        self.now.phase = if self.now.is_last { Phase::Closing } else { Phase::Heading };
+    }
+
+    fn heading(&mut self, input: Input) -> Result<(), Stop>
+        requires inside { self.old.at ≤ input.total }
+        ensures {
+            (lent out : List ℕ) (n : ℕ)
+            → specs.Took (specs.heading (specs.state lent self.old out n) self.old.at input.bytes.now) (specs.place lent self.old out n) (specs.place lent self.new out n) result
+        }
+    {
+        let (is_last, at) = bits(1, self.at, input)?;
+        let (is_empty, at) = if is_last == 1 { bits(1, at, input)? } else { (0, at) };
+        if is_empty == 1 {
+            self.now.phase = Phase::Closing;
+            self.at = at;
+            return Ok(());
+        }
+        let (n, at) = bits(2, at, input)?;
+        if n == 3 {
+            let (len, at) = skipped(at, input)?;
+            self.now.is_last = is_last == 1;
+            self.now.count = len;
+            self.now.phase = Phase::Skipping;
+            self.at = at;
+            return Ok(());
+        }
+        let (len, at) = size(4 + n, 4, 4, at, input)?;
+        let (is_stored, at) = if is_last == 1 { (0, at) } else { bits(1, at, input)? };
+        if is_stored == 1 {
+            let at = align(at, input)?;
+            self.now.is_last = false;
+            self.now.count = len;
+            self.now.phase = Phase::Storing;
+            self.at = at;
+            return Ok(());
+        }
+        let (head, at) = head(at, input)?;
+        self.meta = head.meta;
+        self.now.literals = head.literals;
+        self.now.commands = head.commands;
+        self.now.distances = head.distances;
+        self.now.is_last = is_last == 1;
+        self.now.left = len;
+        self.now.phase = Phase::Command;
+        self.at = at;
+        Ok(())
+    }
+
+    fn skip(&mut self, input: Input) -> Result<(), Stop>
+        requires inside { self.old.at ≤ input.total }
+        requires here { self.old.now.phase ≡ Skipping }
+        ensures {
+            (all : _) (lent out : List ℕ) (n : ℕ) → specs.Went 1 all input.bytes.now (specs.place lent self.old out n) (specs.place lent self.new out n) result
+        }
+    {
+        if self.now.count == 0 {
+            self.behind();
+            return Ok(());
+        }
+        let there = input.total.saturating_sub(self.at) / 8;
+        if there == 0 {
+            return Err(Stop::Short);
+        }
+        let k = if there < self.now.count { there } else { self.now.count };
+        self.now.count -= k;
+        self.at += 8 * k;
+        Ok(())
+    }
+
+    fn store(&mut self, input: Input, out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { (lent : List ℕ) × specs.Sound (specs.state lent self.old out.old n.old) self.old.at input.total }
+        requires room { n.old + 64 ≤ length out.old }
+        requires here { self.old.now.phase ≡ Storing }
+        ensures {
+            (lent : List ℕ) (all : _) → specs.Went 1 all input.bytes.now (specs.place lent self.old out.old n.old) (specs.place lent self.new out.new n.new) result
+        }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        if self.now.count == 0 {
+            self.behind();
+            return Ok(());
+        }
+        let there = input.total.saturating_sub(self.at) / 8;
+        if there == 0 {
+            return Err(Stop::Short);
+        }
+        let k = if there < self.now.count { there } else { self.now.count };
+        let room = out.len() - *n;
+        let k = if room < k { room } else { k };
+        let from = self.at / 8;
+        out.split_at_mut(*n).1.split_at_mut(k).0.copy_from_slice(input.bytes.split_at(from).1.split_at(k).0);
+        *n += k;
+        self.now.count -= k;
+        self.at += 8 * k;
+        Ok(())
+    }
+
+    /// How many literals come, and how many bytes to copy then
+    fn command(&mut self, input: Input) -> Result<(), Stop>
+        requires inside { self.old.at ≤ input.total }
+        ensures {
+            (lent out : List ℕ) (n : ℕ)
+            → specs.Took (specs.command (specs.state lent self.old out n) self.old.at input.bytes.now) (specs.place lent self.old out n) (specs.place lent self.new out n) result
+        }
+    {
+        if self.now.left == 0 {
+            self.behind();
+            return Ok(());
+        }
+        let (turns, at) = turn(&self.meta.commands, self.now.commands, self.at, input)?;
+        let this = turns.this as usize;
+        if this >= self.meta.command_codes.len() {
+            return Err(Stop::Invalid);
+        }
+        let (symbol, at) = self.meta.command_codes[this].symbol(at, input)?;
+        let insert = look(&INSERT_CELLS, symbol / 64) + symbol / 8 % 8;
+        let copy = look(&COPY_CELLS, symbol / 64) + symbol % 8;
+        let ((x, y), at) = two(look(&INSERT_EXTRAS, insert), look(&COPY_EXTRAS, copy), at, input)?;
+        let count = look_wide(&INSERT_BASES, insert) + x;
+        if count > self.now.left {
+            return Err(Stop::Invalid);
+        }
+        self.now.commands = turns;
+        self.now.left -= count;
+        self.now.count = count;
+        self.now.copy = look_wide(&COPY_BASES, copy) + y;
+        self.now.is_near = symbol < 128;
+        self.now.phase = Phase::Literals;
+        self.at = at;
+        Ok(())
+    }
+
+    fn literals(&mut self, input: Input, out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { (lent : List ℕ) × specs.Sound (specs.state lent self.old out.old n.old) self.old.at input.total }
+        requires room { n.old + 64 ≤ length out.old }
+        requires here { self.old.now.phase ≡ Literals }
+        ensures {
+            (lent : List ℕ) (all : _) → specs.Went 1 all input.bytes.now (specs.place lent self.old out.old n.old) (specs.place lent self.new out.new n.new) result
+        }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        if self.now.count > 0 {
+            self.some(input, out, n)?;
+        }
+        if self.now.count == 0 {
+            if self.now.left == 0 {
+                self.behind();
+            } else {
+                self.now.phase = Phase::Distance;
+            }
+        }
+        Ok(())
+    }
+
+    fn some(&mut self, input: Input, out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { (lent : List ℕ) × specs.Sound (specs.state lent self.old out.old n.old) self.old.at input.total }
+        requires room { n.old + 64 ≤ length out.old }
+        requires here { (self.old.now.phase ≡ Literals) × (0 < self.old.now.count) }
+        ensures {
+            (lent : List ℕ) (all : _) → specs.Went 1 all input.bytes.now (specs.place lent self.old out.old n.old) (specs.place lent self.new out.new n.new) result
+        }
+        ensures still { self.new.now.phase ≡ self.old.now.phase }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        // As many as there are of the same block, and room for
+        let turns = self.now.literals;
+        let most = if self.now.count < turns.left { self.now.count } else { turns.left };
+        let most = if most < out.len() - *n { most } else { out.len() - *n };
+        let (i, at) = if self.meta.literal_map.is_empty() && self.meta.literal_codes.len() > 0 {
+            run_plain(&self.meta.literal_codes[0], input, out, *n, *n + most, self.at)
+        } else {
+            run(&self.meta, turns.this as usize, input, out, *n, *n + most, self.at)
+        };
+        let made = i - *n;
+        *n = i;
+        self.at = at;
+        self.now.count -= made;
+        self.now.literals.left -= made;
+        if self.now.count == 0 || *n >= out.len() { Ok(()) } else { self.literal(input, out, n) }
+    }
+
+    /// Any literal, whatever comes before it
+    fn literal(&mut self, input: Input, out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { (self.old.at ≤ input.total) × (n.old < length out.old) × (0 < self.old.now.count) }
+        ensures {
+            (lent : List ℕ)
+            → specs.Took (specs.literal (specs.state lent self.old out.old n.old) self.old.at input.bytes.now)
+                (specs.place lent self.old out.old n.old) (specs.place lent self.new out.new n.new) result
+        }
+        ensures still { self.new.now.phase ≡ self.old.now.phase }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        let last = if *n > 0 { out[*n - 1] as usize } else { 0 };
+        let second = if *n > 1 { out[*n - 2] as usize } else { 0 };
+        let (turns, at) = turn(&self.meta.literals, self.now.literals, self.at, input)?;
+        let this = turns.this as usize;
+        let tree = look(&self.meta.literal_map, 64 * this + context(look(&self.meta.modes, this), last, second));
+        if tree >= self.meta.literal_codes.len() {
+            return Err(Stop::Invalid);
+        }
+        let (symbol, at) = self.meta.literal_codes[tree].symbol(at, input)?;
+        out[*n] = (symbol % 256) as u8;
+        *n += 1;
+        self.now.count -= 1;
+        self.now.literals = turns;
+        self.at = at;
+        Ok(())
+    }
+
+    /// How far back to copy from, or which word to take instead
+    fn distance(&mut self, input: Input, lent: &[u8], out: &mut [u8], n: &mut usize) -> Result<(), Stop>
+        requires { specs.Sound (specs.state lent.now self.old out.old n.old) self.old.at input.total }
+        requires room { n.old + 64 ≤ length out.old }
+        ensures {
+            specs.Took (specs.distance (specs.state lent.now self.old out.old n.old) self.old.at input.bytes.now)
+                (specs.place lent.now self.old out.old n.old) (specs.place lent.now self.new out.new n.new) result
+        }
+        ensures still { (self.new.now.phase ≡ Copying) ⊎ (self.new.now.phase ≡ Borrowing) → n.new ≡ n.old }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        if self.now.is_near {
+            return self.reach(self.now.first, false, self.now.distances, self.at, lent, out, n);
+        }
+        let (turns, at) = turn(&self.meta.distances, self.now.distances, self.at, input)?;
+        let group = if self.now.copy > 4 { 3 } else { self.now.copy.saturating_sub(2) };
+        let tree = look(&self.meta.distance_map, 4 * turns.this as usize + group);
+        if tree >= self.meta.distance_codes.len() {
+            return Err(Stop::Invalid);
+        }
+        let (symbol, at) = self.meta.distance_codes[tree].symbol(at, input)?;
+        let (far, at) = if symbol < 16 { (self.again(symbol), at) } else { self.far(symbol - 16, at, input)? };
+        self.reach(far, symbol != 0, turns, at, lent, out, n)
+    }
+
+    /// Goes `far` back, if there are so many bytes. The dictionary stands in front of them, and the words in front of that.
+    #[inline(always)]
+    fn reach(
+        &mut self, far: usize, is_new: bool, turns: Turns, at: usize, lent: &[u8], out: &mut [u8], n: &mut usize
+    ) -> Result<(), Stop>
+        requires room { n.old + 64 ≤ length out.old }
+        ensures {
+            specs.Took (specs.reach (specs.state lent.now self.old out.old n.old) far is_new turns at)
+                (specs.place lent.now self.old out.old n.old) (specs.place lent.now self.new out.new n.new) result
+        }
+        ensures still { (self.new.now.phase ≡ Copying) ⊎ (self.new.now.phase ≡ Borrowing) → n.new ≡ n.old }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        let most = if self.now.window < *n { self.now.window } else { *n };
+        if far == 0 {
+            return Err(Stop::Invalid);
+        }
+        if far > most && far - most > lent.len() {
+            let Some(end) = word(self.now.copy, far - most - lent.len() - 1, self.now.left, out, *n) else {
+                return Err(Stop::Invalid);
+            };
+            self.now.left -= end - *n;
+            *n = end;
+            self.now.phase = Phase::Command;
+        } else {
+            if self.now.copy > self.now.left {
+                return Err(Stop::Invalid);
+            }
+            self.now.left -= self.now.copy;
+            self.now.count = self.now.copy;
+            if is_new {
+                self.now.fourth = self.now.third;
+                self.now.third = self.now.second;
+                self.now.second = self.now.first;
+                self.now.first = far;
+            }
+            if far > most {
+                self.now.far = lent.len() - (far - most);
+                self.now.phase = Phase::Borrowing;
+            } else {
+                self.now.far = far;
+                self.now.phase = Phase::Copying;
+            }
+        }
+        self.now.distances = turns;
+        self.at = at;
+        Ok(())
+    }
+
+    /// Copies from the dictionary, as much as there is room for. Behind its end it goes on with the first bytes in reach.
+    #[inline(never)]
+    fn borrow(&mut self, lent: &[u8], out: &mut [u8], n: &mut usize)
+        requires room { n.old + 64 ≤ length out.old }
+        requires { (self.old.now.phase ≡ Borrowing) × (self.old.now.far ≤ length lent.now) }
+        ensures {
+            (all : _) (bytes : List ℕ)
+            → specs.Reaches 1 all bytes (specs.place lent.now self.old out.old n.old) (specs.place lent.now self.new out.new n.new)
+        }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        let there = lent.len() - self.now.far;
+        let room = out.len() - *n;
+        let k = if self.now.count < there { self.now.count } else { there };
+        let k = if room < k { room } else { k };
+        out.split_at_mut(*n).1.split_at_mut(k).0.copy_from_slice(lent.split_at(self.now.far).1.split_at(k).0);
+        *n += k;
+        self.now.count -= k;
+        self.now.far += k;
+        if self.now.count == 0 {
+            self.now.phase = Phase::Command;
+        } else if k == there {
+            self.now.far = if self.now.window < *n { self.now.window } else { *n };
+            self.now.phase = Phase::Copying;
+        }
+    }
+
+    /// One of the last distances, or one close to it. 0 stands for none.
+    fn again(&self, symbol: usize) -> usize
+        requires { (self.now.now.first < 2 ^ 63 + 2 ^ 32) × (self.now.now.second < 2 ^ 63 + 2 ^ 32) × (symbol < 16) }
+        ensures { result ≡ specs.again self.now.now symbol }
+    {
+        let now = &self.now;
+        match symbol {
+            0 => now.first,
+            1 => now.second,
+            2 => now.third,
+            3 => now.fourth,
+            4 => now.first.saturating_sub(1),
+            5 => now.first + 1,
+            6 => now.first.saturating_sub(2),
+            7 => now.first + 2,
+            8 => now.first.saturating_sub(3),
+            9 => now.first + 3,
+            10 => now.second.saturating_sub(1),
+            11 => now.second + 1,
+            12 => now.second.saturating_sub(2),
+            13 => now.second + 2,
+            14 => now.second.saturating_sub(3),
+            _ => now.second + 3,
+        }
+    }
+
+    /// The distance that any other symbol stands for, with the bits behind it.
+    #[inline(always)]
+    fn far(&self, code: usize, at: usize, input: Input) -> Result<(usize, usize), Stop>
+        requires { (self.now.meta.postfix ≤ 3) × (self.now.meta.direct ≤ 120) }
+        requires inside { at ≤ input.total }
+        ensures { specs.Says specs.same (specs.far_of self.now.meta code at input.bytes.now) result }
+        ensures inside { (it : _) → result ≡ Ok it → it.1 ≤ input.total }
+    {
+        let direct = self.meta.direct;
+        if code < direct {
+            return Ok((code + 1, at));
+        }
+        let postfix = self.meta.postfix;
+        let code = code - direct;
+        let extra = 1 + (code >> (postfix + 1));
+        if extra > 24 {
+            return Err(Stop::Invalid);
+        }
+        let (x, at) = bits(extra, at, input)?;
+        let base = ((2 + (code >> postfix) % 2) << extra) - 4;
+        Ok((((base + x) << postfix) + (code & ((1 << postfix) - 1)) + direct + 1, at))
+    }
+
+    /// Copies as much as there is room for.
+    #[inline(always)]
+    fn copy(&mut self, out: &mut [u8], n: &mut usize)
+        requires room { n.old + 64 ≤ length out.old }
+        requires { (self.old.now.phase ≡ Copying) × (1 ≤ self.old.now.far) × (self.old.now.far ≤ n.old) }
+        ensures {
+            (lent : List ℕ) (all : _) (bytes : List ℕ) → specs.Reaches 1 all bytes (specs.place lent self.old out.old n.old) (specs.place lent self.new out.new n.new)
+        }
+        ensures inside { (n.old ≤ n.new) × (n.new ≤ length out.old) }
+    {
+        let room = out.len() - *n - 16;
+        let k = if self.now.count < room { self.now.count } else { room };
+        repeat(out, *n, self.now.far, k);
+        *n += k;
+        self.now.count -= k;
+        if self.now.count == 0 {
+            self.now.phase = Phase::Command;
+        }
+    }
+
+    fn close(&mut self, input: Input, all: bool) -> Result<(), Stop>
+        requires inside { self.old.at ≤ input.total }
+        ensures {
+            (lent out : List ℕ) (n : ℕ)
+            → specs.Took (specs.close all (specs.state lent self.old out n) self.old.at input.bytes.now) (specs.place lent self.old out n) (specs.place lent self.new out n) result
+        }
+    {
+        let at = align(self.at, input)?;
+        if at != input.total {
+            return Err(Stop::Invalid);
+        }
+        if !all {
+            return Err(Stop::Short);
+        }
+        self.at = at;
+        self.now.phase = Phase::Over;
+        Ok(())
+    }
+}
+
+/// Puts `count` bytes at `at`. Each is the one `far` before it, so they can repeat what this just wrote. It writes up to 16 bytes
+/// more.
+#[inline(always)]
+fn repeat(out: &mut [u8], at: usize, far: usize, count: usize)
+    requires { (1 ≤ far) × (far ≤ at) × (at + count + 16 ≤ length out.old) }
+    ensures { take (at + count) out.new ≡ specs.copied count far (take at out.old) }
+{
+    // Bytes that repeat after `far` also repeat after any multiple of it, once there are enough of them.
+    let (step, near) = if far >= 16 { (far, 0) } else { nearby(out, at, far, count) };
+    let mut i = near;
+    while i < count {
+        let chunk: [u8; 16] = *chunk_at_mut(out, at + i - step);
+        *chunk_at_mut(out, at + i) = chunk;
+        i += 16;
+    }
+}
+
+/// The first of them if `far` is less than 16, and a multiple of it that isn't.
+#[inline(never)]
+fn nearby(out: &mut [u8], at: usize, far: usize, count: usize) -> (usize, usize)
+    requires { (1 ≤ far) × (far < 16) × (far ≤ at) × (at + count + 16 ≤ length out.old) }
+    ensures { take (at + result.1) out.new ≡ specs.copied result.1 far (take at out.old) }
+    ensures steps { (16 ≤ result.0) × (result.0 < 32) × (result.0 % far ≡ 0) × (result.1 ≤ count) × (result.1 < count → result.0 ≤ result.1 + far) }
+{
+    let step = far * (15 / far + 1);
+    let near = if step - far < count { step - far } else { count };
+    let mut i = 0;
+    while i < near {
+        out[at + i] = out[at + i - far];
+        i += 1;
+    }
+    (step, near)
+}
