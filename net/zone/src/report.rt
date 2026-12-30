@@ -1,0 +1,754 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What `checkzone` and `compilezone` write, in BIND 9.20's words and layout, into the caller's buffer. No IO.
+//!
+//! - **Records:** `named-compilezone`'s "full" style. The owner, then TTL, class and type each indented to column
+//!   46, and the data to column 64. Indenting writes tabs to the last tab stop before the column, then spaces; a
+//!   field already past its column gets one space, or a tab if a tab stop is just ahead. Each RRSIG set is
+//!   followed by `; resign=` and its earliest expiration.
+//! - **Messages:** `FILE:LINE: ...` for what is found while reading, some with BIND's `dns_master_load:` or
+//!   `dns_rdata_fromtext:` before them; `zone ORIGIN/IN: ...` for what is found in the loaded zone. Names are
+//!   written without their final dot, as BIND writes them there.
+
+use crate::checks::{Code, Finding};
+use crate::{Fault, What, Zone};
+use dnswire::Why;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let mut n = at;
+    for k in 0..bytes.len() {
+        if n >= out.len() {
+            break;
+        }
+        out[n] = bytes[k];
+        n += 1;
+    }
+    if n > out.len() { out.len() } else { n }
+}
+
+pub(crate) fn put_number(out: &mut [u8], at: usize, v: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut rest = v;
+    let mut first: usize = 19;
+    for k in 0..20 {
+        digits[19 - k] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            first = 19 - k;
+            break;
+        }
+    }
+    match digits.get(first..) {
+        Some(d) => put(out, at, d),
+        None => at,
+    }
+}
+
+fn put_padded(out: &mut [u8], at: usize, v: u64, width: usize) -> usize {
+    let mut n = at;
+    let mut digits: usize = 1;
+    let mut rest = v / 10;
+    for _ in 0..20 {
+        if rest == 0 {
+            break;
+        }
+        digits = digits.saturating_add(1);
+        rest /= 10;
+    }
+    for _ in 0..20 {
+        if digits >= width {
+            break;
+        }
+        n = put(out, n, b"0");
+        digits = digits.saturating_add(1);
+    }
+    put_number(out, n, v)
+}
+
+/// A name as dig writes it, with its final dot unless `dot` is false (the root stays `.`).
+fn put_name(out: &mut [u8], at: usize, wire: &[u8], dot: bool) -> usize {
+    let mut text = [0u8; 1100];
+    let n = dnswire::name_to_text(wire, &mut text);
+    let Some(t) = text.get(..n) else { return at };
+    let t = if !dot && t.len() > 1 {
+        match t.get(..t.len() - 1) {
+            Some(s) => s,
+            None => t,
+        }
+    } else {
+        t
+    };
+    put(out, at, t)
+}
+
+/// One record in `named-compilezone`'s full style, with its newline.
+pub fn record_line(owner: &[u8], ttl: u32, class: u16, kind: u16, data: &[u8], out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    // The column counts tabs as reaching the next stop, so it is tracked apart from the bytes written.
+    let mut col: usize;
+    let mut n = put_name(out, 0, owner, true);
+    col = n;
+    let mut field = [0u8; 64];
+    // TTL.
+    let (t_tabs, t_spaces, to) = steps(col, 46);
+    n = put_steps(out, n, t_tabs, t_spaces);
+    col = to;
+    let len = put_number(&mut field, 0, ttl as u64);
+    n = put(out, n, field.get(..len).unwrap_or(b""));
+    col = col.saturating_add(len);
+    // Class.
+    let (c_tabs, c_spaces, to) = steps(col, 46);
+    n = put_steps(out, n, c_tabs, c_spaces);
+    col = to;
+    let cl = match dnswire::class_name(class) {
+        Some(name) => put(&mut field, 0, name),
+        None => {
+            let m = put(&mut field, 0, b"CLASS");
+            put_number(&mut field, m, class as u64)
+        }
+    };
+    n = put(out, n, field.get(..cl).unwrap_or(b""));
+    col = col.saturating_add(cl);
+    // Type.
+    let (y_tabs, y_spaces, to) = steps(col, 46);
+    n = put_steps(out, n, y_tabs, y_spaces);
+    col = to;
+    let ty = match dnswire::type_name(kind) {
+        Some(name) => put(&mut field, 0, name),
+        None => {
+            let m = put(&mut field, 0, b"TYPE");
+            put_number(&mut field, m, kind as u64)
+        }
+    };
+    n = put(out, n, field.get(..ty).unwrap_or(b""));
+    col = col.saturating_add(ty);
+    // Data.
+    let (d_tabs, d_spaces, _) = steps(col, 64);
+    n = put_steps(out, n, d_tabs, d_spaces);
+    if let Some(rest) = out.get_mut(n..) {
+        let d = dnswire::rdata_to_text(kind, data, rest);
+        n = n.saturating_add(d);
+    }
+    let n = put(out, n, b"\n");
+    if n > out.len() { out.len() } else { n }
+}
+
+/// BIND's indent from column `from` to `to`: (tabs, spaces, the column reached).
+fn steps(from: usize, to: usize) -> (usize, usize, usize) {
+    let to = if to < from.saturating_add(1) { from.saturating_add(1) } else { to };
+    let tabs = (to / 8).saturating_sub(from / 8);
+    let spaces = if tabs > 0 { to % 8 } else { to.saturating_sub(from) };
+    (tabs, spaces, to)
+}
+
+fn put_steps(out: &mut [u8], at: usize, tabs: usize, spaces: usize) -> usize {
+    let mut n = at;
+    for k in 0..16 {
+        if k >= tabs {
+            break;
+        }
+        n = put(out, n, b"\t");
+    }
+    for k in 0..128 {
+        if k >= spaces {
+            break;
+        }
+        n = put(out, n, b" ");
+    }
+    n
+}
+
+/// `; resign=YYYYMMDDHHMMSS`, with its newline.
+pub fn resign_line(seconds: u32, out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let (year, month, day, hour, minute, second) = dnswire::civil(seconds as u64);
+    let n = put(out, 0, b"; resign=");
+    let n = put_padded(out, n, year, 4);
+    let n = put_padded(out, n, month, 2);
+    let n = put_padded(out, n, day, 2);
+    let n = put_padded(out, n, hour, 2);
+    let n = put_padded(out, n, minute, 2);
+    let n = put_padded(out, n, second, 2);
+    put(out, n, b"\n")
+}
+
+/// `FILE:LINE: `.
+fn put_at(out: &mut [u8], at: usize, file: &[u8], line: usize) -> usize {
+    let n = put(out, at, file);
+    let n = put(out, n, b":");
+    let n = put_number(out, n, line as u64);
+    put(out, n, b": ")
+}
+
+/// `zone ORIGIN/IN: `.
+fn put_zone(out: &mut [u8], at: usize, origin: &[u8]) -> usize {
+    let n = put(out, at, b"zone ");
+    let n = put_name(out, n, origin, false);
+    put(out, n, b"/IN: ")
+}
+
+/// What is found while reading, before the zone is loaded.
+#[derive(Clone, Copy, Drop)]
+pub enum Note<'a> {
+    OutOfZone { owner: &'a [u8] },
+    /// The first record after `$ORIGIN` leaves its owner out: it is the last one written, under the old origin.
+    InheritedOwner { owner: &'a [u8], origin: &'a [u8] },
+    SoaMinimum,
+    Rfc1035Ttl,
+    TtlCapped { ttl: u32 },
+    SignatureExpired,
+    NoFinalNewline,
+}
+
+/// A note, with its newline.
+pub fn note_line(file: &[u8], line: usize, note: Note<'_>, out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let n = match note {
+        Note::TtlCapped { ttl } => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            let n = put(out, n, b"$TTL ");
+            let n = put_number(out, n, ttl as u64);
+            put(out, n, b" > MAXTTL, setting $TTL to 0")
+        }
+        Note::OutOfZone { owner } => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"ignoring out-of-zone data (");
+            let n = put_name(out, n, owner, false);
+            put(out, n, b")")
+        }
+        Note::InheritedOwner { owner, origin } => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"record with inherited owner (");
+            let n = put_name(out, n, owner, false);
+            let n = put(out, n, b") immediately after $ORIGIN (");
+            let n = put_name(out, n, origin, false);
+            put(out, n, b")")
+        }
+        Note::SoaMinimum => {
+            let n = put_at(out, 0, file, line);
+            put(out, n, b"no TTL specified; using SOA MINTTL instead")
+        }
+        Note::Rfc1035Ttl => {
+            let n = put_at(out, 0, file, line);
+            put(out, n, b"using RFC1035 TTL semantics")
+        }
+        Note::SignatureExpired => {
+            let n = put_at(out, 0, file, line);
+            put(out, n, b"signature has expired")
+        }
+        Note::NoFinalNewline => {
+            let n = put_at(out, 0, file, line);
+            put(out, n, b"file does not end with newline")
+        }
+    };
+    put(out, n, b"\n")
+}
+
+/// Why BIND says loading failed, after `loading from master file FILE failed: `. `word` is what the error is about.
+pub fn failure_reason(what: &What, word: &[u8]) -> &'static [u8] {
+    match what {
+        What::Unbalanced | What::UnbalancedAtEnd => b"unbalanced parentheses",
+        What::Quote => b"unbalanced quotes",
+        What::LineTooLong => b"ran out of space",
+        What::NoOwner => b"no owner",
+        What::Name => name_reason(word),
+        What::Directive | What::Word => b"syntax error",
+        What::Extra => b"extra input text",
+        What::Ttl => b"bad ttl",
+        What::Class => b"bad class",
+        What::Type => b"unknown class/type",
+        What::Meta { .. } | What::Reserved { .. } => b"invalid use of a meta type",
+        What::Obsolete { .. } => b"obsolete",
+        What::Missing => b"unexpected end of input",
+        What::NoTtl => b"no ttl",
+        What::Data { error, kind, .. } => data_reason(error.why, *kind, word),
+        What::Generate(f) => match f {
+            Fault::NoTtl => b"no ttl",
+            Fault::Range | Fault::Format => b"syntax error",
+            Fault::Type => b"unknown class/type",
+            Fault::Meta | Fault::Reserved => b"invalid use of a meta type",
+            Fault::Space => b"ran out of space",
+            Fault::OutOfRange => b"out of range",
+            Fault::Name => name_reason(word),
+            Fault::Data { error, kind } => data_reason(error.why, *kind, word),
+            Fault::Parens | Fault::ParensAround => b"unbalanced parentheses",
+            Fault::Quote => b"unexpected end of input",
+        },
+    }
+}
+
+/// What is wrong with a name's text, in BIND's words: the first fault from the left, or that the name is too long.
+fn name_reason(text: &[u8]) -> &'static [u8] {
+    // The label's length so far; the digits of a `\DDD` still to come, and its value.
+    let mut run: usize = 0;
+    let mut escaped = false;
+    let mut digits: usize = 0;
+    let mut value: u32 = 0;
+    for i in 0..text.len() {
+        let c = text[i];
+        let is_digit = c >= b'0' && c <= b'9';
+        if digits > 0 {
+            if !is_digit {
+                return b"bad escape";
+            }
+            value = value.saturating_mul(10).saturating_add((c - b'0') as u32);
+            digits -= 1;
+            if digits > 0 {
+                continue;
+            }
+            if value > 255 {
+                return b"bad escape";
+            }
+        } else if escaped {
+            escaped = false;
+            if is_digit {
+                value = (c - b'0') as u32;
+                digits = 2;
+                continue;
+            }
+        } else if c == b'\\' {
+            escaped = true;
+            continue;
+        } else if c == b'.' {
+            if run == 0 {
+                return b"empty label";
+            }
+            run = 0;
+            continue;
+        }
+        run = run.saturating_add(1);
+        if run > 63 {
+            return b"label too long";
+        }
+    }
+    if escaped || digits > 0 { b"unexpected end of input" } else { b"ran out of space" }
+}
+
+/// BIND's words for a record's data that can't be read.
+fn data_reason(why: Why, kind: u16, word: &[u8]) -> &'static [u8] {
+    match why {
+        Why::Missing => b"unexpected end of input",
+        Why::Extra => b"extra input text",
+        Why::Quote => b"unbalanced quotes",
+        Why::Escape => b"bad escape",
+        Why::Number => if all_digits(word) { b"out of range" } else { b"not a valid number" },
+        Why::Name => name_reason(word),
+        Why::Address => if kind == 28 { b"bad IPv6 address" } else { b"bad dotted quad" },
+        Why::Hex => b"bad hex encoding",
+        Why::Base64 => b"bad base64 encoding",
+        Why::Base32 => b"bad base32 encoding",
+        Why::Type => b"unknown class/type",
+        Why::StringTooLong => b"syntax error",
+        Why::Parameter => b"syntax error",
+        Why::Generic => b"bad unknown-format data",
+        // A type with a name has a text form in BIND, though not here.
+        Why::NoTextForm => if dnswire::type_name(kind).is_some() { b"not implemented" } else { b"unknown class/type" },
+        Why::TooLong => b"ran out of space",
+    }
+}
+
+fn all_digits(word: &[u8]) -> bool {
+    for i in 0..word.len() {
+        if word[i] < b'0' || word[i] > b'9' {
+            return false;
+        }
+    }
+    !word.is_empty()
+}
+
+/// `dns_rdata_fromtext: FILE:LINE: near 'WORD': `, or where the line or the file ends.
+fn put_near(out: &mut [u8], file: &[u8], line: usize, word: &[u8], at_end: bool) -> usize {
+    let n = put(out, 0, b"dns_rdata_fromtext: ");
+    let n = put_at(out, n, file, line);
+    if word.is_empty() {
+        put(out, n, if at_end { b"near eof: ".as_slice() } else { b"near eol: ".as_slice() })
+    } else {
+        let n = put(out, n, b"near '");
+        let n = put(out, n, word);
+        put(out, n, b"': ")
+    }
+}
+
+fn put_type(out: &mut [u8], at: usize, kind: u16) -> usize {
+    match dnswire::type_name(kind) {
+        Some(name) => put(out, at, name),
+        None => {
+            let n = put(out, at, b"TYPE");
+            put_number(out, n, kind as u64)
+        }
+    }
+}
+
+/// `$GENERATE: FILE:LINE: REASON`.
+fn put_generate(out: &mut [u8], at: usize, file: &[u8], line: usize, reason: &[u8]) -> usize {
+    let n = put(out, at, b"$GENERATE: ");
+    let n = put_at(out, n, file, line);
+    put(out, n, reason)
+}
+
+/// What `read_error_line` writes for a `$GENERATE`. BIND names the data it made by a buffer's address, which
+/// says nothing: the file and line stand there instead.
+fn generate_line(file: &[u8], line: usize, what: &What, fault: &Fault, word: &[u8], out: &mut [u8]) -> usize {
+    let reason = failure_reason(what, word);
+    match fault {
+        Fault::NoTtl => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, b"no TTL specified")
+        }
+        Fault::Range | Fault::Type | Fault::Meta => {
+            let n = put_generate(out, 0, file, line, match fault {
+                Fault::Range => b"invalid range '".as_slice(),
+                Fault::Type => b"unknown RR type '".as_slice(),
+                _ => b"meta RR type '".as_slice(),
+            });
+            let n = put(out, n, word);
+            put(out, n, b"'")
+        }
+        Fault::Format | Fault::Space | Fault::OutOfRange | Fault::Name => put_generate(out, 0, file, line, reason),
+        Fault::Data { .. } | Fault::Reserved | Fault::Parens => {
+            let n = put_near(out, file, line, word, true);
+            let n = put(out, n, reason);
+            let n = put(out, n, b"\n");
+            put_generate(out, n, file, line, reason)
+        }
+        Fault::ParensAround | Fault::Quote => {
+            let n = put(out, 0, b"dns_rdata_fromtext: ");
+            let n = put_at(out, n, file, line);
+            let n = put(out, n, reason);
+            let n = put(out, n, b"\n");
+            put_generate(out, n, file, line, reason)
+        }
+    }
+}
+
+/// An error found while reading, as BIND writes it, with its newline. `word` is the text it is about.
+pub fn read_error_line(file: &[u8], line: usize, what: &What, word: &[u8], out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let n = match what {
+        What::Unbalanced => {
+            let n = put(out, 0, b"dns_rdata_fromtext: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, b"unbalanced parentheses")
+        }
+        What::UnbalancedAtEnd => {
+            let n = put(out, 0, b"dns_rdata_fromtext: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, b"near eof: unbalanced parentheses")
+        }
+        What::Quote => {
+            let n = put(out, 0, b"dns_rdata_fromtext: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, b"unbalanced quotes")
+        }
+        What::NoOwner => {
+            let n = put_at(out, 0, file, line);
+            put(out, n, b"no current owner name")
+        }
+        What::Name => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, name_reason(word))
+        }
+        What::Directive => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            let n = put(out, n, b"unknown $ directive '");
+            let n = put(out, n, word);
+            put(out, n, b"'")
+        }
+        What::Generate(f) => generate_line(file, line, what, f, word, out),
+        What::Meta { kind } | What::Obsolete { kind } => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"type '");
+            let n = put_type(out, n, *kind);
+            let n = put(out, n, b"': ");
+            put(out, n, failure_reason(what, word))
+        }
+        What::Reserved { at_end } => {
+            let n = put_near(out, file, line, word, *at_end);
+            put(out, n, failure_reason(what, word))
+        }
+        What::NoTtl => {
+            let n = put_at(out, 0, file, line);
+            put(out, n, b"no TTL specified; zone rejected")
+        }
+        What::Class => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"class '");
+            let n = put(out, n, word);
+            put(out, n, b"' != zone class 'IN'")
+        }
+        What::Type => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"unknown RR type '");
+            let n = put(out, n, word);
+            put(out, n, b"'")
+        }
+        What::Missing => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, b"unexpected end of line")
+        }
+        What::Data { error, kind, at_end, .. } => {
+            // BIND decodes hex and base64 once it has read the whole line.
+            let near: &[u8] = match error.why {
+                Why::Hex | Why::Base64 => b"",
+                _ => word,
+            };
+            let n = put_near(out, file, line, near, *at_end);
+            put(out, n, data_reason(error.why, *kind, word))
+        }
+        What::LineTooLong | What::Ttl | What::Word | What::Extra => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            put(out, n, failure_reason(what, word))
+        }
+    };
+    // Of `$TTL` without a TTL BIND says only why loading failed.
+    if let What::Ttl = what {
+        return 0;
+    }
+    put(out, n, b"\n")
+}
+
+/// Whether a finding is written as `FILE:LINE:` (found while reading, in BIND), not as `zone ORIGIN/IN:`.
+pub fn is_line_finding(code: Code) -> bool {
+    match code {
+        Code::TtlSetToPrior
+        | Code::BadOwnerName
+        | Code::BadTargetName
+        | Code::NonTerminalWildcard
+        | Code::SoaNotAtApex
+        | Code::CnameAndData
+        | Code::SingletonMany
+        | Code::RrsetTooBig => true,
+        _ => false,
+    }
+}
+
+/// Whether BIND stops loading at this finding: then `loading from master file FILE failed: REASON` follows.
+pub fn stops_loading(code: Code) -> Option<&'static [u8]> {
+    match code {
+        Code::SoaNotAtApex => Some(b"not at top of zone"),
+        Code::CnameAndData => Some(b"CNAME and other data"),
+        Code::RrsetTooBig => Some(b"ran out of space"),
+        Code::SingletonMany => Some(b"multiple RRs of singleton type"),
+        Code::Nsec3Owner => Some(b"bad owner name"),
+        _ => None,
+    }
+}
+
+fn algorithm_name(alg: u32) -> &'static [u8] {
+    match alg {
+        1 => b"RSAMD5",
+        3 => b"DSA",
+        5 => b"RSASHA1",
+        6 => b"NSEC3DSA",
+        7 => b"NSEC3RSASHA1",
+        12 => b"ECCGOST",
+        _ => b"?",
+    }
+}
+
+/// A finding, as BIND writes it where it has the check, and in our own words where it doesn't, with its newline.
+pub fn finding_line(zone: &Zone, file: &[u8], f: &Finding, out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let rr = zone.get(f.record);
+    let generated = match rr {
+        Some(r) => r.generated,
+        None => false,
+    };
+    let (owner, line, kind, data): (&[u8], usize, u16, &[u8]) = match rr {
+        Some(r) => (r.owner, r.line, r.kind, r.data),
+        None => (zone.origin(), 0, 0, &[]),
+    };
+    let target: &[u8] = match data.get(f.target_at..) {
+        Some(t) => t,
+        None => &[],
+    };
+    let kind_name: &[u8] = match kind {
+        2 => b"NS",
+        15 => b"MX",
+        33 => b"SRV",
+        43 => b"DS",
+        48 => b"DNSKEY",
+        _ => b"",
+    };
+    let target_at = if kind == 15 { 2 } else if kind == 33 { 6 } else { 0 };
+    let target: &[u8] = match data.get(target_at..) {
+        Some(t) => t,
+        None => target,
+    };
+    let n = match f.code {
+        Code::TtlSetToPrior => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"TTL set to prior TTL (");
+            let n = put_number(out, n, f.value as u64);
+            put(out, n, b")")
+        }
+        Code::BadOwnerName => {
+            let n = put_at(out, 0, file, line);
+            let n = put_name(out, n, owner, false);
+            put(out, n, b": bad owner name (check-names)")
+        }
+        Code::NonTerminalWildcard => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"warning: ownername '");
+            let n = put_name(out, n, owner, false);
+            put(out, n, b"' contains an non-terminal wildcard")
+        }
+        Code::SoaNotAtApex if !generated => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"SOA record not at top of zone (");
+            let n = put_name(out, n, owner, false);
+            put(out, n, b")")
+        }
+        Code::SoaNotAtApex | Code::CnameAndData | Code::SingletonMany | Code::RrsetTooBig => {
+            let n = put(out, 0, b"dns_master_load: ");
+            let n = put_at(out, n, file, line);
+            let n = put_name(out, n, owner, false);
+            let n = put(out, n, b": ");
+            put(out, n, stops_loading(f.code).unwrap_or(b""))
+        }
+        Code::NoSoa => {
+            let n = put_zone(out, 0, zone.origin());
+            put(out, n, b"has 0 SOA records")
+        }
+        Code::NoApexNs => {
+            let n = put_zone(out, 0, zone.origin());
+            put(out, n, b"has no NS records")
+        }
+        Code::NsTargetCname
+        | Code::ApexNsCname
+        | Code::MxTargetCname
+        | Code::SrvTargetCname
+        | Code::NsTargetNoAddress
+        | Code::ApexNsNoAddress
+        | Code::MxTargetNoAddress
+        | Code::SrvTargetNoAddress
+        | Code::MissingGlue
+        | Code::SiblingGlue
+        | Code::NsTargetDname
+        | Code::ApexNsDname
+        | Code::MxTargetDname
+        | Code::SrvTargetDname => {
+            let n = put_zone(out, 0, zone.origin());
+            // At the apex, BIND names the NS without its owner.
+            let apex_ns = kind == 2 && crate::heap::compare_names(owner, zone.origin()) == 0;
+            let n = if apex_ns {
+                n
+            } else {
+                let n = put_name(out, n, owner, false);
+                put(out, n, b"/")
+            };
+            let n = put(out, n, kind_name);
+            let n = put(out, n, b" '");
+            let n = put_name(out, n, target, false);
+            match f.code {
+                Code::NsTargetCname | Code::ApexNsCname | Code::MxTargetCname | Code::SrvTargetCname => put(out, n, b"' is a CNAME (illegal)"),
+                Code::MissingGlue => put(out, n, b"' has no REQUIRED GLUE address records (A or AAAA)"),
+                Code::SiblingGlue => put(out, n, b"' has no SIBLING GLUE address records (A or AAAA)"),
+                Code::NsTargetDname | Code::ApexNsDname | Code::MxTargetDname | Code::SrvTargetDname => {
+                    let n = put(out, n, b"' is below a DNAME '");
+                    let n = match zone.get(f.value as usize) {
+                        Some(d) => put_name(out, n, d.owner, false),
+                        None => n,
+                    };
+                    put(out, n, b"' (illegal)")
+                }
+                _ => put(out, n, b"' has no address records (A or AAAA)"),
+            }
+        }
+        Code::DsDigestSha1 => {
+            let n = put_zone(out, 0, zone.origin());
+            let n = put_name(out, n, owner, false);
+            let n = put(out, n, b"/DS deprecated digest type 1 (SHA-1)");
+            n
+        }
+        Code::DeprecatedAlgorithm => {
+            let n = put_zone(out, 0, zone.origin());
+            let n = put_name(out, n, owner, false);
+            let n = put(out, n, b"/");
+            let n = put(out, n, kind_name);
+            let n = put(out, n, b" deprecated algorithm ");
+            let n = put_number(out, n, f.value as u64);
+            let n = put(out, n, b" (");
+            let n = put(out, n, algorithm_name(f.value));
+            put(out, n, b")")
+        }
+        Code::BadTargetName => {
+            let n = put_at(out, 0, file, line);
+            let n = put(out, n, b"warning: ");
+            let n = put_name(out, n, crate::checks::name_in(data, f.target_at).unwrap_or(b""), false);
+            put(out, n, b": bad name (check-names)")
+        }
+        // Ours alone: our own words, after `zone ORIGIN/IN:` and the record's line.
+        _ => {
+            let n = put_zone(out, 0, zone.origin());
+            let n = put_name(out, n, owner, false);
+            let n = put(out, n, b": ");
+            let n = put(out, n, match f.code {
+                Code::BelowDname => b"data below a DNAME (RFC 6672 section 2.4)".as_slice(),
+                Code::Occluded => b"data below a zone cut that isn't glue (RFC 1034 section 4.2.1)".as_slice(),
+                Code::DnskeyBelowApex => b"DNSKEY below the apex (RFC 4035 section 2.1)".as_slice(),
+                Code::Nsec3paramLimits => b"NSEC3PARAM iterations or salt over RFC 9276's limits".as_slice(),
+                Code::Nsec3Owner => b"NSEC3 owner isn't a hash (RFC 5155 section 3)".as_slice(),
+                _ => b"?".as_slice(),
+            });
+            let n = put(out, n, b" (line ");
+            let n = put_number(out, n, line as u64);
+            put(out, n, b")")
+        }
+    };
+    let n = put(out, n, b"\n");
+    // BIND says it again for `$GENERATE`.
+    match stops_loading(f.code) {
+        Some(reason) if generated && is_line_finding(f.code) => {
+            let n = put_generate(out, n, file, line, reason);
+            put(out, n, b"\n")
+        }
+        _ => if n > out.len() { out.len() } else { n },
+    }
+}
+
+/// `zone ORIGIN/IN: loaded serial N`, with ` (DNSSEC signed)` if so, and its newline.
+pub fn loaded_line(origin: &[u8], serial: u32, signed: bool, out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let n = put_zone(out, 0, origin);
+    let n = put(out, n, b"loaded serial ");
+    let n = put_number(out, n, serial as u64);
+    let n = if signed { put(out, n, b" (DNSSEC signed)") } else { n };
+    put(out, n, b"\n")
+}
+
+/// `zone ORIGIN/IN: loading from master file FILE failed: REASON`, then `zone ORIGIN/IN: not loaded due to
+/// errors.`, each with its newline. Without a reason, only the second.
+pub fn failed_lines(origin: &[u8], file: &[u8], reason: Option<&[u8]>, out: &mut [u8]) -> usize
+    ensures { result ≤ length out.new }
+{
+    let mut n: usize = 0;
+    if let Some(r) = reason {
+        n = put_zone(out, n, origin);
+        n = put(out, n, b"loading from master file ");
+        n = put(out, n, file);
+        n = put(out, n, b" failed: ");
+        n = put(out, n, r);
+        n = put(out, n, b"\n");
+    }
+    let n = put_zone(out, n, origin);
+    put(out, n, b"not loaded due to errors.\n")
+}

@@ -1,0 +1,907 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A whole zone, on the heap, as BIND 9.20 holds one once it is loaded. This module is the only part of the crate
+//! that allocates. Every allocation is charged first to a budget the caller gives, and asked for with a `try_`
+//! method, so a zone too large refuses (`OverBudget`, `NoMemory`) where it would otherwise abort.
+//!
+//! - **Out-of-zone records** aren't kept: `add` says so, for a warning, as BIND drops them.
+//! - **`finish`** puts the records in BIND's order, and merges RRsets as BIND does on load, which reads a zone
+//!   in blocks: runs of records whose owner is written the same, byte for byte (`Reader::run`). Within a block, an RRset takes its
+//!   first record's TTL (BIND warns `TTL set to prior TTL` for each other), and of duplicates (names in the data
+//!   compared in any case) the last written stays. Across blocks, a later block's TTL replaces the earlier one,
+//!   silently, and a later duplicate is dropped. An RRset keeps the owner's spelling from the block that started it.
+//!   Each record of a `$GENERATE` is a block of its own, which BIND adds before the block it is still reading.
+//! - **BIND's order:** names in RFC 4034's canonical order (section 6.1). At each name, SOA first, then NS, then
+//!   the other types by number, each RRset's RRSIGs right after it. Within an RRset, the data in canonical order
+//!   (section 6.3), with the names in it compared in any case.
+
+use crate::Record;
+
+ghost { from native.List use drop, get_elem?, get_or };
+
+// The tests that load zones allocate through this module, under its allowance.
+#[cfg(test)]
+mod compare_tests;
+#[cfg(test)]
+mod read_tests;
+
+/// What a record takes from the budget, beyond its name and data: its entry.
+const ENTRY_COST: usize = 40;
+
+/// One record: where its owner and data are in the arenas, and what `finish` learned of it.
+#[derive(Clone, Copy, Drop)]
+struct Entry {
+    owner_at: usize,
+    owner_len: usize,
+    kind: u16,
+    /// For RRSIG, the type it covers.
+    covered: u16,
+    ttl: u32,
+    data_at: usize,
+    data_len: usize,
+    line: usize,
+    /// The order it was added in.
+    seq: usize,
+    /// The block it was read in: a run of records whose owner is written the same. Blocks compare in the order
+    /// BIND adds them: the run's number, then `RUN_LOW` for the run itself, less for what is generated during it.
+    block: usize,
+    generated: bool,
+    ttl_changed: bool,
+    /// When `ttl_changed`: the TTL of its block's first record, as BIND's warning names it.
+    prior_ttl: u32,
+}
+
+/// Why a record couldn't be kept.
+#[derive(Clone, Copy, Drop)]
+pub enum ZoneError {
+    /// The budget is spent.
+    OverBudget,
+    /// The allocator refused.
+    NoMemory,
+    /// `index` was asked for before `finish`, or a record's owner is no name.
+    Unordered,
+}
+
+/// What `add` did with a record.
+#[derive(Clone, Copy, Drop)]
+pub enum Added {
+    Kept,
+    /// Its owner isn't at or below the origin: BIND ignores it, with a warning.
+    OutOfZone,
+}
+
+/// What `finish` found.
+#[derive(Clone, Copy, Drop)]
+pub struct Finished {
+    pub records: usize,
+    pub duplicates: usize,
+    pub ttl_changed: usize,
+}
+
+/// One record of a finished zone.
+#[derive(Clone, Copy, Drop)]
+pub struct Rr<'z> {
+    pub owner: &'z [u8],
+    pub kind: u16,
+    pub ttl: u32,
+    pub data: &'z [u8],
+    pub line: usize,
+    /// Its TTL differed from the first of its RRset in its block, as BIND warns: `TTL set to prior TTL (prior_ttl)`.
+    pub ttl_changed: bool,
+    pub prior_ttl: u32,
+    /// Made by `$GENERATE`: BIND doesn't check its names.
+    pub generated: bool,
+    /// Its block's place in the order BIND adds blocks: records with the same number were added together.
+    pub block: usize,
+}
+
+/// A zone being built, then finished.
+#[derive(Drop)]
+pub struct Zone {
+    origin: [u8; 255],
+    origin_len: usize,
+    budget: usize,
+    names: Vec<u8>,
+    data: Vec<u8>,
+    entries: Vec<Entry>,
+    /// The run that `add` was last in, and its first entry.
+    run: usize,
+    run_start: usize,
+    /// After `index`: the entries that say what doesn't exist, in order.
+    denials: Vec<usize>,
+    /// After `index`: the NSEC3PARAM record in use.
+    hashed: Option<usize>,
+}
+
+/// The low half of a block's number, and one run's worth of them.
+const RUN_LOW: usize = 0xffff_ffff;
+const RUN: usize = 0x1_0000_0000;
+
+fn charge(budget: &mut usize, n: usize) -> Result<(), ZoneError> {
+    if n > *budget {
+        return Err(ZoneError::OverBudget);
+    }
+    *budget -= n;
+    Ok(())
+}
+
+/// Appends bytes to an arena.
+fn append(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<usize, ZoneError> {
+    let at = arena.len();
+    if arena.try_reserve(bytes.len()).is_err() {
+        return Err(ZoneError::NoMemory);
+    }
+    for k in 0..bytes.len() {
+        if arena.push_within_capacity(bytes[k]).is_err() {
+            return Err(ZoneError::NoMemory);
+        }
+    }
+    Ok(at)
+}
+
+pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        match b.get(k) {
+            Some(v) => {
+                if a[k] != *v {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+fn lower(c: u8) -> u8
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    ensures { result ≡ specs.lower_byte c }
+{
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// The start of each label of a name in wire form, and how many, root label left out.
+fn labels(name: &[u8], starts: &mut [usize; 128]) -> usize
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    ensures {
+        (ls : List (List ℕ)) → specs.good ls ≡ true → length ls ≤ 128 → name.now ≡ specs.encode ls
+          → (result ≡ length ls) × ((j : ℕ) → j < length ls → get_or starts.new j 0 ≡ specs.place ls j)
+    }
+{
+    let mut count: usize = 0;
+    let mut p: usize = 0;
+    for i in 0..128 {
+        let Some(len) = name.get(p) else { break };
+        let len = *len as usize;
+        if len == 0 || len >= 64 {
+            break;
+        }
+        starts[i] = p;
+        count = i + 1;
+        p = p.saturating_add(1 + len);
+    }
+    count
+}
+
+fn byte_at(b: &[u8], at: usize) -> u8
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    ensures { result ≡ get_or b.now at 0 }
+{
+    match b.get(at) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+/// The order of the labels that start at two places: -1, 0 or 1.
+fn compare_labels(a: &[u8], pa: usize, b: &[u8], pb: usize) -> i32
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+    ensures {
+        (x y r s : List ℕ) → length x ≤ 63 → length y ≤ 63 → drop pa a.now ≡ length x ∷ (x ++ r) → drop pb b.now ≡ length y ∷ (y ++ s)
+          → specs.Ordered (specs.row x) (specs.row y) result
+    }
+{
+    let la = byte_at(a, pa) as usize;
+    let lb = byte_at(b, pb) as usize;
+    for k in 0..64 {
+        if k >= la || k >= lb {
+            break;
+        }
+        let ca = lower(byte_at(a, pa.saturating_add(1 + k)));
+        let cb = lower(byte_at(b, pb.saturating_add(1 + k)));
+        if ca < cb {
+            return -1;
+        }
+        if ca > cb {
+            return 1;
+        }
+    }
+    if la < lb {
+        return -1;
+    }
+    if la > lb {
+        return 1;
+    }
+    0
+}
+
+/// RFC 4034's canonical order of names: labels compared from the right, each as lowercase bytes, a label that is
+/// a prefix of another first, and a name that is a suffix of another first. -1, 0 or 1.
+pub fn compare_names(a: &[u8], b: &[u8]) -> i32
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    ensures {
+        (x y : List (List ℕ)) → specs.good x ≡ true → specs.good y ≡ true → length x ≤ 128 → length y ≤ 128
+          → a.now ≡ specs.encode x → b.now ≡ specs.encode y → specs.Ordered (specs.key (specs.low x)) (specs.key (specs.low y)) result
+    }
+{
+    let mut sa = [0usize; 128];
+    let mut sb = [0usize; 128];
+    let na = labels(a, &mut sa);
+    let nb = labels(b, &mut sb);
+    if na > 128 || nb > 128 {
+        return 0;
+    }
+    for i in 0..128 {
+        if i >= na || i >= nb {
+            break;
+        }
+        let o = compare_labels(a, sa[na - 1 - i], b, sb[nb - 1 - i]);
+        if o != 0 {
+            return o;
+        }
+    }
+    if na < nb {
+        return -1;
+    }
+    if na > nb {
+        return 1;
+    }
+    0
+}
+
+/// Whether `owner` is `origin` or below it.
+pub(crate) fn in_zone(owner: &[u8], origin: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if owner.len() < origin.len() {
+        return false;
+    }
+    let mut p: usize = 0;
+    for _ in 0..128 {
+        let Some(tail) = owner.get(p..) else { return false };
+        if tail.len() == origin.len() {
+            for k in 0..tail.len() {
+                let Some(o) = origin.get(k) else { return false };
+                if lower(tail[k]) != lower(*o) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if tail.len() < origin.len() {
+            return false;
+        }
+        let Some(len) = owner.get(p) else { return false };
+        if *len == 0 {
+            return false;
+        }
+        p = p.saturating_add(1 + *len as usize);
+    }
+    false
+}
+
+/// The length of the name at the start of `data`, or all of it if it doesn't end there.
+fn name_length(data: &[u8], from: usize) -> usize {
+    let mut p = from;
+    for _ in 0..128 {
+        let Some(len) = data.get(p) else { return data.len() };
+        p = p.saturating_add(1 + *len as usize);
+        if *len == 0 {
+            return p.min(data.len());
+        }
+    }
+    data.len()
+}
+
+/// Where so many strings that start at `from` end: each has its length before it.
+fn after_strings(data: &[u8], from: usize, count: usize) -> usize {
+    let mut p = from;
+    for _ in 0..count {
+        let Some(len) = data.get(p) else { return data.len() };
+        p = p.saturating_add(1 + *len as usize);
+    }
+    p.min(data.len())
+}
+
+/// Where the names are in a record's data, for the types that hold names (RFC 4034 section 6.2): compared in any
+/// case. A label's length byte is under 64, so lowercasing the region leaves lengths alone.
+fn name_region(kind: u16, data: &[u8]) -> (usize, usize) {
+    match kind {
+        // NS and the others that are one name, and MINFO and RP, which are two
+        2 | 3 | 4 | 5 | 7 | 8 | 9 | 12 | 14 | 17 | 39 => (0, data.len()),
+        // SOA: two names, then five numbers.
+        6 => (0, data.len().saturating_sub(20)),
+        // MX, AFSDB, RT, KX, PX
+        15 | 18 | 21 | 26 | 36 => (2, data.len()),
+        33 => (6, data.len()),
+        // NAPTR: the replacement, after two numbers and three strings.
+        35 => (after_strings(data, 4, 3), data.len()),
+        // SIG, RRSIG: the signer's name, after 18 bytes.
+        24 | 46 => (18, name_length(data, 18)),
+        // NXT, NSEC: the next name.
+        30 | 47 => (0, name_length(data, 0)),
+        // A6: the prefix's name, after its length and the rest of the address (RFC 2874 section 3.1).
+        38 => match data.first() {
+            Some(prefix) if *prefix > 0 && *prefix <= 128 => (1 + (135 - *prefix as usize) / 8, data.len()),
+            _ => (0, 0),
+        },
+        _ => (0, 0),
+    }
+}
+
+/// Canonical order of two records' data of one type: bytes compared in order, those in names in any case, a
+/// shorter one first if it is a prefix of the other. -1, 0 or 1.
+fn compare_data(kind: u16, a: &[u8], b: &[u8]) -> i32 {
+    let (ra, ea) = name_region(kind, a);
+    let (rb, eb) = name_region(kind, b);
+    for i in 0..65536 {
+        if i >= a.len() || i >= b.len() {
+            break;
+        }
+        let x = if i >= ra && i < ea { lower(a[i]) } else { a[i] };
+        let y = if i >= rb && i < eb { lower(b[i]) } else { b[i] };
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+    }
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 };
+    }
+    0
+}
+
+/// An entry's place at its name: its type's, or for RRSIG just after the type it covers.
+fn rank(e: &Entry) -> u32 {
+    if e.kind == 46 {
+        type_rank(e.covered).saturating_mul(2).saturating_add(1)
+    } else {
+        type_rank(e.kind).saturating_mul(2)
+    }
+}
+
+/// As `rank`, from the data itself.
+fn data_rank(kind: u16, data: &[u8]) -> u32
+    ensures { result ≡ specs.rank (record { owner = []; kind = kind; ttl = 0; rdata = data.now }) }
+{
+    if kind != 46 {
+        return type_rank(kind) * 2;
+    }
+    let covered = match (data.first(), data.get(1)) {
+        (Some(h), Some(l)) => *h as u16 * 256 + *l as u16,
+        _ => 0,
+    };
+    type_rank(covered) * 2 + 1
+}
+
+/// Whether the bytes are one name in wire form, without pointers.
+fn is_name(name: &[u8]) -> bool
+    ensures { result ≡ true → specs.Whole name.now }
+{
+    if name.len() > 255 {
+        return false;
+    }
+    let mut p: usize = 0;
+    for _ in 0..256 {
+        let Some(len) = name.get(p) else { return false };
+        let len = *len as usize;
+        if len == 0 {
+            return p + 1 == name.len();
+        }
+        let next = p.saturating_add(1 + len);
+        if len > 63 || next >= name.len() {
+            return false;
+        }
+        p = next;
+    }
+    false
+}
+
+/// A type's place at a name: SOA, NS, then by number.
+fn type_rank(kind: u16) -> u32
+    ensures { result ≡ specs.type_place kind }
+{
+    match kind {
+        6 => 0,
+        2 => 1,
+        _ => 2 + kind as u32,
+    }
+}
+
+/// The most iterations of an NSEC3 chain that is used: resolvers take more for no proof (RFC 9276 section 3.2).
+const ITERATIONS_MOST: u16 = 150;
+
+/// Whether an NSEC3PARAM record's data names SHA-1, no flags, and not too many iterations (RFC 5155 section 4.1.2).
+fn usable(data: &[u8]) -> bool {
+    let [hash, flags, high, low, ..] = data else { return false };
+    *hash == 1 && *flags == 0 && ((*high as u16) << 8 | *low as u16) <= ITERATIONS_MOST
+}
+
+/// Whether an NSEC3 record's data has the hash, the iterations and the salt of an NSEC3PARAM record's.
+fn same_parameters(data: &[u8], p: &[u8]) -> bool {
+    let (Some(a), Some(b)) = (data.get(2..p.len()), p.get(2..)) else { return false };
+    data.first() == p.first() && same_bytes(a, b)
+}
+
+impl Zone {
+    /// An empty zone for `origin` (a name in wire form), with `budget` bytes to spend.
+    pub fn new(origin: &[u8], budget: usize) -> Option<Zone> {
+        if origin.is_empty() || origin.len() > 255 {
+            return None;
+        }
+        let mut o = [0u8; 255];
+        for k in 0..origin.len() {
+            o[k] = origin[k];
+        }
+        Some(Zone { origin: o, origin_len: origin.len(), budget, names: Vec::new(), data: Vec::new(), entries: Vec::new(), run: 0, run_start: 0, denials: Vec::new(), hashed: None })
+    }
+
+    /// The origin, in wire form.
+    pub fn origin(&self) -> &[u8]
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        ensures { result.now ≡ specs.origin_of self.now }
+    {
+        match self.origin.get(..self.origin_len) {
+            Some(o) => o,
+            None => &[],
+        }
+    }
+
+    /// The budget that is left.
+    pub fn budget_left(&self) -> usize {
+        self.budget
+    }
+
+    /// Adds a record that the reader gave, with its data.
+    pub fn add(&mut self, r: &Record, data: &[u8]) -> Result<Added, ZoneError> {
+        let owner = r.owner();
+        if !in_zone(owner, self.origin()) {
+            return Ok(Added::OutOfZone);
+        }
+        // The owner is often the last record's, written the same: share it.
+        let mut owner_at = self.names.len();
+        let mut shared = false;
+        if let Some(last) = self.entries.last().copied() {
+            if same_bytes(self.owner_of(&last), owner) {
+                owner_at = last.owner_at;
+                shared = true;
+            }
+        }
+        if r.run != self.run {
+            self.run = r.run;
+            self.run_start = self.entries.len();
+        }
+        let low = if r.generated { self.entries.len().min(RUN_LOW - 1) } else { RUN_LOW };
+        let block = r.run.saturating_mul(RUN).saturating_add(low);
+        let cost = data.len().saturating_add(ENTRY_COST).saturating_add(if shared { 0 } else { owner.len() });
+        charge(&mut self.budget, cost)?;
+        if !shared {
+            owner_at = append(&mut self.names, owner)?;
+        }
+        let data_at = append(&mut self.data, data)?;
+        let covered = if r.kind == 46 {
+            match (data.first(), data.get(1)) {
+                (Some(h), Some(l)) => ((*h as u16) << 8) | (*l as u16),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let entry = Entry {
+            owner_at,
+            owner_len: owner.len(),
+            kind: r.kind,
+            covered,
+            ttl: r.ttl,
+            data_at,
+            data_len: data.len(),
+            line: r.line,
+            seq: self.entries.len(),
+            block,
+            generated: r.generated,
+            ttl_changed: false,
+            prior_ttl: 0,
+        };
+        if self.entries.try_reserve(1).is_err() {
+            return Err(ZoneError::NoMemory);
+        }
+        if self.entries.push_within_capacity(entry).is_err() {
+            return Err(ZoneError::NoMemory);
+        }
+        Ok(Added::Kept)
+    }
+
+    /// The TTL BIND keeps for the record last added: the first of its RRset's in its run.
+    pub fn kept_ttl(&self) -> Option<u32> {
+        let last = *self.entries.last()?;
+        for k in self.run_start..self.entries.len() {
+            let e = self.entries[k];
+            if e.kind == last.kind && e.covered == last.covered && e.block == last.block {
+                return Some(e.ttl);
+            }
+        }
+        Some(last.ttl)
+    }
+
+    /// The number of the block that `run` makes, for comparing with `Rr::block`.
+    pub fn block_of_run(run: usize) -> usize {
+        run.saturating_mul(RUN).saturating_add(RUN_LOW)
+    }
+
+    /// The run a block was read in.
+    pub fn run_of_block(block: usize) -> usize {
+        block / RUN
+    }
+
+    fn owner_of(&self, e: &Entry) -> &[u8]
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        ensures { result.now ≡ specs.piece self.now.names e.now.owner_at e.now.owner_len }
+    {
+        match self.names.get(e.owner_at..e.owner_at.saturating_add(e.owner_len)) {
+            Some(n) => n,
+            None => &[],
+        }
+    }
+
+    fn data_of(&self, e: &Entry) -> &[u8]
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        ensures { result.now ≡ specs.piece self.now.data e.now.data_at e.now.data_len }
+    {
+        match self.data.get(e.data_at..e.data_at.saturating_add(e.data_len)) {
+            Some(d) => d,
+            None => &[],
+        }
+    }
+
+    /// Whether two entries are in one RRset: one name in any case, one type, and for RRSIG one covered type.
+    fn same_rrset(&self, a: &Entry, b: &Entry) -> bool {
+        a.kind == b.kind && a.covered == b.covered && compare_names(self.owner_of(a), self.owner_of(b)) == 0
+    }
+
+    /// BIND's order of two entries, the order they were added in last. -1, 0 or 1.
+    fn compare(&self, a: &Entry, b: &Entry) -> i32 {
+        let c = compare_names(self.owner_of(a), self.owner_of(b));
+        if c != 0 {
+            return c;
+        }
+        let (ka, kb) = (rank(a), rank(b));
+        if ka != kb {
+            return if ka < kb { -1 } else { 1 };
+        }
+        let d = compare_data(a.kind, self.data_of(a), self.data_of(b));
+        if d != 0 {
+            return d;
+        }
+        if a.seq != b.seq {
+            return if a.seq < b.seq { -1 } else { 1 };
+        }
+        0
+    }
+
+    /// The first record (least `seq`) of `block` in entries[start..=end], if any.
+    fn first_of_block(&self, start: usize, end: usize, block: usize) -> Option<Entry> {
+        let mut found: Option<Entry> = None;
+        for k in start..end.saturating_add(1) {
+            if k >= self.entries.len() {
+                break;
+            }
+            let e = self.entries[k];
+            if e.block == block {
+                let earlier = match found {
+                    Some(f) => e.seq < f.seq,
+                    None => true,
+                };
+                if earlier {
+                    found = Some(e);
+                }
+            }
+        }
+        found
+    }
+
+    /// Merges the RRset in entries[start..=end] as BIND does on load: TTLs, the owner's spelling, and duplicates,
+    /// which are marked by `seq` set to `usize::MAX`. Returns how many records BIND warns of.
+    fn merge_rrset(&mut self, start: usize, end: usize) -> usize {
+        if end >= self.entries.len() || start > end {
+            return 0;
+        }
+        // The first and last blocks it was read in.
+        let mut first_block = usize::MAX;
+        let mut last_block: usize = 0;
+        for k in start..end + 1 {
+            if k >= self.entries.len() {
+                break;
+            }
+            let b = self.entries[k].block;
+            if b < first_block {
+                first_block = b;
+            }
+            if b > last_block {
+                last_block = b;
+            }
+        }
+        let Some(spelling) = self.first_of_block(start, end, first_block) else { return 0 };
+        let Some(latest) = self.first_of_block(start, end, last_block) else { return 0 };
+        let mut warned: usize = 0;
+        for k in start..end + 1 {
+            if k >= self.entries.len() {
+                break;
+            }
+            let e = self.entries[k];
+            // Within its block, a TTL other than the block's first is set to it, with a warning.
+            let prior = self.first_of_block(start, end, e.block);
+            let mut changed = e;
+            if let Some(f) = prior {
+                if e.ttl != f.ttl {
+                    changed.ttl_changed = true;
+                    changed.prior_ttl = f.ttl;
+                    warned = warned.saturating_add(1);
+                }
+            }
+            // The last block's TTL, and the first block's spelling of the owner.
+            changed.ttl = latest.ttl;
+            changed.owner_at = spelling.owner_at;
+            changed.owner_len = spelling.owner_len;
+            if k < self.entries.len() {
+                self.entries[k] = changed;
+            }
+        }
+        // Duplicates are adjacent: of each run of equal data, keep the one from the earliest block, and the last
+        // written within it.
+        let mut run: usize = start;
+        for k in start..end + 1 {
+            if k >= self.entries.len() {
+                break;
+            }
+            let mut is_last = true;
+            if k < end && k + 1 < self.entries.len() {
+                let (here, next) = (self.entries[k], self.entries[k + 1]);
+                is_last = compare_data(here.kind, self.data_of(&here), self.data_of(&next)) != 0;
+            }
+            if !is_last {
+                continue;
+            }
+            // The run is entries[run..=k].
+            let mut keep = run;
+            for j in run..k + 1 {
+                if keep >= self.entries.len() || j >= self.entries.len() {
+                    break;
+                }
+                let (c, best) = (self.entries[j], self.entries[keep]);
+                if c.block < best.block || (c.block == best.block && c.seq > best.seq) {
+                    keep = j;
+                }
+            }
+            for j in run..k + 1 {
+                if j >= self.entries.len() {
+                    break;
+                }
+                if j != keep {
+                    self.entries[j].seq = usize::MAX;
+                }
+            }
+            run = k + 1;
+        }
+        warned
+    }
+
+    /// Moves the entry at `start` down the heap that ends at `end`.
+    fn sift_down(&mut self, start: usize, end: usize) {
+        let mut root = start;
+        for _ in 0..64 {
+            let child = root.saturating_mul(2).saturating_add(1);
+            if child >= end || end > self.entries.len() {
+                return;
+            }
+            let mut larger = child;
+            if child + 1 < end {
+                let (l, r) = (self.entries[child], self.entries[child + 1]);
+                if self.compare(&l, &r) < 0 {
+                    larger = child + 1;
+                }
+            }
+            if root >= end {
+                return;
+            }
+            let (x, y) = (self.entries[root], self.entries[larger]);
+            if self.compare(&x, &y) >= 0 {
+                return;
+            }
+            self.entries[root] = y;
+            self.entries[larger] = x;
+            root = larger;
+        }
+    }
+
+    /// Puts the records in BIND's order, drops duplicates, and gives each RRset its first TTL.
+    pub fn finish(&mut self) -> Finished {
+        // Heapsort: build the heap, then take the largest to the end, each time.
+        let n = self.entries.len();
+        for i in 0..n / 2 {
+            self.sift_down(n / 2 - 1 - i, n);
+        }
+        for i in 0..n {
+            let end = n - 1 - i;
+            if end == 0 || end >= self.entries.len() {
+                break;
+            }
+            let (first, last) = (self.entries[0], self.entries[end]);
+            self.entries[0] = last;
+            self.entries[end] = first;
+            self.sift_down(0, end);
+        }
+        // Each RRset, as BIND merges it: entries[start..=i].
+        let mut ttl_changed: usize = 0;
+        let mut start: usize = 0;
+        for i in 0..n {
+            if i >= self.entries.len() || start >= self.entries.len() || start > i {
+                break;
+            }
+            if i + 1 < self.entries.len() {
+                let (here, next) = (self.entries[i], self.entries[i + 1]);
+                if self.same_rrset(&here, &next) {
+                    continue;
+                }
+            }
+            ttl_changed = ttl_changed.saturating_add(self.merge_rrset(start, i));
+            start = i + 1;
+        }
+        // Drop each record that `merge_rrset` marked as a dropped duplicate.
+        let mut kept: usize = 0;
+        let mut duplicates: usize = 0;
+        for i in 0..n {
+            if i >= self.entries.len() || kept > i {
+                break;
+            }
+            let e = self.entries[i];
+            if e.seq == usize::MAX {
+                duplicates = duplicates.saturating_add(1);
+                continue;
+            }
+            self.entries[kept] = e;
+            kept += 1;
+        }
+        self.entries.truncate(kept);
+        Finished { records: kept, duplicates, ttl_changed }
+    }
+
+    /// Readies a finished zone for answers: finds its NSEC records, or the NSEC3 records that its first usable NSEC3PARAM
+    /// record speaks of, which `denial` then gives in order.
+    ///
+    /// It looks first whether the records are in order, which every search in the zone rests on. So `finish` needn't be
+    /// trusted for that.
+    pub fn index(&mut self) -> Result<(), ZoneError>
+        ensures { elim result [ Ok _ ↦ specs.Ready self.new | Err _ ↦ ⊤ ] }
+    {
+        if !self.in_order() {
+            return Err(ZoneError::Unordered);
+        }
+        self.denials.truncate(0);
+        self.hashed = None;
+        for k in 0..self.entries.len() {
+            let e = self.entries[k];
+            if e.kind == 51 && compare_names(self.owner_of(&e), self.origin()) == 0 && usable(self.data_of(&e)) {
+                self.hashed = Some(k);
+                break;
+            }
+        }
+        for k in 0..self.entries.len() {
+            let e = self.entries[k];
+            let wanted = match self.parameters() {
+                None => e.kind == 47,
+                Some(p) => e.kind == 50 && same_parameters(self.data_of(&e), p),
+            };
+            if !wanted {
+                continue;
+            }
+            charge(&mut self.budget, 8)?;
+            if self.denials.try_reserve(1).is_err() || self.denials.push_within_capacity(k).is_err() {
+                return Err(ZoneError::NoMemory);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether each owner is a name, and no record stands before one that should come first.
+    fn in_order(&self) -> bool
+        ensures { result ≡ true → specs.Ready self.now }
+    {
+        if !is_name(self.origin()) {
+            return false;
+        }
+        for k in 0..self.entries.len() {
+            let e = self.entries[k];
+            if !is_name(self.owner_of(&e)) {
+                return false;
+            }
+            if k > 0 && !self.follows(&self.entries[k - 1], &e) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `b` may stand after `a`, if their owners are names.
+    fn follows(&self, a: &Entry, b: &Entry) -> bool
+        ensures {
+            specs.Whole (specs.rec_of self.now.names self.now.data a.now).owner → specs.Whole (specs.rec_of self.now.names self.now.data b.now).owner
+              → result ≡ true → specs.Follows (specs.rec_of self.now.names self.now.data a.now) (specs.rec_of self.now.names self.now.data b.now)
+        }
+    {
+        let c = compare_names(self.owner_of(a), self.owner_of(b));
+        if c < 0 {
+            return true;
+        }
+        c == 0 && data_rank(a.kind, self.data_of(a)) <= data_rank(b.kind, self.data_of(b))
+    }
+
+    /// The data of the NSEC3PARAM record that `index` went by: a hash, flags, two bytes of iterations, the salt's length
+    /// and the salt. `None` if the zone has NSEC records, or neither.
+    pub fn parameters(&self) -> Option<&[u8]>
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        let e = *self.entries.get(self.hashed?)?;
+        Some(self.data_of(&e))
+    }
+
+    /// How many records `index` found.
+    pub fn denials(&self) -> usize
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        self.denials.len()
+    }
+
+    /// Which record is the `k`th that `index` found.
+    pub fn denial(&self, k: usize) -> Option<usize>
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        self.denials.get(k).copied()
+    }
+
+    /// How many records the zone holds.
+    pub fn len(&self) -> usize
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        ensures { result ≡ length (specs.records self.now) }
+    {
+        self.entries.len()
+    }
+
+    /// The `k`th record, in BIND's order once `finish` has run.
+    pub fn get(&self, k: usize) -> Option<Rr<'_>>
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        ensures {
+            elim result [
+              Some r ↦ get_elem? (specs.records self.now) k ≡ Some (record { owner = r.owner.now; kind = r.kind; ttl = r.ttl; rdata = r.data.now })
+            | None ↦ length (specs.records self.now) ≤ k
+            ]
+        }
+    {
+        let e = *self.entries.get(k)?;
+        Some(Rr {
+            owner: self.owner_of(&e),
+            kind: e.kind,
+            ttl: e.ttl,
+            data: self.data_of(&e),
+            line: e.line,
+            ttl_changed: e.ttl_changed,
+            prior_ttl: e.prior_ttl,
+            generated: e.generated,
+            block: e.block,
+        })
+    }
+}

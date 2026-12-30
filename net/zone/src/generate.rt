@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `$GENERATE`'s range and templates, as BIND 9.20 reads them. No IO and no heap.
+//!
+//! - **Range:** `START-STOP` or `START-STOP/STEP`, each at most 2^31 - 1, STOP not below START, STEP at least 1.
+//!   What follows the last number is ignored, as C's `sscanf` leaves it.
+//! - **Template:** `$` is the current number, `$$` a dollar sign, and a backslash keeps itself and the next byte.
+//!   `${OFFSET}`, `${OFFSET,WIDTH}` and `${OFFSET,WIDTH,BASE}` add an offset, pad with zeros and pick a base: `d`,
+//!   `o`, `x`, `X`, or `n` and `N`, hex digits lowest first with a dot between each, where the width counts the dots.
+//!   An offset stays for the later `$` of the same template, as in BIND.
+//!
+//! Numbers wrap as C's do: they are kept as 32 bits, two's complement.
+
+/// What is wrong with a template.
+#[derive(Clone, Copy, Drop)]
+pub(crate) enum Bad {
+    /// `${...}` that isn't one of the three forms.
+    Format,
+    /// A number of 128 characters or more, or a result longer than the output.
+    Space,
+    /// The number and its offset are over 2^31 - 1.
+    OutOfRange,
+}
+
+const INT_MAX: u32 = 2147483647;
+
+/// The numbers a `$GENERATE` counts through.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Range {
+    pub start: u32,
+    pub stop: u32,
+    pub step: u32,
+}
+
+/// A number at `at`, as `sscanf` reads `%d` (`signed`) or `%u`: blanks, a sign, digits. Its low 32 bits, and where
+/// it ends.
+fn scan(text: &[u8], at: usize, signed: bool) -> Option<(u32, usize)> {
+    let mut p = at;
+    for _ in 0..text.len() {
+        match text.get(p) {
+            Some(c) if *c == b' ' || (*c >= 9 && *c <= 13) => p = p.saturating_add(1),
+            _ => break,
+        }
+    }
+    let mut negative = false;
+    if let Some(c) = text.get(p) {
+        if *c == b'-' || *c == b'+' {
+            negative = *c == b'-';
+            p = p.saturating_add(1);
+        }
+    }
+    let first = p;
+    let mut v: Option<u64> = Some(0);
+    for _ in 0..text.len() {
+        let Some(c) = text.get(p) else { break };
+        let c = *c;
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        v = match v {
+            Some(n) => match n.checked_mul(10) {
+                Some(t) => t.checked_add((c - b'0') as u64),
+                None => None,
+            },
+            None => None,
+        };
+        p = p.saturating_add(1);
+    }
+    if p == first {
+        return None;
+    }
+    let most: u64 = if signed { 0x7fff_ffff_ffff_ffff } else { u64::MAX };
+    let low: u32 = match v {
+        Some(n) if n <= most => {
+            let l = (n & 0xffff_ffff) as u32;
+            if negative { 0u32.wrapping_sub(l) } else { l }
+        }
+        // Past 64 bits, `strtol` gives its largest or smallest, `strtoul` its largest.
+        _ => if signed && negative { 0 } else { u32::MAX },
+    };
+    Some((low, p))
+}
+
+fn is_at(text: &[u8], at: usize, c: u8) -> bool {
+    match text.get(at) {
+        Some(b) => *b == c,
+        None => false,
+    }
+}
+
+/// The range a word gives, if it is one.
+pub(crate) fn range(word: &[u8]) -> Option<Range> {
+    let (start, at) = scan(word, 0, true)?;
+    if !is_at(word, at, b'-') {
+        return None;
+    }
+    let (stop, at) = scan(word, at.saturating_add(1), true)?;
+    let step = if is_at(word, at, b'/') { scan(word, at.saturating_add(1), true)?.0 } else { 1 };
+    if start > INT_MAX || stop > INT_MAX || step > INT_MAX || step == 0 || stop < start {
+        return None;
+    }
+    Some(Range { start, stop, step })
+}
+
+/// How a number is written.
+#[derive(Clone, Copy, Drop)]
+struct Format {
+    width: u32,
+    base: u8,
+}
+
+/// `{...}` at `at`: the offset, the format, and where it ends.
+fn format(text: &[u8], at: usize) -> Option<(u32, Format, usize)> {
+    let (offset, p) = scan(text, at.saturating_add(1), true)?;
+    if is_at(text, p, b'}') {
+        return Some((offset, Format { width: 0, base: b'd' }, p.saturating_add(1)));
+    }
+    if !is_at(text, p, b',') {
+        return None;
+    }
+    let (width, p) = scan(text, p.saturating_add(1), false)?;
+    if is_at(text, p, b'}') {
+        return Some((offset, Format { width, base: b'd' }, p.saturating_add(1)));
+    }
+    if !is_at(text, p, b',') {
+        return None;
+    }
+    let base = *text.get(p.saturating_add(1))?;
+    let known = base == b'd' || base == b'o' || base == b'x' || base == b'X' || base == b'n' || base == b'N';
+    if !known || !is_at(text, p.saturating_add(2), b'}') {
+        return None;
+    }
+    Some((offset, Format { width, base }, p.saturating_add(3)))
+}
+
+fn digit(v: u32, upper: bool) -> u8 {
+    let d = (v & 15) as u8;
+    if d < 10 {
+        b'0' + d
+    } else if upper {
+        b'A' + (d - 10)
+    } else {
+        b'a' + (d - 10)
+    }
+}
+
+fn push(out: &mut [u8], n: usize, c: u8) -> Result<usize, Bad> {
+    if n >= out.len() {
+        return Err(Bad::Space);
+    }
+    out[n] = c;
+    Ok(n + 1)
+}
+
+/// The number `v` (two's complement) at `n` in `out`: where it ends.
+fn number(v: u32, f: Format, out: &mut [u8], n: usize) -> Result<usize, Bad> {
+    if f.width >= 128 {
+        return Err(Bad::Space);
+    }
+    let mut n = n;
+    if f.base == b'n' || f.base == b'N' {
+        let mut width = f.width;
+        let mut rest = v;
+        for _ in 0..128 {
+            n = push(out, n, digit(rest, f.base == b'N'))?;
+            rest /= 16;
+            width = width.saturating_sub(1);
+            if width > 0 || rest != 0 {
+                n = push(out, n, b'.')?;
+                width = width.saturating_sub(1);
+            }
+            if width == 0 && rest == 0 {
+                break;
+            }
+        }
+        return Ok(n);
+    }
+    let negative = f.base == b'd' && v > INT_MAX;
+    let mut rest = if negative { 0u32.wrapping_sub(v) } else { v };
+    let radix: u32 = if f.base == b'd' { 10 } else if f.base == b'o' { 8 } else { 16 };
+    // The digits, lowest first: at most 11, for octal.
+    let mut digits = [0u8; 12];
+    let mut count: usize = 0;
+    for k in 0..12 {
+        digits[k] = digit(rest % radix, f.base == b'X');
+        rest /= radix;
+        count = k + 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    if negative {
+        n = push(out, n, b'-')?;
+    }
+    let taken = if negative { count.saturating_add(1) } else { count };
+    for _ in 0..(f.width as usize).saturating_sub(taken) {
+        n = push(out, n, b'0')?;
+    }
+    for k in 0..count {
+        let Some(d) = digits.get(count - 1 - k) else { break };
+        n = push(out, n, *d)?;
+    }
+    Ok(n)
+}
+
+/// `template` with the number `i` in it, into `out`: its length.
+pub(crate) fn expand(template: &[u8], i: u32, out: &mut [u8]) -> Result<usize, Bad> {
+    let mut n: usize = 0;
+    let mut p: usize = 0;
+    let mut offset: u32 = 0;
+    for _ in 0..template.len() {
+        let Some(c) = template.get(p) else { break };
+        let c = *c;
+        p = p.saturating_add(1);
+        if c == b'\\' {
+            n = push(out, n, c)?;
+            if let Some(next) = template.get(p) {
+                n = push(out, n, *next)?;
+                p = p.saturating_add(1);
+            }
+            continue;
+        }
+        if c != b'$' {
+            n = push(out, n, c)?;
+            continue;
+        }
+        if is_at(template, p, b'$') {
+            n = push(out, n, b'$')?;
+            p = p.saturating_add(1);
+            continue;
+        }
+        let mut f = Format { width: 0, base: b'd' };
+        if is_at(template, p, b'{') {
+            let Some((o, given, end)) = format(template, p) else { return Err(Bad::Format) };
+            offset = o;
+            f = given;
+            p = end;
+        }
+        if offset <= INT_MAX && i > INT_MAX - offset {
+            return Err(Bad::OutOfRange);
+        }
+        n = number(i.wrapping_add(offset), f, out, n)?;
+    }
+    Ok(n)
+}
