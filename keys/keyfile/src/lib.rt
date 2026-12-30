@@ -1,0 +1,574 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Opens a key file of any kind: PKCS#12 (`.p12`, `.pfx`), IIT's `Key-6.dat`, Java's `.jks`, and single keys and
+//! certificates in PEM or DER. **What a file is shows from its contents,** never from its name: a `Key-6.dat` is often a
+//! PKCS#12 file these days, and a `.pfx` may be anything.
+//!
+//! ```
+//! let mut left = pbes::ROUNDS;
+//! let file = keyfile::open(bytes, Some("password"), None, &mut left)?;
+//! if let Some(n) = file.signing() { sign with file.contents.keys[n] }
+//! ```
+//!
+//! A file often has two keys, one to sign and one to decrypt. `signing` finds the first of them: by the certificates in the
+//! file, by where IIT's format has it, or because there is no other. If nothing tells, the answer is `None`, and
+//! somebody has to choose.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod certificate;
+
+#[cfg(test)]
+mod tests;
+
+pub use contents::{Contents, Item, Part, Protection};
+pub use refusals::Refusal;
+
+use hashes::Hash;
+use pkcs8::Key;
+
+/// 1.3.6.1.4.1.19398.1.1.1.5, an attribute with an RSA key in a form that nobody has described.
+const IIT_RSA: &[u8] = b"\x2b\x06\x01\x04\x01\x81\x97\x46\x01\x01\x01\x05";
+
+/// What kind of file it is.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Format {
+    Pkcs12,
+    Jks,
+    Iit,
+    /// One private key that is encrypted, in PKCS#8.
+    EncryptedKey,
+    /// One private key that isn't.
+    Key,
+    Certificate,
+    /// Any number of keys and certificates in PEM.
+    Pem,
+}
+
+impl Format {
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Format::Pkcs12 => b"PKCS#12 (also called PFX)",
+            Format::Jks => b"Java keystore (JKS)",
+            Format::Iit => b"IIT's key file (Key-6.dat)",
+            Format::EncryptedKey => b"encrypted private key (PKCS#8)",
+            Format::Key => b"private key without encryption",
+            Format::Certificate => b"certificate",
+            Format::Pem => b"PEM",
+        }
+    }
+}
+
+/// What a key is for.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Use {
+    Signs,
+    Decrypts,
+    Both,
+    /// Nothing in the file says it.
+    Unknown,
+}
+
+/// Whether another key is inside this one, in IIT's attributes.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Second {
+    Nothing,
+    /// It is the key with this index in the contents.
+    At(usize),
+    /// There is one, but it can't be used.
+    Refused(Refusal),
+}
+
+/// What is known about a key of a file.
+#[derive(Drop)]
+pub struct Facts {
+    /// The kind of key; empty if it is an unknown one.
+    pub name: &'static [u8],
+    pub bits: usize,
+    /// Why the key can't be used, if so. Then `name`, `bits`, `public` and the identifiers are empty.
+    pub refused: Option<Refusal>,
+    /// The public key, as in a certificate.
+    pub public: Vec<u8>,
+    /// The key's identifier, by which certificates and signatures name it: the hash of the public key with GOST 34.311 for
+    /// DSTU 4145, and with SHA-1 for the others.
+    pub id: Vec<u8>,
+    /// The one with Kupyna-256, which newer Ukrainian certificates have. Empty for the other algorithms.
+    pub kupyna_id: Vec<u8>,
+    pub purpose: Use,
+    /// Whether this kind of key can sign at all.
+    pub can_sign: bool,
+    /// Whether a certificate says what the key is for.
+    pub is_told: bool,
+    /// Whether a certificate says that its signatures bind whoever makes them.
+    pub binds: bool,
+    /// The index of the certificate that belongs to it. If there are several, one for signing comes first.
+    pub certificate: Option<usize>,
+    pub second: Second,
+}
+
+/// An opened file.
+#[derive(Drop)]
+pub struct File {
+    pub format: Format,
+    pub contents: Contents,
+    /// One for each of `contents.keys`, in the same order.
+    pub facts: Vec<Facts>,
+    /// For each of `contents.certificates`, the index of the key that it belongs to.
+    pub owners: Vec<Option<usize>>,
+}
+
+/// Without what M.E.Doc puts before the file itself: six bytes, of which the first is a Q.
+fn stripped(file: &[u8]) -> &[u8] {
+    if file.len() > 6 && file[0] == b'Q' { &file[6..] } else { file }
+}
+
+/// What the DER in `b` is.
+fn kind(b: &[u8]) -> Option<Format> {
+    if iit::is_iit(b) {
+        return Some(Format::Iit);
+    }
+    let (inside, _) = der::expect(b, der::SEQUENCE)?;
+    if let Some((version, rest)) = der::expect(inside, der::INTEGER) {
+        let next = der::read(rest)?;
+        return match der::small(version) {
+            Some(3) => if next.tag == der::SEQUENCE { Some(Format::Pkcs12) } else { None },
+            // PKCS#8 has a SEQUENCE here, PKCS#1 a number, and SEC 1 a string.
+            Some(0) => if next.tag == der::SEQUENCE || next.tag == der::INTEGER { Some(Format::Key) } else { None },
+            Some(1) => if next.tag == der::SEQUENCE || next.tag == der::OCTET_STRING { Some(Format::Key) } else { None },
+            _ => None,
+        };
+    }
+    let (first, rest) = der::expect(inside, der::SEQUENCE)?;
+    let next = der::read(rest)?;
+    if next.tag == der::OCTET_STRING && der::expect(first, der::OBJECT_IDENTIFIER).is_some() {
+        return Some(Format::EncryptedKey);
+    }
+    if next.tag == der::SEQUENCE { Some(Format::Certificate) } else { None }
+}
+
+/// Whether there is a line that starts a PEM block.
+fn is_pem(file: &[u8]) -> bool {
+    match pem::next(file) {
+        pem::Next::Nothing => false,
+        _ => true,
+    }
+}
+
+/// Why a file that starts like ASN.1 can't be read, or why it is none of the known kinds.
+fn unknown(file: &[u8]) -> Refusal {
+    match file.first() {
+        Some(b) => if *b == 0x30 { Refusal::Malformed } else { Refusal::Unknown },
+        None => Refusal::Unknown,
+    }
+}
+
+/// The file in DER, if it is one element in any of ASN.1's forms. `None` if it is PEM.
+///
+/// DER comes first: a binary file may have the start of a PEM block somewhere inside. If there is anything after the element,
+/// even PEM, the file is refused, so that nobody takes one part of it for the whole.
+fn to_der(file: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
+    if file.first() == Some(&0x30) {
+        let mut out = Vec::new();
+        match ber::to_der(file, &mut out) {
+            Ok(used) => return if used == file.len() { Ok(Some(out)) } else { Err(Refusal::Malformed) },
+            Err(ber::Refusal::NoMemory) => return Err(Refusal::NoMemory),
+            // Text can start with this byte too: it is the digit 0.
+            Err(_) => {}
+        }
+    }
+    if is_pem(file) { Ok(None) } else { Err(unknown(file)) }
+}
+
+/// What kind of file it is, and how its password protects it. This needs no password, and says nothing about whether the
+/// rest of the file is right.
+pub fn look(file: &[u8]) -> Result<(Format, Vec<Protection>), Refusal> {
+    let file = stripped(file);
+    let mut list = Vec::new();
+    if jks::is_jks(file) {
+        jks::check(file)?;
+        contents::add_protection(&mut list, Protection { part: Part::Whole, derivation: b"SHA-1 once", rounds: 1, algorithm: b"SHA-1", is_broken: false })?;
+        contents::add_protection(&mut list, Protection { part: Part::Key, derivation: b"SHA-1 once", rounds: 1, algorithm: b"a stream of SHA-1", is_broken: false })?;
+        return Ok((Format::Jks, list));
+    }
+    let Some(whole) = to_der(file)? else {
+        let mut rest = file;
+        for _ in 0..file.len() {
+            let pem::Next::Block(block) = pem::next(rest) else { break };
+            let l = block.label;
+            if l == b"ENCRYPTED PRIVATE KEY" {
+                look_at_key(&decoded(block.body)?, &mut list)?;
+            } else if is_open_key(l) {
+                let _ = decoded(block.body)?;
+                contents::add_protection(&mut list, Protection::no_cipher())?;
+            }
+            rest = block.rest;
+        }
+        return Ok((Format::Pem, list));
+    };
+    let Some(format) = kind(&whole) else { return Err(Refusal::Unknown) };
+    match format {
+        Format::Pkcs12 => return Ok((format, pkcs12::protections(&whole)?)),
+        Format::Iit => contents::add_protection(&mut list, Protection { part: Part::Key, derivation: b"GOST 34.311 over and over", rounds: iit::ROUNDS, algorithm: b"GOST 28147 ECB", is_broken: false })?,
+        Format::EncryptedKey => look_at_key(&whole, &mut list)?,
+        Format::Key => contents::add_protection(&mut list, Protection::no_cipher())?,
+        _ => {}
+    }
+    Ok((format, list))
+}
+
+/// Whether a PEM block with this label is a key that isn't encrypted, or that is in OpenSSL's old way.
+fn is_open_key(label: &[u8]) -> bool {
+    label == b"PRIVATE KEY" || label == b"RSA PRIVATE KEY" || label == b"EC PRIVATE KEY"
+}
+
+fn look_at_key(der: &[u8], list: &mut Vec<Protection>) -> Result<(), Refusal> {
+    let sealed = pkcs8::read_encrypted(der)?;
+    let s = &sealed.scheme;
+    contents::add_protection(list, Protection { part: Part::Key, derivation: s.derivation().name(), rounds: s.rounds(), algorithm: s.cipher_name(), is_broken: s.is_broken() })
+}
+
+/// A PEM block's bytes.
+fn decoded(body: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    match pem::decode(body, &mut out) {
+        Ok(()) => Ok(out),
+        Err(pem::Refusal::NoMemory) => Err(Refusal::NoMemory),
+        Err(pem::Refusal::Malformed) => {
+            // The old way has lines with names before the base64.
+            for i in 0..body.len() {
+                if body[i] == b':' {
+                    return Err(Refusal::OldPem);
+                }
+            }
+            Err(Refusal::Malformed)
+        }
+    }
+}
+
+/// Adds the one key or certificate that `der` is.
+fn add(der: &[u8], format: Format, password: Option<&str>, left: &mut u64, to: &mut Contents) -> Result<(), Refusal> {
+    match format {
+        Format::Certificate => {
+            let _ = certificate::read(der)?;
+            to.add_certificate(der, b"", b"")
+        }
+        Format::EncryptedKey => {
+            let key = match pkcs8::read_encrypted(der)?.open(password, left) {
+                Ok(key) => key,
+                // An empty password didn't open it.
+                Err(Refusal::WrongPassword) => return Err(if password.is_none() { Refusal::NeedsPassword } else { Refusal::WrongPassword }),
+                Err(why) => return Err(why),
+            };
+            to.add_key(&key, b"", b"")
+        }
+        Format::Iit => {
+            let Some(password) = password else { return Err(Refusal::NeedsPassword) };
+            let key = iit::read(der, password, left)?;
+            to.add_key(&key, b"", b"")
+        }
+        Format::Key => {
+            if pkcs8::read(der).is_ok() {
+                return to.add_key(der, b"", b"");
+            }
+            let mut wrapped = Vec::new();
+            pkcs8::wrap(der, &mut wrapped)?;
+            to.add_key(&wrapped, b"", b"")
+        }
+        _ => Err(Refusal::Unknown),
+    }
+}
+
+/// All blocks of a file in PEM.
+fn open_pem(file: &[u8], password: Option<&str>, left: &mut u64) -> Result<Contents, Refusal> {
+    let mut found = Contents::new();
+    let mut rest = file;
+    for _ in 0..file.len() {
+        let block = match pem::next(rest) {
+            pem::Next::Block(b) => b,
+            pem::Next::Broken => return Err(Refusal::Malformed),
+            pem::Next::Nothing => break,
+        };
+        rest = block.rest;
+        let l = block.label;
+        if l == b"CERTIFICATE" || l == b"ENCRYPTED PRIVATE KEY" || is_open_key(l) {
+            let der = decoded(block.body)?;
+            let Some(format) = kind(&der) else { return Err(Refusal::Malformed) };
+            add(&der, format, password, left, &mut found)?;
+        } else {
+            found.others = found.others.saturating_add(1);
+        }
+    }
+    Ok(found)
+}
+
+/// The hash of a public key with SHA-1, or with GOST 34.311 and with Kupyna-256.
+fn identifiers(public: &[u8], is_dstu: bool, facts: &mut Facts) -> Result<(), Refusal> {
+    let done = if is_dstu {
+        der::append(&mut facts.id, &gost34311::digest(public)) && der::append(&mut facts.kupyna_id, &kupyna::kupyna256(public))
+    } else {
+        der::append(&mut facts.id, Hash::Sha1.digest(public).bytes())
+    };
+    if done { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// What is known about a key by itself.
+fn facts(der: &[u8]) -> Result<Facts, Refusal> {
+    let mut f = Facts { name: b"", bits: 0, refused: None, public: Vec::new(), id: Vec::new(), kupyna_id: Vec::new(), purpose: Use::Unknown, can_sign: false, is_told: false, binds: false, certificate: None, second: Second::Nothing };
+    let info = pkcs8::read(der)?;
+    let key = match Key::read(&info) {
+        Ok(key) => key,
+        Err(why) => {
+            f.refused = Some(why);
+            return Ok(f);
+        }
+    };
+    f.name = key.name();
+    f.bits = key.bits();
+    f.can_sign = key.signs();
+    if !f.can_sign {
+        f.purpose = Use::Decrypts;
+    }
+    let mut public = Vec::new();
+    if !key.write_public(&info, &mut public) {
+        return Err(Refusal::NoMemory);
+    }
+    let is_dstu = match &key {
+        Key::Dstu(_) => true,
+        _ => false,
+    };
+    identifiers(&public, is_dstu, &mut f)?;
+    f.public = public;
+    Ok(f)
+}
+
+fn push(list: &mut Vec<Facts>, f: Facts) -> Result<(), Refusal> {
+    if list.try_reserve(1).is_err() || list.push_within_capacity(f).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+/// Which of the keys has this public key.
+fn having(list: &Vec<Facts>, public: &[u8]) -> Option<usize> {
+    for i in 0..list.len() {
+        if let Some(f) = list.get(i) {
+            if f.refused.is_none() && pkcs8::is_public(public, &f.public) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Finds the keys inside other keys, and adds them.
+fn find_seconds(found: &mut Contents, list: &mut Vec<Facts>) -> Result<(), Refusal> {
+    let count = list.len();
+    for i in 0..count {
+        let Some(item) = found.keys.get(i) else { break };
+        if let Ok(info) = pkcs8::read(&item.der) {
+            if pkcs8::attribute(info.attributes, IIT_RSA).is_some() {
+                found.others = found.others.saturating_add(1);
+            }
+        }
+        let Some(item) = found.keys.get(i) else { break };
+        let second = match iit::second(&item.der) {
+            Ok(None) => continue,
+            Ok(Some(der)) => {
+                let mut own = facts(&der)?;
+                // A PKCS#12 file made from such a key has the second one by itself as well.
+                match having(list, &own.public) {
+                    Some(at) => {
+                        if let Some(f) = list.get_mut(at) {
+                            f.purpose = Use::Decrypts;
+                        }
+                        Second::At(at)
+                    }
+                    None => {
+                        let at = list.len();
+                        own.purpose = Use::Decrypts;
+                        found.add_key(&der, b"", b"")?;
+                        push(list, own)?;
+                        Second::At(at)
+                    }
+                }
+            }
+            Err(Refusal::NoMemory) => return Err(Refusal::NoMemory),
+            Err(why) => Second::Refused(why),
+        };
+        if let Some(f) = list.get_mut(i) {
+            f.second = second;
+            if f.purpose == Use::Unknown {
+                f.purpose = Use::Signs;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Finds which certificates belong to which key. What they say about their key counts more than anything else, and a key with
+/// several may do what any of them says. Gives each certificate's key.
+fn match_certificates(found: &Contents, list: &mut Vec<Facts>) -> Result<Vec<Option<usize>>, Refusal> {
+    let mut owners = Vec::new();
+    for item in &found.certificates {
+        let owner = match certificate::read(&item.der) {
+            Ok(c) => having(list, c.public),
+            Err(_) => None,
+        };
+        let j = owners.len();
+        if owners.try_reserve(1).is_err() || owners.push_within_capacity(owner).is_err() {
+            return Err(Refusal::NoMemory);
+        }
+        let Some(i) = owner else { continue };
+        let Ok(c) = certificate::read(&item.der) else { continue };
+        let Some(f) = list.get_mut(i) else { continue };
+        let signs = c.may_sign() && f.can_sign;
+        let binds = c.may_bind() && f.can_sign;
+        let decrypts = c.may_decrypt();
+        // What the ones before it said.
+        let signed = f.is_told && f.purpose != Use::Decrypts;
+        let decrypted = f.is_told && f.purpose != Use::Signs;
+        if f.certificate.is_none() || (signs && !signed) || (binds && !f.binds) {
+            f.certificate = Some(j);
+        }
+        if signs || decrypts {
+            f.purpose = if (signs || signed) && (decrypts || decrypted) {
+                Use::Both
+            } else if signs || signed {
+                Use::Signs
+            } else {
+                Use::Decrypts
+            };
+            f.is_told = true;
+        }
+        f.binds = f.binds || binds;
+    }
+    Ok(owners)
+}
+
+/// Puts `id` in the place of an item's own identifier.
+fn rename(item: &mut Item, id: &[u8]) -> Result<(), Refusal> {
+    item.id.clear();
+    if der::append(&mut item.id, id) { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// Whether a key that can't be used has this identifier.
+fn is_of_an_unknown(found: &Contents, list: &Vec<Facts>, id: &[u8]) -> bool {
+    for i in 0..list.len() {
+        if let (Some(f), Some(key)) = (list.get(i), found.keys.get(i)) {
+            if f.refused.is_some() && key.id.as_slice() == id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Gives each key and its certificates the key's identifier, since programs that read PKCS#12 find by it what belongs together.
+/// The file's own ones can be missing or wrong, but whether a certificate has the key's public half is certain. Only a key that
+/// can't be used keeps its own, and so does a certificate with the same one.
+fn name_pairs(found: &mut Contents, list: &Vec<Facts>, owners: &Vec<Option<usize>>) -> Result<(), Refusal> {
+    for j in 0..owners.len() {
+        let owner = match owners.get(j) {
+            Some(o) => *o,
+            None => None,
+        };
+        let id: &[u8] = match owner {
+            Some(i) => match list.get(i) {
+                Some(f) => &f.id,
+                None => b"",
+            },
+            None => {
+                let keeps = match found.certificates.get(j) {
+                    Some(c) => is_of_an_unknown(found, list, &c.id),
+                    None => false,
+                };
+                if keeps {
+                    continue;
+                }
+                b""
+            }
+        };
+        if let Some(c) = found.certificates.get_mut(j) {
+            rename(c, id)?;
+        }
+    }
+    for i in 0..list.len() {
+        if let (Some(f), Some(key)) = (list.get(i), found.keys.get_mut(i)) {
+            if f.refused.is_none() {
+                rename(key, &f.id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens a file. `key_password` is only for Java's keystores, whose keys may have another password than the file.
+///
+/// The rounds of password hashing come from the budget `left`; `pbes::ROUNDS` is a good one, and takes up to half a minute.
+pub fn open(file: &[u8], password: Option<&str>, key_password: Option<&str>, left: &mut u64) -> Result<File, Refusal> {
+    let file = stripped(file);
+    let (format, found) = if jks::is_jks(file) {
+        let Some(password) = password else { return Err(Refusal::NeedsPassword) };
+        (Format::Jks, jks::read(file, password, key_password)?)
+    } else {
+        let Some(whole) = to_der(file)? else { return finish(Format::Pem, open_pem(file, password, left)?) };
+        let Some(format) = kind(&whole) else { return Err(Refusal::Unknown) };
+        if format == Format::Pkcs12 {
+            (format, pkcs12::read(&whole, password, left)?)
+        } else {
+            let mut found = Contents::new();
+            add(&whole, format, password, left, &mut found)?;
+            (format, found)
+        }
+    };
+    finish(format, found)
+}
+
+/// Finds out what there is to know about everything that a file has.
+fn finish(format: Format, found: Contents) -> Result<File, Refusal> {
+    let mut found = found;
+    let mut list = Vec::new();
+    for item in &found.keys {
+        push(&mut list, facts(&item.der)?)?;
+    }
+    find_seconds(&mut found, &mut list)?;
+    let owners = match_certificates(&found, &mut list)?;
+    name_pairs(&mut found, &list, &owners)?;
+    Ok(File { format, contents: found, facts: list, owners })
+}
+
+impl File {
+    /// The index of the key to sign with. `None` if there is none, or if nothing in the file shows which it is.
+    ///
+    /// A key whose certificate is for binding signatures comes before one that may sign at all, and that before one of which
+    /// nothing is known. If two are equally good, the answer is `None`: whoever wants to sign has to choose.
+    pub fn signing(&self) -> Option<usize> {
+        let mut best = 0u8;
+        let mut found = None;
+        let mut several = false;
+        for i in 0..self.facts.len() {
+            let Some(f) = self.facts.get(i) else { break };
+            if f.refused.is_some() || !f.can_sign || f.purpose == Use::Decrypts {
+                continue;
+            }
+            // Some files have a key twice. What the certificates say is with the first one.
+            if having(&self.facts, &f.public) != Some(i) {
+                continue;
+            }
+            let rank = if f.binds {
+                3u8
+            } else if f.purpose != Use::Unknown {
+                2
+            } else {
+                1
+            };
+            if rank > best {
+                best = rank;
+                found = Some(i);
+                several = false;
+            } else if rank == best {
+                several = true;
+            }
+        }
+        if several { None } else { found }
+    }
+}
