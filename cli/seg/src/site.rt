@@ -1,0 +1,336 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! segments.rs over TLS 1.3: one connection, the signed list, and pages that are what the list says.
+
+use super::system::{close, connected, now, open_resolv, random, read_exact, read_some, write_all};
+use super::{say, say_all};
+use dns::{answers, query, A};
+use segpage::{head, request, Head};
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RECORD_MOST};
+
+const HOST: &[u8] = b"segments.rs";
+/// The longest signed list, about eight times today's.
+const LIST_MOST: usize = 1 << 25;
+/// The longest page.
+const PAGE_MOST: usize = 1 << 22;
+/// The longest head of a response.
+const HEAD_MOST: usize = 16384;
+
+/// Why there is no page.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Trouble {
+    /// The signed list has no such page.
+    NotListed,
+    /// What came isn't what the signed list says.
+    Changed,
+    /// The connection failed, or the server's answer was no page.
+    Failed,
+    NoMemory,
+}
+
+/// A connection to segments.rs, and its signed list.
+#[derive(Drop)]
+pub struct Site {
+    fd: u32,
+    tls: Client,
+    list: Vec<u8>,
+    /// Where the list starts, after the response's head.
+    from: usize,
+    /// When it was signed.
+    pub signed: u64,
+}
+
+impl Site {
+    pub fn list(&self) -> &[u8] {
+        match self.list.get(self.from..) {
+            Some(list) => list,
+            None => b"",
+        }
+    }
+}
+
+/// The IPv4 nameservers in /etc/resolv.conf, at most three.
+fn resolvers() -> [Option<[u8; 4]>; 3]
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut found = [None; 3];
+    let Ok(fd) = open_resolv() else { return found };
+    let mut text = [0u8; 4096];
+    let n = read_some(fd, &mut text);
+    close(fd);
+    if n <= 0 {
+        return found;
+    }
+    if let Some(text) = text.get(..n as usize) {
+        nameservers(text, &mut found);
+    }
+    found
+}
+
+fn nameservers(text: &[u8], found: &mut [Option<[u8; 4]>; 3]) {
+    let mut count: usize = 0;
+    let mut start: usize = 0;
+    for i in 0..text.len() + 1 {
+        if text.get(i).copied().unwrap_or(b'\n') != b'\n' {
+            continue;
+        }
+        if let Some(line) = text.get(start..i) {
+            if let Some(rest) = line.strip_prefix(b"nameserver".as_slice()) {
+                if let (Some(address), Some(slot)) = (args::ipv4(trimmed(rest)), found.get_mut(count)) {
+                    *slot = Some(address);
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        start = i + 1;
+    }
+}
+
+/// `text` without spaces and tabs at its ends.
+fn trimmed(text: &[u8]) -> &[u8] {
+    let mut rest = text;
+    for _ in 0..text.len() {
+        match rest.first() {
+            Some(b' ' | b'\t') => rest = rest.get(1..).unwrap_or(b""),
+            _ => break,
+        }
+    }
+    for _ in 0..text.len() {
+        match rest.last() {
+            Some(b' ' | b'\t' | b'\r') => rest = rest.get(..rest.len() - 1).unwrap_or(b""),
+            _ => break,
+        }
+    }
+    rest
+}
+
+/// segments.rs's first IPv4 address, asked of `server` over UDP.
+fn lookup(server: &[u8; 4], id: u16) -> Option<[u8; 4]>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut q = [0u8; 300];
+    let n = query(&mut q, id, HOST, A)?;
+    let asked = q.get(..n)?;
+    let fd = connected(false, server)?;
+    let mut a = [0u8; 1232];
+    let got = if write_all(fd, asked) { read_some(fd, &mut a) } else { 0 };
+    close(fd);
+    if got <= 0 {
+        return None;
+    }
+    match answers(a.get(..got as usize)?, id, HOST, A) {
+        Ok(found) => {
+            let b = found.bytes[0];
+            Some([b[0], b[1], b[2], b[3]])
+        }
+        Err(_) => None,
+    }
+}
+
+/// One TLS record from the server, header included.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST]) -> Option<usize>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, record.get_mut(..5)?) {
+        return None;
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    let end = len.checked_add(5)?;
+    if !read_exact(fd, record.get_mut(5..end)?) {
+        return None;
+    }
+    Some(end)
+}
+
+/// Reads one record and answers it if TLS has to. The first bytes of `data`, as many as this returns, are the server's.
+/// None once the connection has ended.
+fn receive(fd: u32, tls: &mut Client, data: &mut [u8; PLAIN]) -> Option<usize>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut record = [0u8; RECORD_MOST];
+    let mut out = [0u8; OUT_MOST];
+    let n = read_record(fd, &mut record)?;
+    match tls.receive(record.get(..n)?, &mut out, data) {
+        Step::Write(w) => {
+            if write_all(fd, out.get(..w)?) { Some(0) } else { None }
+        }
+        Step::Nothing => Some(0),
+        Step::Data(n) => Some(n),
+        Step::Fatal(w) => {
+            let _ = write_all(fd, out.get(..w)?);
+            None
+        }
+        Step::Closed => None,
+    }
+}
+
+/// Starts TLS. Returns whether the server proved that it is segments.rs.
+fn greeted(fd: u32, tls: &mut Client) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; OUT_MOST];
+    let Some(n) = tls.start(HOST, &mut out) else { return false };
+    let Some(hello) = out.get(..n) else { return false };
+    if !write_all(fd, hello) {
+        return false;
+    }
+    let mut data = [0u8; PLAIN];
+    'records: for _ in 0..64 {
+        if tls.is_open() {
+            return true;
+        }
+        if receive(fd, tls, &mut data).is_none() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Fetches a page of at most `most` bytes. `page` gets the response's head and body, and this returns where the body
+/// starts.
+fn fetch(fd: u32, tls: &mut Client, path: &[u8], most: usize, page: &mut Vec<u8>) -> Result<usize, Trouble>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    page.clear();
+    let mut asked = [0u8; 512];
+    let mut out = [0u8; OUT_MOST];
+    let Some(n) = request(path, &mut asked) else { return Err(Trouble::Failed) };
+    let Some(asked) = asked.get(..n) else { return Err(Trouble::Failed) };
+    let Some(w) = tls.send(asked, &mut out) else { return Err(Trouble::Failed) };
+    let Some(sealed) = out.get(..w) else { return Err(Trouble::Failed) };
+    if !write_all(fd, sealed) {
+        return Err(Trouble::Failed);
+    }
+    let mut data = [0u8; PLAIN];
+    let mut body: Option<(usize, usize)> = None;
+    'records: for _ in 0..1 << 20 {
+        if body.is_none() {
+            match head(page) {
+                Head::More => {
+                    if page.len() > HEAD_MOST {
+                        return Err(Trouble::Failed);
+                    }
+                }
+                Head::Done(200, from, size) if size <= most => match from.checked_add(size) {
+                    Some(end) => body = Some((from, end)),
+                    None => return Err(Trouble::Failed),
+                },
+                _ => return Err(Trouble::Failed),
+            }
+        }
+        if let Some((from, end)) = body {
+            if page.len() == end {
+                return Ok(from);
+            }
+            if page.len() > end {
+                return Err(Trouble::Failed);
+            }
+        }
+        let Some(n) = receive(fd, tls, &mut data) else { return Err(Trouble::Failed) };
+        let Some(part) = data.get(..n) else { return Err(Trouble::Failed) };
+        if !der::append(page, part) {
+            return Err(Trouble::NoMemory);
+        }
+    }
+    Err(Trouble::Failed)
+}
+
+/// Fetches a page that the signed list names, and holds it against its hash there. As `fetch`.
+pub fn page(site: &mut Site, path: &[u8], page: &mut Vec<u8>) -> Result<usize, Trouble>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(hash) = signedlist::hash_of(site.list(), path) else { return Err(Trouble::NotListed) };
+    let from = fetch(site.fd, &mut site.tls, path, PAGE_MOST, page)?;
+    match page.get(from..) {
+        Some(body) if sha256::digest(body) == hash => Ok(from),
+        _ => Err(Trouble::Changed),
+    }
+}
+
+/// Connects to segments.rs and gets its signed list. If it can't, it says why.
+pub fn open() -> Option<Site>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut seed = [0u8; 128];
+    if !random(&mut seed) {
+        say(b"seg: Linux gave no random bytes\n");
+        return None;
+    }
+    let servers = resolvers();
+    let mut address: Option<[u8; 4]> = None;
+    // The first bytes of the hello's random value, which isn't secret. Each try has an id of its own.
+    let mut id = ((seed[0] as u16) << 8) | (seed[1] as u16);
+    'tries: for _ in 0..2 {
+        for k in 0..3 {
+            if let (Some(server), None) = (&servers[k], &address) {
+                address = lookup(server, id);
+                id = id.wrapping_add(1);
+            }
+        }
+    }
+    let Some(address) = address else {
+        say(b"seg: can't look up segments.rs: no IPv4 nameserver of /etc/resolv.conf answered\n");
+        return None;
+    };
+    let Some(fd) = connected(true, &address) else {
+        say(b"seg: can't connect to segments.rs\n");
+        return None;
+    };
+    let time = now();
+    let mut tls = Client::new(&seed, time);
+    if !greeted(fd, &mut tls) {
+        say(b"seg: no secure connection to segments.rs: its certificate wasn't accepted, or the connection broke\n");
+        close(fd);
+        return None;
+    }
+    let mut signature: Vec<u8> = Vec::new();
+    let mut list: Vec<u8> = Vec::new();
+    let got = match fetch(fd, &mut tls, b"SHA256SUMS.asc", 4096, &mut signature) {
+        Ok(s) => match fetch(fd, &mut tls, b"SHA256SUMS", LIST_MOST, &mut list) {
+            Ok(from) => Some((s, from)),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let Some((s, from)) = got else {
+        say(b"seg: segments.rs didn't give its signed list\n");
+        close(fd);
+        return None;
+    };
+    let (Some(armoured), Some(text)) = (signature.get(s..), list.get(from..)) else {
+        close(fd);
+        return None;
+    };
+    match signedlist::check(text, armoured, &signedlist::RELEASE_KEY, time) {
+        Ok(signed) => Some(Site { fd, tls, list, from, signed }),
+        Err(why) => {
+            say_all(&[b"seg: the list of segments.rs is refused: ", signedlist::explain(why), b"\n",
+                b"If a release went out this minute, try again.\n"]);
+            close(fd);
+            None
+        }
+    }
+}
+
+/// Ends the connection.
+pub fn leave(site: &mut Site)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; OUT_MOST];
+    if let Some(n) = site.tls.close(&mut out) {
+        if let Some(bye) = out.get(..n) {
+            let _ = write_all(site.fd, bye);
+        }
+    }
+    close(site.fd);
+}
