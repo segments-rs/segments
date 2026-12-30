@@ -1,0 +1,911 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `ippprint`: sends a document to a printer over IPP, as it is: a PDF, Apple's or PWG's raster, or a JPEG.
+//!
+//! `look` shows what the printer says of itself, `check` asks it whether it would take a job, `send` prints, `jobs` lists
+//! what waits, and `cancel` gives a job up. The paper is what is loaded, or one of the sizes that the printer lists, and
+//! the printer is told not to scale if it can be. Copies, sides and the like are asked for only if it lists them. A job is
+//! made once: whatever goes wrong, this program never sends a document again by itself. It exits with 0 if
+//! all went well, 1 if nothing was printed, 2 if the command line is wrong, and 3 if something may have been printed.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`), opens files only to read them (`specs.reads`), and never
+//! panics. Whatever talks to the printer connects to the address and port of the command line and to nothing else
+//! (`specs.talks`).
+//!
+//! With `ipps://` everything goes over TLS 1.3, to the one certificate that `--pin` names. Printers sign their own, so no
+//! authority can vouch for one: without `--pin` this program shows the certificate's SHA-256, sends nothing, and leaves it
+//! to a person to compare that with what the printer shows. With `ipp://` there is no TLS, and anyone on the way can read
+//! the document.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod system;
+
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Takes};
+use ipp::{Message, PRINTER};
+use print_job::{Asker, Color, Format, NoPaper, Options, Paper, Quality, Sides, State, Ticket, Verdict};
+use system::{open_file, pause, sockaddr, trade, write_all, File, Line, Sent};
+
+const HELP: usize = 0;
+const PAPER: usize = 1;
+const TITLE: usize = 2;
+const USER: usize = 3;
+const COPIES: usize = 4;
+const PAGES: usize = 5;
+const SIDES: usize = 6;
+const COLOR: usize = 7;
+const QUALITY: usize = 8;
+const TRAY: usize = 9;
+const PIN: usize = 10;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-p", b"--paper"], takes: Takes::Value(b"SIZE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the paper: 4x6in, 100x150mm, letter, legal, a4, a5 or a6. The default is what is loaded, if that is one size" },
+    Opt { names: &[b"-t", b"--title"], takes: Takes::Value(b"TEXT"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the job's name, which a printer may show and keep. The default is document" },
+    Opt { names: &[b"-u", b"--user"], takes: Takes::Value(b"NAME"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the user's name to tell the printer. The default is anonymous" },
+    Opt { names: &[b"-n", b"--copies"], takes: Takes::Value(b"N"), check: Check::Any, required: false, repeats: false, stops: false, help: b"how many copies" },
+    Opt { names: &[b"--pages"], takes: Takes::Value(b"FROM-TO"), check: Check::Any, required: false, repeats: false, stops: false, help: b"only these pages: 3, or 2-5" },
+    Opt { names: &[b"--sides"], takes: Takes::Value(b"SIDES"), check: Check::OneOf(&[b"one", b"long", b"short"]), required: false, repeats: false, stops: false, help: b"one side of each sheet, or both, for turning over the long edge or the short one" },
+    Opt { names: &[b"--color"], takes: Takes::Value(b"MODE"), check: Check::OneOf(&[b"auto", b"color", b"mono"]), required: false, repeats: false, stops: false, help: b"color or not" },
+    Opt { names: &[b"--quality"], takes: Takes::Value(b"QUALITY"), check: Check::OneOf(&[b"draft", b"normal", b"high"]), required: false, repeats: false, stops: false, help: b"how well to print" },
+    Opt { names: &[b"--tray"], takes: Takes::Value(b"NAME"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the tray, by the name that look shows" },
+    Opt { names: &[b"--pin"], takes: Takes::Value(b"SHA256"), check: Check::Any, required: false, repeats: false, stops: false, help: b"for ipps, the SHA-256 of the printer's certificate, in hexadecimal. Without it, the program shows which one the printer has and sends nothing" },
+];
+
+const COMMAND_AT: usize = 0;
+const PRINTER_AT: usize = 1;
+const WHAT_AT: usize = 2;
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"COMMAND", check: Check::OneOf(&[b"look", b"check", b"send", b"jobs", b"cancel"]), required: true, repeats: false, help: b"look shows what the printer can do, check asks it whether it would print the file, send prints it, jobs lists the jobs that aren't finished, and cancel gives one up" },
+    Positional { name: b"PRINTER", check: Check::Any, required: true, repeats: false, help: b"the printer's IPv4 address, as 192.0.2.7, 192.0.2.7:631 or ipp://192.0.2.7:631/ipp/print. With ipps:// everything is encrypted" },
+    Positional { name: b"WHAT", check: Check::Any, required: false, repeats: false, help: b"for check and send, the file: a PDF, Apple's or PWG's raster, or a JPEG, sent as it is, so its pages should be as large as the paper. For cancel, the job's number" },
+];
+
+const COMMAND: Command = Command {
+    program: b"ippprint",
+    summary: b"Sends a document to a printer over IPP, as it is, on a paper size that the printer lists.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"ippprint --help",
+};
+
+const DONE: u8 = 0;
+const NOTHING: u8 = 1;
+const MISUSE: u8 = 2;
+const PERHAPS: u8 = 3;
+
+/// How often a job is asked about, two seconds apart, before this program leaves it to the printer.
+const LOOKS: u32 = 450;
+
+/// The printer to talk to, and how.
+#[derive(Clone, Copy, Drop)]
+struct Talk<'a> {
+    there: &'a [u8; 16],
+    line: Line<'a>,
+    asker: Asker<'a>,
+}
+
+/// What a person wants of a job, in their words.
+#[derive(Clone, Copy, Drop)]
+struct Wants<'a> {
+    title: &'a [u8],
+    paper: Option<&'a [u8]>,
+    copies: Option<u32>,
+    pages: Option<(u32, u32)>,
+    sides: Option<Sides>,
+    color: Option<Color>,
+    quality: Option<Quality>,
+    tray: Option<&'a [u8]>,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Act {
+    Look,
+    Check,
+    Send,
+    Jobs,
+    Cancel,
+}
+
+fn say(text: &[u8])
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(1, text);
+}
+
+fn complain(text: &[u8])
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(2, b"ippprint: ");
+    let _ = write_all(2, text);
+    let _ = write_all(2, b"\n");
+}
+
+fn add(out: &mut Vec<u8>, text: &[u8]) -> bool {
+    out.try_extend_from_copies(text).is_ok()
+}
+
+/// Text that the printer chose, as it may go to a terminal: `?` stands for whatever isn't printable ASCII.
+fn plain(text: &[u8]) -> Vec<u8>
+    ensures { specs.Plain result }
+{
+    let mut out = Vec::new();
+    'bytes: for i in 0..text.len() {
+        let c = text[i];
+        let shown = if c < 32 || c > 126 { b'?' } else { c };
+        if out.try_push(shown).is_err() {
+            break;
+        }
+    }
+    out
+}
+
+fn decimal(out: &mut Vec<u8>, n: u32) -> bool {
+    let mut digits = [0u8; 10];
+    let mut rest = n;
+    let mut from = 10;
+    for i in 0..10usize {
+        let at = 9 - i;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest = rest / 10;
+        if rest == 0 {
+            from = at;
+            break;
+        }
+    }
+    match digits.get(from..) {
+        Some(shown) => add(out, shown),
+        None => false,
+    }
+}
+
+/// A size as in `101.60 x 152.40 mm`.
+fn millimetres(out: &mut Vec<u8>, across: (u32, u32), down: (u32, u32)) -> bool {
+    length(out, across) && add(out, b" x ") && length(out, down) && add(out, b" mm")
+}
+
+fn length(out: &mut Vec<u8>, range: (u32, u32)) -> bool {
+    let (least, most) = range;
+    one_length(out, least) && (least == most || (add(out, b" to ") && one_length(out, most)))
+}
+
+fn one_length(out: &mut Vec<u8>, n: u32) -> bool {
+    decimal(out, n / 100) && add(out, &[b'.', b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8])
+}
+
+/// A line with the texts of an attribute, if the printer has it.
+fn show_texts(printer: &Message, title: &[u8], name: &[u8])
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(mut values) = printer.find(PRINTER, name) else { return };
+    say(title);
+    let mut mark: &[u8] = b"";
+    for _ in 0..print_job::VALUES_MOST {
+        let Some(value) = values.next() else { break };
+        say(mark);
+        say(&plain(value.bytes));
+        mark = b", ";
+    }
+    say(b"\n");
+}
+
+/// A line with the numbers of an attribute, if the printer has it. A quality has a word, and what isn't known is `?`.
+fn show_numbers(printer: &Message, title: &[u8], name: &[u8])
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(mut values) = printer.find(PRINTER, name) else { return };
+    say(title);
+    let mut mark: &[u8] = b"";
+    for _ in 0..print_job::VALUES_MOST {
+        let Some(value) = values.next() else { break };
+        let mut text = Vec::new();
+        let _ = add(&mut text, mark) && match (value.tag, value.range()) {
+            (ipp::ENUM, Some((3, _))) => add(&mut text, b"draft"),
+            (ipp::ENUM, Some((4, _))) => add(&mut text, b"normal"),
+            (ipp::ENUM, Some((5, _))) => add(&mut text, b"high"),
+            (_, Some((least, most))) => decimal(&mut text, least) && (least == most || (add(&mut text, b" to ") && decimal(&mut text, most))),
+            _ => add(&mut text, b"?"),
+        };
+        say(&text);
+        mark = b", ";
+    }
+    say(b"\n");
+}
+
+/// A line with the sizes of an attribute whose values are a `media-size`, or have one.
+fn show_sizes(printer: &Message, title: &[u8], name: &[u8], inside: bool)
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(mut values) = printer.find(PRINTER, name) else { return };
+    say(title);
+    let mut mark: &[u8] = b"";
+    for _ in 0..print_job::VALUES_MOST {
+        let Some(mut value) = values.next() else { break };
+        if inside {
+            let Some(mut sizes) = value.member(b"media-size") else { continue };
+            let Some(size) = sizes.next() else { continue };
+            value = size;
+        }
+        let Some((across, down)) = sides(&value) else { continue };
+        let mut text = Vec::new();
+        let _ = add(&mut text, mark) && millimetres(&mut text, across, down);
+        say(&text);
+        mark = b", ";
+    }
+    say(b"\n");
+}
+
+fn sides(size: &ipp::Value) -> Option<((u32, u32), (u32, u32))> {
+    let mut across = size.member(b"x-dimension")?;
+    let mut down = size.member(b"y-dimension")?;
+    Some((across.next()?.range()?, down.next()?.range()?))
+}
+
+/// Says why an exchange gave no answer.
+fn no_answer(line: &Line, sent: Sent)
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Sent::Stranger(shown) = sent {
+        let hex = b"0123456789ABCDEF";
+        let mut text = Vec::new();
+        let mut good = add(&mut text, if line.pin.is_some() {
+            b"the printer has another certificate than the pinned one, so nothing was sent to it. It may have made itself a new one, or something else answers in its place. The SHA-256 of this one is ".as_slice()
+        } else {
+            b"nothing was sent. The SHA-256 of the printer's certificate is the following. If the printer shows the same one itself, as on its web page, give it with --pin: "
+        });
+        for i in 0..32usize {
+            let c = shown[i] as usize;
+            good = good && (i == 0 || add(&mut text, b":")) && add(&mut text, &[hex[c / 16], hex[c % 16]]);
+        }
+        complain(if good { &text } else { b"there isn't enough memory" });
+        return;
+    }
+    complain(match sent {
+        Sent::Unreached => b"the printer can't be reached at this address and port".as_slice(),
+        Sent::Untold => b"the printer didn't agree to TLS 1.3 here, so nothing was sent to it",
+        Sent::Http => b"what is there answers, but not as a printer does: the path may be another one",
+        Sent::File => b"the file changed or couldn't be read while it was sent",
+        Sent::Memory => b"there isn't enough memory",
+        _ => b"the connection broke before the printer answered",
+    });
+}
+
+/// A complaint with the printer's status, as RFC 8011 numbers it.
+fn refused(what: &[u8], status: u16)
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let why: &[u8] = match status {
+        0x0400 => b"it finds the request malformed",
+        0x0401 | 0x0402 | 0x0403 => b"it wants to know who asks, which this program can't say",
+        0x0404 => b"that isn't possible",
+        0x0405 => b"it took too long",
+        0x0406 => b"it knows no such printer or job",
+        0x040A => b"it doesn't take documents of this format",
+        0x040B => b"it can't do what the job asks for",
+        0x0501 => b"it can't do that",
+        0x0503 => b"it speaks another version of IPP",
+        0x0504 => b"it has a fault",
+        0x0506 => b"it isn't accepting jobs",
+        0x0507 => b"it is busy",
+        _ => b"see RFC 8011, appendix B",
+    };
+    let hex = b"0123456789abcdef";
+    let mut text = Vec::new();
+    let mut digits = [b'0'; 4];
+    let mut rest = status as usize;
+    for i in 0..4usize {
+        digits[3 - i] = hex[rest % 16];
+        rest = rest / 16;
+    }
+    let _ = add(&mut text, what) && add(&mut text, b" (status 0x") && add(&mut text, &digits) && add(&mut text, b"): ") && add(&mut text, why);
+    complain(&text);
+}
+
+/// Asks the printer what it can do, in the newest version of IPP that it speaks, and returns that version. Its answer,
+/// checked, is in `answer`.
+fn learn(talk: &Talk, answer: &mut Vec<u8>) -> Option<(u8, u8)>
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for (major, minor, id) in [(2u8, 0u8, 1u32), (1, 1, 2), (1, 0, 3)] {
+        let asker = Asker { version: (major, minor), uri: talk.asker.uri, user: talk.asker.user };
+        let mut request = Vec::new();
+        if !print_job::about(&mut request, &asker, id) {
+            complain(b"there isn't enough memory");
+            return None;
+        }
+        let sent = trade(talk.there, &talk.line, &request, None, answer);
+        if !matches!(sent, Sent::Answered) {
+            no_answer(&talk.line, sent);
+            return None;
+        }
+        let Some(printer) = print_job::answer(answer, id) else {
+            complain(b"the printer's answer is malformed");
+            return None;
+        };
+        match print_job::verdict(&printer) {
+            Verdict::Refused(print_job::VERSION_REFUSED) => {}
+            Verdict::Refused(status) => {
+                refused(b"the printer doesn't say what it can do", status);
+                return None;
+            }
+            _ => return Some((major, minor)),
+        }
+    }
+    refused(b"the printer doesn't say what it can do", print_job::VERSION_REFUSED);
+    None
+}
+
+fn look(printer: &Message) -> u8
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    show_texts(printer, b"name:    ", b"printer-name");
+    show_texts(printer, b"model:   ", b"printer-make-and-model");
+    show_texts(printer, b"state:   ", b"printer-state-reasons");
+    show_texts(printer, b"IPP:     ", b"ipp-versions-supported");
+    show_texts(printer, b"formats: ", b"document-format-supported");
+    show_texts(printer, b"scaling: ", b"print-scaling-supported");
+    show_texts(printer, b"trays:   ", b"media-source-supported");
+    show_texts(printer, b"sides:   ", b"sides-supported");
+    show_texts(printer, b"color:   ", b"print-color-mode-supported");
+    show_numbers(printer, b"quality: ", b"print-quality-supported");
+    show_numbers(printer, b"copies:  ", b"copies-supported");
+    show_texts(printer, b"ink:     ", b"marker-names");
+    show_numbers(printer, b"levels:  ", b"marker-levels");
+    show_sizes(printer, b"loaded:  ", b"media-col-ready", true);
+    show_sizes(printer, b"sizes:   ", b"media-size-supported", false);
+    say(if print_job::takes(printer, Format::Pdf) { b"It takes PDF as it is.\n".as_slice() } else { b"It doesn't take PDF, only the formats that it lists.\n" });
+    if !print_job::is_accepting(printer) {
+        say(b"It isn't accepting jobs now.\n");
+    }
+    DONE
+}
+
+/// The paper that was asked for, or else what is loaded.
+fn choose(printer: &Message, wanted: Option<&[u8]>, tray: Option<&[u8]>) -> Option<Paper>
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let found = match wanted {
+        Some(text) => match print_job::size(text) {
+            Some(size) => print_job::listed(printer, size),
+            None => {
+                complain(b"--paper takes a size such as 4x6in or 100x150mm, or letter, legal, a4, a5 or a6");
+                return None;
+            }
+        },
+        None => print_job::loaded(printer, tray),
+    };
+    match found {
+        Ok(paper) => Some(paper),
+        Err(why) => {
+            complain(match why {
+                NoPaper::Unlisted => b"the printer doesn't list this paper size. See what it lists with: ippprint look PRINTER".as_slice(),
+                NoPaper::Unknown => b"the printer doesn't say what paper is loaded. Name it with --paper",
+                NoPaper::Several => b"paper of several sizes is loaded. Name one with --paper",
+            });
+            None
+        }
+    }
+}
+
+/// Sends a request that prints nothing, and says how the printer took it.
+fn request(talk: &Talk, id: u32, body: &[u8], answer: &mut Vec<u8>, what: &[u8]) -> bool
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let sent = trade(talk.there, &talk.line, body, None, answer);
+    if !matches!(sent, Sent::Answered) {
+        no_answer(&talk.line, sent);
+        return false;
+    }
+    let Some(message) = print_job::answer(answer, id) else {
+        complain(b"the printer's answer is malformed");
+        return false;
+    };
+    match print_job::verdict(&message) {
+        Verdict::Done => true,
+        Verdict::Changed => {
+            complain(b"the printer wouldn't do all that the job asks for");
+            false
+        }
+        Verdict::Refused(status) => {
+            refused(what, status);
+            false
+        }
+    }
+}
+
+/// Gives a job up. Returns whether the printer says that it did.
+fn cancel(talk: &Talk, job: u32) -> bool
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut body = Vec::new();
+    let mut answer = Vec::new();
+    if print_job::cancel(&mut body, &talk.asker, 7, job) && request(talk, 7, &body, &mut answer, b"the printer didn't cancel the job") {
+        complain(b"the job is canceled");
+        return true;
+    }
+    false
+}
+
+/// Follows a job that the printer took to its end.
+fn follow(talk: &Talk, job: u32) -> u8
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut seen: Option<State> = None;
+    for look in 0..LOOKS {
+        pause();
+        let id = 100 + look;
+        let mut body = Vec::new();
+        let mut answer = Vec::new();
+        if !print_job::job(&mut body, &talk.asker, id, job) {
+            break;
+        }
+        // A printer may be too busy printing to answer.
+        if !matches!(trade(talk.there, &talk.line, &body, None, &mut answer), Sent::Answered) {
+            continue;
+        }
+        let Some(message) = print_job::answer(&answer, id) else { continue };
+        match print_job::verdict(&message) {
+            Verdict::Refused(0x0406) | Verdict::Refused(0x0407) => {
+                say(b"The printer has forgotten the job, as some do with finished ones. It had taken all of it.\n");
+                return DONE;
+            }
+            Verdict::Refused(_) => continue,
+            _ => {}
+        }
+        let now = print_job::state(&message);
+        if now == seen {
+            continue;
+        }
+        seen = now;
+        match now {
+            Some(State::Printed) => {
+                say(b"Printed.\n");
+                return DONE;
+            }
+            Some(State::Canceled) => {
+                complain(b"the job was canceled at the printer. A part of it may be printed");
+                return PERHAPS;
+            }
+            Some(State::Aborted) => {
+                complain(b"the printer gave the job up. A part of it may be printed");
+                return PERHAPS;
+            }
+            Some(State::Stopped) => say(b"The printer has stopped: look whether it needs paper or help.\n"),
+            Some(State::Held) => say(b"The printer holds the job back.\n"),
+            Some(State::Printing) => say(b"Printing.\n"),
+            _ => {}
+        }
+    }
+    complain(b"the printer has the job, but hasn't said that it is printed");
+    PERHAPS
+}
+
+/// What came of the one request that carries the document. `job` is the job's number, if it has one already.
+fn delivered(talk: &Talk, printer: &Message, sent: Sent, id: u32, answer: &[u8], job: Option<u32>) -> u8
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let message = match sent {
+        Sent::Answered => print_job::answer(answer, id),
+        _ => {
+            no_answer(&talk.line, sent);
+            None
+        }
+    };
+    let (known, verdict) = match &message {
+        Some(message) => (print_job::made(message), print_job::verdict(message)),
+        None => {
+            if let Some(job) = job {
+                cancel(talk, job);
+            }
+            // Nothing was sent if there was no connection, or not to the right printer.
+            if matches!(sent, Sent::Unreached) || matches!(sent, Sent::Memory) || matches!(sent, Sent::Untold) || matches!(sent, Sent::Stranger(_)) {
+                return NOTHING;
+            }
+            complain(b"whether anything is printed isn't known. Look at the printer before you send it again");
+            return PERHAPS;
+        }
+    };
+    let job = if job.is_some() { job } else { known };
+    match verdict {
+        Verdict::Refused(status) => {
+            refused(b"the printer refused the document", status);
+            if let Some(job) = job {
+                cancel(talk, job);
+            }
+            NOTHING
+        }
+        Verdict::Changed => {
+            complain(b"the printer took the job, but won't do all that it asks for");
+            if let Some(job) = job {
+                cancel(talk, job);
+            }
+            PERHAPS
+        }
+        Verdict::Done => {
+            say(b"The printer has the whole document.\n");
+            match job {
+                Some(job) if print_job::can(printer, print_job::GET_JOB) => follow(talk, job),
+                _ => DONE,
+            }
+        }
+    }
+}
+
+/// Makes one job of the file. There is no loop here, and nothing calls this twice.
+fn send(talk: &Talk, printer: &Message, ticket: &Ticket, file: File) -> u8
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut body = Vec::new();
+    let mut answer = Vec::new();
+    if print_job::can(printer, print_job::CREATE_JOB) && print_job::can(printer, print_job::SEND_DOCUMENT) {
+        if !print_job::create(&mut body, &talk.asker, 5, ticket) {
+            complain(b"there isn't enough memory");
+            return NOTHING;
+        }
+        let taken = request(talk, 5, &body, &mut answer, b"the printer refused the job");
+        let job = match print_job::answer(&answer, 5) {
+            Some(message) => print_job::made(&message),
+            None => None,
+        };
+        let Some(job) = job else {
+            if taken {
+                complain(b"the printer didn't number the job");
+            }
+            return NOTHING;
+        };
+        let mut body = Vec::new();
+        if !taken || !print_job::document(&mut body, &talk.asker, 6, job, file.format) {
+            cancel(talk, job);
+            return NOTHING;
+        }
+        let mut answer = Vec::new();
+        let sent = trade(talk.there, &talk.line, &body, Some(file), &mut answer);
+        return delivered(talk, printer, sent, 6, &answer, Some(job));
+    }
+    if !print_job::print(&mut body, &talk.asker, 6, ticket) {
+        complain(b"there isn't enough memory");
+        return NOTHING;
+    }
+    let sent = trade(talk.there, &talk.line, &body, Some(file), &mut answer);
+    delivered(talk, printer, sent, 6, &answer, None)
+}
+
+/// What the printer can do of what is wanted, or `None`, with a complaint, if it isn't all.
+fn options<'a>(printer: &Message, wants: &Wants<'a>) -> Option<Options<'a>>
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = Options::none();
+    let mut missing: &[u8] = b"";
+    if let Some(n) = wants.copies {
+        if !out.copies(printer, n) {
+            missing = b"the printer doesn't make so many copies";
+        }
+    }
+    if let Some((from, to)) = wants.pages {
+        if !out.pages(printer, from, to) {
+            missing = b"the printer can't pick pages out of a document";
+        }
+    }
+    if let Some(sides) = wants.sides {
+        if !out.sides(printer, sides) {
+            missing = b"the printer doesn't list these --sides";
+        }
+    }
+    if let Some(color) = wants.color {
+        if !out.color(printer, color) {
+            missing = b"the printer doesn't list this --color";
+        }
+    }
+    if let Some(quality) = wants.quality {
+        if !out.quality(printer, quality) {
+            missing = b"the printer doesn't list this --quality";
+        }
+    }
+    if let Some(tray) = wants.tray {
+        if !out.tray(printer, tray) {
+            missing = b"the printer doesn't list this --tray. See what it lists with: ippprint look PRINTER";
+        }
+    }
+    if missing.is_empty() {
+        return Some(out);
+    }
+    complain(missing);
+    None
+}
+
+/// Lists the jobs that aren't finished.
+fn queue(talk: &Talk, printer: &Message) -> u8
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !print_job::can(printer, print_job::GET_JOBS) {
+        complain(b"the printer doesn't list its jobs");
+        return NOTHING;
+    }
+    let mut body = Vec::new();
+    let mut answer = Vec::new();
+    if !print_job::jobs(&mut body, &talk.asker, 8) {
+        complain(b"there isn't enough memory");
+        return NOTHING;
+    }
+    if !request(talk, 8, &body, &mut answer, b"the printer doesn't list its jobs") {
+        return NOTHING;
+    }
+    let Some(message) = print_job::answer(&answer, 8) else { return NOTHING };
+    let mut groups = message.groups(ipp::JOB);
+    let mut any = false;
+    for _ in 0..print_job::VALUES_MOST {
+        let Some(group) = groups.next() else { break };
+        let Some(job) = print_job::listed_job(&group) else { continue };
+        any = true;
+        let state: &[u8] = match job.state {
+            Some(State::Waiting) => b"waiting",
+            Some(State::Held) => b"held",
+            Some(State::Printing) => b"printing",
+            Some(State::Stopped) => b"stopped",
+            Some(State::Canceled) => b"canceled",
+            Some(State::Aborted) => b"aborted",
+            Some(State::Printed) => b"printed",
+            None => b"unknown",
+        };
+        let mut text = Vec::new();
+        let _ = decimal(&mut text, job.number) && add(&mut text, b"\t") && add(&mut text, state) && add(&mut text, b"\t")
+            && add(&mut text, &plain(job.title)) && add(&mut text, b"\t") && add(&mut text, &plain(job.user)) && add(&mut text, b"\n");
+        say(&text);
+    }
+    if !any {
+        say(b"No jobs.\n");
+    }
+    DONE
+}
+
+/// `check` and `send`: everything up to the question whether the printer would take the job, and then the job.
+fn job(talk: &Talk, printer: &Message, wants: &Wants, file: File, is_sent: bool) -> u8
+    always io { specs.Own (specs.Keeps (specs.talks talk.now.there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !print_job::takes(printer, file.format) {
+        complain(match file.format {
+            Format::Pdf => b"the printer doesn't take PDF".as_slice(),
+            Format::Urf => b"the printer doesn't take Apple's raster",
+            Format::Pwg => b"the printer doesn't take PWG's raster",
+            Format::Jpeg => b"the printer doesn't take JPEG",
+        });
+        return NOTHING;
+    }
+    if !print_job::is_accepting(printer) {
+        complain(b"the printer isn't accepting jobs now");
+        return NOTHING;
+    }
+    if !print_job::can(printer, print_job::PRINT_JOB) {
+        complain(b"the printer doesn't take jobs over IPP");
+        return NOTHING;
+    }
+    let Some(options) = options(printer, wants) else { return NOTHING };
+    let Some(paper) = choose(printer, wants.paper, wants.tray) else { return NOTHING };
+    let unscaled = print_job::takes_unscaled(printer);
+    let size = paper.size();
+    let mut text = Vec::new();
+    let _ = add(&mut text, b"Paper: ") && millimetres(&mut text, (size.across, size.across), (size.down, size.down)) && add(&mut text, b".\n");
+    say(&text);
+    if !unscaled {
+        say(b"This printer can't be told not to scale, so it may fit the pages to the paper.\n");
+    }
+    let ticket = Ticket { title: wants.title, paper, unscaled, format: file.format, options };
+    if print_job::can(printer, print_job::VALIDATE_JOB) {
+        let mut body = Vec::new();
+        let mut answer = Vec::new();
+        if !print_job::validate(&mut body, &talk.asker, 4, &ticket) {
+            complain(b"there isn't enough memory");
+            return NOTHING;
+        }
+        if !request(talk, 4, &body, &mut answer, b"the printer wouldn't take this job") {
+            return NOTHING;
+        }
+        say(b"The printer would take this job.\n");
+    } else if !is_sent {
+        say(b"The printer can't be asked whether it would take the job, but it lists all that the job asks for.\n");
+    }
+    if is_sent { send(talk, printer, &ticket, file) } else { DONE }
+}
+
+/// A command whose words are right. `what` is a file's path, and `number` a job's number.
+fn run(act: Act, there: &[u8; 16], line: Line, wants: &Wants, user: &[u8], what: &[u8], number: u32) -> u8
+    always io { specs.Own (specs.Keeps (specs.talks there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut file = File { fd: 0, size: 0, format: Format::Pdf };
+    if act == Act::Check || act == Act::Send {
+        // The file comes first: nobody is asked about a file that can't be sent.
+        file = match open_file(what) {
+            Ok(file) => file,
+            Err(why) => {
+                complain(why);
+                return NOTHING;
+            }
+        };
+    }
+    let mut uri = Vec::new();
+    if !print_job::uri(&mut uri, &line.place) {
+        complain(b"there isn't enough memory");
+        return NOTHING;
+    }
+    let mut answer = Vec::new();
+    let first = Talk { there, line, asker: Asker { version: (2, 0), uri: &uri, user } };
+    let Some(version) = learn(&first, &mut answer) else { return NOTHING };
+    let talk = Talk { there, line, asker: Asker { version, uri: &uri, user } };
+    let Some(printer) = ipp::open(&answer) else { return NOTHING };
+    match act {
+        Act::Look => look(&printer),
+        Act::Jobs => queue(&talk, &printer),
+        Act::Cancel => if cancel(&talk, number) { DONE } else { NOTHING },
+        Act::Check => job(&talk, &printer, wants, file, false),
+        Act::Send => job(&talk, &printer, wants, file, true),
+    }
+}
+
+/// The first letter of a word, as a small one. `parse` took only the words of the table, in any case.
+fn letter(word: Option<&[u8]>) -> u8 {
+    match word {
+        Some(word) if word.len() > 0 => word[0] | 0x20,
+        _ => 0,
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own (specs.Keeps specs.reads) io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return MISUSE;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return MISUSE };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return MISUSE;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return DONE;
+    }
+    let act = match letter(m.positional(COMMAND_AT)) {
+        b'l' => Act::Look,
+        b's' => Act::Send,
+        b'j' => Act::Jobs,
+        // `check` or `cancel`.
+        b'c' => match m.positional(COMMAND_AT) {
+            Some(word) if word.len() > 1 && word[1] | 0x20 == b'a' => Act::Cancel,
+            _ => Act::Check,
+        },
+        _ => return MISUSE,
+    };
+    let Some(printer) = m.positional(PRINTER_AT) else { return MISUSE };
+    let Some(place) = print_job::place(printer) else {
+        complain(b"PRINTER is an IPv4 address, as in 192.0.2.7, 192.0.2.7:631 or ipp://192.0.2.7:631/ipp/print, or ipps:// for TLS");
+        return MISUSE;
+    };
+    let mut key = [0u8; 32];
+    let mut pin = None;
+    if let Some(text) = m.value(PIN) {
+        let Some(bytes) = print_job::fingerprint(text) else {
+            complain(b"--pin takes the 32 bytes of a SHA-256 in hexadecimal");
+            return MISUSE;
+        };
+        if !place.secure {
+            complain(b"--pin is for a printer that is named with ipps://");
+            return MISUSE;
+        }
+        key = bytes;
+        pin = Some(&key);
+    }
+    let what = match m.positional(WHAT_AT) {
+        Some(what) => what,
+        None => b"",
+    };
+    if (act == Act::Look || act == Act::Jobs) != what.is_empty() {
+        complain(b"check and send take a file, cancel takes a job's number, and look and jobs take neither");
+        return MISUSE;
+    }
+    let mut number = 0;
+    if act == Act::Cancel {
+        number = match print_job::count(what) {
+            Some(number) => number,
+            None => {
+                complain(b"cancel takes a job's number, as jobs shows it");
+                return MISUSE;
+            }
+        };
+    }
+    let mut wants = Wants {
+        title: match m.value(TITLE) {
+            Some(title) => title,
+            None => b"document",
+        },
+        paper: m.value(PAPER),
+        copies: None,
+        pages: None,
+        sides: None,
+        color: None,
+        quality: None,
+        tray: m.value(TRAY),
+    };
+    if let Some(text) = m.value(COPIES) {
+        wants.copies = print_job::count(text);
+        if wants.copies.is_none() {
+            complain(b"--copies takes a number from 1 on");
+            return MISUSE;
+        }
+    }
+    if let Some(text) = m.value(PAGES) {
+        wants.pages = print_job::pages(text);
+        if wants.pages.is_none() {
+            complain(b"--pages takes a page or a range, as in 3 or 2-5");
+            return MISUSE;
+        }
+    }
+    wants.sides = match letter(m.value(SIDES)) {
+        b'o' => Some(Sides::One),
+        b'l' => Some(Sides::Long),
+        b's' => Some(Sides::Short),
+        _ => None,
+    };
+    wants.color = match letter(m.value(COLOR)) {
+        b'a' => Some(Color::Auto),
+        b'c' => Some(Color::Color),
+        b'm' => Some(Color::Monochrome),
+        _ => None,
+    };
+    wants.quality = match letter(m.value(QUALITY)) {
+        b'd' => Some(Quality::Draft),
+        b'n' => Some(Quality::Normal),
+        b'h' => Some(Quality::High),
+        _ => None,
+    };
+    let user = match m.value(USER) {
+        Some(user) => user,
+        None => b"anonymous",
+    };
+    let title = wants.title;
+    if title.len() > 255 || user.len() > 255 || str::from_utf8(title).is_err() || str::from_utf8(user).is_err() {
+        complain(b"--title and --user take up to 255 bytes of UTF-8");
+        return MISUSE;
+    }
+    let there = sockaddr(place.address, place.port);
+    run(act, &there, Line { place, pin }, &wants, user, what, number)
+}
