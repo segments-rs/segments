@@ -1,0 +1,316 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The connection to a machine's rexec-node: TLS with certificates on both sides, in CNSA 2.0's profile, and one gRPC call at a time.
+
+use crate::cluster::Member;
+use grpc_call::{Call, Channel, Event};
+use std::os::linux as sys;
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// A machine has this long, in seconds, to take a connection and each piece of what is sent.
+const PATIENCE: u8 = 10;
+/// And this long for its answer, since rexecd answers an upgrade only once the new program is ready, or failed to be.
+const ANSWER: u8 = 180;
+/// The longest answer.
+const ANSWER_MOST: usize = 65536;
+
+/// Who the leader is, and whom it trusts.
+#[derive(Clone, Copy, Drop)]
+pub struct Own<'a> {
+    pub seed: [u8; 32],
+    pub chain: &'a [u8],
+    pub root: &'a [u8],
+}
+
+/// Why there is no answer: a status code of gRPC, and words, which may be a server's.
+#[derive(Drop)]
+pub struct Failure {
+    pub code: u32,
+    pub why: Vec<u8>,
+}
+
+pub const UNAVAILABLE: u32 = 14;
+
+#[derive(Drop)]
+pub struct Link {
+    fd: u32,
+    tls: Client,
+    channel: Channel,
+    out: Vec<u8>,
+}
+
+/// A machine, and the connection to it if there is one.
+#[derive(Drop)]
+pub struct Talk<'a> {
+    pub member: Member<'a>,
+    pub link: Option<Link>,
+}
+
+fn copied(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    let _ = v.try_extend_from_copies(bytes);
+    v
+}
+
+fn lost(why: &[u8]) -> Failure {
+    Failure { code: UNAVAILABLE, why: copied(why) }
+}
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut rest = bytes;
+    for _ in 0..bytes.len() {
+        if rest.is_empty() {
+            return true;
+        }
+        let n = sys::write(fd, rest);
+        if n <= 0 {
+            return false;
+        }
+        let Some(later) = rest.get(n as usize..) else { return false };
+        rest = later;
+    }
+    rest.is_empty()
+}
+
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got: usize = 0;
+    let most = buf.len();
+    while got < most {
+        let Some(place) = buf.get_mut(got..) else { return false };
+        let n = sys::read(fd, place);
+        if n <= 0 || n as usize > most - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record: its length.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, record.get_mut(..5)?) {
+        return None;
+    }
+    let whole = 5 + (((record[3] as usize) << 8) | (record[4] as usize));
+    if !read_exact(fd, record.get_mut(5..whole)?) {
+        return None;
+    }
+    Some(whole)
+}
+
+fn patience(fd: u32, seconds: u8)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let timeout = [seconds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+}
+
+fn connected(member: &Member) -> Option<u32>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    // AF_INET6 or AF_INET, SOCK_STREAM | SOCK_CLOEXEC, TCP.
+    let fd = sys::socket(if member.is_v6 { 10 } else { 2 }, 0x80001, 6);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let timeout = [PATIENCE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    let high = (member.port / 256) as u8;
+    let low = (member.port % 256) as u8;
+    let a = member.address;
+    let done = if member.is_v6 {
+        // struct sockaddr_in6: the family, the port, no flow, the address, no scope.
+        let place = [
+            10u8, 0, high, low, 0, 0, 0, 0, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14],
+            a[15], 0, 0, 0, 0,
+        ];
+        sys::connect(fd, Some(&place), 28)
+    } else {
+        let place = [2u8, 0, high, low, a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        sys::connect(fd, Some(&place), 16)
+    };
+    if done != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+/// The handshake: None if the machine isn't who it should be, or doesn't take this leader.
+fn handshake(fd: u32, own: &Own, name: &[u8], now: u64) -> Option<Client>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; RANDOM_LEN];
+    let mut signing = [0u8; 32];
+    if sys::getrandom(&mut random, 0) != RANDOM_LEN as isize || sys::getrandom(&mut signing, 0) != 32 {
+        return None;
+    }
+    let mut tls = Client::cnsa(&random, now, own.root)?;
+    if !tls.present(own.chain, &own.seed, &signing) || !tls.offer_h2() {
+        return None;
+    }
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let n = tls.start(name, &mut out)?;
+    if !write_all(fd, out.get(..n)?) {
+        return None;
+    }
+    while !tls.is_open() {
+        let r = read_record(fd, &mut record)?;
+        match tls.receive(record.get(..r)?, &mut out, &mut data) {
+            Step::Nothing => {}
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w)?) {
+                    return None;
+                }
+            }
+            Step::Fatal(w) => {
+                write_all(fd, out.get(..w)?);
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    Some(tls)
+}
+
+/// Connects to a machine.
+pub fn open(member: &Member, own: &Own, now: u64) -> Result<Link, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(fd) = connected(member) else { return Err(lost(b"it can't be reached")) };
+    patience(fd, PATIENCE);
+    let Some(tls) = handshake(fd, own, member.name, now) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return Err(lost(b"no TLS: its certificate isn't good for that name, or it doesn't take ours"));
+    };
+    let mut link = Link { fd, tls, channel: Channel::new(ANSWER_MOST), out: Vec::new() };
+    if !link.channel.start(&mut link.out) {
+        link.close();
+        return Err(lost(b"memory ran out"));
+    }
+    Ok(link)
+}
+
+impl Link {
+    pub fn close(self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        unsafe {
+            sys::close(self.fd);
+        }
+    }
+
+    /// Seals and sends what waits in `out`.
+    fn push(&mut self) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let mut sealed = [0u8; OUT_MOST];
+        let mut at: usize = 0;
+        let len = self.out.len();
+        while at < len {
+            let to = if len - at < PLAIN { len } else { at + PLAIN };
+            let Some(piece) = self.out.get(at..to) else { return false };
+            let Some(n) = self.tls.send(piece, &mut sealed) else { return false };
+            let Some(sealed) = sealed.get(..n) else { return false };
+            if !write_all(self.fd, sealed) {
+                return false;
+            }
+            at = to;
+        }
+        self.out.clear();
+        true
+    }
+
+    /// Reads one record, and gives the channel what is in it. False if the connection is over.
+    fn pull(&mut self) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let mut record = [0u8; RECORD_MOST];
+        let mut data = [0u8; PLAIN];
+        let mut out = [0u8; 256];
+        let Some(n) = read_record(self.fd, &mut record) else { return false };
+        let Some(record) = record.get(..n) else { return false };
+        match self.tls.receive(record, &mut out, &mut data) {
+            Step::Nothing => true,
+            Step::Data(n) => match data.get(..n) {
+                Some(bytes) => self.channel.receive(bytes),
+                None => false,
+            },
+            Step::Write(n) => match out.get(..n) {
+                Some(bytes) => write_all(self.fd, bytes),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// One call: the message in its answer. After a Failure with the code UNAVAILABLE the connection may be of no more use.
+    pub fn ask(&mut self, authority: &[u8], path: &[u8], message: &[u8]) -> Result<Vec<u8>, Failure>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let call = Call { scheme: b"https", authority, path, timeout_ms: None, agent: b"rexec-lead/0.1", metadata: &[] };
+        if !self.channel.call(&call, &mut self.out) || !self.channel.send(message) {
+            return Err(lost(b"the machine takes no more calls on this connection"));
+        }
+        self.channel.finish();
+        patience(self.fd, ANSWER);
+        let mut answer: Option<Vec<u8>> = None;
+        loop {
+            match self.channel.next(&mut self.out) {
+                Event::Headers => {}
+                Event::Message => answer = Some(copied(self.channel.message())),
+                Event::Ended => {
+                    let status = self.channel.status();
+                    if status.code != 0 {
+                        return Err(Failure { code: status.code, why: copied(&status.message) });
+                    }
+                    return match answer {
+                        Some(message) => Ok(message),
+                        None => Err(lost(b"the machine answered without a message")),
+                    };
+                }
+                Event::More => {
+                    if !self.channel.pump(&mut self.out) {
+                        return Err(lost(b"memory ran out"));
+                    }
+                    let sends = !self.out.is_empty();
+                    if !self.push() {
+                        return Err(lost(b"the connection ended"));
+                    }
+                    // `pump` writes a few frames at a time.
+                    if !sends && !self.pull() {
+                        return Err(lost(b"the connection ended before the answer"));
+                    }
+                }
+            }
+        }
+    }
+}

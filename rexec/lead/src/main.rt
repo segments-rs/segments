@@ -1,0 +1,722 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! rexec-lead: shows what the machines of a cluster run, and gives them a new program one after the other (rexec/README.md).
+//!
+//! Before anything changes, every machine has to answer and serve well, and gets the program, which changes nothing yet. Then `rollout`,
+//! which is proved, says whose turn it is. A machine counts as done once its service has run the new program and been ready for a while.
+//! If one fails, those that had their turn go back to what each had, the last first. Nothing is kept here: run again after it was
+//! interrupted, it goes on with the machines that don't have the program yet.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod cluster;
+mod link;
+mod types;
+
+use cluster::{number_in, service, service_named, Cluster, Member, Service, Wrong, MEMBERS_MOST};
+use link::{Failure, Own, Talk, UNAVAILABLE};
+use rollout::Step;
+use sha256::Sha256;
+use std::os::linux as sys;
+
+ghost { from RattleDescriptions.Mode use no_effects };
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const AT_FDCWD: u32 = 4294967196;
+/// Linux's answer to a call that it doesn't have: Rosetta has no `openat2`, and `openat` does the same here.
+const ENOSYS: isize = -38;
+const PATH_MOST: usize = 4096;
+const TEXT_MOST: usize = 16384;
+const CHAIN_MOST: usize = 24576;
+const ROOT_MOST: usize = 8192;
+/// A piece of a program, so that with what goes around it it fits one window of HTTP/2.
+const PIECE: usize = 48 << 10;
+/// How long a machine may take until its service is settled, in seconds. rexecd's trial alone takes 10.
+const SETTLES: u64 = 180;
+/// It has to be found well so many times in a row, a second apart.
+const GOOD: u32 = 3;
+/// How often a machine that can't be reached is asked again, a second apart: its rexecd may just have been replaced.
+const AGAIN: u32 = 5;
+
+const STATUS: &[u8] = b"/re.qed.rexec.v1.Node/Status";
+const PUT: &[u8] = b"/re.qed.rexec.v1.Node/Put";
+const UPGRADE: &[u8] = b"/re.qed.rexec.v1.Node/Upgrade";
+
+const USAGE: &[u8] = b"usage: rexec-lead CLUSTER status
+       rexec-lead CLUSTER upgrade SERVICE PROGRAM
+
+CLUSTER is a file in protobuf's text format (proto/re/qed/rexec/v1/cluster.proto):
+  key: \"FILE\"      this leader's ML-DSA-87 key, PKCS#8 in DER
+  chain: \"FILE\"    its certificate and any between it and the root, in DER
+  root: \"FILE\"     the root of the machines' certificates, in DER
+  members { name: \"NAME\" address: \"ADDRESS:PORT\" }
+                   one for each machine, in the order of an upgrade. NAME is in its certificate
+
+It ends with 0 if all went well, 1 if nothing has changed or all went back, 2 for a mistake in what it was given, and 3 if
+some machine needs somebody to look at it.
+";
+
+fn say(fd: u32, bytes: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(fd, bytes);
+}
+
+/// Text that came from a machine, with `?` for all that a terminal might not just show.
+fn say_theirs(fd: u32, text: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [b'?'; 512];
+    let mut n: usize = 0;
+    for i in 0..text.len() {
+        if i < 512 {
+            if text[i] >= 0x20 && text[i] <= 0x7e {
+                line[i] = text[i];
+            }
+            n = i + 1;
+        }
+    }
+    if let Some(shown) = line.get(..n) {
+        say(fd, shown);
+    }
+}
+
+fn say_number(fd: u32, n: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut digits = [b'0'; 20];
+    let mut rest = n;
+    let mut from: usize = 19;
+    for k in 0..20 {
+        digits[19 - k] = b'0' + (rest % 10) as u8;
+        from = 19 - k;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if let Some(shown) = digits.get(from..) {
+        say(fd, shown);
+    }
+}
+
+/// The first 12 digits of a program's SHA-256, which is enough for a person.
+fn say_program(fd: u32, program: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if program.len() != 32 {
+        say(fd, b"unknown     ");
+        return;
+    }
+    let hex = b"0123456789abcdef";
+    let mut text = [0u8; 12];
+    for i in 0..6 {
+        text[2 * i] = hex[(program[i] >> 4) as usize];
+        text[2 * i + 1] = hex[(program[i] & 15) as usize];
+    }
+    say(fd, &text);
+}
+
+/// `NAME: WHAT`, on a line.
+fn tell(member: &Member, what: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(1, member.name);
+    say(1, b": ");
+    say(1, what);
+    say(1, b"\n");
+}
+
+fn complain(member: &Member, what: &[u8], theirs: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    say(2, member.name);
+    say(2, b": ");
+    say(2, what);
+    say_theirs(2, theirs);
+    say(2, b"\n");
+}
+
+/// Says what is wrong with what was given.
+fn refuse(what: &[u8], words: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(2, b"rexec-lead: ");
+    say(2, what);
+    say_theirs(2, words);
+    say(2, b"\n");
+    2
+}
+
+fn word(bytes: &[u8; 16]) -> u64
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+}
+
+/// Seconds since 1970.
+fn realtime() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 { 0 } else { word(&time) }
+}
+
+/// Seconds of the clock that only goes on.
+fn monotonic() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 { 0 } else { word(&time) }
+}
+
+/// Waits a second: poll of one descriptor that isn't there, which it skips.
+fn rest()
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut none = [0xffu8, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+    sys::poll(&mut none, 1, 1000);
+}
+
+/// Whether `bytes` ends at its first zero, as Linux's paths do: `specs.linux`'s own definition, clause by clause.
+fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ linux.ends_at_first_zero bytes.now }
+{
+    match bytes.split_first() {
+        Some((first, rest)) => {
+            if *first == 0 { rest.is_empty() } else { ends_at_first_zero(rest) }
+        }
+        None => false,
+    }
+}
+
+/// `path` with its zero, in `buf`, if there is room.
+fn terminated<'b>(path: &[u8], buf: &'b mut [u8; PATH_MOST]) -> Option<&'b [u8]> {
+    if path.len() >= buf.len() {
+        return None;
+    }
+    for i in 0..path.len() {
+        if i < buf.len() {
+            buf[i] = path[i];
+        }
+    }
+    if path.len() >= buf.len() {
+        return None;
+    }
+    buf[path.len()] = 0;
+    buf.get(..path.len() + 1)
+}
+
+fn open_file(path: &[u8]) -> Option<u32>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; PATH_MOST];
+    let name = terminated(path, &mut name)?;
+    if path.is_empty() || !(ends_at_first_zero(name) && name.len() <= 4096) {
+        return None;
+    }
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, name, &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, name, 0x80100, 0);
+    }
+    if fd < 0 || fd > 0x7fff_ffff { None } else { Some(fd as u32) }
+}
+
+/// Fills `buf` from `at` of a file on, and gives how much there was.
+fn read_at(fd: u32, at: u64, buf: &mut [u8]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let most = buf.len();
+    let mut got: usize = 0;
+    while got < most {
+        let place = buf.get_mut(got..)?;
+        let from = (at as usize).checked_add(got)?;
+        let n = sys::pread64(fd, place, from);
+        if n < 0 || n as usize > most - got {
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        got += n as usize;
+    }
+    Some(got)
+}
+
+/// A whole file, which has to be shorter than `buf`: its length.
+fn load(path: &[u8], buf: &mut [u8]) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = open_file(path)?;
+    let got = read_at(fd, 0, buf);
+    unsafe {
+        sys::close(fd);
+    }
+    match got {
+        Some(n) if n > 0 && n < buf.len() => Some(n),
+        _ => None,
+    }
+}
+
+/// The seed of an ML-DSA-87 key in PKCS#8, as OpenSSL 3.5 writes it: the seed alone, or the seed and the expanded key.
+fn seed_of(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let oid = b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13";
+    let mut is_87 = false;
+    for i in 0..der.len() {
+        if let Some(part) = der.get(i..i + 11) {
+            if part == oid.as_slice() {
+                is_87 = true;
+            }
+        }
+    }
+    if !is_87 {
+        return None;
+    }
+    for i in 0..der.len() {
+        let alone = der.get(i..i + 4) == Some(b"\x04\x22\x80\x20".as_slice());
+        let both = der.get(i..i + 6) == Some(b"\x30\x82\x13\x46\x04\x20".as_slice());
+        if alone || both {
+            let from = if alone { i + 4 } else { i + 6 };
+            let mut seed = [0u8; 32];
+            let found = der.get(from..from + 32)?;
+            seed.copy_from_slice(found);
+            return Some(seed);
+        }
+    }
+    None
+}
+
+/// One call, over the connection that there is or a new one.
+fn ask(talk: &mut Talk, own: &Own, path: &[u8], message: &[u8]) -> Result<Vec<u8>, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if talk.link.is_none() {
+        talk.link = Some(link::open(&talk.member, own, realtime())?);
+    }
+    let Some(link) = &mut talk.link else { return Err(Failure { code: UNAVAILABLE, why: Vec::new() }) };
+    let said = link.ask(talk.member.name, path, message);
+    if let Err(failure) = &said {
+        if failure.code == UNAVAILABLE {
+            hang_up(talk);
+        }
+    }
+    said
+}
+
+fn hang_up(talk: &mut Talk)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(link) = talk.link.take() {
+        link.close();
+    }
+}
+
+/// `ask`, again if the machine can't be reached. Only for calls that may come twice, as all of Node's may.
+fn insist(talk: &mut Talk, own: &Own, path: &[u8], message: &[u8]) -> Result<Vec<u8>, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..AGAIN {
+        match ask(talk, own, path, message) {
+            Err(failure) if failure.code == UNAVAILABLE => rest(),
+            said => return said,
+        }
+    }
+    ask(talk, own, path, message)
+}
+
+fn show(s: &Service)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    say(1, b"  ");
+    say_theirs(1, s.name);
+    say(1, b"  ");
+    say_program(1, s.program);
+    say(1, b"  ");
+    say_theirs(1, s.state);
+    say(1, if s.serves { b", serves".as_slice() } else { b", doesn't serve".as_slice() });
+    if s.settling {
+        say(1, b", an upgrade is under way");
+    }
+    say(1, b"  ");
+    say_number(1, s.processes);
+    say(1, b" processes");
+    if s.finishing > 0 {
+        say(1, b" and ");
+        say_number(1, s.finishing);
+        say(1, b" older ones");
+    }
+    say(1, b"  ");
+    say_theirs(1, s.path);
+    say(1, b"\n");
+}
+
+/// Shows all machines. False if one can't be asked.
+fn status(c: &Cluster, own: &Own) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut all = true;
+    for i in 0..c.count {
+        if i >= MEMBERS_MOST {
+            return false;
+        }
+        let mut talk = Talk { member: c.members[i], link: None };
+        match ask(&mut talk, own, STATUS, b"") {
+            Ok(reply) => {
+                say(1, talk.member.name);
+                say(1, b"\n");
+                for at in 0..reply.len() {
+                    match service(&reply, at) {
+                        Some(s) => show(&s),
+                        None => break,
+                    }
+                }
+            }
+            Err(failure) => {
+                complain(&talk.member, b"", &failure.why);
+                all = false;
+            }
+        }
+        hang_up(&mut talk);
+    }
+    all
+}
+
+/// What a service of a machine is like.
+#[derive(Clone, Copy, Drop)]
+struct Seen {
+    program: [u8; 32],
+    is_well: bool,
+    settling: bool,
+    managed: bool,
+}
+
+/// Looks at one service. None if the machine says that it has none, or one whose program can't be read.
+fn look(talk: &mut Talk, own: &Own, name: &[u8]) -> Result<Option<Seen>, Failure>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let reply = ask(talk, own, STATUS, b"")?;
+    let Some(s) = service_named(&reply, name) else { return Ok(None) };
+    if s.program.len() != 32 {
+        return Ok(None);
+    }
+    let mut program = [0u8; 32];
+    program.copy_from_slice(s.program);
+    Ok(Some(Seen { program, is_well: s.serves && !s.settling, settling: s.settling, managed: s.managed }))
+}
+
+/// The program that is to run: its file, its SHA-256 and its size.
+#[derive(Clone, Copy, Drop)]
+struct Program {
+    fd: u32,
+    hash: [u8; 32],
+    size: u64,
+}
+
+fn program_at(path: &[u8]) -> Option<Program>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let fd = open_file(path)?;
+    let mut hash = Sha256::new();
+    let mut size: u64 = 0;
+    let mut piece = [0u8; PIECE];
+    loop {
+        let n = read_at(fd, size, &mut piece)?;
+        hash.update(piece.get(..n)?);
+        size = size.checked_add(n as u64)?;
+        if n < PIECE {
+            break;
+        }
+    }
+    if size == 0 { None } else { Some(Program { fd, hash: hash.finish(), size }) }
+}
+
+/// Sends the program, from where the machine has it already.
+fn send(talk: &mut Talk, own: &Own, program: &Program) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut piece = [0u8; PIECE];
+    let mut message = [0u8; PIECE + 128];
+    let mut at: u64 = 0;
+    // The first call has no bytes: it asks how much is there.
+    let mut n: usize = 0;
+    let mut setbacks: u32 = 0;
+    loop {
+        let Some(bytes) = piece.get(..n) else { return false };
+        let Some(end) = put_message(&mut message, program, at, bytes) else { return false };
+        let Some(asked) = message.get(..end) else { return false };
+        let have = match insist(talk, own, PUT, asked) {
+            Ok(reply) => number_in(&reply, 1),
+            Err(failure) => {
+                complain(&talk.member, b"it doesn't take the program: ", &failure.why);
+                return false;
+            }
+        };
+        if have >= program.size {
+            return true;
+        }
+        if n > 0 && have <= at {
+            // Its rexecd was replaced and forgot the beginning, or somebody else sends another program.
+            setbacks = setbacks.saturating_add(1);
+            if setbacks > AGAIN {
+                complain(&talk.member, b"it loses what it has of the program. Does somebody else send one?", b"");
+                return false;
+            }
+            rest();
+        }
+        at = have;
+        n = match read_at(program.fd, at, &mut piece) {
+            Some(n) if n > 0 => n,
+            _ => {
+                complain(&talk.member, b"the program's file changed or can't be read", b"");
+                return false;
+            }
+        };
+    }
+}
+
+fn put_message(out: &mut [u8], program: &Program, at: u64, piece: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let end = protobuf::put_bytes_field(out, 0, 1, &program.hash)?;
+    let end = protobuf::put_varint_field(out, end, 2, program.size)?;
+    let end = protobuf::put_varint_field(out, end, 3, at)?;
+    protobuf::put_bytes_field(out, end, 4, piece)
+}
+
+/// Changes a machine from one program to the other, and waits until it serves that for a while.
+fn change(talk: &mut Talk, own: &Own, name: &[u8], from: &[u8; 32], to: &[u8; 32]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut message = [0u8; 512];
+    let end = match protobuf::put_bytes_field(&mut message, 0, 1, name) {
+        Some(end) => match protobuf::put_bytes_field(&mut message, end, 2, from) {
+            Some(end) => protobuf::put_bytes_field(&mut message, end, 3, to),
+            None => None,
+        },
+        None => None,
+    };
+    let Some(end) = end else { return false };
+    let Some(asked) = message.get(..end) else { return false };
+    if let Err(failure) = insist(talk, own, UPGRADE, asked) {
+        complain(&talk.member, b"it didn't change: ", &failure.why);
+        return false;
+    }
+    let deadline = monotonic().saturating_add(SETTLES);
+    let mut good: u32 = 0;
+    while monotonic() < deadline {
+        match look(talk, own, name) {
+            Ok(Some(seen)) => {
+                if seen.program == *to && seen.is_well {
+                    good = good.saturating_add(1);
+                    if good >= GOOD {
+                        return true;
+                    }
+                } else if seen.program != *to && !seen.settling {
+                    complain(&talk.member, b"the program ended badly, so the machine went back to the one before", b"");
+                    return false;
+                } else {
+                    good = 0;
+                }
+            }
+            Ok(None) => {
+                complain(&talk.member, b"the service is gone", b"");
+                return false;
+            }
+            Err(_) => good = 0,
+        }
+        rest();
+    }
+    complain(&talk.member, b"it didn't serve well in time", b"");
+    false
+}
+
+fn upgrade(c: &Cluster, own: &Own, name: &[u8], program: &Program) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // Everybody is asked first, and nothing changes unless all are well.
+    let mut had = [[0u8; 32]; MEMBERS_MOST];
+    let mut turns = [0usize; MEMBERS_MOST];
+    let mut count: usize = 0;
+    let mut all_well = true;
+    for i in 0..c.count {
+        if i >= MEMBERS_MOST {
+            return 2;
+        }
+        let mut talk = Talk { member: c.members[i], link: None };
+        match look(&mut talk, own, name) {
+            Err(failure) => {
+                complain(&talk.member, b"", &failure.why);
+                all_well = false;
+            }
+            Ok(None) => {
+                complain(&talk.member, b"it has no such service: ", name);
+                all_well = false;
+            }
+            Ok(Some(seen)) => {
+                if !seen.managed {
+                    complain(&talk.member, b"its rexecd doesn't let us change that service", b"");
+                    all_well = false;
+                } else if !seen.is_well {
+                    complain(&talk.member, b"the service doesn't serve well, or an upgrade is under way", b"");
+                    all_well = false;
+                } else if seen.program == program.hash {
+                    tell(&talk.member, b"has that program already");
+                } else if count < MEMBERS_MOST {
+                    had[count] = seen.program;
+                    turns[count] = i;
+                    count += 1;
+                }
+            }
+        }
+        hang_up(&mut talk);
+    }
+    if !all_well {
+        say(2, b"rexec-lead: nothing was changed\n");
+        return 1;
+    }
+    for k in 0..count {
+        if k >= MEMBERS_MOST || turns[k] >= MEMBERS_MOST {
+            return 2;
+        }
+        let mut talk = Talk { member: c.members[turns[k]], link: None };
+        let sent = send(&mut talk, own, program);
+        hang_up(&mut talk);
+        if !sent {
+            say(2, b"rexec-lead: nothing was changed\n");
+            return 1;
+        }
+        tell(&talk.member, b"has the file");
+    }
+    let mut step = rollout::first(count);
+    loop {
+        let (k, back) = match step {
+            Step::Upgrade(k) => (k, false),
+            Step::GoBack(k, _) => (k, true),
+            Step::Finished => {
+                say(1, b"all machines serve it\n");
+                return 0;
+            }
+            Step::WentBack => {
+                say(2, b"rexec-lead: all machines have again what they had\n");
+                return 1;
+            }
+            Step::Stuck => {
+                say(2, b"rexec-lead: not all machines went back. `status` shows what each has\n");
+                return 3;
+            }
+        };
+        if k >= MEMBERS_MOST || turns[k] >= MEMBERS_MOST {
+            return 3;
+        }
+        let mut talk = Talk { member: c.members[turns[k]], link: None };
+        let old = had[k];
+        let well = if back {
+            change(&mut talk, own, name, &program.hash, &old)
+        } else {
+            change(&mut talk, own, name, &old, &program.hash)
+        };
+        hang_up(&mut talk);
+        if well {
+            tell(&talk.member, if back { b"serves the program from before again" } else { b"serves it" });
+        }
+        step = rollout::next(count, step, well);
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let (Some(file), Some(verb)) = (argv.next_bytes(), argv.next_bytes()) else {
+        say(2, USAGE);
+        return 2;
+    };
+    let first = argv.next_bytes();
+    let second = argv.next_bytes();
+    let more = argv.next_bytes().is_some();
+    let wants = match (first, second) {
+        (None, None) if verb == b"status".as_slice() => None,
+        (Some(name), Some(path)) if verb == b"upgrade".as_slice() && !more => Some((name, path)),
+        _ => {
+            say(2, USAGE);
+            return 2;
+        }
+    };
+    let mut text = [0u8; TEXT_MOST];
+    let Some(n) = load(file, &mut text) else { return refuse(b"it can't be read, or has more than 16 KB: ", file) };
+    let Some(text) = text.get(..n) else { return 2 };
+    let read = cluster::message(text);
+    let c = match &read {
+        Ok(message) => cluster::read(message),
+        Err(wrong) => Err(*wrong),
+    };
+    let c = match c {
+        Ok(c) => c,
+        Err(Wrong::Memory) => return refuse(b"there isn't enough memory to read ", file),
+        Err(Wrong::Lacks) => return refuse(b"key, chain, root or members is missing in ", file),
+        Err(Wrong::Line(n)) => {
+            say(2, b"line ");
+            say_number(2, n as u64);
+            say(2, b":\n");
+            return refuse(b"that line isn't as it should be, or is there twice, in ", file);
+        }
+        Err(Wrong::Member(n)) => {
+            say(2, b"members, number ");
+            say_number(2, n as u64);
+            say(2, b":\n");
+            return refuse(b"its name or address isn't one, or is there twice, or there are more than 64, in ", file);
+        }
+    };
+    let mut key = [0u8; 8192];
+    let mut chain = [0u8; CHAIN_MOST];
+    let mut root = [0u8; ROOT_MOST];
+    let Some(n) = load(c.key, &mut key) else { return refuse(b"it can't be read: ", c.key) };
+    let seed = match key.get(..n) {
+        Some(der) => seed_of(der),
+        None => None,
+    };
+    let Some(seed) = seed else { return refuse(b"it isn't an ML-DSA-87 key in DER with its seed: ", c.key) };
+    let Some(n) = load(c.chain, &mut chain) else { return refuse(b"it can't be read: ", c.chain) };
+    let Some(chain) = chain.get(..n) else { return 2 };
+    let Some(n) = load(c.root, &mut root) else { return refuse(b"it can't be read: ", c.root) };
+    let Some(root) = root.get(..n) else { return 2 };
+    let own = Own { seed, chain, root };
+    match wants {
+        None => if status(&c, &own) { 0 } else { 1 },
+        Some((name, path)) => {
+            let Some(program) = program_at(path) else { return refuse(b"the program can't be read: ", path) };
+            upgrade(&c, &own, name, &program)
+        }
+    }
+}
