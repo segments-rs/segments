@@ -1,0 +1,891 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! QUIC packets of versions 1 and 2 (RFC 9000 section 17, RFC 9001 section 5, RFC 9369), sans IO.
+//!
+//! A datagram holds packets one after another: long-header packets (Initial, 0-RTT, Handshake, each with a
+//! Length), then at most one short-header packet, which runs to the datagram's end. Retry and Version Negotiation
+//! packets stand alone. A packet is read in three steps:
+//!
+//! - `parse` reads the header's unprotected fields: the form, version, connection IDs, an Initial's token, and
+//!   where the packet number starts and the packet ends. A short header's connection ID has no length on the
+//!   wire: it is the length this endpoint chose.
+//! - `unmask` removes header protection (section 5.4), in place: the first byte's low bits and the packet number,
+//!   masked with AES-128 or ChaCha20 over a 16-byte sample of the ciphertext. The header protection key doesn't
+//!   change with key updates, so the key phase is known before the packet keys are chosen.
+//! - `decrypt` rebuilds the full packet number (RFC 9000 A.3) and opens the payload in place with AES-128-GCM or
+//!   ChaCha20-Poly1305, the header as additional data and the IV XORed with the packet number as nonce.
+//!
+//! Writing is one step, `seal_long` or `seal_short`, which pads the payload to leave room for the sample and, for
+//! an Initial, to a minimum size. Lengths are written as two-byte varints, as RFC 9001's samples do.
+//!
+//! Initial keys come from the client's first Destination Connection ID (section 5.2); the others from TLS's
+//! traffic secrets with the `quic key`, `quic iv`, `quic hp` and `quic ku` labels (sections 5.1 and 6).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use aes::{open128, seal128, Aes};
+use chacha20poly1305::{block, open, seal};
+use sha256::{extract, LEN};
+use tls_schedule::{expand_label_in, TLS};
+
+pub const VERSION: u32 = 1;
+/// QUIC version 2 (RFC 9369): version 1 with other labels, another Initial salt and Retry key, and other type bits.
+pub const VERSION_2: u32 = 0x6b3343cf;
+/// The longest connection ID in QUIC v1.
+pub const CID_MOST: usize = 20;
+/// The least a datagram carrying a client's Initial may hold (RFC 9000 section 14.1).
+pub const MIN_INITIAL: usize = 1200;
+pub const TAG: usize = 16;
+pub const VARINT_MAX: u64 = (1 << 62) - 1;
+pub const AES_128_GCM: u16 = 0x1301;
+pub const CHACHA20: u16 = 0x1303;
+pub const INITIAL: u8 = 0;
+pub const ZERO_RTT: u8 = 1;
+pub const HANDSHAKE: u8 = 2;
+pub const RETRY: u8 = 3;
+/// The longest token this crate reads or writes. A client sends only tokens this server gave it, and the server's
+/// are shorter; a packet with a longer one is dropped.
+pub const TOKEN_MOST: usize = 256;
+/// The longest header: the first byte, version, two connection IDs with their lengths, a token with its varint
+/// length, the Length varint and a 4-byte packet number.
+pub const HEADER_MOST: usize = 1 + 4 + 1 + CID_MOST + 1 + CID_MOST + 8 + TOKEN_MOST + 8 + 4;
+/// The most a Length field this crate writes may say (packet number, payload and tag): a two-byte varint.
+pub const LENGTH_MOST: usize = 16383;
+/// The longest Retry packet this crate writes or checks.
+pub const RETRY_MOST: usize = 1 + 4 + 1 + CID_MOST + 1 + CID_MOST + TOKEN_MOST + TAG;
+
+const INITIAL_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f,
+    0x0a,
+];
+const INITIAL_SALT_2: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e,
+    0xd9,
+];
+const RETRY_KEY: [u8; 16] = [
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
+];
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb];
+const RETRY_KEY_2: [u8; 16] = [
+    0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2, 0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92,
+];
+const RETRY_NONCE_2: [u8; 12] = [0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a];
+
+/// Whether this crate reads and writes packets of `version`: 1 or 2.
+pub fn known(version: u32) -> bool {
+    version == VERSION || version == VERSION_2
+}
+
+/// Version 2 numbers the long header's types one higher (RFC 9369 section 3.2): this is `kind`'s two bits in `version`.
+fn bits_of(version: u32, kind: u8) -> u8
+    ensures { result ≤ 3 }
+{
+    if version == VERSION_2 { (kind & 3).wrapping_add(1) & 3 } else { kind & 3 }
+}
+
+/// The type that the two bits `bits` stand for in `version`.
+fn kind_of(version: u32, bits: u8) -> u8
+    ensures { result ≤ 3 }
+{
+    if version == VERSION_2 { (bits & 3).wrapping_add(3) & 3 } else { bits & 3 }
+}
+
+fn byte(b: &[u8], at: usize) -> Option<u64>
+    ensures { elim result [ Some v ↦ v < 2 ^ 8 | None ↦ ⊤ ] }
+{
+    match b.get(at) {
+        Some(v) => Some(*v as u64),
+        None => None,
+    }
+}
+
+/// How many bytes `v` takes as a varint (RFC 9000 section 16): 1, 2, 4 or 8, or 0 if it is past 2^62 - 1.
+pub fn varint_len(v: u64) -> usize
+    ensures { result ≤ 8 }
+    ensures one { v < 2 ^ 6 → result ≡ 1 }
+    ensures two { 2 ^ 6 ≤ v → v < 2 ^ 14 → result ≡ 2 }
+    ensures four { 2 ^ 14 ≤ v → v < 2 ^ 30 → result ≡ 4 }
+    ensures eight { 2 ^ 30 ≤ v → v < 2 ^ 62 → result ≡ 8 }
+    ensures too_large { 2 ^ 62 ≤ v → result ≡ 0 }
+{
+    if v < 64 {
+        1
+    } else if v < 16384 {
+        2
+    } else if v < (1 << 30) {
+        4
+    } else if v <= VARINT_MAX {
+        8
+    } else {
+        0
+    }
+}
+
+/// The varint at `at`, which must end by `end`: its value and where it ends. Encodings longer than needed are
+/// read, as RFC 9000 allows.
+pub fn read_varint(b: &[u8], at: usize, end: usize) -> Option<(u64, usize)>
+    ensures { elim result [ Some v ↦ v.1 ≤ end | None ↦ ⊤ ] }
+{
+    let first = byte(b, at)?;
+    let n: usize = if first < 64 {
+        1
+    } else if first < 128 {
+        2
+    } else if first < 192 {
+        4
+    } else {
+        8
+    };
+    let stop = at.checked_add(n)?;
+    if stop > end {
+        return None;
+    }
+    let mut v = first & 0x3f;
+    for i in 1..8usize {
+        if i < n {
+            v = (v << 8) | byte(b, at.checked_add(i)?)?;
+        }
+    }
+    Some((v, stop))
+}
+
+/// Writes `v` as a varint of `size` bytes (1, 2, 4 or 8) at `at`, if it fits in that size.
+pub fn write_varint_as(out: &mut [u8], at: usize, v: u64, size: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let (bits, top): (u64, u64) = if size == 1 {
+        (6, 0)
+    } else if size == 2 {
+        (14, 0x40)
+    } else if size == 4 {
+        (30, 0x80)
+    } else if size == 8 {
+        (62, 0xc0)
+    } else {
+        return None;
+    };
+    if v >= (1u64 << bits) {
+        return None;
+    }
+    let end = at.checked_add(size)?;
+    if end > out.len() {
+        return None;
+    }
+    let b = v.to_be_bytes();
+    for i in 0..8usize {
+        if i < size {
+            out[at + i] = b[8 - size + i];
+        }
+    }
+    out[at] = out[at] | top as u8;
+    Some(end)
+}
+
+/// Writes `v` as the shortest varint at `at`.
+pub fn write_varint(out: &mut [u8], at: usize, v: u64) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    write_varint_as(out, at, v, varint_len(v))
+}
+
+/// The client's (`server` false) or the server's Initial secret, from the client's first Destination Connection
+/// ID (RFC 9001 section 5.2).
+pub fn initial_secret(version: u32, dcid: &[u8], server: bool) -> [u8; LEN] {
+    let s = extract(if version == VERSION_2 { &INITIAL_SALT_2 } else { &INITIAL_SALT }, dcid);
+    let mut out = [0u8; LEN];
+    if server {
+        expand_label_in(&TLS, &s, b"server in", &[], &mut out);
+    } else {
+        expand_label_in(&TLS, &s, b"client in", &[], &mut out);
+    }
+    out
+}
+
+/// The secret after a key update (RFC 9001 section 6.1).
+pub fn update_secret(version: u32, secret: &[u8; LEN]) -> [u8; LEN] {
+    let mut out = [0u8; LEN];
+    if version == VERSION_2 {
+        expand_label_in(&TLS, secret, b"quicv2 ku", &[], &mut out);
+    } else {
+        expand_label_in(&TLS, secret, b"quic ku", &[], &mut out);
+    }
+    out
+}
+
+/// One direction's packet keys at one level: the AEAD key and IV, and the header protection key. AES-128-GCM uses
+/// the first 16 bytes of `key` and `hp`; ChaCha20-Poly1305 all 32. The version decides the labels they come from and how
+/// the long headers of what they seal are written.
+#[derive(Clone, Copy, Drop)]
+pub struct Keys {
+    pub version: u32,
+    pub suite: u16,
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+    pub hp: [u8; 32],
+}
+
+fn first16(a: &[u8; 32]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = a[i];
+    }
+    out
+}
+
+impl Keys {
+    /// The keys from a secret in `version`: `suite` is AES_128_GCM or CHACHA20 (anything else is taken as CHACHA20).
+    pub fn from_secret(version: u32, suite: u16, secret: &[u8; LEN]) -> Keys {
+        let mut key = [0u8; 32];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 32];
+        let s = if suite == AES_128_GCM { AES_128_GCM } else { CHACHA20 };
+        let n: usize = if s == AES_128_GCM { 16 } else { 32 };
+        if version == VERSION_2 {
+            expand_label_in(&TLS, secret, b"quicv2 key", &[], &mut key[..n]);
+            expand_label_in(&TLS, secret, b"quicv2 hp", &[], &mut hp[..n]);
+            expand_label_in(&TLS, secret, b"quicv2 iv", &[], &mut iv);
+        } else {
+            expand_label_in(&TLS, secret, b"quic key", &[], &mut key[..n]);
+            expand_label_in(&TLS, secret, b"quic hp", &[], &mut hp[..n]);
+            expand_label_in(&TLS, secret, b"quic iv", &[], &mut iv);
+        }
+        Keys { version, suite: s, key, iv, hp }
+    }
+
+    /// The Initial keys a client (`server` false) or a server sends with.
+    pub fn initial(version: u32, dcid: &[u8], server: bool) -> Keys {
+        Keys::from_secret(version, AES_128_GCM, &initial_secret(version, dcid, server))
+    }
+
+    /// The header protection mask from a 16-byte sample (RFC 9001 sections 5.4.3 and 5.4.4).
+    pub fn mask(&self, sample: &[u8; 16]) -> [u8; 5] {
+        if self.suite == AES_128_GCM {
+            let mut b = *sample;
+            Aes::new128(&first16(&self.hp)).encrypt(&mut b);
+            [b[0], b[1], b[2], b[3], b[4]]
+        } else {
+            let counter = (sample[0] as u32) | ((sample[1] as u32) << 8) | ((sample[2] as u32) << 16)
+                | ((sample[3] as u32) << 24);
+            let mut n = [0u8; 12];
+            for i in 0..12 {
+                n[i] = sample[4 + i];
+            }
+            let b = block(&self.hp, counter, &n);
+            [b[0], b[1], b[2], b[3], b[4]]
+        }
+    }
+
+    /// The nonce: the IV with the packet number XORed into its last 8 bytes.
+    pub fn nonce(&self, pn: u64) -> [u8; 12] {
+        let mut n = self.iv;
+        let p = pn.to_be_bytes();
+        for i in 0..8 {
+            n[4 + i] = n[4 + i] ^ p[i];
+        }
+        n
+    }
+
+    fn seal(&self, pn: u64, aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+        let n = self.nonce(pn);
+        if self.suite == AES_128_GCM {
+            seal128(&first16(&self.key), &n, aad, data)
+        } else {
+            seal(&self.key, &n, aad, data)
+        }
+    }
+
+    fn open(&self, pn: u64, aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> bool {
+        let n = self.nonce(pn);
+        if self.suite == AES_128_GCM {
+            open128(&first16(&self.key), &n, aad, data, tag)
+        } else {
+            open(&self.key, &n, aad, data, tag)
+        }
+    }
+}
+
+/// How many bytes to send packet number `pn` in, given the largest the peer has acknowledged in its space
+/// (RFC 9000 A.2): enough for twice the packets not yet acknowledged, from 1 to 4.
+pub fn pn_length(pn: u64, largest_acked: Option<u64>) -> usize
+    ensures { (1 ≤ result) × (result ≤ 4) }
+{
+    let unacked = match largest_acked {
+        Some(l) => {
+            if pn > l { pn - l } else { 1 }
+        }
+        None => pn.saturating_add(1),
+    };
+    if unacked < (1 << 7) {
+        1
+    } else if unacked < (1 << 15) {
+        2
+    } else if unacked < (1 << 23) {
+        3
+    } else {
+        4
+    }
+}
+
+/// The full packet number whose low `len` bytes are `truncated`, closest to one more than the largest packet
+/// number received in its space (RFC 9000 A.3).
+pub fn decode_pn(largest: Option<u64>, truncated: u64, len: usize) -> u64 {
+    let expected = match largest {
+        Some(l) => {
+            if l < VARINT_MAX { l + 1 } else { VARINT_MAX }
+        }
+        None => 0,
+    };
+    let win: u64 = if len == 1 {
+        1 << 8
+    } else if len == 2 {
+        1 << 16
+    } else if len == 3 {
+        1 << 24
+    } else {
+        1 << 32
+    };
+    let half = win / 2;
+    let candidate = (expected - expected % win) + (truncated % win);
+    if candidate + half <= expected && candidate + win <= VARINT_MAX {
+        candidate + win
+    } else if candidate > expected + half && candidate >= win {
+        candidate - win
+    } else {
+        candidate
+    }
+}
+
+/// A packet's header as read before its protection is removed.
+#[derive(Clone, Copy, Drop)]
+pub struct Header {
+    pub long: bool,
+    /// A long header's type (INITIAL, ZERO_RTT, HANDSHAKE, RETRY); 0 for a short header or another version.
+    pub kind: u8,
+    /// The version; VERSION for a short header; 0 for a Version Negotiation packet.
+    pub version: u32,
+    pub dcid: [u8; CID_MOST],
+    pub dcid_len: usize,
+    pub scid: [u8; CID_MOST],
+    pub scid_len: usize,
+    /// An Initial's token, or a Retry's.
+    pub token_start: usize,
+    pub token_end: usize,
+    pub start: usize,
+    /// Where the protected packet number starts (for a Retry or another version, where the rest starts).
+    pub pn_at: usize,
+    /// Where the packet ends, and the next in the datagram starts.
+    pub end: usize,
+}
+
+impl Header {
+    fn empty(at: usize) -> Header {
+        Header {
+            long: false,
+            kind: 0,
+            version: VERSION,
+            dcid: [0u8; CID_MOST],
+            dcid_len: 0,
+            scid: [0u8; CID_MOST],
+            scid_len: 0,
+            token_start: at,
+            token_end: at,
+            start: at,
+            pn_at: at,
+            end: at,
+        }
+    }
+
+    pub fn dcid(&self) -> &[u8] {
+        let n = if self.dcid_len > CID_MOST { 0 } else { self.dcid_len };
+        &self.dcid[..n]
+    }
+
+    pub fn scid(&self) -> &[u8] {
+        let n = if self.scid_len > CID_MOST { 0 } else { self.scid_len };
+        &self.scid[..n]
+    }
+}
+
+/// Copies a connection ID of `len` bytes from `at`.
+fn read_cid(b: &[u8], at: usize, len: usize) -> Option<[u8; CID_MOST]> {
+    if len > CID_MOST {
+        return None;
+    }
+    let mut out = [0u8; CID_MOST];
+    for i in 0..CID_MOST {
+        if i < len {
+            out[i] = byte(b, at.checked_add(i)?)? as u8;
+        }
+    }
+    Some(out)
+}
+
+/// Reads the header of the packet at `at`. `short_dcid` is the length of this endpoint's connection IDs, for a
+/// short header. None if the packet can't be read: the fixed bit clear, a connection ID over 20 bytes, a token
+/// or a Length running past the datagram, or a Retry too short for its tag.
+pub fn parse(dg: &[u8], at: usize, short_dcid: usize) -> Option<Header> {
+    let first = byte(dg, at)?;
+    let mut h = Header::empty(at);
+    if first & 0x80 == 0 {
+        if first & 0x40 == 0 {
+            return None;
+        }
+        let p = at.checked_add(1)?;
+        h.dcid = read_cid(dg, p, short_dcid)?;
+        h.dcid_len = short_dcid;
+        h.pn_at = p.checked_add(short_dcid)?;
+        h.end = dg.len();
+        if h.pn_at > h.end {
+            return None;
+        }
+        return Some(h);
+    }
+    h.long = true;
+    let mut version: u32 = 0;
+    for i in 1..5usize {
+        version = (version << 8) | (byte(dg, at.checked_add(i)?)? as u32);
+    }
+    h.version = version;
+    let dl = byte(dg, at.checked_add(5)?)? as usize;
+    let p = at.checked_add(6)?;
+    h.dcid = read_cid(dg, p, dl)?;
+    h.dcid_len = dl;
+    let p = p.checked_add(dl)?;
+    let sl = byte(dg, p)? as usize;
+    let p = p.checked_add(1)?;
+    h.scid = read_cid(dg, p, sl)?;
+    h.scid_len = sl;
+    let p = p.checked_add(sl)?;
+    if p > dg.len() {
+        return None;
+    }
+    h.token_start = p;
+    h.token_end = p;
+    h.pn_at = p;
+    h.end = dg.len();
+    if !known(version) {
+        return Some(h);
+    }
+    if first & 0x40 == 0 {
+        return None;
+    }
+    h.kind = kind_of(version, ((first >> 4) & 3) as u8);
+    if h.kind == RETRY {
+        if dg.len() - p < TAG {
+            return None;
+        }
+        h.token_end = dg.len() - TAG;
+        return Some(h);
+    }
+    let mut q = p;
+    if h.kind == INITIAL {
+        let (tl, r) = read_varint(dg, q, dg.len())?;
+        if tl > (dg.len() - r) as u64 {
+            return None;
+        }
+        h.token_start = r;
+        h.token_end = r + tl as usize;
+        q = h.token_end;
+    }
+    let (length, r) = read_varint(dg, q, dg.len())?;
+    if length > (dg.len() - r) as u64 {
+        return None;
+    }
+    h.pn_at = r;
+    h.end = r + length as usize;
+    Some(h)
+}
+
+/// A header with its protection removed: the first byte, the packet number's length and its low bytes.
+#[derive(Clone, Copy, Drop)]
+pub struct Unmasked {
+    pub first: u8,
+    pub pn_len: usize,
+    pub truncated: u64,
+}
+
+impl Unmasked {
+    /// The key phase bit of a short header (RFC 9001 section 6).
+    pub fn key_phase(&self) -> bool {
+        self.first & 0x80 == 0 && self.first & 0x04 != 0
+    }
+}
+
+/// Removes header protection from a packet of Initial, 0-RTT, Handshake or short form, in place, with the
+/// header protection key of `k`. None if the packet is too short to hold a sample (RFC 9001 section 5.4.2).
+pub fn unmask(dg: &mut [u8], h: &Header, k: &Keys) -> Option<Unmasked> {
+    if h.end > dg.len() || h.pn_at > h.end || h.start >= h.pn_at || h.end - h.pn_at < 4 + 16 {
+        return None;
+    }
+    if h.long && (h.version != k.version || h.kind == RETRY) {
+        return None;
+    }
+    let mut sample = [0u8; 16];
+    for i in 0..16 {
+        sample[i] = dg[h.pn_at + 4 + i];
+    }
+    let m = k.mask(&sample);
+    let first = dg[h.start] ^ (m[0] & if h.long { 0x0f } else { 0x1f });
+    dg[h.start] = first;
+    let pn_len = ((first & 3) as usize) + 1;
+    let mut truncated: u64 = 0;
+    for i in 0..4usize {
+        if i < pn_len {
+            let b = dg[h.pn_at + i] ^ m[1 + i];
+            dg[h.pn_at + i] = b;
+            truncated = (truncated << 8) | (b as u64);
+        }
+    }
+    Some(Unmasked { first, pn_len, truncated })
+}
+
+/// A packet whose payload was opened in place.
+#[derive(Clone, Copy, Drop)]
+pub struct Packet {
+    pub pn: u64,
+    pub first: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Opened {
+    Packet(Packet),
+    /// It doesn't open: drop it, and go on to the packet after it.
+    Dropped,
+    /// It opened, and its reserved bits aren't zero: a PROTOCOL_VIOLATION (RFC 9000 section 17.2).
+    Reserved,
+}
+
+/// Opens an unmasked packet's payload in place under `k`. `largest` is the largest packet number received in the
+/// packet's number space, for rebuilding its number.
+pub fn decrypt(dg: &mut [u8], h: &Header, u: &Unmasked, k: &Keys, largest: Option<u64>) -> Opened {
+    if h.end > dg.len() || h.pn_at > h.end || h.start >= h.pn_at || h.end - h.pn_at < 4 + 16 || u.pn_len > 4 {
+        return Opened::Dropped;
+    }
+    let ct_start = h.pn_at + u.pn_len;
+    let header_len = ct_start - h.start;
+    if header_len > HEADER_MOST {
+        return Opened::Dropped;
+    }
+    let mut aad = [0u8; HEADER_MOST];
+    for i in 0..header_len {
+        aad[i] = dg[h.start + i];
+    }
+    let tag_at = h.end - TAG;
+    let mut tag = [0u8; TAG];
+    for i in 0..TAG {
+        tag[i] = dg[tag_at + i];
+    }
+    let pn = decode_pn(largest, u.truncated, u.pn_len);
+    if !k.open(pn, &aad[..header_len], &mut dg[ct_start..tag_at], &tag) {
+        return Opened::Dropped;
+    }
+    let reserved = if h.long { u.first & 0x0c } else { u.first & 0x18 };
+    if reserved != 0 {
+        return Opened::Reserved;
+    }
+    Opened::Packet(Packet { pn, first: u.first, start: ct_start, end: tag_at })
+}
+
+/// Unmasks and opens a packet with one set of keys.
+pub fn open_packet(dg: &mut [u8], h: &Header, k: &Keys, largest: Option<u64>) -> Opened {
+    match unmask(dg, h, k) {
+        Some(u) => decrypt(dg, h, &u, k, largest),
+        None => Opened::Dropped,
+    }
+}
+
+/// Copies `payload` to where a packet at `at` with a header of `header_len` bytes has it.
+fn place(out: &mut [u8], at: usize, header_len: usize, payload: &[u8]) -> Option<()>
+    ensures { length out.new ≡ length out.old }
+{
+    let start = at.checked_add(header_len)?;
+    let end = start.checked_add(payload.len())?;
+    if end > out.len() {
+        return None;
+    }
+    out[start..end].copy_from_slice(payload);
+    Some(())
+}
+
+/// Seals a packet whose unprotected header is `head[..header_len]` (ending with the packet number of `pn_len`
+/// bytes) and whose payload, of `len` bytes, is in `out` already, right after where the header goes: pads it with zeros to
+/// `body_len` bytes and writes the protected packet at `at`.
+fn protect(out: &mut [u8], at: usize, head: &mut [u8; HEADER_MOST], header_len: usize, pn_len: usize, pn: u64, len: usize, body_len: usize, k: &Keys) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if header_len > HEADER_MOST || pn_len > 4 || pn_len >= header_len || len > body_len || (pn_len < 4 && body_len < 4 - pn_len) {
+        return None;
+    }
+    let ct_start = at.checked_add(header_len)?;
+    let tag_at = ct_start.checked_add(body_len)?;
+    let end = tag_at.checked_add(TAG)?;
+    if end > out.len() {
+        return None;
+    }
+    for i in len..body_len {
+        out[ct_start + i] = 0;
+    }
+    let tag = k.seal(pn, &head[..header_len], &mut out[ct_start..tag_at]);
+    for i in 0..TAG {
+        out[tag_at + i] = tag[i];
+    }
+    let pn_at = header_len - pn_len;
+    let sample_at = ct_start - pn_len + 4;
+    if sample_at + 16 > end {
+        return None;
+    }
+    let mut sample = [0u8; 16];
+    for i in 0..16 {
+        sample[i] = out[sample_at + i];
+    }
+    let m = k.mask(&sample);
+    head[0] = head[0] ^ (m[0] & if head[0] & 0x80 != 0 { 0x0f } else { 0x1f });
+    for i in 0..4usize {
+        if i < pn_len {
+            head[pn_at + i] = head[pn_at + i] ^ m[1 + i];
+        }
+    }
+    for i in 0..header_len {
+        out[at + i] = head[i];
+    }
+    Some(end)
+}
+
+/// Writes the low `pn_len` bytes of `pn` at `at` in `head`.
+fn put_pn(head: &mut [u8; HEADER_MOST], at: usize, pn: u64, pn_len: usize) -> Option<usize> {
+    let end = at.checked_add(pn_len)?;
+    if pn_len < 1 || pn_len > 4 || end > HEADER_MOST {
+        return None;
+    }
+    let b = pn.to_be_bytes();
+    for i in 0..4usize {
+        if i < pn_len {
+            head[at + i] = b[8 - pn_len + i];
+        }
+    }
+    Some(end)
+}
+
+/// Writes a protected long-header packet at `at`: an Initial (with `token`), a 0-RTT or a Handshake packet,
+/// packet number `pn` sent in `pn_len` bytes. `low` is the first byte's reserved bits (0 but in tests). The payload
+/// is padded with PADDING frames for the header protection sample and until the packet is `least` bytes.
+pub fn seal_long(out: &mut [u8], at: usize, kind: u8, dcid: &[u8], scid: &[u8], token: &[u8], pn: u64, pn_len: usize, low: u8, payload: &[u8], least: usize, k: &Keys) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut head = [0u8; HEADER_MOST];
+    let (header_len, body_len) = long_head(&mut head, k.version, kind, dcid, scid, token, pn, pn_len, low, payload.len(), least)?;
+    place(out, at, header_len, payload)?;
+    protect(out, at, &mut head, header_len, pn_len, pn, payload.len(), body_len, k)
+}
+
+/// `seal_long`, without token or padding, for a payload of `len` bytes that is in `out` already, from `start` on. None if
+/// that isn't where it belongs, right after the header.
+pub fn seal_long_there(out: &mut [u8], at: usize, kind: u8, dcid: &[u8], scid: &[u8], pn: u64, pn_len: usize, start: usize, len: usize, k: &Keys) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut head = [0u8; HEADER_MOST];
+    let (header_len, body_len) = long_head(&mut head, k.version, kind, dcid, scid, b"", pn, pn_len, 0, len, 0)?;
+    if at.checked_add(header_len)? != start {
+        return None;
+    }
+    protect(out, at, &mut head, header_len, pn_len, pn, len, body_len, k)
+}
+
+/// Writes a long header for a payload of `len` bytes: its length, and the payload's with its padding.
+fn long_head(head: &mut [u8; HEADER_MOST], version: u32, kind: u8, dcid: &[u8], scid: &[u8], token: &[u8], pn: u64, pn_len: usize, low: u8, len: usize, least: usize) -> Option<(usize, usize)> {
+    if kind > HANDSHAKE || dcid.len() > CID_MOST || scid.len() > CID_MOST || token.len() > TOKEN_MOST
+        || (kind != INITIAL && !token.is_empty()) || pn_len < 1 || pn_len > 4 || pn > VARINT_MAX
+        || len > LENGTH_MOST
+    {
+        return None;
+    }
+    head[0] = 0xc0 | (bits_of(version, kind) << 4) | (low & 0x0c) | ((pn_len - 1) as u8);
+    let v = version.to_be_bytes();
+    for i in 0..4usize {
+        head[1 + i] = v[i];
+    }
+    head[5] = dcid.len() as u8;
+    for i in 0..dcid.len() {
+        head[6 + i] = dcid[i];
+    }
+    let p = 6 + dcid.len();
+    head[p] = scid.len() as u8;
+    for i in 0..scid.len() {
+        head[p + 1 + i] = scid[i];
+    }
+    let mut p = p + 1 + scid.len();
+    if kind == INITIAL {
+        p = write_varint(head, p, token.len() as u64)?;
+        if p + token.len() > HEADER_MOST {
+            return None;
+        }
+        for i in 0..token.len() {
+            head[p + i] = token[i];
+        }
+        p = p + token.len();
+    }
+    let short = if pn_len + len < 4 { 4 - pn_len } else { len };
+    let total = p + 2 + pn_len + short + TAG;
+    let body_len = if total < least { short + (least - total) } else { short };
+    let length = pn_len + body_len + TAG;
+    if length > LENGTH_MOST {
+        return None;
+    }
+    let p = write_varint_as(head, p, length as u64, 2)?;
+    let header_len = put_pn(head, p, pn, pn_len)?;
+    Some((header_len, body_len))
+}
+
+/// Writes a protected short-header packet at `at`: the connection ID, the key phase, packet number `pn` in
+/// `pn_len` bytes, and the payload, padded for the header protection sample.
+pub fn seal_short(out: &mut [u8], at: usize, dcid: &[u8], key_phase: bool, pn: u64, pn_len: usize, payload: &[u8], k: &Keys) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if dcid.len() > CID_MOST || pn_len > 4 {
+        return None;
+    }
+    let header_len = 1 + dcid.len() + pn_len;
+    place(out, at, header_len, payload)?;
+    seal_short_there(out, at, dcid, key_phase, pn, pn_len, at.checked_add(header_len)?, payload.len(), k)
+}
+
+/// `seal_short` for a payload of `len` bytes that is in `out` already, from `start` on. None if that isn't where it belongs,
+/// right after the header.
+pub fn seal_short_there(out: &mut [u8], at: usize, dcid: &[u8], key_phase: bool, pn: u64, pn_len: usize, start: usize, len: usize, k: &Keys) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if dcid.len() > CID_MOST || pn_len < 1 || pn_len > 4 || pn > VARINT_MAX || len > 65536 {
+        return None;
+    }
+    let mut head = [0u8; HEADER_MOST];
+    head[0] = 0x40 | if key_phase { 0x04 } else { 0 } | ((pn_len - 1) as u8);
+    for i in 0..dcid.len() {
+        head[1 + i] = dcid[i];
+    }
+    let header_len = put_pn(&mut head, 1 + dcid.len(), pn, pn_len)?;
+    if at.checked_add(header_len)? != start {
+        return None;
+    }
+    let body_len = if pn_len + len < 4 { 4 - pn_len } else { len };
+    protect(out, at, &mut head, header_len, pn_len, pn, len, body_len, k)
+}
+
+/// The Retry Integrity Tag over a Retry packet without its tag, for the client's original Destination Connection
+/// ID (RFC 9001 section 5.8).
+pub fn retry_tag(version: u32, odcid: &[u8], packet: &[u8]) -> Option<[u8; TAG]> {
+    if odcid.len() > CID_MOST || packet.len() > RETRY_MOST {
+        return None;
+    }
+    let mut pseudo = [0u8; 1 + CID_MOST + RETRY_MOST];
+    pseudo[0] = odcid.len() as u8;
+    for i in 0..odcid.len() {
+        pseudo[1 + i] = odcid[i];
+    }
+    let p = 1 + odcid.len();
+    for i in 0..packet.len() {
+        pseudo[p + i] = packet[i];
+    }
+    let mut nothing = [0u8; 0];
+    let (key, nonce) = if version == VERSION_2 { (&RETRY_KEY_2, &RETRY_NONCE_2) } else { (&RETRY_KEY, &RETRY_NONCE) };
+    Some(seal128(key, nonce, &pseudo[..p + packet.len()], &mut nothing))
+}
+
+/// Writes a Retry packet: to the client's Source Connection ID `dcid`, from the server's new `scid`, with `token`,
+/// for a client whose Initial went to `odcid`. `low` is the first byte's four unused bits.
+pub fn write_retry(version: u32, out: &mut [u8], odcid: &[u8], dcid: &[u8], scid: &[u8], token: &[u8], low: u8) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if dcid.len() > CID_MOST || scid.len() > CID_MOST || token.len() > TOKEN_MOST {
+        return None;
+    }
+    let n = 7 + dcid.len() + scid.len() + token.len();
+    let end = n + TAG;
+    if end > out.len() {
+        return None;
+    }
+    out[0] = 0xc0 | (bits_of(version, RETRY) << 4) | (low & 0x0f);
+    let v = version.to_be_bytes();
+    for i in 0..4usize {
+        out[1 + i] = v[i];
+    }
+    out[5] = dcid.len() as u8;
+    for i in 0..dcid.len() {
+        out[6 + i] = dcid[i];
+    }
+    let p = 6 + dcid.len();
+    out[p] = scid.len() as u8;
+    for i in 0..scid.len() {
+        out[p + 1 + i] = scid[i];
+    }
+    let p = p + 1 + scid.len();
+    for i in 0..token.len() {
+        out[p + i] = token[i];
+    }
+    let tag = retry_tag(version, odcid, &out[..n])?;
+    for i in 0..TAG {
+        out[n + i] = tag[i];
+    }
+    Some(end)
+}
+
+/// Whether a Retry packet's tag is right for `odcid`.
+pub fn retry_valid(version: u32, packet: &[u8], odcid: &[u8]) -> bool {
+    if packet.len() < TAG {
+        return false;
+    }
+    let n = packet.len() - TAG;
+    match retry_tag(version, odcid, &packet[..n]) {
+        Some(t) => {
+            let mut diff = 0u8;
+            for i in 0..TAG {
+                diff = diff | (t[i] ^ packet[n + i]);
+            }
+            diff == 0
+        }
+        None => false,
+    }
+}
+
+/// Writes a Version Negotiation packet listing versions 2 and 1, answering a packet from `scid` to `dcid`: the reply goes
+/// to the client's Source Connection ID from its Destination one (RFC 9000 section 17.2.1). `low` is the first
+/// byte's seven unused bits.
+pub fn write_version_negotiation(out: &mut [u8], dcid: &[u8], scid: &[u8], low: u8) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if dcid.len() > CID_MOST || scid.len() > CID_MOST {
+        return None;
+    }
+    let end = 7 + dcid.len() + scid.len() + 8;
+    if end > out.len() {
+        return None;
+    }
+    out[0] = 0x80 | (low & 0x7f);
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = 0;
+    out[5] = dcid.len() as u8;
+    for i in 0..dcid.len() {
+        out[6 + i] = dcid[i];
+    }
+    let p = 6 + dcid.len();
+    out[p] = scid.len() as u8;
+    for i in 0..scid.len() {
+        out[p + 1 + i] = scid[i];
+    }
+    let p = p + 1 + scid.len();
+    let first = VERSION_2.to_be_bytes();
+    let second = VERSION.to_be_bytes();
+    for i in 0..4usize {
+        out[p + i] = first[i];
+        out[p + 4 + i] = second[i];
+    }
+    Some(end)
+}
