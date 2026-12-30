@@ -1,0 +1,401 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ntsked is the key exchange server of Network Time Security (RFC 8915 section 4): over TLS 1.3 it agrees on two keys
+//! with a client, and gives it eight cookies that it can ask `timed` for the time with.
+//!
+//! systemd accepts the connection on port 4460 (`Accept=yes`) and passes it as fd 0 and fd 1, and from fd 3 on, as
+//! open files (`OpenFile=`), the private key (P-256, in DER), the certificate chain (DER), and the keys that seal
+//! cookies, which `ntskeys` makes. A fourth file may say `port 11123` if the time server isn't at port 123. The order
+//! doesn't matter: each file shows what it is.
+//!
+//! One process serves one connection and ends. It keeps nothing about its client, and it can't open a file or a
+//! connection: `main`'s allowlist (`specs.allowed`) has `read`, `write` to fd 1 and fd 2 only, `pread64` and `fstat` for
+//! its files, `clock_gettime`, `getrandom` and two socket options. It may not panic, spawn, or make any other call, and
+//! it reads only from fd 0 (`specs.OnConnection`).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use byte_search::find;
+use nts::cookie::{Ring, FILE_MOST, LEN};
+use nts::{ke, Keys};
+use p256::public_key;
+use std::os::linux as sys;
+use tls_server::{Server, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const LOG: u32 = 2;
+/// The whole exchange has this many seconds.
+const DEADLINE: u64 = 5;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// systemd's `OpenFile=` passes files from fd 3 on.
+const FILE_FIRST: u32 = 3;
+const FILE_END: u32 = 9;
+const KEY_MOST: usize = 256;
+const CHAIN_MOST: usize = 12288;
+/// How many cookies a client gets, as the RFC suggests.
+const COOKIES: usize = 8;
+
+fn write_all(bytes: &[u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(OUTPUT, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// A little-endian word of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize, size: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Seconds on the monotonic clock, or zero if Linux refuses.
+fn monotonic() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    word(&time, 0, 8)
+}
+
+/// Waits at most until `deadline` for the next bytes. Each read gets only the time that is left.
+fn read_until(buf: &mut [u8], deadline: u64) -> isize
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = monotonic();
+    if now >= deadline {
+        return -110;
+    }
+    let left = deadline - now;
+    let left = if left > 255 { 255 } else { left };
+    let timeout = [left as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(INPUT, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    sys::read(INPUT, buf)
+}
+
+fn read_exact(buf: &mut [u8], deadline: u64) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = read_until(&mut buf[got..], deadline);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the client, its header included. `None` if the connection ends, times out, or sends a record
+/// longer than TLS allows.
+fn read_record(record: &mut [u8], deadline: u64) -> Option<usize>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST || !read_exact(&mut record[..5], deadline) {
+        return None;
+    }
+    // Not a TLS record: the TLS server answers its header with an alert.
+    if record[0] < 20 || record[0] > 23 || record[1] != 3 {
+        return Some(5);
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 || !read_exact(&mut record[5..5 + len], deadline) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+// ---- The files
+
+/// Reads a whole regular file of at most `buf.len()` bytes by `pread64`, so that `read` stays on the connection.
+fn slurp(fd: u32, buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return None;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > buf.len() as u64 {
+        return None;
+    }
+    let size = size as usize;
+    let mut got = 0;
+    while got < size {
+        let n = sys::pread64(fd, &mut buf[got..size], got);
+        if n <= 0 || n as usize > size - got {
+            return None;
+        }
+        got += n as usize;
+    }
+    Some(size)
+}
+
+/// The name of the curve P-256 in DER, 1.2.840.10045.3.1.7.
+const P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// What stands before the scalar: the version, 1, and the start of a string of 32 bytes.
+const SCALAR: &[u8] = &[0x02, 0x01, 0x01, 0x04, 0x20];
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1. The curve's name is before the scalar in one, and after it in
+/// the other. How long `find` takes depends on the bytes, so it looks on both sides of the scalar and never at it.
+fn private_key(der: &[u8]) -> Option<[u8; 32]> {
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    let at = find(der, SCALAR)?;
+    let (before, rest) = der.split_at(at + SCALAR.len());
+    if rest.len() < 32 {
+        return None;
+    }
+    let (scalar, after) = rest.split_at(32);
+    if find(before, P256).is_none() && find(after, P256).is_none() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = scalar[i];
+    }
+    Some(key)
+}
+
+/// The number in a file that says `port 11123`.
+fn port_in(text: &[u8]) -> Option<u16> {
+    let digits = text.strip_prefix(b"port ")?;
+    let mut n: u32 = 0;
+    for &c in digits {
+        if c == b'\n' {
+            break;
+        }
+        if c < b'0' || c > b'9' || n > 6553 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u32;
+    }
+    if n >= 1 && n <= 65535 { Some(n as u16) } else { None }
+}
+
+/// What is in the files.
+#[derive(Drop)]
+struct Files {
+    key: [u8; 32],
+    chain: [u8; CHAIN_MOST],
+    chain_len: usize,
+    ring: Ring,
+    port: Option<u16>,
+}
+
+/// Reads the files. False unless there are a key, a chain whose certificate has that key, and a key for cookies.
+fn files(f: &mut Files) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut have_key = false;
+    let mut file = [0u8; CHAIN_MOST];
+    for fd in FILE_FIRST..FILE_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n > CHAIN_MOST || n == 0 {
+                continue;
+            }
+            if let Some(ring) = Ring::read(&file[..n]) {
+                f.ring = ring;
+            } else if let Some(port) = port_in(&file[..n]) {
+                f.port = Some(port);
+            } else if let Some(key) = private_key(&file[..n]) {
+                f.key = key;
+                have_key = true;
+            } else if file[0] == 0x30 {
+                for i in 0..n {
+                    f.chain[i] = file[i];
+                }
+                f.chain_len = n;
+            }
+        }
+    }
+    if !have_key || f.chain_len == 0 || f.chain_len > CHAIN_MOST || f.ring.count() == 0 {
+        return false;
+    }
+    match public_key(&f.key) {
+        Some(public) => find(&f.chain[..f.chain_len], &public).is_some(),
+        None => false,
+    }
+}
+
+// ---- The exchange
+
+/// The answer to a whole request: eight cookies, or an error. `None` if it can't be written.
+fn answer(tls: &Server, request: &[u8], f: &Files, nonces: &[u8; 128], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut error = ke::BAD_REQUEST;
+    match ke::wanted(request) {
+        Ok(w) => {
+            let mut keys = Keys { to_server: [0; 32], to_client: [0; 32] };
+            let mut cookies = [[0u8; LEN]; COOKIES];
+            let mut made = tls.export(&nts::LABEL[..], &nts::context(false), &mut keys.to_server)
+                && tls.export(&nts::LABEL[..], &nts::context(true), &mut keys.to_client);
+            for k in 0..COOKIES {
+                let mut nonce = [0u8; 16];
+                for i in 0..16usize {
+                    nonce[i] = nonces[16 * k + i];
+                }
+                match f.ring.seal(&keys, &nonce) {
+                    Some(c) => cookies[k] = c,
+                    None => made = false,
+                }
+            }
+            if made {
+                if let Some(n) = ke::answer(&w, &cookies, f.port, out) {
+                    return Some(n);
+                }
+            }
+            error = ke::INTERNAL;
+        }
+        Err(code) => error = code,
+    }
+    let refused = ke::refusal(error);
+    if refused.len() > out.len() {
+        return None;
+    }
+    for i in 0..refused.len() {
+        out[i] = refused[i];
+    }
+    Some(refused.len())
+}
+
+/// Serves the connection: the TLS handshake, one request, one answer.
+fn serve(f: &Files, random: &[u8; RANDOM_LEN], nonces: &[u8; 128])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let timeout = [DEADLINE as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(INPUT, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    if f.chain_len > CHAIN_MOST {
+        return;
+    }
+    let chain = &f.chain[..f.chain_len];
+    let mut tls = Server::for_ntske(random);
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let mut request = [0u8; ke::REQUEST_MOST];
+    let mut got: usize = 0;
+    let deadline = monotonic().saturating_add(DEADLINE);
+    let whole = 'reading: loop {
+        let n = match read_record(&mut record, deadline) {
+            Some(n) => n,
+            // The client ended early or took too long.
+            None => break 'reading false,
+        };
+        if n > record.len() {
+            return;
+        }
+        match tls.receive(&record[..n], chain, &f.key, &mut out, &mut data) {
+            Step::Nothing => {}
+            Step::Write(n) => {
+                if n > out.len() || !write_all(&out[..n]) {
+                    return;
+                }
+            }
+            Step::Fatal(n) => {
+                if n <= out.len() {
+                    write_all(&out[..n]);
+                }
+                return;
+            }
+            Step::Closed => break 'reading false,
+            Step::Data(n) => {
+                if n > data.len() || got > request.len() || n > request.len() - got {
+                    break 'reading false;
+                }
+                for i in 0..n {
+                    request[got + i] = data[i];
+                }
+                got += n;
+                match ke::whole(&request[..got]) {
+                    ke::Whole::Yes(_) => break 'reading true,
+                    ke::Whole::More => {}
+                    ke::Whole::Never => break 'reading false,
+                }
+            }
+        }
+    };
+    if !tls.is_open() || got > request.len() {
+        return;
+    }
+    let mut reply = [0u8; ke::REQUEST_MOST];
+    // What didn't come whole is answered as a bad request.
+    let asked = if whole { &request[..got] } else { &request[..0] };
+    let Some(n) = answer(&tls, asked, f, nonces, &mut reply) else { return };
+    if let Some(n) = tls.send(&reply[..n], &mut out) {
+        if !write_all(&out[..n]) {
+            return;
+        }
+    }
+    if let Some(n) = tls.close(&mut out) {
+        write_all(&out[..n]);
+    }
+    // Closing with bytes unread makes the kernel reset the connection, and a reset can overtake the answer.
+    let deadline = monotonic().saturating_add(1);
+    for _ in 0..4 {
+        if read_until(&mut record, deadline) <= 0 {
+            return;
+        }
+    }
+}
+
+/// The whole program keeps to `specs.allowed`, and reads only from fd 0 and writes only to fd 1 and, for its log, fd 2.
+fn main() -> u8
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut f = Files { key: [0; 32], chain: [0; CHAIN_MOST], chain_len: 0, ring: Ring::empty(), port: None };
+    if !files(&mut f) {
+        log(b"ntsked: a file is missing or can't be used: the key, the chain or the cookies' keys\n");
+        return 1;
+    }
+    let mut random = [0u8; RANDOM_LEN];
+    let mut nonces = [0u8; 128];
+    if sys::getrandom(&mut random, 0) != 160 || sys::getrandom(&mut nonces, 0) != 128 {
+        log(b"ntsked: no random bytes\n");
+        return 1;
+    }
+    serve(&f, &random, &nonces);
+    0
+}
