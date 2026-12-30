@@ -1,0 +1,315 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! gRPC over HTTP/2 (https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md), sans IO: it checks a call's
+//! request headers, splits the length-prefixed messages of its body, and writes the response's headers and
+//! trailers. Only the identity encoding: a call asking for another is answered UNIMPLEMENTED, with
+//! `grpc-accept-encoding: identity`, as the protocol asks.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use hpack::{encode, Fields, LIST_FIELDS};
+
+// Status codes (https://grpc.github.io/grpc/core/md_doc_statuscodes.html).
+pub const OK: u32 = 0;
+pub const CANCELLED: u32 = 1;
+pub const UNKNOWN: u32 = 2;
+pub const INVALID_ARGUMENT: u32 = 3;
+pub const DEADLINE_EXCEEDED: u32 = 4;
+pub const NOT_FOUND: u32 = 5;
+pub const RESOURCE_EXHAUSTED: u32 = 8;
+pub const UNIMPLEMENTED: u32 = 12;
+pub const INTERNAL: u32 = 13;
+pub const UNAVAILABLE: u32 = 14;
+
+/// The largest message a call may send, as gRPC servers allow by default.
+pub const MESSAGE_MOST: usize = 4 << 20;
+/// The longest method path kept: `/package.Service/Method`.
+pub const PATH_MOST: usize = 256;
+
+/// A gRPC call's request, checked.
+#[derive(Clone, Copy, Drop)]
+pub struct Call {
+    pub path: [u8; PATH_MOST],
+    pub path_len: usize,
+    /// The client's deadline, as milliseconds from when the call arrived, or 0 for none.
+    pub timeout_ms: u64,
+}
+
+impl Call {
+    pub fn path(&self) -> &[u8] {
+        if self.path_len <= PATH_MOST { &self.path[..self.path_len] } else { &self.path[..0] }
+    }
+}
+
+/// What a request is.
+#[derive(Clone, Copy, Drop)]
+pub enum Checked {
+    /// Not gRPC: its content-type isn't `application/grpc`.
+    NotGrpc,
+    /// A gRPC call to answer.
+    Call(Call),
+    /// gRPC, but refused before it starts, with this HTTP status (405: not POST).
+    Http(u16),
+    /// gRPC, but refused before it starts, with this status: an encoding other than identity (UNIMPLEMENTED), a
+    /// path that is missing or longer than `PATH_MOST`, which no method has (UNIMPLEMENTED too), or a malformed
+    /// timeout (INTERNAL). `refusal` says which it was.
+    Status(u32),
+}
+
+fn value_of<'a>(fields: &'a Fields, name: &[u8]) -> Option<&'a [u8]> {
+    for i in 0..LIST_FIELDS {
+        if let Some((n, v)) = fields.field(i) {
+            if n == name {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a content-type is gRPC's: `application/grpc`, or that with `+format` or `;parameters`.
+pub fn is_grpc_type(v: &[u8]) -> bool {
+    let base = b"application/grpc";
+    if v.len() < base.len() || &v[..base.len()] != base.as_slice() {
+        return false;
+    }
+    v.len() == base.len() || v[base.len()] == b'+' || v[base.len()] == b';'
+}
+
+/// A grpc-timeout (1 to 8 digits and a unit: H, M, S, m, u or n) in milliseconds, rounded up, and at least 1.
+pub fn parse_timeout(v: &[u8]) -> Option<u64> {
+    if v.len() < 2 || v.len() > 9 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for i in 0..v.len() - 1 {
+        let c = v[i];
+        if c < b'0' || c > b'9' || n > 9_999_999 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u64;
+    }
+    if n > 99_999_999 {
+        return None;
+    }
+    let unit = v[v.len() - 1];
+    // At most 99,999,999 of the unit: hours make 3.6e14 ms, well within u64.
+    let ms = if unit == b'H' {
+        n * 3_600_000
+    } else if unit == b'M' {
+        n * 60_000
+    } else if unit == b'S' {
+        n * 1000
+    } else if unit == b'm' {
+        n
+    } else if unit == b'u' {
+        (n + 999) / 1000
+    } else if unit == b'n' {
+        (n + 999_999) / 1_000_000
+    } else {
+        return None;
+    };
+    Some(if ms == 0 { 1 } else { ms })
+}
+
+/// Checks a request's decoded headers (RFC 9113 already checked them as HTTP/2).
+pub fn check(fields: &Fields) -> Checked {
+    match value_of(fields, b"content-type") {
+        Some(t) => {
+            if !is_grpc_type(t) {
+                return Checked::NotGrpc;
+            }
+        }
+        None => return Checked::NotGrpc,
+    }
+    check_call(fields)
+}
+
+/// As `check`, whatever the content-type: gRPC-Web's calls differ from gRPC's in nothing else.
+pub fn check_call(fields: &Fields) -> Checked {
+    match value_of(fields, b":method") {
+        Some(m) => {
+            if m != b"POST".as_slice() {
+                return Checked::Http(405);
+            }
+        }
+        None => return Checked::Http(405),
+    }
+    if let Some(e) = value_of(fields, b"grpc-encoding") {
+        if e != b"identity".as_slice() {
+            return Checked::Status(UNIMPLEMENTED);
+        }
+    }
+    let mut call = Call { path: [0u8; PATH_MOST], path_len: 0, timeout_ms: 0 };
+    if let Some(t) = value_of(fields, b"grpc-timeout") {
+        match parse_timeout(t) {
+            Some(ms) => call.timeout_ms = ms,
+            None => return Checked::Status(INTERNAL),
+        }
+    }
+    match value_of(fields, b":path") {
+        Some(p) => {
+            if p.len() > PATH_MOST {
+                return Checked::Status(UNIMPLEMENTED);
+            }
+            for i in 0..p.len() {
+                call.path[i] = p[i];
+            }
+            call.path_len = p.len();
+        }
+        None => return Checked::Status(UNIMPLEMENTED),
+    }
+    Checked::Call(call)
+}
+
+/// The words for a call that `check` or `check_call` refused with `Checked::Status(status)`, to give to
+/// `trailers_only` with that status: `grpc-encoding` if the call names an encoding other than identity,
+/// `unknown method` if its path is missing or longer than `PATH_MOST`, and `malformed grpc-timeout` for INTERNAL.
+/// Only the first of them makes `trailers_only` say which encoding is accepted.
+pub fn refusal(fields: &Fields, status: u32) -> &'static [u8] {
+    if status != UNIMPLEMENTED {
+        return b"malformed grpc-timeout";
+    }
+    if let Some(e) = value_of(fields, b"grpc-encoding") {
+        if e != b"identity".as_slice() {
+            return b"grpc-encoding";
+        }
+    }
+    b"unknown method"
+}
+
+/// What the body holds at `at`: a whole message (where it starts and ends, and whether it says it is
+/// compressed), not enough bytes yet, or a message longer than allowed.
+#[derive(Clone, Copy, Drop)]
+pub enum Next {
+    Message(usize, usize, bool),
+    More,
+    TooLong,
+    /// A compressed flag that is neither 0 nor 1.
+    Malformed,
+}
+
+/// The length-prefixed message at `at` in a call's body: a flag byte, a 4-byte length, the message.
+pub fn next_message(body: &[u8], at: usize) -> Next {
+    if at > body.len() || body.len() - at < 5 {
+        return Next::More;
+    }
+    let flag = body[at];
+    if flag > 1 {
+        return Next::Malformed;
+    }
+    let len = ((body[at + 1] as usize) << 24) | ((body[at + 2] as usize) << 16) | ((body[at + 3] as usize) << 8)
+        | (body[at + 4] as usize);
+    if len > MESSAGE_MOST {
+        return Next::TooLong;
+    }
+    if body.len() - at - 5 < len {
+        return Next::More;
+    }
+    Next::Message(at + 5, at + 5 + len, flag == 1)
+}
+
+/// A message's 5-byte prefix: uncompressed, and its length.
+pub fn prefix(len: usize) -> [u8; 5] {
+    let l = if len > 0xffff_ffff { 0xffff_ffffu32 } else { len as u32 };
+    let b = l.to_be_bytes();
+    [0, b[0], b[1], b[2], b[3]]
+}
+
+/// A grpc-message: bytes outside 0x20 to 0x7E, and `%`, as `%XX` (upper-case hex), as the protocol asks.
+pub fn percent_encode(message: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let hex = b"0123456789ABCDEF";
+    let mut n: usize = 0;
+    for i in 0..message.len() {
+        let c = message[i];
+        if c >= 0x20 && c <= 0x7e && c != b'%' {
+            if n >= out.len() {
+                return None;
+            }
+            out[n] = c;
+            n += 1;
+        } else {
+            if n > out.len() || out.len() - n < 3 {
+                return None;
+            }
+            out[n] = b'%';
+            out[n + 1] = hex[(c >> 4) as usize];
+            out[n + 2] = hex[(c & 15) as usize];
+            n += 3;
+        }
+    }
+    if n > out.len() { None } else { Some(n) }
+}
+
+/// A status in decimal, at the start of `out`, and its length.
+pub fn status_digits(status: u32, out: &mut [u8; 10]) -> usize {
+    let mut d = [0u8; 10];
+    let mut rest = status;
+    let mut count: usize = 1;
+    for k in 0..10 {
+        d[9 - k] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        count = k + 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    if count > 10 {
+        return 0;
+    }
+    for k in 0..10 {
+        if k < count && 10 - count + k < 10 {
+            out[k] = d[10 - count + k];
+        }
+    }
+    count
+}
+
+/// The response's headers: `:status 200` and `content-type: application/grpc`, as an HPACK block.
+pub fn response_headers(out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let at = encode(out, 0, b":status", b"200")?;
+    encode(out, at, b"content-type", b"application/grpc")
+}
+
+/// The trailers that end a call: `grpc-status`, and `grpc-message` if there is one, added to an HPACK block at `at`.
+pub fn put_status(out: &mut [u8], at: usize, status: u32, message: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut digits = [0u8; 10];
+    let d = status_digits(status, &mut digits);
+    let at = encode(out, at, b"grpc-status", &digits[..if d <= 10 { d } else { 10 }])?;
+    if message.is_empty() {
+        return Some(at);
+    }
+    let mut encoded = [0u8; 1024];
+    let n = percent_encode(if message.len() > 300 { &message[..300] } else { message }, &mut encoded)?;
+    encode(out, at, b"grpc-message", &encoded[..n])
+}
+
+pub fn trailers(out: &mut [u8], status: u32, message: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    put_status(out, 0, status, message)
+}
+
+/// A response with no messages: headers and trailers in one block (Trailers-Only), which ends the stream. An
+/// UNIMPLEMENTED for an encoding also says which encoding is accepted.
+pub fn trailers_only(out: &mut [u8], status: u32, message: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let at = response_headers(out)?;
+    let at = put_status(out, at, status, message)?;
+    if status == UNIMPLEMENTED && message == b"grpc-encoding".as_slice() {
+        return encode(out, at, b"grpc-accept-encoding", b"identity");
+    }
+    Some(at)
+}
