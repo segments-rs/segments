@@ -1,0 +1,403 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One unary gRPC call over HTTP/2 (RFC 9113; https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md) for a
+//! client, sans IO. `start` writes the connection preface, SETTINGS (no server push), the request's HEADERS on
+//! stream 1 and its one message in a DATA frame that ends the stream. `receive` takes the bytes the server sends,
+//! in any pieces, and says what to write back (acknowledgements of SETTINGS and PING) and when the call is done:
+//! then `status` is its grpc-status and `message` its one response message.
+//!
+//! The call keeps to fixed bounds: a request message fits one frame (16 KiB less its prefix), and the response's
+//! body fits the stream's first window (65,535 bytes), so this side never sends WINDOW_UPDATE. A header block must
+//! fit one HEADERS frame: CONTINUATION, server push and a second stream are refused. Only the identity encoding.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use grpc::{next_message, prefix, Next};
+use hpack::{encode, Decoder, Fields};
+
+pub const PREFACE: [u8; 24] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// The largest frame payload either side sends: HTTP/2's default SETTINGS_MAX_FRAME_SIZE.
+pub const FRAME_MOST: usize = 16384;
+/// The largest request message: one DATA frame with its 5-byte prefix.
+pub const REQUEST_MOST: usize = FRAME_MOST - 5;
+/// The largest response body kept: the stream's first window.
+pub const RESPONSE_MOST: usize = 65535;
+/// The longest path and authority taken, and the request's header block.
+pub const PATH_MOST: usize = 256;
+pub const AUTHORITY_MOST: usize = 255;
+const BLOCK_MOST: usize = 1024;
+/// What `start`'s `out` must hold: the preface, SETTINGS, HEADERS and DATA.
+pub const START_MOST: usize = 24 + 15 + 9 + BLOCK_MOST + 9 + FRAME_MOST;
+/// What `receive`'s `out` must hold: the acknowledgements one input can ask for.
+pub const ACK_MOST: usize = 4096;
+/// The most bytes held before they are whole frames.
+const INPUT_MOST: usize = 2 * (9 + FRAME_MOST);
+/// The most frames handled from one input.
+const FRAMES_MOST: usize = 64;
+
+const DATA: u8 = 0x0;
+const HEADERS: u8 = 0x1;
+const RST_STREAM: u8 = 0x3;
+const SETTINGS: u8 = 0x4;
+const PUSH_PROMISE: u8 = 0x5;
+const PING: u8 = 0x6;
+const GOAWAY: u8 = 0x7;
+const CONTINUATION: u8 = 0x9;
+
+const END_STREAM: u8 = 0x1;
+const ACK: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
+const PADDED: u8 = 0x8;
+const PRIORITY_FLAG: u8 = 0x20;
+
+// gRPC's status codes, for failures this side finds.
+pub const UNKNOWN: u32 = 2;
+pub const RESOURCE_EXHAUSTED: u32 = 8;
+pub const INTERNAL: u32 = 13;
+pub const UNAVAILABLE: u32 = 14;
+
+/// What `receive` did: bytes to write back (the first n of `out`) and whether the call is still going, done, or
+/// failed with a gRPC status code this side chose.
+#[derive(Clone, Copy, Drop)]
+pub enum Progress {
+    More(usize),
+    Done(usize),
+    Failed(u32),
+}
+
+/// One unary call's state.
+#[derive(Drop)]
+pub struct Unary {
+    started: bool,
+    /// Whether the response's headers came, and whether the call is done or failed.
+    headers: bool,
+    done: bool,
+    failed: bool,
+    /// The grpc-status of the trailers.
+    status: u32,
+    decoder: Decoder,
+    input: [u8; INPUT_MOST],
+    input_len: usize,
+    body: [u8; RESPONSE_MOST],
+    body_len: usize,
+}
+
+/// Writes bytes into `out` at `at`, returning where they end.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(bytes.len())?;
+    if end > out.len() {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        out[at + i] = bytes[i];
+    }
+    Some(end)
+}
+
+/// A frame header: the payload's length, the type, the flags, and stream 1 or 0.
+fn frame_header(len: usize, kind: u8, flags: u8, stream: u8) -> [u8; 9] {
+    let l = (len as u64).to_be_bytes();
+    [l[5], l[6], l[7], kind, flags, 0, 0, 0, stream]
+}
+
+/// A decimal number of at most three digits, as grpc-status holds.
+fn status_of(v: &[u8]) -> Option<u32> {
+    if v.is_empty() || v.len() > 3 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for i in 0..v.len() {
+        if v[i] < b'0' || v[i] > b'9' || n >= 100 {
+            return None;
+        }
+        n = n * 10 + (v[i] - b'0') as u32;
+    }
+    Some(n)
+}
+
+/// Whether `v` starts with `want`.
+fn starts(v: &[u8], want: &[u8]) -> bool {
+    if v.len() < want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if v[i] != want[i] {
+            return false;
+        }
+    }
+    true
+}
+
+impl Unary {
+    pub fn new() -> Unary {
+        Unary {
+            started: false,
+            headers: false,
+            done: false,
+            failed: false,
+            status: 0,
+            decoder: Decoder::new(),
+            input: [0u8; INPUT_MOST],
+            input_len: 0,
+            body: [0u8; RESPONSE_MOST],
+            body_len: 0,
+        }
+    }
+
+    /// The call's first bytes: the preface, SETTINGS with server push off, HEADERS for POST `path` at `authority`
+    /// with gRPC's content-type and `te: trailers`, and `message` with its prefix in a DATA frame that ends the
+    /// stream. `None` once started, or if something is too long.
+    pub fn start(&mut self, authority: &[u8], path: &[u8], message: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        if self.started || message.len() > REQUEST_MOST || path.len() > PATH_MOST || authority.len() > AUTHORITY_MOST {
+            return None;
+        }
+        let mut at = put(out, 0, &PREFACE)?;
+        // SETTINGS_ENABLE_PUSH (2) = 0.
+        at = put(out, at, &frame_header(6, SETTINGS, 0, 0))?;
+        at = put(out, at, &[0, 2, 0, 0, 0, 0])?;
+        let mut block = [0u8; BLOCK_MOST];
+        let mut b = encode(&mut block, 0, b":method", b"POST")?;
+        b = encode(&mut block, b, b":scheme", b"https")?;
+        b = encode(&mut block, b, b":path", path)?;
+        b = encode(&mut block, b, b":authority", authority)?;
+        b = encode(&mut block, b, b"content-type", b"application/grpc")?;
+        b = encode(&mut block, b, b"te", b"trailers")?;
+        if b > BLOCK_MOST {
+            return None;
+        }
+        at = put(out, at, &frame_header(b, HEADERS, END_HEADERS, 1))?;
+        at = put(out, at, &block[..b])?;
+        at = put(out, at, &frame_header(5 + message.len(), DATA, END_STREAM, 1))?;
+        at = put(out, at, &prefix(message.len()))?;
+        at = put(out, at, message)?;
+        self.started = true;
+        Some(at)
+    }
+
+    /// Takes bytes from the server, handles every whole frame among them, and says what to write back and where the
+    /// call stands.
+    pub fn receive(&mut self, bytes: &[u8], out: &mut [u8]) -> Progress {
+        if !self.started || self.failed {
+            return Progress::Failed(INTERNAL);
+        }
+        if self.done {
+            return Progress::Done(0);
+        }
+        if self.input_len > INPUT_MOST || bytes.len() > INPUT_MOST - self.input_len {
+            return self.fail(RESOURCE_EXHAUSTED);
+        }
+        for i in 0..bytes.len() {
+            self.input[self.input_len + i] = bytes[i];
+        }
+        self.input_len += bytes.len();
+        let mut written: usize = 0;
+        let mut payload = [0u8; FRAME_MOST];
+        for _ in 0..FRAMES_MOST {
+            if self.input_len < 9 || self.input_len > INPUT_MOST {
+                break;
+            }
+            let len = ((self.input[0] as usize) << 16) | ((self.input[1] as usize) << 8) | (self.input[2] as usize);
+            let kind = self.input[3];
+            let flags = self.input[4];
+            let stream = (((self.input[5] & 0x7f) as u32) << 24) | ((self.input[6] as u32) << 16)
+                | ((self.input[7] as u32) << 8) | (self.input[8] as u32);
+            if len > FRAME_MOST {
+                return self.fail(INTERNAL);
+            }
+            if self.input_len - 9 < len {
+                break;
+            }
+            for i in 0..len {
+                payload[i] = self.input[9 + i];
+            }
+            let left = self.input_len - 9 - len;
+            for i in 0..left {
+                self.input[i] = self.input[9 + len + i];
+            }
+            self.input_len = left;
+            match self.frame(kind, flags, stream, &payload[..len], out, written) {
+                Ok(w) => written = w,
+                Err(code) => return self.fail(code),
+            }
+            if self.done {
+                return Progress::Done(written);
+            }
+        }
+        Progress::More(written)
+    }
+
+    fn fail(&mut self, code: u32) -> Progress {
+        self.failed = true;
+        Progress::Failed(code)
+    }
+
+    /// One frame. Returns where what to write back now ends in `out`, or the gRPC status to fail with.
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8], out: &mut [u8], at: usize) -> Result<usize, u32> {
+        if kind == SETTINGS {
+            if stream != 0 || payload.len() % 6 != 0 {
+                return Err(INTERNAL);
+            }
+            if flags & ACK != 0 {
+                return Ok(at);
+            }
+            return match put(out, at, &frame_header(0, SETTINGS, ACK, 0)) {
+                Some(n) => Ok(n),
+                None => Err(RESOURCE_EXHAUSTED),
+            };
+        }
+        if kind == PING {
+            if stream != 0 || payload.len() != 8 {
+                return Err(INTERNAL);
+            }
+            if flags & ACK != 0 {
+                return Ok(at);
+            }
+            let w = match put(out, at, &frame_header(8, PING, ACK, 0)) {
+                Some(n) => n,
+                None => return Err(RESOURCE_EXHAUSTED),
+            };
+            return match put(out, w, payload) {
+                Some(n) => Ok(n),
+                None => Err(RESOURCE_EXHAUSTED),
+            };
+        }
+        if kind == GOAWAY {
+            return Err(UNAVAILABLE);
+        }
+        if kind == PUSH_PROMISE || kind == CONTINUATION {
+            return Err(INTERNAL);
+        }
+        if kind == RST_STREAM {
+            return if stream == 1 { Err(INTERNAL) } else { Ok(at) };
+        }
+        if kind == HEADERS || kind == DATA {
+            if stream != 1 {
+                return Err(INTERNAL);
+            }
+            // Padding: a length byte first, and that many bytes at the end.
+            let mut start: usize = 0;
+            let mut end = payload.len();
+            if flags & PADDED != 0 {
+                if end == 0 {
+                    return Err(INTERNAL);
+                }
+                let pad = payload[0] as usize;
+                if pad > end - 1 {
+                    return Err(INTERNAL);
+                }
+                start = 1;
+                end -= pad;
+            }
+            if kind == DATA {
+                self.data(&payload[start..end], flags & END_STREAM != 0)?;
+                return Ok(at);
+            }
+            if flags & PRIORITY_FLAG != 0 {
+                if end - start < 5 {
+                    return Err(INTERNAL);
+                }
+                start += 5;
+            }
+            if flags & END_HEADERS == 0 {
+                return Err(INTERNAL);
+            }
+            self.header_block(&payload[start..end], flags & END_STREAM != 0)?;
+            return Ok(at);
+        }
+        // PRIORITY, WINDOW_UPDATE and types this side doesn't know: nothing to do.
+        Ok(at)
+    }
+
+    /// The response's headers, or its trailers.
+    fn header_block(&mut self, block: &[u8], end_stream: bool) -> Result<(), u32> {
+        let mut fields = Fields::new();
+        if self.decoder.decode(block, &mut fields).is_none() {
+            return Err(INTERNAL);
+        }
+        let mut ok = false;
+        let mut grpc = false;
+        let mut status: Option<u32> = None;
+        for i in 0..fields.count {
+            if let Some((name, value)) = fields.field(i) {
+                if name == b":status".as_slice() {
+                    ok = value == b"200".as_slice();
+                } else if name == b"content-type".as_slice() {
+                    grpc = starts(value, b"application/grpc");
+                } else if name == b"grpc-status".as_slice() {
+                    status = status_of(value);
+                    if status.is_none() {
+                        return Err(INTERNAL);
+                    }
+                }
+            }
+        }
+        if !self.headers {
+            if !ok {
+                return Err(UNKNOWN);
+            }
+            self.headers = true;
+            if !end_stream {
+                return if grpc { Ok(()) } else { Err(UNKNOWN) };
+            }
+        } else if !end_stream {
+            return Err(INTERNAL);
+        }
+        // Trailers, or a response of trailers only.
+        match status {
+            Some(s) => {
+                self.status = s;
+                self.done = true;
+                Ok(())
+            }
+            None => Err(INTERNAL),
+        }
+    }
+
+    /// Response body bytes.
+    fn data(&mut self, bytes: &[u8], end_stream: bool) -> Result<(), u32> {
+        if !self.headers || end_stream {
+            // Data before the headers, or a body without trailers.
+            return Err(INTERNAL);
+        }
+        if self.body_len > RESPONSE_MOST || bytes.len() > RESPONSE_MOST - self.body_len {
+            return Err(RESOURCE_EXHAUSTED);
+        }
+        for i in 0..bytes.len() {
+            self.body[self.body_len + i] = bytes[i];
+        }
+        self.body_len += bytes.len();
+        Ok(())
+    }
+
+    /// The call's grpc-status, once it is done.
+    pub fn status(&self) -> Option<u32> {
+        if self.done { Some(self.status) } else { None }
+    }
+
+    /// The response's one message, once the call is done with status 0: uncompressed, and the whole body.
+    pub fn message(&self) -> Option<&[u8]> {
+        if !self.done || self.status != 0 || self.body_len > RESPONSE_MOST {
+            return None;
+        }
+        let body = &self.body[..self.body_len];
+        match next_message(body, 0) {
+            Next::Message(start, end, false) => {
+                if end == body.len() && start <= end {
+                    Some(&body[start..end])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
