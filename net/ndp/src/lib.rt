@@ -1,0 +1,404 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! IPv6 neighbour discovery (RFC 4861): which card has this address, who is the router, and which addresses are on this link.
+//!
+//! It reads and writes the messages, which are ICMPv6, and does no IO. It is proved that what `receive` takes had the checksum and
+//! the hop limit that RFC 4861 wants, so that it came from this link; that what is read are the bytes at the places of the RFC; and
+//! that each message that is written has its checksum and reads back.
+//!
+//! - `receive` checks a message and reads it. `option` and `prefix` go over the rest of a router's message.
+//! - `solicit` asks for a card, `advertise` answers, and `solicit_router` asks for a router. `probe` asks whether an address is
+//!   free (RFC 4862, 5.4).
+//! - `link_local` and `solicited_node` are the two addresses that go with these.
+//!
+//! [ethernet](/s/ethernet) has the frame and the card's address for a group (`group6`), [ipwire](/s/ipwire) the IP header, whose
+//! hop limit has to be 255. Which answers to believe and for how long is for [neighbor](/s/neighbor), and how a station gets its own
+//! addresses for [slaac](/s/slaac).
+//!
+//! It has no protection: anybody on the same link can answer. Not here: redirects, router messages to send, and SEND (RFC 3971).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The hop limit of each of these messages. A router would have made it less, so 255 shows that it came from this link.
+pub const HOP_LIMIT: u8 = 255;
+
+/// All stations on this link, and all routers.
+pub const ALL_NODES: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+pub const ALL_ROUTERS: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02];
+
+/// No address: the source of `probe`.
+pub const NONE: [u8; 16] = [0; 16];
+
+/// ICMPv6's number.
+const PROTOCOL: u8 = 58;
+
+// Kinds of options.
+pub const SOURCE_CARD: u8 = 1;
+pub const TARGET_CARD: u8 = 2;
+pub const PREFIX: u8 = 3;
+pub const MTU: u8 = 5;
+/// Name servers (RFC 8106).
+pub const NAME_SERVERS: u8 = 25;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Message {
+    /// Who has this address? The card is the asker's.
+    Asked { target: [u8; 16], card: Option<[u8; 6]> },
+    Advertised(Advertisement),
+    /// Is there a router? The card is the asker's.
+    RouterAsked { card: Option<[u8; 6]> },
+    Routes(Router),
+}
+
+/// This card has this address.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Advertisement {
+    pub router: bool,
+    /// Whether it answers a question.
+    pub solicited: bool,
+    /// Whether to put this card in the place of another that is known.
+    pub overrides: bool,
+    pub target: [u8; 16],
+    pub card: Option<[u8; 6]>,
+}
+
+/// What a router says. Its prefixes and name servers are among the options: see `option`.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Router {
+    /// The hop limit for packets of this station. 0 says nothing.
+    pub hop_limit: u8,
+    /// Whether DHCPv6 ([dhcp6_client](/s/dhcp6_client)) has addresses, and whether it has other things.
+    pub managed: bool,
+    pub other: bool,
+    /// For how many seconds it may be the default router. 0: not at all.
+    pub lifetime: u16,
+    /// Milliseconds for which an answer is believed, and between two questions. 0 says nothing.
+    pub reachable: u32,
+    pub retransmit: u32,
+    pub card: Option<[u8; 6]>,
+    pub mtu: Option<u32>,
+}
+
+/// Why a message has to be dropped (RFC 4861, 6.1 and 7.1).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Refused {
+    /// It is cut off.
+    Short,
+    /// The hop limit isn't 255: it isn't from this link.
+    Far,
+    Checksum,
+    /// It isn't one of the messages above.
+    Other,
+    /// An option has no size, or is cut off.
+    Options,
+    /// It breaks another rule, such as a group as the target.
+    Rule,
+}
+
+fn two(bytes: &[u8], at: usize) -> u16
+    requires { at + 2 ≤ length bytes.now }
+    ensures { result ≡ specs.two bytes.now at }
+{
+    bytes[at] as u16 * 256 + bytes[at + 1] as u16
+}
+
+fn four(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.four bytes.now at }
+{
+    two(bytes, at) as u32 * 65536 + two(bytes, at + 2) as u32
+}
+
+fn address(bytes: &[u8], at: usize) -> [u8; 16]
+    requires { at + 16 ≤ length bytes.now }
+    ensures { result ≡ specs.address bytes.now at }
+{
+    [
+        bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7],
+        bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11], bytes[at + 12], bytes[at + 13], bytes[at + 14],
+        bytes[at + 15],
+    ]
+}
+
+/// The address that each card has on its link without asking anybody (RFC 4291, 2.5.6 and appendix A).
+pub fn link_local(card: &[u8; 6]) -> [u8; 16]
+    ensures { result ≡ specs.link_local card.now }
+{
+    let first = if card[0] / 2 % 2 == 0 { card[0] + 2 } else { card[0] - 2 };
+    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, first, card[1], card[2], 0xff, 0xfe, card[3], card[4], card[5]]
+}
+
+/// The group that a station with this address listens to, so that not all are asked (RFC 4291, 2.7.1).
+pub fn solicited_node(address: &[u8; 16]) -> [u8; 16]
+    ensures { result ≡ specs.solicited_node address.now }
+{
+    [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, address[13], address[14], address[15]]
+}
+
+/// An option: its data is `start..end` of the message, and the next one is at `end`.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Choice {
+    pub kind: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The option at `at`. `None` at the end, and if it has no size or is cut off. The first option is at 8, 24, 8 and 16 for the four
+/// messages, in the order of `Message`.
+pub fn option(message: &[u8], at: usize) -> Option<Choice>
+    ensures {
+        elim result
+            [ Some it ↦ (it.start ≡ at + 2) × (at + 8 ≤ it.end) × (it.end ≤ length message.now)
+                × (it.kind ≡ specs.byte message.now at) × (it.end ≡ at + 8 * specs.byte message.now (at + 1))
+            | None ↦ ⊤ ]
+    }
+{
+    if at > message.len() || message.len() - at < 8 {
+        return None;
+    }
+    let size = message[at + 1] as usize * 8;
+    if size == 0 || size > message.len() - at {
+        return None;
+    }
+    Some(Choice { kind: message[at], start: at + 2, end: at + size })
+}
+
+/// Whether the options from `at` on are whole.
+fn whole(message: &[u8], from: usize) -> bool
+{
+    let mut at = from;
+    while at < message.len() {
+        let Some(it) = option(message, at) else {
+            return false;
+        };
+        at = it.end;
+    }
+    at == message.len()
+}
+
+/// The card in the first option of this kind.
+fn card(message: &[u8], from: usize, kind: u8) -> Option<[u8; 6]>
+{
+    let mut at = from;
+    while at < message.len() {
+        let it = option(message, at)?;
+        if it.kind == kind {
+            let s = it.start;
+            return Some([
+                message[s], message[s + 1], message[s + 2], message[s + 3], message[s + 4], message[s + 5],
+            ]);
+        }
+        at = it.end;
+    }
+    None
+}
+
+/// The largest packet that the router's link takes, if it says so.
+fn mtu(message: &[u8]) -> Option<u32>
+{
+    let mut at = 16;
+    while at < message.len() {
+        let it = option(message, at)?;
+        if it.kind == MTU {
+            return Some(four(message, it.start + 2));
+        }
+        at = it.end;
+    }
+    None
+}
+
+/// Addresses on this link that a router names.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Prefix {
+    /// How many bits of `prefix` count.
+    pub length: u8,
+    /// Whether these addresses are on this link, and whether a station may make one of its own from it (RFC 4862).
+    pub on_link: bool,
+    pub autonomous: bool,
+    /// Seconds. All ones: for ever.
+    pub valid: u32,
+    pub preferred: u32,
+    pub prefix: [u8; 16],
+}
+
+/// Reads an option of the kind `PREFIX`. `None` if it is of another kind or size.
+pub fn prefix(message: &[u8], choice: &Choice) -> Option<Prefix>
+    ensures { elim result [ Some it ↦ it ≡ specs.prefix message.now choice.now.start | None ↦ ⊤ ] }
+{
+    let at = choice.start;
+    if choice.kind != PREFIX || choice.end > message.len() || choice.end < at || choice.end - at != 30 {
+        return None;
+    }
+    Some(Prefix {
+        length: message[at],
+        on_link: message[at + 1] / 128 == 1,
+        autonomous: message[at + 1] / 64 % 2 == 1,
+        valid: four(message, at + 2),
+        preferred: four(message, at + 6),
+        prefix: address(message, at + 14),
+    })
+}
+
+/// Judges a message that came behind an IPv6 header with these addresses and this hop limit, and reads it.
+pub fn receive(source: &[u8; 16], destination: &[u8; 16], hop_limit: u8, message: &[u8]) -> Result<Message, Refused>
+    ensures near { elim result [ Ok _ ↦ hop_limit ≡ 255 | Err _ ↦ ⊤ ] }
+    ensures sound { elim result [ Ok _ ↦ specs.Sound source.now destination.now message.now | Err _ ↦ ⊤ ] }
+    ensures says { elim result [ Ok it ↦ specs.Says message.now it | Err _ ↦ ⊤ ] }
+{
+    if message.len() < 8 || message.len() > 65535 {
+        return Err(Refused::Short);
+    }
+    if hop_limit != HOP_LIMIT {
+        return Err(Refused::Far);
+    }
+    let before = internet_checksum::pseudo6(source, destination, PROTOCOL, message.len() as u32);
+    if !internet_checksum::verifies(before, message) {
+        return Err(Refused::Checksum);
+    }
+    let kind = message[0];
+    if kind < 133 || kind > 136 || message[1] != 0 {
+        return Err(Refused::Other);
+    }
+    let first = if kind == 133 { 8 } else if kind == 134 { 16 } else { 24 };
+    if message.len() < first {
+        return Err(Refused::Short);
+    }
+    if !whole(message, first) {
+        return Err(Refused::Options);
+    }
+    let nobody = *source == NONE;
+    if kind == 133 {
+        let card = card(message, 8, SOURCE_CARD);
+        if nobody && card.is_some() {
+            return Err(Refused::Rule);
+        }
+        return Ok(Message::RouterAsked { card });
+    }
+    if kind == 134 {
+        // Only a link's own address tells which router it is.
+        if source[0] != 0xfe || source[1] / 64 != 2 {
+            return Err(Refused::Rule);
+        }
+        return Ok(Message::Routes(Router {
+            hop_limit: message[4],
+            managed: message[5] / 128 == 1,
+            other: message[5] / 64 % 2 == 1,
+            lifetime: two(message, 6),
+            reachable: four(message, 8),
+            retransmit: four(message, 12),
+            card: card(message, 16, SOURCE_CARD),
+            mtu: mtu(message),
+        }));
+    }
+    let target = address(message, 8);
+    if target[0] == 0xff {
+        return Err(Refused::Rule);
+    }
+    if kind == 135 {
+        let card = card(message, 24, SOURCE_CARD);
+        if nobody && (card.is_some() || *destination != solicited_node(&target)) {
+            return Err(Refused::Rule);
+        }
+        return Ok(Message::Asked { target, card });
+    }
+    let it = Advertisement {
+        router: message[4] / 128 == 1,
+        solicited: message[4] / 64 % 2 == 1,
+        overrides: message[4] / 32 % 2 == 1,
+        target,
+        card: card(message, 24, TARGET_CARD),
+    };
+    // An answer goes to the one who asked, and not to a group.
+    if it.solicited && destination[0] == 0xff {
+        return Err(Refused::Rule);
+    }
+    Ok(Message::Advertised(it))
+}
+
+/// Asks for the card that has `target`. It goes from `source`, which is this station's, to `destination`: `solicited_node(target)`,
+/// or `target` itself to see whether it is still there.
+pub fn solicit(source: &[u8; 16], destination: &[u8; 16], target: &[u8; 16], card: &[u8; 6]) -> [u8; 32]
+    ensures sound { specs.Sound source.now destination.now result }
+    ensures back { specs.Asks result target.now card.now }
+{
+    let mut out = asking(target, card);
+    internet_checksum::seal(&mut out, 2, internet_checksum::pseudo6(source, destination, PROTOCOL, 32), false);
+    out
+}
+
+/// The messages before they have their checksum.
+fn asking(target: &[u8; 16], card: &[u8; 6]) -> [u8; 32]
+    ensures { specs.Asks result target.now card.now }
+{
+    let t = *target;
+    [
+        135, 0, 0, 0, 0, 0, 0, 0,
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+        SOURCE_CARD, 1, card[0], card[1], card[2], card[3], card[4], card[5],
+    ]
+}
+
+/// Asks whether anybody has `target`, before this station takes it. It goes from `NONE` to `solicited_node(target)`.
+pub fn probe(target: &[u8; 16]) -> [u8; 24]
+    ensures sound { specs.Sound types.NONE (specs.solicited_node target.now) result }
+    ensures back { specs.Probes result target.now }
+{
+    let mut out = probing(target);
+    internet_checksum::seal(&mut out, 2, internet_checksum::pseudo6(&NONE, &solicited_node(target), PROTOCOL, 24), false);
+    out
+}
+
+fn probing(target: &[u8; 16]) -> [u8; 24]
+    ensures { specs.Probes result target.now }
+{
+    let t = *target;
+    [
+        135, 0, 0, 0, 0, 0, 0, 0,
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+    ]
+}
+
+/// Says that this card has `target`. It goes to the one who asked, or to `ALL_NODES`, and then `solicited` has to be false.
+pub fn advertise(
+    source: &[u8; 16], destination: &[u8; 16], target: &[u8; 16], card: &[u8; 6], router: bool, solicited: bool, overrides: bool,
+) -> [u8; 32]
+    ensures sound { specs.Sound source.now destination.now result }
+    ensures back { specs.Answers result target.now card.now router solicited overrides }
+{
+    let mut out = answering(target, card, router, solicited, overrides);
+    internet_checksum::seal(&mut out, 2, internet_checksum::pseudo6(source, destination, PROTOCOL, 32), false);
+    out
+}
+
+fn answering(target: &[u8; 16], card: &[u8; 6], router: bool, solicited: bool, overrides: bool) -> [u8; 32]
+    ensures { specs.Answers result target.now card.now router solicited overrides }
+{
+    let t = *target;
+    let flags = (if router { 128 } else { 0 }) + (if solicited { 64 } else { 0 }) + (if overrides { 32 } else { 0 });
+    [
+        136, 0, 0, 0, flags, 0, 0, 0,
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+        TARGET_CARD, 1, card[0], card[1], card[2], card[3], card[4], card[5],
+    ]
+}
+
+/// Asks for a router. It goes from this station's address, which can't be `NONE`, to `ALL_ROUTERS`.
+pub fn solicit_router(source: &[u8; 16], card: &[u8; 6]) -> [u8; 16]
+    ensures sound { specs.Sound source.now types.ALL_ROUTERS result }
+    ensures back { specs.AsksRouter result card.now }
+{
+    let mut out = asking_router(card);
+    internet_checksum::seal(&mut out, 2, internet_checksum::pseudo6(source, &ALL_ROUTERS, PROTOCOL, 16), false);
+    out
+}
+
+fn asking_router(card: &[u8; 6]) -> [u8; 16]
+    ensures { specs.AsksRouter result card.now }
+{
+    [133, 0, 0, 0, 0, 0, 0, 0, SOURCE_CARD, 1, card[0], card[1], card[2], card[3], card[4], card[5]]
+}
