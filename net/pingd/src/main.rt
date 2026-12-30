@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! pingd answers pings: the echo requests of ICMP (RFC 792) and ICMPv6 (RFC 4443).
+//!
+//! It needs no rights. Its raw socket is open when it starts, as fd 0, and `rexecd` opens it (rexec/README.md):
+//!
+//! ```text
+//! sockets { name: "ping" listen { ip: "192.0.2.7" protocol: "icmp" types: 8 }
+//!                        listen { ip: "2001:db8::7" protocol: "icmpv6" types: 128 } }
+//! services { name: "pingd" program: "/usr/local/libexec/pingd" user: "nobody" sockets: "ping" give: INPUT
+//!            drain: TERM drain_blocked: true }
+//! ```
+//!
+//! Linux answers pings itself, so that each would get two answers. `net.ipv4.icmp_echo_ignore_all=1` and
+//! `net.ipv6.icmp.echo_ignore_all=1` end that, for all of the machine's addresses. The socket needs an address of its own, and not
+//! `0.0.0.0`: else an answer could come from another address than the one that was asked, and a ping of the whole network would get one.
+//!
+//! SIGTERM ends it between two packets, if it was started with that signal blocked, and otherwise at once.
+//!
+//! `specs.Answers` says what it does with its few system calls: whatever it sends answers a ping that it received, goes back to where
+//! that came from, and carries what that carried. So it is never longer, and nobody can use it to send others more than they send it.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use ipwire::{verifies, Icmp, Ipv4, ECHO, ECHO_REPLY, V6_ECHO, V6_ECHO_REPLY};
+use std::os::linux as sys;
+
+#[cfg(test)]
+mod tests;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const SOCKET: u32 = 0;
+const LOG: u32 = 2;
+const SOL_SOCKET: u32 = 1;
+const SO_TYPE: u32 = 3;
+const SOCK_RAW: u8 = 3;
+const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
+/// The largest packet of IPv4, and the largest message of IPv6.
+const MOST: usize = 65535;
+/// Of `recvfrom`: don't wait. Another process with the same socket may have been faster.
+const MSG_DONTWAIT: u32 = 0x40;
+const SFD_CLOEXEC: u32 = 0x8_0000;
+const FOREVER: u32 = 0xffff_ffff;
+const POLLIN: u8 = 1;
+
+/// Where the message starts in a packet of IPv4.
+fn start(packet: &[u8]) -> Option<usize>
+    ensures { elim result [ Some it ↦ (it ≡ specs.header packet.now) × (it ≤ length packet.now) | None ↦ ⊤ ] }
+{
+    Some(Ipv4::read(packet)?.header)
+}
+
+/// Makes the answer to a ping out of the ping. False if it isn't one, or is damaged. Linux has looked at an ICMPv6 message's checksum, and
+/// writes that of the answer.
+fn reply(message: &mut [u8], v6: bool) -> bool
+    ensures sized { length message.new ≡ length message.old }
+    ensures answers { result ≡ true → specs.is_answer v6 message.old message.new ≡ true }
+{
+    let Some(asked) = Icmp::read(message) else { return false };
+    let (kind, answer) = if v6 { (V6_ECHO, V6_ECHO_REPLY) } else { (ECHO, ECHO_REPLY) };
+    if asked.kind != kind || asked.code != 0 || (!v6 && !verifies(0, message)) {
+        return false;
+    }
+    Icmp { kind: answer, code: 0, id: asked.id, sequence: asked.sequence }.write(message, 0)
+}
+
+/// Takes a packet, if there is one, and answers it if it is a ping.
+fn serve()
+    requires io { specs.Answers io.old }
+    ensures io { specs.Answers io.new }
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut packet = [0u8; MOST];
+    let mut from = [0u8; 128];
+    let mut from_len = [128u8, 0, 0, 0];
+    let n = sys::recvfrom(SOCKET, &mut packet, MSG_DONTWAIT, &mut from, &mut from_len);
+    if n <= 0 || n > 65535 {
+        return;
+    }
+    let size = n as usize;
+    let v6 = from[0] == AF_INET6;
+    if !v6 && from[0] != AF_INET {
+        return;
+    }
+    let mut at: usize = 0;
+    if !v6 {
+        match start(&packet[..size]) {
+            Some(header) => at = header,
+            None => return,
+        }
+    }
+    let message = &mut packet[at..size];
+    if !reply(message, v6) {
+        return;
+    }
+    // struct sockaddr_in6 or sockaddr_in.
+    let to = if v6 { &from[..28] } else { &from[..16] };
+    sys::sendto(SOCKET, message, 0, Some(to), to.len() as u32);
+}
+
+fn main() -> u8
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut kind = [0u8; 128];
+    let mut size = [128u8, 0, 0, 0];
+    if sys::getsockopt_type(SOCKET, SOL_SOCKET, SO_TYPE, &mut kind, &mut size) != 0 || kind[0] != SOCK_RAW {
+        sys::write(LOG, b"pingd: fd 0 is no raw socket. rexecd gives it one\n");
+        return 1;
+    }
+    // SIGTERM alone, which is bit 14. A descriptor that is no number of a file has `poll` pass it over.
+    let ends = sys::signalfd4(0xffff_ffff, &[0, 0x40, 0, 0, 0, 0, 0, 0], 8, SFD_CLOEXEC);
+    let ends = if ends < 0 || ends > 255 { [0xffu8; 4] } else { [ends as u8, 0, 0, 0] };
+    'serving: loop {
+        // Two of struct pollfd.
+        let mut waits = [0, 0, 0, 0, POLLIN, 0, 0, 0, ends[0], ends[1], ends[2], ends[3], POLLIN, 0, 0, 0];
+        sys::poll(&mut waits, 2, FOREVER);
+        if waits[14] != 0 {
+            return 0;
+        }
+        serve();
+    }
+}
