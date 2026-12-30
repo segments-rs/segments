@@ -1,0 +1,584 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Certificate revocation lists (RFC 5280 section 5). An authority signs a list of the certificates that it took back, and says
+//! until when the list is good. `read` takes one apart, `covers` says whether it can answer for a certificate at all, and `find`
+//! what it says.
+//!
+//! ```
+//! let list = crl::read(der)?;
+//! let scope = list.covers(&certificate);
+//! let entry = list.find(&certificate)?;
+//! ```
+//!
+//! **Three things can make a list say nothing about a certificate:** it is of another authority, it is only for some kinds of
+//! certificates or some reasons, or it is a delta, which only has the changes since another list. A program that skips one of
+//! them takes "it isn't on this list" for "it is good". `covers` checks all three, and only `Scope::Covers` stands for a whole
+//! list about the certificate.
+//!
+//! This crate checks no signature and no time. `revocation` does, and puts whole lists and deltas together.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use certificate::points::{self, Point};
+use certificate::{name, Certificate, Extension, MOST};
+use refusals::{one, only, Id, Refusal};
+
+/// Why a certificate was taken back (RFC 5280 section 5.3.1).
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Why {
+    Unspecified,
+    KeyCompromise,
+    AuthorityCompromise,
+    Changed,
+    Replaced,
+    Ended,
+    /// Taken back for now. It may come back.
+    Hold,
+    /// Only in a delta: it is good again.
+    Back,
+    PrivilegeWithdrawn,
+    AttributeCompromise,
+}
+
+impl Why {
+    pub fn read(n: u64) -> Option<Why> {
+        match n {
+            0 => Some(Why::Unspecified),
+            1 => Some(Why::KeyCompromise),
+            2 => Some(Why::AuthorityCompromise),
+            3 => Some(Why::Changed),
+            4 => Some(Why::Replaced),
+            5 => Some(Why::Ended),
+            6 => Some(Why::Hold),
+            8 => Some(Why::Back),
+            9 => Some(Why::PrivilegeWithdrawn),
+            10 => Some(Why::AttributeCompromise),
+            _ => None,
+        }
+    }
+
+    /// The reason for a person to read.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Why::Unspecified => b"no reason was given",
+            Why::KeyCompromise => b"somebody else may have the key",
+            Why::AuthorityCompromise => b"somebody else may have the authority's key",
+            Why::Changed => b"the holder's name or place changed",
+            Why::Replaced => b"it was replaced by another certificate",
+            Why::Ended => b"it is no longer needed",
+            Why::Hold => b"it is on hold",
+            Why::Back => b"it is no longer on hold",
+            Why::PrivilegeWithdrawn => b"the holder lost the right to it",
+            Why::AttributeCompromise => b"what it says about the holder is wrong",
+        }
+    }
+}
+
+/// All reasons, as the bits of ReasonFlags. Bit 0, the highest one, isn't used.
+pub const ALL_REASONS: u16 = 0x7f80;
+
+/// What a list says that it is for (issuingDistributionPoint, RFC 5280 section 5.2.5).
+#[derive(Clone, Copy, Drop)]
+pub struct Limits<'a> {
+    /// Its names, one after another, or the end of a directory name after its issuer's.
+    pub names: Option<&'a [u8]>,
+    pub relative: Option<&'a [u8]>,
+    /// Only certificates of people and machines, or only of authorities, or only attribute certificates.
+    pub only_users: bool,
+    pub only_authorities: bool,
+    pub only_attributes: bool,
+    /// Only some reasons, as in `ALL_REASONS`.
+    pub reasons: Option<u16>,
+    /// It has certificates of other authorities too.
+    pub indirect: bool,
+}
+
+/// A list. The slices are parts of its DER.
+#[derive(Clone, Copy, Drop)]
+pub struct List<'a> {
+    pub der: &'a [u8],
+    /// The part that is signed.
+    pub signed: &'a [u8],
+    /// The contents of the signature's AlgorithmIdentifier.
+    pub algorithm: &'a [u8],
+    pub signature: &'a [u8],
+    /// The contents of the Name of whoever signed it.
+    pub issuer: &'a [u8],
+    /// When it was made, and when the next one will be, in seconds since 1970.
+    pub made: u64,
+    pub next: Option<u64>,
+    /// The certificates, one after another.
+    pub entries: &'a [u8],
+    /// The list's number, the contents of an INTEGER. A later list has a higher one.
+    pub number: Option<&'a [u8]>,
+    /// If it only has changes: the number of the list that they are to.
+    pub base: Option<&'a [u8]>,
+    pub issuer_key_id: Option<&'a [u8]>,
+    pub limits: Option<Limits<'a>>,
+    /// Where the changes to it are, for `certificate::points`.
+    pub delta_lists: Option<&'a [u8]>,
+    /// Since when it also keeps certificates that have expired since (expiredCertsOnCRL, X.509).
+    pub keeps_since: Option<u64>,
+    /// The first critical extension that isn't known here. Such a list must not be relied on.
+    pub unknown: Option<Id>,
+}
+
+/// One certificate on a list.
+#[derive(Clone, Copy, Drop)]
+pub struct Entry<'a> {
+    pub serial: &'a [u8],
+    /// When it was taken back, and since when the key may have been somebody else's.
+    pub at: u64,
+    pub why: Option<Why>,
+    pub invalid_since: Option<u64>,
+    /// The names of its issuer, if the entry says so. Without it, that of the entry before counts, and else the list's.
+    pub issuer: Option<&'a [u8]>,
+    /// The first critical extension that isn't known here. The certificate counts as taken back.
+    pub unknown: Option<Id>,
+}
+
+/// Takes a list apart.
+pub fn read<'a>(der: &'a [u8]) -> Result<List<'a>, Refusal> {
+    let inside = only(der, der::SEQUENCE)?;
+    let (signed_part, rest) = one(inside, der::SEQUENCE)?;
+    if rest.len() > inside.len() {
+        return Err(Refusal::Malformed);
+    }
+    let signed = &inside[..inside.len() - rest.len()];
+    let (algorithm, rest) = one(rest, der::SEQUENCE)?;
+    let Some((0, signature)) = der::bits(only(rest, der::BIT_STRING)?) else { return Err(Refusal::Malformed) };
+    // The version is 2 or not there.
+    let (second, rest) = match der::expect(signed_part, der::INTEGER) {
+        Some((n, rest)) => if der::small(n) == Some(1) { (true, rest) } else { return Err(Refusal::Malformed) },
+        None => (false, signed_part),
+    };
+    let (named, rest) = one(rest, der::SEQUENCE)?;
+    if named != algorithm {
+        return Err(Refusal::Malformed);
+    }
+    let (issuer, rest) = one(rest, der::SEQUENCE)?;
+    let (made, rest) = certificate::time(rest)?;
+    let mut list = List {
+        der,
+        signed,
+        algorithm,
+        signature,
+        issuer,
+        made,
+        next: None,
+        entries: &[],
+        number: None,
+        base: None,
+        issuer_key_id: None,
+        limits: None,
+        delta_lists: None,
+        keeps_since: None,
+        unknown: None,
+    };
+    let mut rest = rest;
+    if let Ok((next, after)) = certificate::time(rest) {
+        list.next = Some(next);
+        rest = after;
+    }
+    if let Some((entries, after)) = der::expect(rest, der::SEQUENCE) {
+        list.entries = entries;
+        rest = after;
+    }
+    if let Some((wrapped, after)) = der::expect(rest, der::context(0, true)) {
+        if !second {
+            return Err(Refusal::Malformed);
+        }
+        let all = only(wrapped, der::SEQUENCE)?;
+        certificate::all_differ(all)?;
+        rest = after;
+        let mut left = all;
+        for _ in 0..MOST {
+            if left.is_empty() {
+                break;
+            }
+            let (this, after) = certificate::next(left)?;
+            if !list.add(&this)? && this.critical && list.unknown.is_none() {
+                list.unknown = Some(Id::new(this.id));
+            }
+            left = after;
+        }
+    }
+    if rest.is_empty() { Ok(list) } else { Err(Refusal::Malformed) }
+}
+
+fn number<'a>(value: &'a [u8]) -> Result<&'a [u8], Refusal> {
+    let n = only(value, der::INTEGER)?;
+    match der::unsigned(n) {
+        Some(digits) => Ok(digits),
+        None => Err(Refusal::Malformed),
+    }
+}
+
+fn flag(b: &[u8]) -> Result<bool, Refusal> {
+    match der::boolean(b) {
+        Some(v) => Ok(v),
+        None => Err(Refusal::Malformed),
+    }
+}
+
+impl<'a> Limits<'a> {
+    fn read(value: &'a [u8]) -> Result<Limits<'a>, Refusal> {
+        let inside = only(value, der::SEQUENCE)?;
+        let (names, relative, rest) = points::place(inside)?;
+        let mut l = Limits { names, relative, only_users: false, only_authorities: false, only_attributes: false, reasons: None, indirect: false };
+        let mut rest = rest;
+        for n in 1..6u64 {
+            if let Some((v, after)) = der::expect(rest, der::context(n, false)) {
+                match n {
+                    1 => l.only_users = flag(v)?,
+                    2 => l.only_authorities = flag(v)?,
+                    3 => l.reasons = Some(points::flags(v)?),
+                    4 => l.indirect = flag(v)?,
+                    _ => l.only_attributes = flag(v)?,
+                }
+                rest = after;
+            }
+        }
+        if rest.is_empty() { Ok(l) } else { Err(Refusal::Malformed) }
+    }
+}
+
+/// How a list and a certificate go together.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Scope {
+    /// The list is about this certificate, for these reasons (as in `ALL_REASONS`).
+    Covers(u16),
+    /// So it is, but it only has the changes since the list whose number is in `base`. What isn't on it may be on that one.
+    Changes(u16),
+    /// It is of another authority.
+    OtherIssuer,
+    /// It is only for other kinds of certificates, or for another place that the certificate doesn't name.
+    OtherKind,
+}
+
+impl<'a> List<'a> {
+    fn add(&mut self, this: &Extension<'a>) -> Result<bool, Refusal> {
+        if this.id == b"\x55\x1d\x3c" {
+            // Some authorities write the date as a UTCTime, which the standard doesn't have. Their lists then promise nothing.
+            let Some((t, rest)) = der::expect(this.value, der::GENERALIZED_TIME) else { return Ok(false) };
+            let Some(t) = der::generalized_time(t) else { return Ok(false) };
+            if !rest.is_empty() {
+                return Ok(false);
+            }
+            self.keeps_since = der::seconds(t);
+            return Ok(self.keeps_since.is_some());
+        }
+        if this.id.len() != 3 || this.id[..2] != [0x55u8, 0x1d] {
+            return Ok(false);
+        }
+        match this.id[2] {
+            // issuerAltName.
+            18 => {}
+            20 => self.number = Some(number(this.value)?),
+            27 => self.base = Some(number(this.value)?),
+            28 => self.limits = Some(Limits::read(this.value)?),
+            35 => {
+                if let Some((id, _)) = der::expect(only(this.value, der::SEQUENCE)?, der::context(0, false)) {
+                    self.issuer_key_id = Some(id);
+                }
+            }
+            46 => self.delta_lists = Some(only(this.value, der::SEQUENCE)?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn indirect(&self) -> bool {
+        match &self.limits {
+            Some(l) => l.indirect,
+            None => false,
+        }
+    }
+
+    /// Whether the list is about this certificate, by its issuer, its kind and the places where the certificate says that its
+    /// lists are (RFC 5280 section 6.3.3).
+    pub fn covers(&self, c: &Certificate) -> Scope {
+        let same_issuer = name::same(self.issuer, c.issuer);
+        // A list of somebody else counts only if it says that it is, and the certificate names that one.
+        if !same_issuer && !self.indirect() {
+            return Scope::OtherIssuer;
+        }
+        if let Some(l) = &self.limits {
+            if l.only_attributes || (l.only_users && c.extensions.authority) || (l.only_authorities && !c.extensions.authority) {
+                return Scope::OtherKind;
+            }
+        }
+        let own = match &self.limits {
+            Some(l) => l.reasons.unwrap_or(ALL_REASONS) & ALL_REASONS,
+            None => ALL_REASONS,
+        };
+        let mut rest = c.extensions.lists.unwrap_or(&[]);
+        let mut reasons = 0u16;
+        let mut found = false;
+        let mut named = false;
+        for _ in 0..MOST {
+            let Ok((p, after)) = points::point(rest) else { break };
+            rest = after;
+            let by = match p.issuer {
+                Some(names) => has_name(names, self.issuer),
+                None => same_issuer,
+            };
+            named = named || by;
+            if by && self.is_at(&p, c) {
+                found = true;
+                reasons = reasons | (p.reasons.unwrap_or(ALL_REASONS) & own);
+            }
+        }
+        let whole = self.base.is_none();
+        if found {
+            return if whole { Scope::Covers(reasons) } else { Scope::Changes(reasons) };
+        }
+        // A list that isn't for one place only is about all certificates of its issuer, whether they say where it is or not.
+        if same_issuer && !self.has_place() {
+            return if whole { Scope::Covers(own) } else { Scope::Changes(own) };
+        }
+        if same_issuer || named { Scope::OtherKind } else { Scope::OtherIssuer }
+    }
+
+    fn has_place(&self) -> bool {
+        match &self.limits {
+            Some(l) => l.names.is_some() || l.relative.is_some(),
+            None => false,
+        }
+    }
+
+    /// Whether one of the names of this list's place is one of the point's.
+    fn is_at(&self, p: &Point, c: &Certificate) -> bool {
+        let Some(l) = &self.limits else { return true };
+        if !self.has_place() {
+            return true;
+        }
+        // The base for a relative name is whoever signs the list.
+        let base = self.issuer;
+        if let Some(names) = l.names {
+            if let Some(theirs) = p.names {
+                return share(names, theirs);
+            }
+            if let Some(end) = p.relative {
+                return ends_so(names, base, end);
+            }
+            // The point only says who signs, so the list's own place has to be under one of that one's names.
+            return match p.issuer {
+                Some(issuer) => share(names, issuer),
+                None => false,
+            };
+        }
+        let Some(own) = l.relative else { return false };
+        match (p.names, p.relative) {
+            (Some(theirs), _) => ends_so(theirs, base, own),
+            (None, Some(end)) => own == end,
+            (None, None) => false,
+        }
+    }
+
+    /// The entry of a certificate, if it is on the list. **Without `covers`, None says nothing.** If another entry has a critical
+    /// extension that isn't known here, that could be what makes it this certificate's, so then nothing is said (RFC 5280
+    /// section 5.3).
+    pub fn find(&self, c: &Certificate) -> Result<Option<Entry<'a>>, Refusal> {
+        let indirect = self.indirect();
+        let mut rest = self.entries;
+        // Whose the certificates are. That changes only on indirect lists.
+        let mut ours = name::same(self.issuer, c.issuer);
+        let mut found = None;
+        let mut unknown = None;
+        while !rest.is_empty() {
+            let (e, after) = entry(rest)?;
+            if after.len() >= rest.len() {
+                return Err(Refusal::Malformed);
+            }
+            rest = after;
+            if let Some(names) = e.issuer {
+                if !indirect {
+                    return Err(Refusal::Malformed);
+                }
+                ours = has_name(names, c.issuer);
+            }
+            // Of two entries the later one counts.
+            if ours && e.serial == c.serial {
+                found = Some(e);
+            } else if unknown.is_none() {
+                unknown = e.unknown;
+            }
+        }
+        match (found, unknown) {
+            (None, Some(id)) => Err(Refusal::Unsupported(id)),
+            _ => Ok(found),
+        }
+    }
+
+    /// How many entries there are.
+    pub fn count(&self) -> Result<usize, Refusal> {
+        let mut rest = self.entries;
+        let mut n = 0usize;
+        while !rest.is_empty() {
+            let (_, after) = one(rest, der::SEQUENCE)?;
+            if after.len() >= rest.len() {
+                return Err(Refusal::Malformed);
+            }
+            rest = after;
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    /// Whether a delta is one to this whole list: of the same issuer and for the same certificates, to this list or an older one,
+    /// and newer than it (RFC 5280 section 5.2.4).
+    pub fn takes(&self, delta: &List) -> bool {
+        let (Some(own), Some(base), Some(newer)) = (self.number, delta.base, delta.number) else { return false };
+        let same_limits = match (&self.limits, &delta.limits) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.names == b.names && a.relative == b.relative && a.only_users == b.only_users && a.only_authorities == b.only_authorities
+                    && a.only_attributes == b.only_attributes && a.reasons == b.reasons && a.indirect == b.indirect
+            }
+            _ => false,
+        };
+        self.base.is_none() && same_limits && name::same(self.issuer, delta.issuer) && self.issuer_key_id == delta.issuer_key_id
+            && !less(own, base) && !less(newer, own)
+    }
+}
+
+/// Whether one number is below another, both without zeros in front.
+pub fn less(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len();
+    }
+    for i in 0..a.len() {
+        if i < b.len() && a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+/// The entry at the start of the certificates of a list, and what follows it.
+pub fn entry<'a>(entries: &'a [u8]) -> Result<(Entry<'a>, &'a [u8]), Refusal> {
+    let (inside, rest) = one(entries, der::SEQUENCE)?;
+    let (serial, after) = one(inside, der::INTEGER)?;
+    if !der::is_integer(serial) {
+        return Err(Refusal::Malformed);
+    }
+    let (at, more) = certificate::time(after)?;
+    let mut e = Entry { serial, at, why: None, invalid_since: None, issuer: None, unknown: None };
+    if more.is_empty() {
+        return Ok((e, rest));
+    }
+    let all = only(more, der::SEQUENCE)?;
+    certificate::all_differ(all)?;
+    let mut left = all;
+    for _ in 0..MOST {
+        if left.is_empty() {
+            break;
+        }
+        let (this, after) = certificate::next(left)?;
+        left = after;
+        let last = if this.id.len() == 3 && this.id[..2] == [0x55u8, 0x1d] { this.id[2] } else { 0 };
+        match last {
+            21 => match der::small(only(this.value, der::ENUMERATED)?) {
+                Some(n) => match Why::read(n) {
+                    Some(why) => e.why = Some(why),
+                    None => return Err(Refusal::Malformed),
+                },
+                None => return Err(Refusal::Malformed),
+            },
+            24 => {
+                let (t, after) = certificate::time(this.value)?;
+                if !after.is_empty() {
+                    return Err(Refusal::Malformed);
+                }
+                e.invalid_since = Some(t);
+            }
+            29 => e.issuer = Some(only(this.value, der::SEQUENCE)?),
+            // holdInstructionCode says what to do about a hold, and nobody does it.
+            23 => {}
+            _ => {
+                if this.critical && e.unknown.is_none() {
+                    e.unknown = Some(Id::new(this.id));
+                }
+            }
+        }
+    }
+    Ok((e, rest))
+}
+
+/// Whether a directory name is among general names.
+fn has_name(names: &[u8], own: &[u8]) -> bool {
+    let mut rest = names;
+    for _ in 0..MOST {
+        let Ok((n, after)) = points::general(rest) else { return false };
+        if let points::General::Directory(d) = n {
+            if name::same(d, own) {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Whether two lists of general names have one in common.
+fn share(a: &[u8], b: &[u8]) -> bool {
+    let mut left = a;
+    for _ in 0..MOST {
+        let Ok((x, after)) = points::general(left) else { return false };
+        left = after;
+        if let points::General::Directory(d) = x {
+            if has_name(b, d) {
+                return true;
+            }
+            continue;
+        }
+        let mut right = b;
+        for _ in 0..MOST {
+            let Ok((y, after)) = points::general(right) else { break };
+            right = after;
+            let same = match (x, y) {
+                (points::General::Address(p), points::General::Address(q)) => p == q,
+                (points::General::Host(p), points::General::Host(q)) => p == q,
+                (points::General::Email(p), points::General::Email(q)) => p == q,
+                (points::General::Ip(p), points::General::Ip(q)) => p == q,
+                (points::General::Registered(p), points::General::Registered(q)) => p == q,
+                (points::General::Other(i, p), points::General::Other(j, q)) => i == j && p == q,
+                _ => false,
+            };
+            if same {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether one of the directory names is `base` with one more set of parts, `end`.
+fn ends_so(names: &[u8], base: &[u8], end: &[u8]) -> bool {
+    let mut rest = names;
+    for _ in 0..MOST {
+        let Ok((n, after)) = points::general(rest) else { return false };
+        rest = after;
+        if let points::General::Directory(d) = n {
+            // All sets but the last, and the last.
+            let mut left = d;
+            for _ in 0..MOST {
+                let Some((set, after)) = der::expect(left, der::SET) else { break };
+                if after.is_empty() {
+                    if set == end && left.len() <= d.len() && name::same(&d[..d.len() - left.len()], base) {
+                        return true;
+                    }
+                    break;
+                }
+                left = after;
+            }
+        }
+    }
+    false
+}
