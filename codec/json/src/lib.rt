@@ -1,0 +1,416 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Strict JSON (RFC 8259): check and read a document without allocation, and write one.
+//!
+//! A value is a range of the document. `root` checks that the document is one value and gives its range, and `kind`
+//! says what a value is. `elements` and `members` go through an array and an object, while `element` and `member` find
+//! one item. `string` decodes a string, and `unsigned`, `integer` and `float` read a number. Nesting is followed by a
+//! 64-level stack in one word, so there is no recursion, and every loop is bounded by the document's length.
+//!
+//! Strict means: no trailing commas, no leading zeros, no control characters in strings, no lone surrogates in
+//! `\u` escapes, and nothing after the value but whitespace.
+//!
+//! A `Writer` takes one call for each part of a value, and its `finish` gives the text. That the text is JSON is
+//! proved, whatever the calls were.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod items;
+mod number;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+pub use items::{Elements, Kind, Members, elements, kind, members};
+pub use number::{float, integer, unsigned};
+pub use write::{Fault, Writer};
+
+ghost { from native.List use get_elem? as byte_at };
+
+/// The deepest nesting taken.
+pub const DEPTH_MOST: usize = 63;
+
+fn byte(b: &[u8], at: usize) -> Option<usize>
+    ensures is { result ≡ byte_at b.now at }
+    ensures inside { elim result [ Some v ↦ (at < length b.now) × v < 2 ^ 8 | None ↦ ⊤ ] }
+{
+    match b.get(at) {
+        Some(v) => Some(*v as usize),
+        None => None,
+    }
+}
+
+/// Past any whitespace at `at`.
+fn ws(doc: &[u8], at: usize) -> usize
+    ensures { (at ≤ result) × result ≤ max at (length doc.now) }
+{
+    let mut p = at;
+    while p < doc.len() {
+        match doc[p] {
+            b' ' | b'\t' | b'\n' | b'\r' => p += 1,
+            _ => return p,
+        }
+    }
+    p
+}
+
+fn hex(c: usize) -> Option<usize> {
+    if c >= 0x30 && c <= 0x39 {
+        Some(c - 0x30)
+    } else if c >= 0x61 && c <= 0x66 {
+        Some(c - 0x61 + 10)
+    } else if c >= 0x41 && c <= 0x46 {
+        Some(c - 0x41 + 10)
+    } else {
+        None
+    }
+}
+
+/// The four hex digits of a `\u` escape at `at`.
+fn hex4(doc: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some _ ↦ at + 4 ≤ length doc.now | None ↦ ⊤ ] }
+{
+    let mut v: usize = 0;
+    for k in 0..4 {
+        v = (v << 4) | hex(byte(doc, at.checked_add(k)?)?)?;
+    }
+    Some(v)
+}
+
+/// Where the UTF-8 sequence whose lead byte `c` is at `at` ends, if it is well formed: no overlong form, no
+/// surrogate, nothing above U+10FFFF (RFC 3629).
+fn utf8_end(doc: &[u8], at: usize, c: usize) -> Option<usize>
+    requires { at < length doc.now }
+    ensures { elim result [ Some e ↦ (at < e) × e ≤ length doc.now | None ↦ ⊤ ] }
+{
+    let (count, low, high) = if c >= 0xc2 && c <= 0xdf {
+        (1, 0x80, 0xbf)
+    } else if c == 0xe0 {
+        (2, 0xa0, 0xbf)
+    } else if (c >= 0xe1 && c <= 0xec) || c == 0xee || c == 0xef {
+        (2, 0x80, 0xbf)
+    } else if c == 0xed {
+        (2, 0x80, 0x9f)
+    } else if c == 0xf0 {
+        (3, 0x90, 0xbf)
+    } else if c >= 0xf1 && c <= 0xf3 {
+        (3, 0x80, 0xbf)
+    } else if c == 0xf4 {
+        (3, 0x80, 0x8f)
+    } else {
+        return None;
+    };
+    for k in 0..3 {
+        if k < count {
+            let b = byte(doc, at.checked_add(1 + k)?)?;
+            let (lo, hi) = if k == 0 { (low, high) } else { (0x80, 0xbf) };
+            if b < lo || b > hi {
+                return None;
+            }
+        }
+    }
+    at.checked_add(1 + count)
+}
+
+/// Where the string that starts with the quote at `at` ends: just past its closing quote.
+fn string_end(doc: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some e ↦ (at + 2 ≤ e) × e ≤ length doc.now | None ↦ ⊤ ] }
+{
+    if byte(doc, at)? != 0x22 {
+        return None;
+    }
+    let mut p = at.checked_add(1)?;
+    'next: for _ in 0..doc.len() {
+        let c = byte(doc, p)?;
+        if c == 0x22 {
+            return p.checked_add(1);
+        }
+        if c < 0x20 {
+            return None;
+        }
+        if c == 0x5c {
+            let e = byte(doc, p.checked_add(1)?)?;
+            if e == 0x75 {
+                let u = hex4(doc, p.checked_add(2)?)?;
+                if u >= 0xdc00 && u <= 0xdfff {
+                    return None;
+                }
+                if u >= 0xd800 && u <= 0xdbff {
+                    // A high surrogate must be followed by a low one.
+                    if byte(doc, p.checked_add(6)?)? != 0x5c || byte(doc, p.checked_add(7)?)? != 0x75 {
+                        return None;
+                    }
+                    let low = hex4(doc, p.checked_add(8)?)?;
+                    if low < 0xdc00 || low > 0xdfff {
+                        return None;
+                    }
+                    p = p.checked_add(12)?;
+                } else {
+                    p = p.checked_add(6)?;
+                }
+            } else if e == 0x22 || e == 0x5c || e == 0x2f || e == 0x62 || e == 0x66 || e == 0x6e || e == 0x72 || e == 0x74 {
+                p = p.checked_add(2)?;
+            } else {
+                return None;
+            }
+        } else if c >= 0x80 {
+            p = utf8_end(doc, p, c)?;
+        } else {
+            p = p.checked_add(1)?;
+        }
+    }
+    None
+}
+
+/// Where the number at `at` ends.
+fn number_end(doc: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some e ↦ (at < e) × e ≤ length doc.now | None ↦ ⊤ ] }
+{
+    if at > doc.len() {
+        return None;
+    }
+    Some(at + number::number_len(&doc[at..])?)
+}
+
+/// Whether `word` is at `at`.
+fn literal(doc: &[u8], at: usize, word: &[u8]) -> bool
+    ensures { result ≡ true → at + length word.now ≤ max at (length doc.now) }
+{
+    for k in 0..word.len() {
+        match at.checked_add(k) {
+            Some(q) => {
+                if byte(doc, q) != Some(word[k] as usize) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Where the string, number or literal at `at` ends.
+fn scalar_end(doc: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some e ↦ (at < e) × e ≤ length doc.now | None ↦ ⊤ ] }
+{
+    let c = byte(doc, at)?;
+    if c == 0x22 {
+        string_end(doc, at)
+    } else if c == 0x74 {
+        if literal(doc, at, b"true") { at.checked_add(4) } else { None }
+    } else if c == 0x66 {
+        if literal(doc, at, b"false") { at.checked_add(5) } else { None }
+    } else if c == 0x6e {
+        if literal(doc, at, b"null") { at.checked_add(4) } else { None }
+    } else {
+        number_end(doc, at)
+    }
+}
+
+const VALUE: u8 = 0;
+const KEY: u8 = 1;
+const AFTER: u8 = 2;
+
+/// Where the value that starts exactly at `at` ends, if it is well formed.
+pub fn value_end(doc: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some e ↦ (at < e) × e ≤ length doc.now | None ↦ ⊤ ] }
+{
+    let mut p = at;
+    let mut objects: u64 = 0;
+    let mut depth: usize = 0;
+    let mut state = VALUE;
+    let mut may_close = false;
+    let mut last_end = at;
+    let steps = doc.len().checked_add(1)?;
+    'step: for _ in 0..steps {
+        if state != VALUE || depth > 0 {
+            p = ws(doc, p);
+        }
+        let top_object = depth > 0 && depth <= 64 && (objects >> ((depth - 1) as u32)) & 1 == 1;
+        if state == AFTER {
+            if depth == 0 {
+                return Some(last_end);
+            }
+            let c = byte(doc, p)?;
+            if c == 0x2c {
+                p = p.checked_add(1)?;
+                state = if top_object { KEY } else { VALUE };
+                may_close = false;
+            } else if (c == 0x7d && top_object) || (c == 0x5d && !top_object) {
+                p = p.checked_add(1)?;
+                depth -= 1;
+                last_end = p;
+            } else {
+                return None;
+            }
+        } else if state == KEY {
+            let c = byte(doc, p)?;
+            if c == 0x7d && may_close && depth > 0 {
+                p = p.checked_add(1)?;
+                depth -= 1;
+                last_end = p;
+                state = AFTER;
+                may_close = false;
+            } else if c == 0x22 {
+                p = ws(doc, string_end(doc, p)?);
+                if byte(doc, p)? != 0x3a {
+                    return None;
+                }
+                p = p.checked_add(1)?;
+                state = VALUE;
+                may_close = false;
+            } else {
+                return None;
+            }
+        } else {
+            let c = byte(doc, p)?;
+            if c == 0x7b || c == 0x5b {
+                if depth >= DEPTH_MOST {
+                    return None;
+                }
+                let bit: u64 = 1 << (depth as u32);
+                objects = if c == 0x7b { objects | bit } else { objects & !bit };
+                depth += 1;
+                p = p.checked_add(1)?;
+                state = if c == 0x7b { KEY } else { VALUE };
+                may_close = true;
+            } else if c == 0x5d && may_close && depth > 0 && !top_object {
+                p = p.checked_add(1)?;
+                depth -= 1;
+                last_end = p;
+                state = AFTER;
+                may_close = false;
+            } else {
+                p = scalar_end(doc, p)?;
+                last_end = p;
+                state = AFTER;
+                may_close = false;
+            }
+        }
+    }
+    None
+}
+
+/// The document's value, as a range, if the document is one JSON value with whitespace around it.
+pub fn root(doc: &[u8]) -> Option<(usize, usize)>
+    ensures { elim result [ Some v ↦ specs.Within doc.now v | None ↦ ⊤ ] }
+{
+    let start = ws(doc, 0);
+    let end = value_end(doc, start)?;
+    if ws(doc, end) == doc.len() { Some((start, end)) } else { None }
+}
+
+/// Whether the whole document is one JSON value, with whitespace around it.
+pub fn valid(doc: &[u8]) -> bool {
+    root(doc).is_some()
+}
+
+/// The value of the member named `key` in the object that starts at `object`, as a range. Keys are compared
+/// as written, so a key spelled with escapes doesn't match. Of several with this name it is the first.
+pub fn member(doc: &[u8], object: usize, key: &[u8]) -> Option<(usize, usize)>
+    ensures { elim result [ Some v ↦ specs.Within doc.now v | None ↦ ⊤ ] }
+{
+    for (name, value) in members(doc, object)? {
+        if name.1 - name.0 == key.len() + 2 && literal(doc, name.0 + 1, key) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The element at `index` of the array that starts at `array`, as a range.
+pub fn element(doc: &[u8], array: usize, index: usize) -> Option<(usize, usize)>
+    ensures { elim result [ Some v ↦ specs.Within doc.now v | None ↦ ⊤ ] }
+{
+    let mut before = index;
+    for value in elements(doc, array)? {
+        if before == 0 {
+            return Some(value);
+        }
+        before -= 1;
+    }
+    None
+}
+
+/// Writes a code point as UTF-8 into `out` at `at`, returning where it ends.
+fn utf8(out: &mut [u8], at: usize, u: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let n: usize = if u < 0x80 { 1 } else if u < 0x800 { 2 } else if u < 0x10000 { 3 } else { 4 };
+    let end = at.checked_add(n)?;
+    if end > out.len() || u > 0x10ffff {
+        return None;
+    }
+    if n == 1 {
+        out[at] = u as u8;
+    } else if n == 2 {
+        out[at] = (0xc0 | (u >> 6)) as u8;
+        out[at + 1] = (0x80 | (u & 0x3f)) as u8;
+    } else if n == 3 {
+        out[at] = (0xe0 | (u >> 12)) as u8;
+        out[at + 1] = (0x80 | ((u >> 6) & 0x3f)) as u8;
+        out[at + 2] = (0x80 | (u & 0x3f)) as u8;
+    } else {
+        out[at] = (0xf0 | (u >> 18)) as u8;
+        out[at + 1] = (0x80 | ((u >> 12) & 0x3f)) as u8;
+        out[at + 2] = (0x80 | ((u >> 6) & 0x3f)) as u8;
+        out[at + 3] = (0x80 | (u & 0x3f)) as u8;
+    }
+    Some(end)
+}
+
+/// Decodes the string value in the range (start, end) into `out`. Returns its length.
+pub fn string(doc: &[u8], value: (usize, usize), out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let (start, end) = value;
+    if string_end(doc, start)? != end || end < 2 {
+        return None;
+    }
+    let stop = end - 1;
+    let mut p = start.checked_add(1)?;
+    let mut w: usize = 0;
+    for _ in 0..doc.len() {
+        if p >= stop {
+            return if w <= out.len() { Some(w) } else { None };
+        }
+        let c = byte(doc, p)?;
+        if c == 0x5c {
+            let e = byte(doc, p.checked_add(1)?)?;
+            if e == 0x75 {
+                let mut u = hex4(doc, p.checked_add(2)?)?;
+                p = p.checked_add(6)?;
+                if u >= 0xd800 && u <= 0xdbff {
+                    let low = hex4(doc, p.checked_add(2)?)?;
+                    u = 0x10000 + ((u - 0xd800) << 10) + (low.checked_sub(0xdc00)? & 0x3ff);
+                    p = p.checked_add(6)?;
+                }
+                w = utf8(out, w, u)?;
+            } else {
+                let v: usize = if e == 0x62 { 8 } else if e == 0x66 { 12 } else if e == 0x6e { 10 } else if e == 0x72 { 13 } else if e == 0x74 { 9 } else { e };
+                w = utf8(out, w, v)?;
+                p = p.checked_add(2)?;
+            }
+        } else {
+            if w >= out.len() {
+                return None;
+            }
+            out[w] = c as u8;
+            w += 1;
+            p = p.checked_add(1)?;
+        }
+    }
+    None
+}
+
+/// Whether the value in `value` is the string `want`, once decoded.
+pub fn is(doc: &[u8], value: (usize, usize), want: &[u8]) -> bool {
+    let mut buf = [0u8; 256];
+    match string(doc, value, &mut buf) {
+        Some(n) => n <= buf.len() && &buf[..n] == want,
+        None => false,
+    }
+}
