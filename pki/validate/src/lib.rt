@@ -1,0 +1,614 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One report for each signature of a document: whether the document was changed since, who signed it, when that was and how it
+//! is known, and whether the signer's certificate is good. The rules are those of ETSI EN 319 102-1.
+//!
+//! ```
+//! let mut check = Check::new(message, held, anchors)?;
+//! // The signed file, in parts of any length. Not for a message that has its content inside.
+//! check.update(part)?;
+//! for report in check.finish(now)?.iter() {
+//!     report.integrity;   // Intact, Changed, or CannotTell
+//!     report.validity;    // Passed, Failed or Indeterminate, with a reason
+//!     report.signed_at;   // Claimed by the signer, or proven by a time stamp
+//!     report.trust;       // which of the anchors, or of the authorities in a trust bundle, if any
+//! }
+//! ```
+//!
+//! **There is no single "valid".** A program has to say what it needs, and `all_passed` is false for a message that nobody
+//! signed.
+//!
+//! - **The time that a signer claims proves nothing.** A certificate that has ended or was taken back since makes a signature
+//!   `Indeterminate`, unless a time stamp shows that the signature is older than that.
+//! - **A time stamp is judged like a signature.** When its authority's certificate has ended, it needs an archive time stamp
+//!   from before then.
+//! - **A countersignature has a report of its own,** and a bad one changes nothing about the signature that it is on.
+//! - **Signatures in XML and JSON** are judged by the same rules: see `of_xml` and `of_json`. What such a signature is over can be less
+//!   than the file, and `over` says that. `all_passed` is false unless all of the document is signed, and every file that was given.
+//! - Nothing here uses the network or asks for the time. Lists, answers and `now` are the caller's, so a result can be had again
+//!   years later.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod form;
+mod judge;
+#[cfg(test)]
+mod tests;
+
+pub use cades::{Covers, Held, Level};
+pub use form::{Files, Named, Own};
+
+use bundle::{Bundle, Refused, Row};
+use cades::Part;
+use certificate::{Certificate, MOST};
+use certpath::{Anchor, Fault};
+use cms::Signed;
+use form::Seal;
+use refusals::Refusal;
+use revocation::{Doubt, Status, Taken};
+use signature::{AnyHash, Hasher, PublicKey};
+
+/// The longest content that a signature without attributes may be over, in bytes. Such a signature may need all of it at once,
+/// and it has to be looked at before it is believed. All others are over a hash.
+pub const PLAIN_MOST: usize = 1 << 28;
+
+/// Whether the content is what was signed.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Integrity {
+    Intact,
+    Changed,
+    /// Nothing says which key signed, or this kind of signature can't be checked.
+    CannotTell,
+}
+
+/// What is wrong, or what is missing.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Why {
+    /// The content isn't what was signed.
+    Content,
+    /// It is in a file of its own, which wasn't given.
+    NoContent,
+    /// The signature isn't one that this key made.
+    Signature,
+    /// It can't be read, or is of a kind that isn't supported.
+    Refused(Refusal),
+    /// The signer's certificate isn't at hand, or what is at hand is another one than the signature names.
+    NoCertificate,
+    OtherCertificate,
+    /// The way from the certificate to a trusted authority.
+    Path(Fault),
+    /// The way leads to an authority in the trust bundle that doesn't vouch for this, or something on it is blocked.
+    Bundle(Refused),
+    /// The certificate had ended at the time that is proven, or by now if none is.
+    Ended,
+    /// It had ended before the signature was made.
+    EndedBefore,
+    /// It began after the signature was made.
+    NotYet,
+    /// It was taken back, and nothing shows that the signature is older than that.
+    Revoked(Taken),
+    /// It was taken back before the signature was made.
+    RevokedBefore(Taken),
+    /// An authority above it was taken back.
+    AuthorityRevoked(Taken),
+    /// Nothing says whether it was taken back.
+    NoNews(Doubt),
+    /// A time stamp over the content is later than one over the signature.
+    Order,
+    /// The time is still to come.
+    Future,
+    /// A time stamp whose hash isn't that of what it is over.
+    NotOver,
+    /// A time stamp by a certificate that isn't for time stamps only.
+    Purpose,
+    /// The signer's certificate is for other things than signing documents.
+    OtherUse,
+    /// The signature is over nothing but itself.
+    Nothing,
+    /// It isn't checked, by the rules of this crate.
+    Unchecked,
+    /// The signature is right, and the electronic seal that people see isn't.
+    Seal(ofd::Fault),
+}
+
+/// ETSI's three answers.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Validity {
+    Passed,
+    /// It isn't good, and nothing more could change that.
+    Failed(Why),
+    /// Something is missing, or no longer known. More evidence could settle it.
+    Indeterminate(Why),
+}
+
+/// When something was signed, in seconds since 1970, and how that is known.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum SignedAt {
+    /// Nothing says it.
+    Unknown,
+    /// The signer says so, and nobody else.
+    Claimed(u64),
+    /// Whoever asks knows it from elsewhere; see `Check::known_since`.
+    Known(u64),
+    /// A time stamp shows that the signature isn't younger than this.
+    TimeStamped(u64),
+}
+
+/// What is signed.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Over {
+    /// All of the content, which stands in the message or in a file of its own.
+    ContentInside,
+    ContentBeside,
+    /// What stands inside of the signature, in XML or JSON. The rest of the file, if there is any, is nobody's.
+    Enclosed,
+    /// Only a part of the document, or not all of the files that were given.
+    Part,
+    /// Something that isn't known, since the signature picks it in a way that isn't supported.
+    Unknown,
+    /// Another signature, by the number of its report.
+    Signature(usize),
+    /// Nothing at all.
+    Nothing,
+}
+
+/// A certificate's way up to an anchor, with what is known about each certificate on it.
+#[derive(Drop)]
+pub struct Way<'a> {
+    /// From the signer's own certificate up, without the anchor.
+    pub certificates: Vec<Certificate<'a>>,
+    pub statuses: Vec<Status>,
+    pub authority: Authority,
+}
+
+/// The authority at the end of a way.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Authority {
+    /// The number of the anchor among those that the caller gave.
+    Given(usize),
+    /// The numbers of its row among the bundle's `documents`, or among the rows that were given, and of its regime. The regime says what kind of trust this is and by
+    /// whose law.
+    Bundle(usize, usize),
+}
+
+/// One of a signature's time stamps.
+#[derive(Drop)]
+pub struct StampReport<'a> {
+    pub covers: Covers,
+    pub time: Option<u64>,
+    pub validity: Validity,
+    /// The authority's certificate, by which the stamp's own signature is right.
+    pub by: Option<Certificate<'a>>,
+    pub trust: Option<Way<'a>>,
+}
+
+/// What is known about one signature.
+#[derive(Drop)]
+pub struct Report<'a> {
+    pub over: Over,
+    pub integrity: Integrity,
+    pub validity: Validity,
+    pub signed_at: SignedAt,
+    /// What the signer claims, whether a time stamp shows more or not.
+    pub claimed: Option<u64>,
+    /// The signature isn't older than this, by a time stamp over the content from before.
+    pub not_before: Option<u64>,
+    /// Which parts it has, whether those are good or not.
+    pub level: Level,
+    /// The hash of the content.
+    pub hash: Option<AnyHash>,
+    /// The signer's certificate. With `Intact`, its key made the signature. What the certificate says is only its maker's word
+    /// unless there is `trust`.
+    pub signer: Option<Certificate<'a>>,
+    /// Whether the signature itself says which certificate it was made with. If it doesn't, somebody could have put another
+    /// certificate of the same key in its place.
+    pub is_bound: bool,
+    /// Whether the certificate names purposes, and none of them takes in documents.
+    pub other_use: bool,
+    pub trust: Option<Way<'a>>,
+    /// If there is no such way since something is wrong on it, such as that the certificate has ended: the number of the authority that
+    /// it came to, among the anchors or the rows that were given.
+    pub came_to: Option<usize>,
+    pub stamps: Vec<StampReport<'a>>,
+    /// Whether it has evidence records, which aren't checked.
+    pub has_records: bool,
+    /// The signature itself.
+    pub own: Own<'a>,
+}
+
+impl Report<'_> {
+    /// For a signature over a list of files, such as a container's manifest: what came out when the files were compared with the list, or
+    /// why they couldn't be. The signature is no better than that.
+    pub fn list_is(&mut self, right: Result<bool, Why>) {
+        if self.integrity != Integrity::Intact {
+            return;
+        }
+        self.validity = self.validity.of_list(right);
+        match right {
+            Ok(true) => {}
+            Ok(false) => self.integrity = Integrity::Changed,
+            Err(_) => self.integrity = Integrity::CannotTell,
+        }
+    }
+}
+
+impl Validity {
+    /// What is left of it if the signature is over a list, and this came out when the files were compared with that.
+    pub fn of_list(self, right: Result<bool, Why>) -> Validity {
+        match (right, self) {
+            (Ok(true), _) => self,
+            (Ok(false), _) => Validity::Failed(Why::Content),
+            (Err(why), Validity::Passed) => Validity::Indeterminate(why),
+            (Err(_), _) => self,
+        }
+    }
+}
+
+/// Whether there are signatures over the content and all of them passed. One over a part of it hasn't, since who signed the rest?
+/// Countersignatures don't count, since anybody can add one: a program that shows them has to say itself if one isn't good.
+pub fn all_passed(reports: &[Report]) -> bool {
+    let mut found = false;
+    for r in reports {
+        match r.over {
+            Over::Signature(_) => continue,
+            Over::Part | Over::Unknown | Over::Nothing => return false,
+            Over::ContentInside | Over::ContentBeside | Over::Enclosed => {}
+        }
+        if r.validity != Validity::Passed || r.integrity != Integrity::Intact {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+impl Why {
+    /// The reason for a person to read, as the end of a sentence that begins with the certificate or the signature.
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Why::Content => b"the file isn't what was signed: it was changed, or it is another one",
+            Why::NoContent => b"the file that it is over isn't given",
+            Why::Signature => b"the signature isn't one that the signer's key made for this",
+            Why::Refused(r) => r.text(),
+            Why::NoCertificate => b"the signer's certificate isn't at hand",
+            Why::OtherCertificate => b"the certificate at hand is another one than the signature names",
+            Why::Path(f) => f.reason.text(),
+            Why::Bundle(r) => r.text(),
+            Why::Ended => b"the certificate has ended, and no time stamp shows that the signature is older than that",
+            Why::EndedBefore => b"the certificate had ended before this was signed",
+            Why::NotYet => b"the certificate wasn't valid yet when this was signed",
+            Why::Revoked(_) => b"the certificate was taken back, and no time stamp shows that the signature is older than that",
+            Why::RevokedBefore(_) => b"the certificate was taken back before this was signed",
+            Why::AuthorityRevoked(_) => b"the certificate of an authority above it was taken back",
+            Why::NoNews(d) => d.text(),
+            Why::Order => b"a time stamp over the content is later than the one over the signature",
+            Why::Future => b"its time is still to come",
+            Why::NotOver => b"the time stamp is for something else",
+            Why::Purpose => b"it was made with a certificate that isn't for time stamps only",
+            Why::OtherUse => b"the certificate says that it is for other things than signing documents",
+            Why::Nothing => b"it is over nothing but itself, so nobody has signed the document with it",
+            Why::Unchecked => b"time stamps of this kind aren't checked",
+            Why::Seal(fault) => fault.text(),
+        }
+    }
+}
+
+/// One hash over the content, and what it is for.
+#[derive(Drop)]
+struct Job {
+    hasher: Hasher,
+    /// Which signature, and which of its time stamps. `None` for the signature itself.
+    signature: usize,
+    mark: Option<usize>,
+}
+
+/// One signature, before it is judged.
+#[derive(Drop)]
+pub(crate) struct Item<'a> {
+    own: Own<'a>,
+    /// The number of the signature that this one is over, and where it stands there. For those in messages: the others say it
+    /// themselves.
+    over: Option<(usize, Part<'a>)>,
+    marks: Vec<Seal<'a>>,
+    chosen: Chosen<'a>,
+    /// The content's hash, and the hash's kind.
+    hash: Result<AnyHash, Refusal>,
+}
+
+impl<'a> Item<'a> {
+    fn new(own: Own<'a>, over: Option<(usize, Part<'a>)>) -> Result<Item<'a>, Refusal> {
+        Ok(Item { own, over, marks: own.seals()?, chosen: Chosen::Not(Why::NoCertificate), hash: Err(Refusal::Malformed) })
+    }
+}
+
+/// The signer's certificate, as far as it is known before the signature is checked.
+#[derive(Clone, Copy, Drop)]
+pub(crate) enum Chosen<'a> {
+    /// With whether the signature names it by its hash.
+    Found(Certificate<'a>, PublicKey<'a>, bool),
+    Not(Why),
+}
+
+impl<'a> Chosen<'a> {
+    pub(crate) fn key(&self) -> Option<&PublicKey<'a>> {
+        match self {
+            Chosen::Found(_, key, _) => Some(key),
+            Chosen::Not(_) => None,
+        }
+    }
+}
+
+/// Whom to trust: these authorities, or those of a trust bundle, each for what its row grants and by the rules of its regime.
+#[derive(Drop)]
+pub enum Trust<'a> {
+    Anchors(Vec<Anchor<'a>>),
+    Bundle(&'a Bundle<'a>),
+    /// Those of these rows that belong to the regime of this number, by the bundle's rules and with its blocks. Time stamps may be by
+    /// any of them, whatever its regime. So the caller says with the rows whose time stamps count.
+    Listed(&'a Bundle<'a>, usize, Vec<Row<'a>>),
+}
+
+/// A check of a file with signatures. A message's content goes through it in parts, and is hashed for all signatures and time stamps at once.
+#[derive(Drop)]
+pub struct Check<'a> {
+    /// `None` for signatures in XML and JSON, which are over the files.
+    message: Option<Signed<'a>>,
+    files: Files<'a>,
+    held: Held<'a>,
+    trust: Trust<'a>,
+    items: Vec<Item<'a>>,
+    jobs: Vec<Job>,
+    /// The content itself, for signatures without attributes.
+    plain: Option<Vec<u8>>,
+    given: bool,
+    known: Option<u64>,
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+impl<'a> Check<'a> {
+    /// Prepares the check of all signatures in a message. `held` has certificates, lists and answers from elsewhere, and those of
+    /// the message are added to it. `anchors` are the authorities that the caller trusts.
+    pub fn new(message: Signed<'a>, held: Held<'a>, anchors: Vec<Anchor<'a>>) -> Result<Check<'a>, Refusal> {
+        Check::by(message, held, Trust::Anchors(anchors))
+    }
+
+    /// The same with a trust bundle: its authorities for documents are trusted, each for what its row grants and by the rules of
+    /// its regime, and nothing that it blocks. A bundle that is out of date does too, and it is for the caller to say so.
+    pub fn with_bundle(message: Signed<'a>, held: Held<'a>, bundle: &'a Bundle<'a>) -> Result<Check<'a>, Refusal> {
+        Check::by(message, held, Trust::Bundle(bundle))
+    }
+
+    /// Prepares the check of all signatures in an XML document. `files` are those beside it, by the names that the signatures have for
+    /// them. All of them should be signed.
+    pub fn of_xml(signed: &'a xades::Signed<'a>, files: Files<'a>, held: Held<'a>, trust: Trust<'a>) -> Result<Check<'a>, Refusal> {
+        let (from, to) = signed.document().place(signed.document().root());
+        if form::is_too_much(signed.work(files), to.saturating_sub(from), files) {
+            return Err(Refusal::TooLarge);
+        }
+        let mut held = held;
+        let mut items = Vec::new();
+        for n in 0..signed.signatures().len() {
+            if n >= MOST {
+                return Err(Refusal::TooLarge);
+            }
+            signed.add_to(n, &mut held)?;
+            push(&mut items, Item::new(Own::Xml(signed, n), None)?)?;
+        }
+        Check::ready(None, files, held, trust, items)
+    }
+
+    /// The same for signatures in JSON.
+    pub fn of_json(signed: &'a jades::Signed, files: Files<'a>, held: Held<'a>, trust: Trust<'a>) -> Result<Check<'a>, Refusal> {
+        if form::is_too_much(signed.work(files), signed.len(), files) {
+            return Err(Refusal::TooLarge);
+        }
+        let mut held = held;
+        let mut items = Vec::new();
+        for n in 0..signed.signatures().len() {
+            if n >= MOST {
+                return Err(Refusal::TooLarge);
+            }
+            signed.add_to(n, &mut held)?;
+            push(&mut items, Item::new(Own::Json(signed, n), None)?)?;
+        }
+        Check::ready(None, files, held, trust, items)
+    }
+
+    /// The same for a signature in an OFD file. It is over a list of files, and `Report::list_is` takes what came of those.
+    pub fn of_ofd(signature: &'a ofd::Signature<'a>, held: Held<'a>, trust: Trust<'a>) -> Result<Check<'a>, Refusal> {
+        let mut held = held;
+        if let Some(der) = signature.certificate {
+            // One that can't be read is as good as none.
+            if let Ok(c) = certificate::read(der) {
+                held.add_certificate(c)?;
+            }
+        }
+        let mut items = Vec::new();
+        push(&mut items, Item::new(Own::Ofd(signature), None)?)?;
+        Check::ready(None, &[], held, trust, items)
+    }
+
+    fn by(message: Signed<'a>, held: Held<'a>, trust: Trust<'a>) -> Result<Check<'a>, Refusal> {
+        let mut held = held;
+        held.add_message(&message)?;
+        let mut items = Vec::new();
+        let mut rest = message.signers;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (signer, after) = cms::signer(rest)?;
+            rest = after;
+            held.add_signer(&signer)?;
+            push(&mut items, Item::new(Own::Message(signer), None)?)?;
+        }
+        if !rest.is_empty() {
+            return Err(Refusal::TooLarge);
+        }
+        // Signatures over signatures, which may have such themselves.
+        for n in 0..MOST {
+            let Some(item) = items.get(n) else { break };
+            let Own::Message(signer) = item.own else { break };
+            for own in &cades::countersignatures(&signer)? {
+                if items.len() >= MOST {
+                    return Err(Refusal::TooLarge);
+                }
+                held.add_signer(&own.signer)?;
+                push(&mut items, Item::new(Own::Message(own.signer), Some((n, own.part)))?)?;
+            }
+        }
+        for item in &items {
+            for mark in &item.marks {
+                if let Ok(stamp) = &mark.stamp() {
+                    held.add_stamp(stamp)?;
+                }
+            }
+        }
+        Check::ready(Some(message), &[], held, trust, items)
+    }
+
+    fn ready(message: Option<Signed<'a>>, files: Files<'a>, held: Held<'a>, trust: Trust<'a>, items: Vec<Item<'a>>) -> Result<Check<'a>, Refusal> {
+        let mut out = Check { message, files, held, trust, items, jobs: Vec::new(), plain: None, given: false, known: None };
+        out.prepare()?;
+        if let Some(Signed { content: Some(content), .. }) = out.message {
+            out.hash(content)?;
+        }
+        Ok(out)
+    }
+
+    /// Finds the certificates, and with them the hashes that the content needs.
+    fn prepare(&mut self) -> Result<(), Refusal> {
+        for n in 0..self.items.len() {
+            let Some(item) = self.items.get_mut(n) else { break };
+            item.chosen = judge::choose(&item.own, self.held.certificates.as_slice(), self.files);
+            item.hash = item.own.hash(item.chosen.key());
+            let (Own::Message(signer), Some(message), None) = (&item.own, &self.message, &item.over) else { continue };
+            if signer.attributes.is_none() {
+                if self.plain.is_none() {
+                    self.plain = Some(Vec::new());
+                }
+            } else if let Ok(hash) = &item.hash {
+                push(&mut self.jobs, Job { hasher: Hasher::new(hash), signature: n, mark: None })?;
+            }
+            for k in 0..item.marks.len() {
+                let Some(mark) = item.marks.get(k) else { break };
+                if let Seal::Message(mark) = mark {
+                    if let Ok(Some(hasher)) = mark.over_content(message) {
+                        push(&mut self.jobs, Job { hasher, signature: n, mark: Some(k) })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Says that the signatures are at least as old as this, in seconds since 1970, as whoever asks knows from elsewhere: from the
+    /// day that the document came in, for one. It counts like a time stamp over each signature.
+    pub fn known_since(&mut self, time: u64) {
+        self.known = Some(time);
+    }
+
+    /// The same, or that nothing is known from elsewhere any more.
+    pub fn set_known(&mut self, time: Option<u64>) {
+        self.known = time;
+    }
+
+    /// The certificates, lists and answers at hand, by whose numbers a `Fault` and a `Status` name them.
+    pub fn held(&self) -> &Held<'a> {
+        &self.held
+    }
+
+    pub fn anchors(&self) -> &[Anchor<'a>] {
+        match &self.trust {
+            Trust::Anchors(anchors) => anchors.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn bundle(&self) -> Option<&'a Bundle<'a>> {
+        match &self.trust {
+            Trust::Anchors(_) => None,
+            Trust::Bundle(bundle) => Some(*bundle),
+            Trust::Listed(bundle, _, _) => Some(*bundle),
+        }
+    }
+
+    /// The rows that were given, if any were.
+    pub fn listed(&self) -> &[Row<'a>] {
+        match &self.trust {
+            Trust::Listed(_, _, rows) => rows.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Trusts these from here on, and no longer those from before. The content isn't hashed again, so one check can give reports under
+    /// several laws, one after another.
+    pub fn set_trust(&mut self, trust: Trust<'a>) {
+        self.trust = trust;
+    }
+
+    /// Whether the content is missing: the message doesn't have it, and nothing was given to `update`. For XML and JSON each report
+    /// says it.
+    pub fn needs_content(&self) -> bool {
+        match &self.message {
+            Some(message) => message.content.is_none() && !self.given,
+            None => false,
+        }
+    }
+
+    /// Takes the next part of the content, for a message that doesn't have it inside. One that does is refused: which of the two
+    /// was signed would be a guess. So is XML and JSON, whose files are given at the start.
+    pub fn update(&mut self, part: &[u8]) -> Result<(), Refusal> {
+        match &self.message {
+            Some(message) if message.content.is_none() => {}
+            _ => return Err(Refusal::Mismatch),
+        }
+        self.given = true;
+        self.hash(part)
+    }
+
+    fn hash(&mut self, part: &[u8]) -> Result<(), Refusal> {
+        for n in 0..self.jobs.len() {
+            if let Some(job) = self.jobs.get_mut(n) {
+                job.hasher.update(part);
+            }
+        }
+        if let Some(plain) = &mut self.plain {
+            if plain.len().saturating_add(part.len()) > PLAIN_MOST {
+                return Err(Refusal::TooLarge);
+            }
+            if !der::append(plain, part) {
+                return Err(Refusal::NoMemory);
+            }
+        }
+        Ok(())
+    }
+
+    fn hasher(&self, signature: usize, mark: Option<usize>) -> Option<Hasher> {
+        for job in &self.jobs {
+            if job.signature == signature && job.mark == mark {
+                return Some(job.hasher);
+            }
+        }
+        None
+    }
+
+    /// The reports, in the order of the signatures in the message, and countersignatures after them. `now` is in seconds since
+    /// 1970. A message that nobody signed gives none.
+    pub fn finish(&self, now: u64) -> Result<Vec<Report<'a>>, Refusal> {
+        let mut out = Vec::new();
+        for n in 0..self.items.len() {
+            let Some(item) = self.items.get(n) else { break };
+            let report = self.report(n, item, now, out.as_slice())?;
+            push(&mut out, report)?;
+        }
+        Ok(out)
+    }
+}
