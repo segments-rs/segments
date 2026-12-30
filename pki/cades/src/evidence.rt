@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The certificates, revocation lists and answers that a signature brings with it.
+
+use crate::{push, split, CERTIFICATES, LISTS};
+use certificate::{Certificate, MOST};
+use cms::{Signed, Signer};
+use crl::List;
+use ocsp::{Answer, Reply};
+use refusals::{one, only, Refusal};
+
+/// Whether these are the last bytes. An answer stands at the end of the element around it.
+pub(crate) fn ends_with(whole: &[u8], end: &[u8]) -> bool {
+    end.len() <= whole.len() && whole.get(whole.len() - end.len()..) == Some(end)
+}
+
+/// Whether a RevocationValues has this list or answer.
+pub(crate) fn has_value(value: &[u8], der: &[u8]) -> bool {
+    let Some((mut rest, _)) = der::expect(value, der::SEQUENCE) else { return false };
+    for _ in 0..3u8 {
+        let Some(e) = der::read(rest) else { break };
+        rest = e.rest;
+        let Some((mut list, _)) = der::expect(e.contents, der::SEQUENCE) else { continue };
+        for _ in 0..MOST {
+            let Ok((whole, more)) = split(list) else { break };
+            if whole == der {
+                return true;
+            }
+            list = more;
+        }
+    }
+    false
+}
+
+/// Whether a message's lists or its signature's unsigned attributes have this list or answer.
+pub(crate) fn has(lists: &[u8], unsigned: Option<&[u8]>, der: &[u8]) -> bool {
+    let mut rest = lists;
+    for _ in 0..MOST {
+        let Ok((whole, after)) = split(rest) else { break };
+        if ends_with(whole, der) {
+            return true;
+        }
+        rest = after;
+    }
+    match cms::value(unsigned.unwrap_or(&[]), LISTS) {
+        Ok(Some(value)) => has_value(value, der),
+        _ => false,
+    }
+}
+
+/// Whether a time stamp has this list or answer inside of it, as evidence for its own authority.
+pub fn brings(stamp: &tsp::Stamp, der: &[u8]) -> bool {
+    has(stamp.signed.lists, stamp.by.unsigned, der)
+}
+
+/// Everything that signatures, messages and files bring to judge certificates by. **Whoever made them chose what is in them:**
+/// nothing here is trusted by itself.
+#[derive(Drop)]
+pub struct Held<'a> {
+    pub certificates: Vec<Certificate<'a>>,
+    pub lists: Vec<List<'a>>,
+    pub answers: Vec<Answer<'a>>,
+    /// How many parts couldn't be read, and were left out.
+    pub unread: usize,
+}
+
+impl<'a> Held<'a> {
+    pub fn new() -> Held<'a> {
+        Held { certificates: Vec::new(), lists: Vec::new(), answers: Vec::new(), unread: 0 }
+    }
+
+    pub fn add_certificate(&mut self, c: Certificate<'a>) -> Result<(), Refusal> {
+        for other in &self.certificates {
+            if other.der == c.der {
+                return Ok(());
+            }
+        }
+        push(&mut self.certificates, c)
+    }
+
+    pub fn add_list(&mut self, l: List<'a>) -> Result<(), Refusal> {
+        for other in &self.lists {
+            if other.der == l.der {
+                return Ok(());
+            }
+        }
+        push(&mut self.lists, l)
+    }
+
+    pub fn add_answer(&mut self, a: Answer<'a>) -> Result<(), Refusal> {
+        for other in &self.answers {
+            if other.der == a.der {
+                return Ok(());
+            }
+        }
+        push(&mut self.answers, a)
+    }
+
+    /// Adds what one file has, in DER: a certificate, a list, an answer, or a message with any of those, like a `.p7b`. A message
+    /// that somebody signed may also have them in its signatures and time stamps.
+    pub fn add_element(&mut self, der: &'a [u8]) -> Result<(), Refusal> {
+        let Some((inside, _)) = der::expect(der, der::SEQUENCE) else { return Err(Refusal::Unknown) };
+        if der::expect(inside, der::ENUMERATED).is_some() {
+            return match ocsp::read(der)? {
+                Reply::Answer(a) => self.add_answer(a),
+                Reply::Refused(_) => Err(Refusal::Unknown),
+            };
+        }
+        if der::expect(inside, der::OBJECT_IDENTIFIER).is_some() {
+            let message = cms::read(der)?;
+            self.add_message(&message)?;
+            let mut rest = message.signers;
+            for _ in 0..MOST {
+                if rest.is_empty() {
+                    break;
+                }
+                let (signer, after) = cms::signer(rest)?;
+                rest = after;
+                self.add_signer(&signer)?;
+                for mark in &crate::marks(&signer)? {
+                    if let Ok(stamp) = &mark.stamp {
+                        self.add_stamp(stamp)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let why = match certificate::read(der) {
+            Ok(c) => return self.add_certificate(c),
+            Err(why) => why,
+        };
+        if let Ok(l) = crl::read(der) {
+            return self.add_list(l);
+        }
+        match ocsp::basic_answer(der) {
+            Ok(a) => self.add_answer(a),
+            Err(_) => Err(why),
+        }
+    }
+
+    fn miss(&mut self) {
+        self.unread = self.unread.saturating_add(1);
+    }
+
+    /// Adds the certificates, lists and answers of a message.
+    pub fn add_message(&mut self, message: &Signed<'a>) -> Result<(), Refusal> {
+        let mut rest = message.certificates;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (whole, after) = split(rest)?;
+            rest = after;
+            match certificate::read(whole) {
+                Ok(c) => self.add_certificate(c)?,
+                Err(_) => self.miss(),
+            }
+        }
+        let mut rest = message.lists;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (whole, after) = split(rest)?;
+            rest = after;
+            match der::expect(whole, der::context(1, true)) {
+                Some((other, _)) => self.add_other(other)?,
+                None => self.add_read_list(whole)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn add_read_list(&mut self, der: &'a [u8]) -> Result<(), Refusal> {
+        match crl::read(der) {
+            Ok(l) => self.add_list(l),
+            Err(_) => {
+                self.miss();
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds what stands among the lists and isn't one: its kind, and an answer (RFC 5940).
+    fn add_other(&mut self, other: &'a [u8]) -> Result<(), Refusal> {
+        let (id, der) = one(other, der::OBJECT_IDENTIFIER)?;
+        if id == cms::BASIC_ANSWER {
+            return self.add_basic(der);
+        }
+        if id == cms::WHOLE_ANSWER {
+            if let Ok(Reply::Answer(a)) = ocsp::read(der) {
+                return self.add_answer(a);
+            }
+        }
+        self.miss();
+        Ok(())
+    }
+
+    fn add_basic(&mut self, der: &'a [u8]) -> Result<(), Refusal> {
+        match ocsp::basic_answer(der) {
+            Ok(a) => self.add_answer(a),
+            Err(_) => {
+                self.miss();
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds what the unsigned attributes of a signature have: those of the old levels, X-L and A. A time stamp's own signature
+    /// may have them too.
+    pub fn add_signer(&mut self, signer: &Signer<'a>) -> Result<(), Refusal> {
+        let mut rest = signer.unsigned.unwrap_or(&[]);
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (id, values, after) = cms::attribute(rest)?;
+            rest = after;
+            if id == CERTIFICATES {
+                let mut list = only(values, der::SEQUENCE)?;
+                for _ in 0..MOST {
+                    if list.is_empty() {
+                        break;
+                    }
+                    let (whole, more) = split(list)?;
+                    list = more;
+                    match certificate::read(whole) {
+                        Ok(c) => self.add_certificate(c)?,
+                        Err(_) => self.miss(),
+                    }
+                }
+            } else if id == LISTS {
+                self.add_values(only(values, der::SEQUENCE)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the contents of a RevocationValues: lists, answers, and things of other kinds, each in a list of its own.
+    fn add_values(&mut self, values: &'a [u8]) -> Result<(), Refusal> {
+        for (n, answers) in [(0u64, false), (1, true)] {
+            let mut rest = values;
+            for _ in 0..3u8 {
+                let Some(e) = der::read(rest) else { break };
+                rest = e.rest;
+                if e.tag != der::context(n, true) {
+                    continue;
+                }
+                let mut list = only(e.contents, der::SEQUENCE)?;
+                for _ in 0..MOST {
+                    if list.is_empty() {
+                        break;
+                    }
+                    let (whole, more) = split(list)?;
+                    list = more;
+                    if answers { self.add_basic(whole)? } else { self.add_read_list(whole)? }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds what a time stamp has: its authority's certificates, and what was collected for them.
+    pub fn add_stamp(&mut self, stamp: &tsp::Stamp<'a>) -> Result<(), Refusal> {
+        self.add_message(&stamp.signed)?;
+        self.add_signer(&stamp.by)
+    }
+}

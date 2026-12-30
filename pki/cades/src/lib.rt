@@ -1,0 +1,485 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Signatures of documents by European and Ukrainian rules: CAdES (ETSI EN 319 122-1, and TS 101 733 before it). They are signed
+//! messages (`cms`) whose attributes say which certificate signed, and in which time stamps and evidence are collected, so that
+//! they can still be checked when the certificate has long ended.
+//!
+//! ```
+//! for mark in cades::marks(&signer)?.iter() {
+//!     // A hash to go over the file, if this stamp covers it.
+//!     let mut hasher = mark.over_content(&message)?;
+//!     ...
+//!     let right = mark.is_right(&message, &signer, hasher.as_ref())?;
+//! }
+//! ```
+//!
+//! **`is_right` only says that a stamp has this signature's hash.** Whether the stamp itself is good, `tsp` and `certpath` say.
+//!
+//! | Level | Old name | What it adds |
+//! |---|---|---|
+//! | B-B | BES, EPES | The signer's certificate, named by its hash |
+//! | B-T | T | A time stamp over the signature |
+//! | | C, X | The names of the evidence, and a time stamp over those |
+//! | B-LT | X-L | The evidence itself: certificates, revocation lists, answers |
+//! | B-LTA | A | A time stamp over all of it, which a later one can renew |
+//!
+//! Not checked: evidence records (RFC 4998), and archive time stamps by the rules from before 2008.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod archive;
+mod evidence;
+#[cfg(test)]
+mod tests;
+mod write;
+
+pub use evidence::{brings, Held};
+pub use write::{add_archive, add_evidence, add_stamp, archive_digest, may_grow, may_stamp, signed_attributes, utc};
+
+use certificate::MOST;
+use cms::{Signed, Signer};
+use gost28147::Sbox;
+use refusals::{only, Refusal};
+use signature::{AnyHash, Hasher};
+use tsp::Stamp;
+
+/// Signed: a time stamp over the content, from before it was signed.
+pub const CONTENT_STAMP: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x14";
+/// Signed: by which rules, what the signature means, and where it was made.
+pub const POLICY: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x0f";
+pub const COMMITMENT: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x10";
+pub const PLACE: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x11";
+/// Not signed: the names of the certificates and lists that belong to the signature.
+pub const CERTIFICATE_NAMES: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x15";
+pub const LIST_NAMES: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x16";
+/// Not signed: the certificates and lists themselves.
+pub const CERTIFICATES: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x17";
+pub const LISTS: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x18";
+/// Not signed: time stamps over the signature with the names, and over the names alone.
+const NAMES_STAMP: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x19";
+const ONLY_NAMES_STAMP: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x1a";
+/// Not signed: archive time stamps, by the rules from before 2008, by those until 2012, and by today's.
+const ARCHIVE_1: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x1b";
+const ARCHIVE_2: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x30";
+pub const ARCHIVE: &[u8] = b"\x04\x00\x8d\x45\x02\x04";
+/// Not signed: evidence records, which cover the message from the inside and from the outside.
+const RECORDS: [&[u8]; 2] = [b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x31", b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x32"];
+
+/// How much a signature brings with it, by its attributes. That they are any good is another question.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Level {
+    /// Nothing in it says which certificate signed. This is a signed message, but not CAdES.
+    Plain,
+    /// The certificate's hash, and with `Basic` the time that the signer claims.
+    Old,
+    Basic,
+    Stamped,
+    /// The names of the evidence, and a time stamp over them.
+    Named,
+    NamedStamped,
+    /// The evidence, where the old rules have it, and where today's do.
+    OldLong,
+    Long,
+    /// With archive time stamps by the old rules, and by today's.
+    OldArchive,
+    Archive,
+}
+
+impl Level {
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Level::Plain => b"CMS",
+            Level::Old => b"CAdES-BES",
+            Level::Basic => b"CAdES B-B",
+            Level::Stamped => b"CAdES B-T",
+            Level::Named => b"CAdES-C",
+            Level::NamedStamped => b"CAdES-X",
+            Level::OldLong => b"CAdES-X Long",
+            Level::Long => b"CAdES B-LT",
+            Level::OldArchive => b"CAdES-A",
+            Level::Archive => b"CAdES B-LTA",
+        }
+    }
+}
+
+/// What a time stamp in a signature is over.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Covers {
+    /// The content, before it was signed: the signature isn't older than the stamp.
+    Content,
+    /// The signature: it isn't younger than the stamp.
+    Signature,
+    /// The signature, its time stamps, and the names of the evidence.
+    SignatureAndNames,
+    /// Only the names, which says nothing about the signature.
+    Names,
+    /// The content, the signature and all that was collected by then, hashed as one by the rules until 2012.
+    AllAtOnce,
+    /// The same by today's rules, with a hash for each part.
+    All,
+    /// An archive time stamp from before 2008, which isn't checked.
+    Unchecked,
+}
+
+impl Covers {
+    /// Whether the signature is among what is covered, and so isn't younger than the stamp.
+    pub fn signature(self) -> bool {
+        match self {
+            Covers::Signature | Covers::SignatureAndNames | Covers::AllAtOnce | Covers::All => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the signature's own time stamps are covered, which keeps those good after their authority's end.
+    pub fn stamps(self) -> bool {
+        match self {
+            Covers::SignatureAndNames | Covers::AllAtOnce | Covers::All => true,
+            _ => false,
+        }
+    }
+
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Covers::Content => b"the content, before it was signed",
+            Covers::Signature => b"the signature",
+            Covers::SignatureAndNames => b"the signature and the names of its evidence",
+            Covers::Names => b"the names of the evidence",
+            Covers::AllAtOnce | Covers::All => b"the content, the signature and its evidence",
+            Covers::Unchecked => b"an archive of a kind that isn't checked",
+        }
+    }
+}
+
+/// One value of an attribute of a signature.
+#[derive(Clone, Copy, Drop)]
+pub struct Part<'a> {
+    /// The attribute's identifier, the whole attribute, and the whole value.
+    pub id: &'a [u8],
+    pub attribute: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// A time stamp in a signature.
+#[derive(Clone, Copy, Drop)]
+pub struct Mark<'a> {
+    pub covers: Covers,
+    pub stamp: Result<Stamp<'a>, Refusal>,
+    /// Where it stands.
+    pub part: Part<'a>,
+}
+
+/// A signature over a signature.
+#[derive(Clone, Copy, Drop)]
+pub struct Counter<'a> {
+    pub signer: Signer<'a>,
+    pub part: Part<'a>,
+}
+
+/// The first element of `b` with its tag and length, and what follows it.
+pub(crate) fn split<'a>(b: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Refusal> {
+    let Some(e) = der::read(b) else { return Err(Refusal::Malformed) };
+    if e.rest.len() > b.len() {
+        return Err(Refusal::Malformed);
+    }
+    Ok((&b[..b.len() - e.rest.len()], e.rest))
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+fn has(list: Option<&[u8]>, id: &[u8]) -> Result<bool, Refusal> {
+    let mut rest = list.unwrap_or(&[]);
+    for _ in 0..MOST {
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        let (this, _, after) = cms::attribute(rest)?;
+        if this == id {
+            return Ok(true);
+        }
+        rest = after;
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// What kind of signature this is.
+pub fn level(message: &Signed, signer: &Signer) -> Result<Level, Refusal> {
+    let signed = signer.attributes;
+    if !has(signed, cms::SIGNING_CERTIFICATE)? && !has(signed, cms::SIGNING_CERTIFICATE_V2)? {
+        return Ok(Level::Plain);
+    }
+    let unsigned = signer.unsigned;
+    if has(unsigned, ARCHIVE)? {
+        return Ok(Level::Archive);
+    }
+    if has(unsigned, ARCHIVE_2)? || has(unsigned, ARCHIVE_1)? {
+        return Ok(Level::OldArchive);
+    }
+    let stamped = has(unsigned, cms::TIME_STAMP)?;
+    Ok(if has(unsigned, CERTIFICATES)? || has(unsigned, LISTS)? {
+        Level::OldLong
+    } else if stamped && !message.lists.is_empty() {
+        Level::Long
+    } else if has(unsigned, NAMES_STAMP)? || has(unsigned, ONLY_NAMES_STAMP)? {
+        Level::NamedStamped
+    } else if has(unsigned, CERTIFICATE_NAMES)? || has(unsigned, LIST_NAMES)? {
+        Level::Named
+    } else if stamped {
+        Level::Stamped
+    } else if has(signed, cms::SIGNING_TIME)? {
+        Level::Basic
+    } else {
+        Level::Old
+    })
+}
+
+/// Whether the signature has evidence records, which this crate doesn't check.
+pub fn has_records(signer: &Signer) -> Result<bool, Refusal> {
+    for id in RECORDS {
+        if has(signer.unsigned, id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The rules that the signer names, an identifier.
+pub fn policy<'a>(signer: &Signer<'a>) -> Result<Option<&'a [u8]>, Refusal> {
+    match signer.signed(POLICY)? {
+        // The other choice is a NULL, for rules that the document itself names.
+        Some(v) => match der::expect(v, der::SEQUENCE) {
+            Some((inside, _)) => Ok(Some(refusals::one(inside, der::OBJECT_IDENTIFIER)?.0)),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// What the signature means to its signer, an identifier.
+pub fn commitment<'a>(signer: &Signer<'a>) -> Result<Option<&'a [u8]>, Refusal> {
+    match signer.signed(COMMITMENT)? {
+        Some(v) => Ok(Some(refusals::one(only(v, der::SEQUENCE)?, der::OBJECT_IDENTIFIER)?.0)),
+        None => Ok(None),
+    }
+}
+
+fn covers(id: &[u8]) -> Option<Covers> {
+    if id == cms::TIME_STAMP {
+        Some(Covers::Signature)
+    } else if id == ARCHIVE {
+        Some(Covers::All)
+    } else if id == ARCHIVE_2 {
+        Some(Covers::AllAtOnce)
+    } else if id == NAMES_STAMP {
+        Some(Covers::SignatureAndNames)
+    } else if id == ONLY_NAMES_STAMP {
+        Some(Covers::Names)
+    } else if id == ARCHIVE_1 {
+        Some(Covers::Unchecked)
+    } else {
+        None
+    }
+}
+
+/// All time stamps of a signature: over the content first, and then the others, as they stand in it.
+pub fn marks<'a>(signer: &Signer<'a>) -> Result<Vec<Mark<'a>>, Refusal> {
+    let mut out = Vec::new();
+    for (list, signed) in [(signer.attributes, true), (signer.unsigned, false)] {
+        let mut rest = list.unwrap_or(&[]);
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (id, values, _) = cms::attribute(rest)?;
+            let (attribute, after) = split(rest)?;
+            rest = after;
+            // Each kind counts only where it belongs.
+            let kind = if signed { if id == CONTENT_STAMP { Some(Covers::Content) } else { None } } else { covers(id) };
+            let Some(kind) = kind else { continue };
+            let mut values = values;
+            for _ in 0..MOST {
+                if values.is_empty() {
+                    break;
+                }
+                let (value, more) = split(values)?;
+                push(&mut out, Mark { covers: kind, stamp: tsp::read(value), part: Part { id, attribute, value } })?;
+                values = more;
+            }
+            if !values.is_empty() {
+                return Err(Refusal::TooLarge);
+            }
+        }
+        if !rest.is_empty() {
+            return Err(Refusal::TooLarge);
+        }
+    }
+    Ok(out)
+}
+
+/// The signatures over this signature, one after another.
+pub fn countersignatures<'a>(signer: &Signer<'a>) -> Result<Vec<Counter<'a>>, Refusal> {
+    let mut out = Vec::new();
+    let mut rest = signer.unsigned.unwrap_or(&[]);
+    for _ in 0..MOST {
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        let (id, values, _) = cms::attribute(rest)?;
+        let (attribute, after) = split(rest)?;
+        rest = after;
+        if id != cms::COUNTERSIGNATURE {
+            continue;
+        }
+        let mut values = values;
+        for _ in 0..MOST {
+            if values.is_empty() {
+                break;
+            }
+            let (signer, _) = cms::signer(values)?;
+            let (value, more) = split(values)?;
+            push(&mut out, Counter { signer, part: Part { id, attribute, value } })?;
+            values = more;
+        }
+        if !values.is_empty() {
+            return Err(Refusal::TooLarge);
+        }
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// The hash of a time stamp. GOST 34.311 has the usual substitution there.
+pub(crate) fn hash_of(stamp: &Stamp) -> Result<AnyHash, Refusal> {
+    let hash = AnyHash::read(stamp.hash, &Sbox::ukraine())?;
+    if hash.is_broken() { Err(Refusal::WeakHash) } else { Ok(hash) }
+}
+
+impl<'a> Mark<'a> {
+    /// A hash that has to go over the content, for a stamp that covers it. `is_right` takes it after that.
+    pub fn over_content(&self, message: &Signed<'a>) -> Result<Option<Hasher>, Refusal> {
+        let stamp = self.stamp?;
+        match self.covers {
+            Covers::Content | Covers::All => Ok(Some(Hasher::new(&hash_of(&stamp)?))),
+            Covers::AllAtOnce => {
+                let mut hasher = Hasher::new(&hash_of(&stamp)?);
+                hasher.update(archive::before_content(message)?.as_slice());
+                Ok(Some(hasher))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the stamp has the hash of what it is over. `content` is the hash from `over_content`, after the content.
+    pub fn is_right(&self, message: &Signed<'a>, signer: &Signer<'a>, content: Option<&Hasher>) -> Result<bool, Refusal> {
+        let stamp = self.stamp?;
+        let hash = hash_of(&stamp)?;
+        match (self.covers, content) {
+            (Covers::Content, Some(content)) => Ok(content.finish().bytes() == stamp.imprint),
+            (Covers::Signature, _) => Ok(hash.digest(signer.signature).bytes() == stamp.imprint),
+            (Covers::SignatureAndNames, _) => {
+                let mut hasher = Hasher::new(&hash);
+                hasher.update(signer.signature);
+                each(signer, cms::TIME_STAMP, &mut hasher)?;
+                each(signer, CERTIFICATE_NAMES, &mut hasher)?;
+                each(signer, LIST_NAMES, &mut hasher)?;
+                Ok(hasher.finish().bytes() == stamp.imprint)
+            }
+            (Covers::Names, _) => {
+                let mut hasher = Hasher::new(&hash);
+                each(signer, CERTIFICATE_NAMES, &mut hasher)?;
+                each(signer, LIST_NAMES, &mut hasher)?;
+                Ok(hasher.finish().bytes() == stamp.imprint)
+            }
+            (Covers::AllAtOnce, Some(content)) => archive::is_all_at_once(&stamp, message, signer, content),
+            (Covers::All, Some(content)) => archive::is_all(&stamp, message, signer, &hash, content),
+            _ => Err(Refusal::Malformed),
+        }
+    }
+
+    /// Whether this other attribute is among what the stamp covers, so that it isn't younger than the stamp. `is_right` has to
+    /// be true for that to mean anything.
+    pub fn keeps(&self, part: &Part) -> Result<bool, Refusal> {
+        let stamp = self.stamp?;
+        match self.covers {
+            Covers::SignatureAndNames => Ok(part.id == cms::TIME_STAMP),
+            // Everything that is there now, but for the archive time stamps that are no older. The hash takes in or leaves out a
+            // whole attribute, by its first value.
+            Covers::AllAtOnce => {
+                if part.id != ARCHIVE && part.id != ARCHIVE_2 {
+                    return Ok(true);
+                }
+                let (_, values, _) = cms::attribute(part.attribute)?;
+                Ok(archive::is_older(split(values)?.0, &stamp))
+            }
+            Covers::All => archive::has_part(&stamp, part),
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether a list or an answer, by its DER, stands in something that an archive time stamp covers, so that it isn't younger
+    /// than the stamp. That matters when the key that signed it was stolen later. `is_right` has to be true here too.
+    pub fn shows(&self, message: &Signed<'a>, signer: &Signer<'a>, der: &[u8]) -> Result<bool, Refusal> {
+        let stamp = self.stamp?;
+        if self.covers != Covers::AllAtOnce && self.covers != Covers::All {
+            return Ok(false);
+        }
+        let mut rest = message.lists;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (whole, after) = split(rest)?;
+            rest = after;
+            if evidence::ends_with(whole, der) && (self.covers == Covers::AllAtOnce || archive::has_list(&stamp, whole)?) {
+                return Ok(true);
+            }
+        }
+        let mut rest = signer.unsigned.unwrap_or(&[]);
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                break;
+            }
+            let (id, values, _) = cms::attribute(rest)?;
+            let (attribute, after) = split(rest)?;
+            rest = after;
+            // Each has one value, as whoever reads them demands too.
+            let (value, _) = split(values)?;
+            let there = if id == LISTS {
+                evidence::has_value(value, der)
+            } else if covers(id).is_some() {
+                // A time stamp may bring evidence of its own.
+                match tsp::read(value) {
+                    Ok(own) => evidence::has(own.signed.lists, own.by.unsigned, der),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if there && self.keeps(&Part { id, attribute, value })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Hashes the identifier and the values of each attribute of a kind, without the SEQUENCE around them.
+fn each(signer: &Signer, id: &[u8], hasher: &mut Hasher) -> Result<(), Refusal> {
+    let mut rest = signer.unsigned.unwrap_or(&[]);
+    for _ in 0..MOST {
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let (this, _, _) = cms::attribute(rest)?;
+        let (inside, after) = refusals::one(rest, der::SEQUENCE)?;
+        if this == id {
+            hasher.update(inside);
+        }
+        rest = after;
+    }
+    Err(Refusal::TooLarge)
+}

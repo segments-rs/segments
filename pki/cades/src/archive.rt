@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What archive time stamps are over.
+
+use crate::{hash_of, push, split, Part, ARCHIVE, ARCHIVE_2};
+use certificate::MOST;
+use cms::{Signed, Signer};
+use gost28147::Sbox;
+use refusals::{one, only, Refusal};
+use signature::{AnyHash, Hash, Hasher};
+use tsp::Stamp;
+
+/// The hashes of all parts, an attribute that stands in the time stamp and isn't signed: by the three versions of the rules.
+const INDEX_1: &[u8] = b"\x04\x00\x8d\x45\x02\x05";
+const INDEX_2: &[u8] = b"\x04\x00\x81\x95\x32\x01\x04";
+pub(crate) const INDEX_3: &[u8] = b"\x04\x00\x81\x95\x32\x01\x05";
+
+/// How many parts a message may have for an archive time stamp.
+const PARTS: usize = 4096;
+
+fn done(right: bool) -> Result<(), Refusal> {
+    if right { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// The message's kind and content up to the content's first byte, whether that stands in the message or not.
+pub(crate) fn before_content(message: &Signed) -> Result<Vec<u8>, Refusal> {
+    if let (Some(written), None) = (&message.written, message.content) {
+        let mut out = Vec::new();
+        done(der::append(&mut out, written.content))?;
+        return Ok(out);
+    }
+    let mut id = Vec::new();
+    done(der::write(&mut id, der::OBJECT_IDENTIFIER, message.kind))?;
+    let mut inside = Vec::new();
+    let mut after = 0usize;
+    if let Some(content) = message.content {
+        // [0] and the OCTET STRING in it, whose lengths count the content.
+        let mut string = Vec::new();
+        done(der::write_tag(&mut string, der::OCTET_STRING) && der::write_length(&mut string, content.len() as u64))?;
+        let whole = string.len().saturating_add(content.len());
+        done(der::write_tag(&mut inside, der::context(0, true)) && der::write_length(&mut inside, whole as u64))?;
+        done(der::append(&mut inside, string.as_slice()))?;
+        after = content.len();
+    }
+    let mut out = Vec::new();
+    let whole = id.len().saturating_add(inside.len()).saturating_add(after);
+    done(der::write_tag(&mut out, der::SEQUENCE) && der::write_length(&mut out, whole as u64))?;
+    done(der::append(&mut out, id.as_slice()) && der::append(&mut out, inside.as_slice()))?;
+    Ok(out)
+}
+
+/// Whether another time stamp is older than this one.
+pub(crate) fn is_older(other: &[u8], stamp: &Stamp) -> bool {
+    match tsp::read(other) {
+        Ok(other) => other.time < stamp.time || (other.time == stamp.time && other.micros < stamp.micros),
+        Err(_) => false,
+    }
+}
+
+/// Whether a stamp by the rules until 2012 is over all of this (TS 101 733 V1.8.3, section 6.4.1). `content` is the hash that
+/// began with `before_content`.
+pub(crate) fn is_all_at_once(stamp: &Stamp, message: &Signed, signer: &Signer, content: &Hasher) -> Result<bool, Refusal> {
+    // The attributes without the archive time stamps that are no older than this one.
+    let mut kept = Vec::new();
+    let mut rest = signer.unsigned.unwrap_or(&[]);
+    for _ in 0..MOST {
+        if rest.is_empty() {
+            break;
+        }
+        let (whole, after) = split(rest)?;
+        rest = after;
+        let (id, values, _) = cms::attribute(whole)?;
+        if (id != ARCHIVE && id != ARCHIVE_2) || is_older(split(values)?.0, stamp) {
+            done(der::append(&mut kept, whole))?;
+        }
+    }
+    if !rest.is_empty() {
+        return Err(Refusal::TooLarge);
+    }
+    // The parts count as they stand in the file, and that may be BER. Some programs took all or some of them in DER. It is the
+    // same message either way.
+    let mut starts = [Some(*content), None];
+    if let (Some(written), Some(_)) = (&message.written, message.content) {
+        let mut start = Hasher::new(&hash_of(stamp)?);
+        start.update(written.content);
+        starts[1] = Some(start);
+    }
+    for start in &starts {
+        let Some(start) = start else { continue };
+        for as_written in [false, true] {
+            let mut hasher = *start;
+            if as_written {
+                let Some(written) = &message.written else { continue };
+                hasher.update(written.certificates);
+                hasher.update(written.lists);
+            } else {
+                for (list, n) in [(message.certificates, 0u64), (message.lists, 1)] {
+                    if !list.is_empty() {
+                        let mut header = Vec::new();
+                        done(der::write_tag(&mut header, der::context(n, true)) && der::write_length(&mut header, list.len() as u64))?;
+                        hasher.update(header.as_slice());
+                        hasher.update(list);
+                    }
+                }
+            }
+            hasher.update(signer.head);
+            // The rules contradicted themselves about whether the list's own tag and length count.
+            let mut with = hasher;
+            let mut header = Vec::new();
+            done(der::write_tag(&mut header, der::context(1, true)) && der::write_length(&mut header, kept.len() as u64))?;
+            with.update(header.as_slice());
+            with.update(kept.as_slice());
+            hasher.update(kept.as_slice());
+            if with.finish().bytes() == stamp.imprint || hasher.finish().bytes() == stamp.imprint {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The hashes of a message's parts, as they stand in an archive time stamp by today's rules. Nobody signed them there, but the
+/// stamp is over them.
+#[derive(Clone, Copy, Drop)]
+struct Index<'a> {
+    whole: &'a [u8],
+    /// Which version of the rules it goes by.
+    version: u8,
+    hash: AnyHash,
+    /// The hashes, each list one after another.
+    certificates: &'a [u8],
+    lists: &'a [u8],
+    attributes: &'a [u8],
+}
+
+fn index<'a>(stamp: &Stamp<'a>) -> Result<Index<'a>, Refusal> {
+    let Some(list) = stamp.by.unsigned else { return Err(Refusal::Malformed) };
+    let mut found = None;
+    for (id, version) in [(INDEX_3, 3u8), (INDEX_2, 2), (INDEX_1, 1)] {
+        if found.is_none() {
+            found = match cms::value(list, id)? {
+                Some(v) => Some((v, version)),
+                None => None,
+            };
+        }
+    }
+    let Some((whole, version)) = found else { return Err(Refusal::Malformed) };
+    let mut rest = only(whole, der::SEQUENCE)?;
+    // SHA-256 may go without its name.
+    let mut hash = AnyHash::Common(Hash::Sha256);
+    if let Some((contents, after)) = der::expect(rest, der::SEQUENCE) {
+        if der::expect(contents, der::OBJECT_IDENTIFIER).is_some() {
+            hash = AnyHash::read(contents, &Sbox::ukraine())?;
+            rest = after;
+        }
+    }
+    if hash.is_broken() {
+        return Err(Refusal::WeakHash);
+    }
+    let (certificates, rest) = one(rest, der::SEQUENCE)?;
+    let (lists, rest) = one(rest, der::SEQUENCE)?;
+    Ok(Index { whole, version, hash, certificates, lists, attributes: only(rest, der::SEQUENCE)? })
+}
+
+/// Whether a stamp by today's rules is over all of this (EN 319 122-1, section 5.5.3). `content` is the content's hash.
+pub(crate) fn is_all(stamp: &Stamp, message: &Signed, signer: &Signer, hash: &AnyHash, content: &Hasher) -> Result<bool, Refusal> {
+    let index = index(stamp)?;
+    Ok(all_digest(message, signer, hash, content, index.whole)?.bytes() == stamp.imprint
+        && all_there(index.certificates, hashes(message.certificates, &index.hash)?.as_slice())?
+        && all_there(index.lists, hashes(message.lists, &index.hash)?.as_slice())?
+        && all_there(index.attributes, attribute_hashes(signer, &index.hash, index.version)?.as_slice())?)
+}
+
+/// Whether a stamp by today's rules names this attribute.
+pub(crate) fn has_part(stamp: &Stamp, part: &Part) -> Result<bool, Refusal> {
+    let index = index(stamp)?;
+    let mut hasher = Hasher::new(&index.hash);
+    if index.version < 3 {
+        hasher.update(part.attribute);
+    } else {
+        let mut name = Vec::new();
+        done(der::write(&mut name, der::OBJECT_IDENTIFIER, part.id))?;
+        hasher.update(name.as_slice());
+        hasher.update(part.value);
+    }
+    is_named(index.attributes, &hasher.finish())
+}
+
+/// Whether a stamp by today's rules names this element of the message's lists.
+pub(crate) fn has_list(stamp: &Stamp, whole: &[u8]) -> Result<bool, Refusal> {
+    let index = index(stamp)?;
+    is_named(index.lists, &index.hash.digest(whole))
+}
+
+fn is_named(list: &[u8], own: &signature::Digest) -> Result<bool, Refusal> {
+    let mut rest = list;
+    for _ in 0..PARTS {
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        let (this, after) = one(rest, der::OCTET_STRING)?;
+        if this == own.bytes() {
+            return Ok(true);
+        }
+        rest = after;
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// The hash that today's archive time stamp is for.
+pub(crate) fn all_digest(message: &Signed, signer: &Signer, hash: &AnyHash, content: &Hasher, index: &[u8]) -> Result<signature::Digest, Refusal> {
+    let mut id = Vec::new();
+    done(der::write(&mut id, der::OBJECT_IDENTIFIER, message.kind))?;
+    let mut hasher = Hasher::new(hash);
+    hasher.update(id.as_slice());
+    hasher.update(content.finish().bytes());
+    hasher.update(signer.head);
+    hasher.update(index);
+    Ok(hasher.finish())
+}
+
+/// The hash of each element in a list.
+fn hashes(list: &[u8], hash: &AnyHash) -> Result<Vec<signature::Digest>, Refusal> {
+    let mut out = Vec::new();
+    let mut rest = list;
+    for _ in 0..PARTS {
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        let (whole, after) = split(rest)?;
+        push(&mut out, hash.digest(whole))?;
+        rest = after;
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// The hashes of a signature's unsigned attributes: of each as it stands, or by the third version of the rules of each value
+/// with the attribute's identifier before it.
+fn attribute_hashes(signer: &Signer, hash: &AnyHash, version: u8) -> Result<Vec<signature::Digest>, Refusal> {
+    let list = signer.unsigned.unwrap_or(&[]);
+    if version < 3 {
+        return hashes(list, hash);
+    }
+    let mut out = Vec::new();
+    let mut rest = list;
+    for _ in 0..PARTS {
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        let (id, values, after) = cms::attribute(rest)?;
+        rest = after;
+        let mut name = Vec::new();
+        done(der::write(&mut name, der::OBJECT_IDENTIFIER, id))?;
+        let mut values = values;
+        for _ in 0..PARTS {
+            if values.is_empty() {
+                break;
+            }
+            let (one, more) = split(values)?;
+            let mut hasher = Hasher::new(hash);
+            hasher.update(name.as_slice());
+            hasher.update(one);
+            push(&mut out, hasher.finish())?;
+            values = more;
+        }
+        if !values.is_empty() {
+            return Err(Refusal::TooLarge);
+        }
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// Whether each hash that the stamp names is one of the message's own. One that isn't belongs to a part that was taken out or
+/// changed. The message may have more parts, which came later.
+fn all_there(named: &[u8], own: &[signature::Digest]) -> Result<bool, Refusal> {
+    let mut rest = named;
+    for _ in 0..PARTS {
+        if rest.is_empty() {
+            return Ok(true);
+        }
+        let (this, after) = one(rest, der::OCTET_STRING)?;
+        let mut found = false;
+        for d in own {
+            if d.bytes() == this {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+        rest = after;
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// The hashes of everything that is in a message now, for a new archive time stamp: the one value of the attribute that goes
+/// into it (ATSHashIndexV3).
+pub(crate) fn hash_index(message: &Signed, signer: &Signer, hash: &AnyHash) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    done(hash.write(&mut out))?;
+    for list in [hashes(message.certificates, hash)?, hashes(message.lists, hash)?, attribute_hashes(signer, hash, 3)?] {
+        let start = out.len();
+        for d in &list {
+            done(der::write(&mut out, der::OCTET_STRING, d.bytes()))?;
+        }
+        done(der::enclose(&mut out, start, der::SEQUENCE))?;
+    }
+    done(der::enclose(&mut out, 0, der::SEQUENCE))?;
+    Ok(out)
+}
