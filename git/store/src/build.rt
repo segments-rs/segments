@@ -1,0 +1,365 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A new pack, and the index of a pack that came without one.
+
+use crate::bytes::{append, digest, push};
+use crate::delta::apply;
+use crate::index::MAGIC;
+use crate::pack::{Head, LONGEST_CHAIN, What, head, open, unpacked};
+use crate::{Error, zlib};
+use core::cmp::Ordering;
+use crc32::crc32;
+use git_object::{Hash, Id, Kind};
+
+/// How a pack writes what an object is.
+fn code(kind: Kind) -> u8
+    ensures { (result ≡ specs.code kind) × (result < 8) }
+{
+    match kind {
+        Kind::Commit => 1,
+        Kind::Tree => 2,
+        Kind::Blob => 3,
+        Kind::Tag => 4,
+    }
+}
+
+/// Adds the number in groups of seven bits, the lowest first.
+fn groups(out: &mut Vec<u8>, n: usize) -> bool
+    ensures {
+        result ≡ true
+        → (more : List ℕ) × (out.new ≡ out.old ++ more) × ((rest : List ℕ) → specs.number (more ++ rest) ≡ Some (n, rest))
+    }
+{
+    if n < 128 {
+        return append(out, &[n as u8]);
+    }
+    append(out, &[(n % 128) as u8 + 128]) && groups(out, n / 128)
+}
+
+/// Adds an object to a pack.
+fn entry(out: &mut Vec<u8>, kind: Kind, data: &[u8], level: u8) -> bool
+    ensures { result ≡ true → (one : List ℕ) × (out.new ≡ out.old ++ one) × specs.IsEntry kind data.now one }
+{
+    let Some(stream) = zlib::pack(data, level) else { return false };
+    let first = code(kind) * 16 + (data.len() % 16) as u8;
+    let is_headed = if data.len() < 16 {
+        append(out, &[first])
+    } else {
+        append(out, &[first + 128]) && groups(out, data.len() / 16)
+    };
+    is_headed && append(out, &stream)
+}
+
+/// An object for a new pack.
+#[derive(Clone, Copy, Drop)]
+pub struct New<'a> {
+    pub kind: Kind,
+    pub data: &'a [u8],
+}
+
+/// The pack of these objects, all of them whole. None if there is no memory for it, or if there are 4 Gi of them. git makes
+/// packs smaller by differences, and does so with this one too when it next tidies up.
+pub fn pack(objects: &[New], hash: Hash, level: u8) -> Option<Vec<u8>>
+    ensures { (it : _) → result ≡ Some it → specs.IsPack hash objects.now it }
+{
+    if objects.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut out = Vec::new();
+    if !append(&mut out, &[b'P', b'A', b'C', b'K', 0, 0, 0, 2]) || !append(&mut out, &(objects.len() as u32).to_be_bytes()) {
+        return None;
+    }
+    for object in objects {
+        if !entry(&mut out, object.kind, object.data, level) {
+            return None;
+        }
+    }
+    let own = digest(hash, &out);
+    if append(&mut out, own.as_bytes()) { Some(out) } else { None }
+}
+
+/// An object of a pack while its index is made.
+#[derive(Clone, Copy, Drop)]
+struct Item {
+    at: usize,
+    crc: u32,
+    head: Head,
+    /// Its id, once it is known.
+    id: Option<Id>,
+}
+
+/// An object whose own differences are being looked at.
+#[derive(Drop)]
+struct Step {
+    item: usize,
+    kind: Kind,
+    data: Vec<u8>,
+    /// The next in each of the two lists.
+    by_place: usize,
+    by_id: usize,
+}
+
+/// The place in a list, and what it is after.
+#[derive(Clone, Copy, Drop)]
+struct ByPlace {
+    base: usize,
+    item: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ById {
+    base: Id,
+    item: usize,
+}
+
+#[derive(Drop)]
+struct Making<'a> {
+    body: &'a [u8],
+    hash: Hash,
+    most: usize,
+    items: Vec<Item>,
+    by_place: Vec<ByPlace>,
+    by_id: Vec<ById>,
+}
+
+/// The index file for a pack. Every object is unpacked and hashed, so this takes a while for a large one. No object may have more
+/// than `most` bytes. The pack's hash is compared, and a pack that needs objects from elsewhere is refused with `Missing`.
+pub fn index(file: &[u8], hash: Hash, most: usize) -> Result<Vec<u8>, Error> {
+    let Some((body, count)) = open(file, hash) else { return Err(Error::Invalid) };
+    let Some((_, own)) = file.split_at_checked(body.len()) else { return Err(Error::Invalid) };
+    if digest(hash, body).as_bytes() != own {
+        return Err(Error::Invalid);
+    }
+    let mut it = Making { body, hash, most, items: Vec::new(), by_place: Vec::new(), by_id: Vec::new() };
+    it.list(count)?;
+    for i in 0..it.items.len() {
+        it.whole(i)?;
+    }
+    it.write(own)
+}
+
+impl<'a> Making<'a> {
+    /// Finds where each object begins. Only unpacking shows where it ends.
+    fn list(&mut self, count: usize) -> Result<(), Error> {
+        let mut at = 12;
+        for item in 0..count {
+            let Some(head) = head(self.body, self.hash, at) else { return Err(Error::Invalid) };
+            let (data, used) = unpacked(self.body, head.body, head.len, self.most.saturating_mul(2).saturating_add(64))?;
+            let Some(end) = head.body.checked_add(used) else { return Err(Error::Invalid) };
+            let Some(bytes) = self.body.get(at..end) else { return Err(Error::Invalid) };
+            let id = match head.what {
+                What::Whole(kind) => Some(id(self.hash, kind, &data)?),
+                What::After(base) => {
+                    if !push(&mut self.by_place, ByPlace { base, item }) {
+                        return Err(Error::NoMemory);
+                    }
+                    None
+                }
+                What::AfterId(base) => {
+                    if !push(&mut self.by_id, ById { base, item }) {
+                        return Err(Error::NoMemory);
+                    }
+                    None
+                }
+            };
+            if !push(&mut self.items, Item { at, crc: crc32(bytes), head, id }) {
+                return Err(Error::NoMemory);
+            }
+            at = end;
+        }
+        if at != self.body.len() {
+            return Err(Error::Invalid);
+        }
+        self.by_place.sort_unstable_by(|a, b| -> Ordering { a.base.cmp(&b.base) });
+        self.by_id.sort_unstable_by(|a, b| -> Ordering { a.base.as_bytes().cmp(b.base.as_bytes()) });
+        Ok(())
+    }
+
+    /// Names all that comes from this object by differences, if it is a whole one.
+    fn whole(&mut self, item: usize) -> Result<(), Error> {
+        let Some(it) = self.items.get(item) else { return Err(Error::Invalid) };
+        let What::Whole(kind) = it.head.what else { return Ok(()) };
+        let (at, head, Some(id)) = (it.at, it.head, it.id) else { return Err(Error::Invalid) };
+        let (by_place, by_id) = (self.first_by_place(at), self.first_by_id(&id));
+        if self.next_by_place(by_place, at).is_none() && self.next_by_id(by_id, &id).is_none() {
+            return Ok(());
+        }
+        let (data, _) = unpacked(self.body, head.body, head.len, self.most)?;
+        let mut steps = Vec::new();
+        if !push(&mut steps, Step { item, kind, data, by_place, by_id }) {
+            return Err(Error::NoMemory);
+        }
+        // Each round names an object or ends a step.
+        for _ in 0..self.items.len().saturating_mul(2).saturating_add(2) {
+            if steps.len() > LONGEST_CHAIN + 1 {
+                return Err(Error::Invalid);
+            }
+            let Some(step) = steps.last_mut() else { return Ok(()) };
+            let Some(it) = self.items.get(step.item) else { return Err(Error::Invalid) };
+            let (at, Some(id)) = (it.at, it.id) else { return Err(Error::Invalid) };
+            let next = if let Some(next) = self.next_by_place(step.by_place, at) {
+                step.by_place = step.by_place.saturating_add(1);
+                next
+            } else if let Some(next) = self.next_by_id(step.by_id, &id) {
+                step.by_id = step.by_id.saturating_add(1);
+                next
+            } else {
+                let _ = steps.pop();
+                continue;
+            };
+            let kind = step.kind;
+            let data = self.after(next, kind, &step.data)?;
+            let Some(it) = self.items.get(next) else { return Err(Error::Invalid) };
+            let (at, Some(id)) = (it.at, it.id) else { return Err(Error::Invalid) };
+            let (by_place, by_id) = (self.first_by_place(at), self.first_by_id(&id));
+            if !push(&mut steps, Step { item: next, kind, data, by_place, by_id }) {
+                return Err(Error::NoMemory);
+            }
+        }
+        if steps.is_empty() { Ok(()) } else { Err(Error::Invalid) }
+    }
+
+    /// Makes this object from the one that it is the difference to, and names it.
+    fn after(&mut self, item: usize, kind: Kind, old: &[u8]) -> Result<Vec<u8>, Error> {
+        let Some(it) = self.items.get_mut(item) else { return Err(Error::Invalid) };
+        let (delta, _) = unpacked(self.body, it.head.body, it.head.len, self.most.saturating_mul(2).saturating_add(64))?;
+        let data = apply(old, &delta, self.most)?;
+        it.id = Some(id(self.hash, kind, &data)?);
+        Ok(data)
+    }
+
+    /// Where the differences to the object at this place begin in the list.
+    fn first_by_place(&self, at: usize) -> usize {
+        let (mut low, mut high) = (0, self.by_place.len());
+        for _ in 0..64 {
+            if low >= high {
+                break;
+            }
+            let middle = low + (high - low) / 2;
+            match self.by_place.get(middle) {
+                Some(it) if it.base < at => low = middle + 1,
+                _ => high = middle,
+            }
+        }
+        low
+    }
+
+    /// Where the differences to the object with this id begin in the list. If two objects have the same id, the first one takes all of
+    /// them, and the list has nothing for the second.
+    fn first_by_id(&self, id: &Id) -> usize {
+        let (mut low, mut high) = (0, self.by_id.len());
+        for _ in 0..64 {
+            if low >= high {
+                break;
+            }
+            let middle = low + (high - low) / 2;
+            match self.by_id.get(middle) {
+                Some(it) if it.base.as_bytes().cmp(id.as_bytes()) == Ordering::Less => low = middle + 1,
+                _ => high = middle,
+            }
+        }
+        match self.next_by_id(low, id) {
+            Some(item) if self.is_named(item) => self.by_id.len(),
+            _ => low,
+        }
+    }
+
+    fn is_named(&self, item: usize) -> bool {
+        match self.items.get(item) {
+            Some(it) => it.id.is_some(),
+            None => false,
+        }
+    }
+
+    fn next_by_place(&self, i: usize, at: usize) -> Option<usize> {
+        let it = self.by_place.get(i)?;
+        if it.base == at { Some(it.item) } else { None }
+    }
+
+    fn next_by_id(&self, i: usize, id: &Id) -> Option<usize> {
+        let it = self.by_id.get(i)?;
+        if it.base == *id { Some(it.item) } else { None }
+    }
+
+    /// The index file.
+    fn write(&self, own: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut rows = Vec::new();
+        for it in &self.items {
+            let Some(id) = it.id else { return Err(Error::Missing) };
+            if !push(&mut rows, Row { id, crc: it.crc, at: it.at }) {
+                return Err(Error::NoMemory);
+            }
+        }
+        rows.sort_unstable_by(|a, b| -> Ordering { a.id.as_bytes().cmp(b.id.as_bytes()) });
+        match written(&rows, self.hash, own) {
+            Some(out) => Ok(out),
+            None => Err(Error::NoMemory),
+        }
+    }
+}
+
+fn id(hash: Hash, kind: Kind, data: &[u8]) -> Result<Id, Error> {
+    match git_object::id(hash, kind, data) {
+        Some(id) => Ok(id),
+        None => Err(if git_object::is_attacked(hash, kind, data) { Error::Attacked } else { Error::NoMemory }),
+    }
+}
+
+/// What the index says of an object.
+#[derive(Clone, Copy, Drop)]
+struct Row {
+    id: Id,
+    crc: u32,
+    at: usize,
+}
+
+/// The index file for these rows, which are in the order of their ids.
+fn written(rows: &[Row], hash: Hash, pack: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if !append(&mut out, &MAGIC) {
+        return None;
+    }
+    let mut upto = 0usize;
+    for first in 0..256usize {
+        'same: while let Some(row) = rows.get(upto) {
+            match row.id.as_bytes().first() {
+                Some(b) if *b as usize <= first => upto += 1,
+                _ => break,
+            }
+        }
+        if !append(&mut out, &((upto % (1 << 32)) as u32).to_be_bytes()) {
+            return None;
+        }
+    }
+    for row in rows {
+        if !append(&mut out, row.id.as_bytes()) {
+            return None;
+        }
+    }
+    for row in rows {
+        if !append(&mut out, &row.crc.to_be_bytes()) {
+            return None;
+        }
+    }
+    let mut far = Vec::new();
+    for row in rows {
+        let near = if row.at < 1 << 31 {
+            row.at as u32
+        } else {
+            let place = (far.len() / 8 % (1 << 31)) as u32;
+            if !append(&mut far, &(row.at as u64).to_be_bytes()) {
+                return None;
+            }
+            place | 1 << 31
+        };
+        if !append(&mut out, &near.to_be_bytes()) {
+            return None;
+        }
+    }
+    if !append(&mut out, &far) || !append(&mut out, pack) {
+        return None;
+    }
+    let own = digest(hash, &out);
+    if append(&mut out, own.as_bytes()) { Some(out) } else { None }
+}

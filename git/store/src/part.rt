@@ -1,0 +1,422 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One object of a pack that is too long to read whole.
+//!
+//! Nothing here reads a file. A [`Walk`] says which bytes it needs next, of the pack or of its index, and goes on once it has them:
+//!
+//! ```
+//! let mut cache = Cache::new(16 << 20);                         // for this and other walks
+//! let mut walk = Walk::new(&id, 1, 100 << 20);                  // in the pack that the cache knows as number 1
+//! let mut got = Vec::new();
+//! loop {
+//!     match walk.next(&outline, &got, &mut cache)? {
+//!         Next::Read(piece) => got = .. the piece.len bytes from piece.at on, of the file piece.of ..,
+//!         Next::Found => break,
+//!         Next::NotHere => ..
+//!     }
+//! }
+//! let object = walk.object(&id)?;
+//! ```
+//!
+//! For an object, that is about log2 of the number of objects small pieces of the index, and then two pieces of the pack for the
+//! object and for each one that it is a difference to, up to one that is in the [`Cache`]. What [`Walk::object`] gives is proved to have the id.
+
+use crate::bytes::{piece, push, word};
+use crate::cache::{Cache, Place};
+use crate::delta::apply;
+use crate::index::MAGIC;
+use crate::loose::checked;
+use crate::pack::{HEAD_MOST, Head, LONGEST_CHAIN, What, head_of};
+use crate::{Error, Object, zlib};
+use core::cmp::Ordering;
+use git_object::{Hash, Id, Kind};
+
+/// Where the ids begin in an index.
+const NAMES: usize = 1032;
+
+/// Which of the two files.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum File {
+    Pack,
+    Index,
+}
+
+/// Bytes to read: `len` of them, from `at` on.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Piece {
+    pub of: File,
+    pub at: usize,
+    pub len: usize,
+}
+
+/// What to keep in memory of a pack and its index: about a kilobyte.
+#[derive(Drop)]
+pub struct Outline {
+    hash: Hash,
+    count: usize,
+    /// How many ids begin with each byte or a lower one.
+    table: Vec<u8>,
+    /// Where the hashes at the end of each file begin.
+    index_end: usize,
+    pack_end: usize,
+}
+
+impl Outline {
+    /// What [`Outline::open`] needs of files with so many bytes. None if they are too short to be a pack and its index.
+    pub fn pieces(hash: Hash, pack_len: usize, index_len: usize) -> Option<[Piece; 4]> {
+        let n = hash.len();
+        let index_end = index_len.checked_sub(2 * n)?;
+        let pack_end = pack_len.checked_sub(n)?;
+        if index_end < NAMES || pack_end < 12 {
+            return None;
+        }
+        Some([
+            Piece { of: File::Index, at: 0, len: NAMES },
+            Piece { of: File::Index, at: index_end, len: n },
+            Piece { of: File::Pack, at: 0, len: 12 },
+            Piece { of: File::Pack, at: pack_end, len: n },
+        ])
+    }
+
+    /// The outline from those pieces, in their order. `Invalid` if the two files don't belong together. It doesn't compare the hashes
+    /// of the files with their bytes, since that would read all of them.
+    pub fn open(hash: Hash, pack_len: usize, index_len: usize, got: [&[u8]; 4]) -> Result<Outline, Error> {
+        match Outline::parts(hash, pack_len, index_len, got) {
+            Some((count, index_end, pack_end)) => {
+                let mut table = Vec::new();
+                if table.try_extend_from_copies(got[0]).is_err() {
+                    return Err(Error::NoMemory);
+                }
+                Ok(Outline { hash, count, table, index_end, pack_end })
+            }
+            None => Err(Error::Invalid),
+        }
+    }
+
+    fn parts(hash: Hash, pack_len: usize, index_len: usize, got: [&[u8]; 4]) -> Option<(usize, usize, usize)> {
+        let n = hash.len();
+        let index_end = index_len.checked_sub(2 * n)?;
+        let pack_end = pack_len.checked_sub(n)?;
+        if piece(got[0], 0, 8)? != &MAGIC[..] || piece(got[2], 0, 4)? != b"PACK" || got[1] != got[3] || got[1].len() != n {
+            return None;
+        }
+        let count = word(got[0], NAMES - 4)? as usize;
+        let version = word(got[2], 4)?;
+        let rows = NAMES.checked_add(count.checked_mul(n + 8)?)?;
+        if (version != 2 && version != 3) || word(got[2], 8)? as usize != count || rows > index_end {
+            return None;
+        }
+        Some((count, index_end, pack_end))
+    }
+
+    /// Where the objects of the pack end.
+    pub fn end(&self) -> usize {
+        self.pack_end
+    }
+
+    /// How many objects the pack has.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// How many ids begin with a byte lower than this one.
+    fn before(&self, first: usize) -> Option<usize> {
+        if first == 0 {
+            return Some(0);
+        }
+        let n = word(&self.table, first.checked_mul(4)?.checked_add(4)?)? as usize;
+        Some(n.min(self.count))
+    }
+
+    /// Where the row with this place in the order of ids begins, in the table behind so many bytes for each id.
+    fn row(&self, behind: usize, len: usize, place: usize) -> Option<Piece> {
+        let at = NAMES.checked_add(self.count.checked_mul(behind)?)?.checked_add(place.checked_mul(len)?)?;
+        self.of_index(at, len)
+    }
+
+    fn of_index(&self, at: usize, len: usize) -> Option<Piece> {
+        if at.checked_add(len)? <= self.index_end { Some(Piece { of: File::Index, at, len }) } else { None }
+    }
+
+    /// Up to `len` bytes of the pack from `at` on. None if there are none.
+    fn of_pack(&self, at: usize, len: usize) -> Option<Piece> {
+        let left = self.pack_end.checked_sub(at)?;
+        if left == 0 { None } else { Some(Piece { of: File::Pack, at, len: len.min(left) }) }
+    }
+}
+
+/// What a walk needs, or how it ended.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Next {
+    /// Read this, all of it, and ask again.
+    Read(Piece),
+    /// The object is there: take it with [`Walk::object`].
+    Found,
+    /// The pack has no object with this id.
+    NotHere,
+}
+
+/// An object of a pack, or the difference to one: where its zlib stream begins, and how many bytes come out of it.
+#[derive(Clone, Copy, Drop)]
+pub struct Stretch {
+    pub at: usize,
+    pub len: usize,
+    /// What the object is, if it is whole. None for a difference.
+    pub kind: Option<Kind>,
+}
+
+/// A head, and where it is.
+#[derive(Clone, Copy, Drop)]
+struct Step {
+    at: usize,
+    head: Head,
+}
+
+/// What the bytes are that come next.
+#[derive(Clone, Copy, Drop)]
+enum State {
+    Begin,
+    /// The id in the middle between these two places.
+    Name(usize, usize),
+    /// The place in the pack, and one of 2 GiB or more.
+    Near,
+    Far,
+    /// The head of what begins there.
+    Head(usize),
+    /// The stream behind this head, of what begins there.
+    Body(Step),
+    End,
+}
+
+/// The way to one object.
+#[derive(Drop)]
+pub struct Walk {
+    /// What is looked for now: the object, or one that it is a difference to.
+    id: Id,
+    most: usize,
+    pack: usize,
+    state: State,
+    /// How many bytes were asked for.
+    asked: usize,
+    /// The differences on the way, the last one to the whole object.
+    later: Vec<Step>,
+    /// The object so far, and where it begins.
+    object: Option<Object>,
+    at: usize,
+    /// Whether only the way counts, and nothing is unpacked.
+    is_way: bool,
+}
+
+/// How many bytes to read at first for a stream with so many bytes of data. It is nearly always enough: DEFLATE makes nothing
+/// longer, but for some bytes in each 16 KiB.
+fn guess(len: usize) -> usize {
+    len.saturating_add(len / 1000).saturating_add(64)
+}
+
+impl Walk {
+    /// To the object with this id, in the pack that the cache knows by this number. No object on the way to it may have more than `most`
+    /// bytes.
+    pub fn new(id: &Id, pack: usize, most: usize) -> Walk {
+        Walk { id: *id, most, pack, state: State::Begin, asked: 0, later: Vec::new(), object: None, at: 0, is_way: false }
+    }
+
+    /// The same, but only to learn where everything is that the object needs: see [`Walk::stretches`]. This is for an object that is too long for the
+    /// memory.
+    pub fn way(id: &Id, pack: usize) -> Walk {
+        Walk { is_way: true, ..Walk::new(id, pack, 0) }
+    }
+
+    /// After [`Walk::way`], once the walk has found the object: the object itself, each time followed by the one that it is a difference to. So the last
+    /// one is whole.
+    pub fn stretches(&self) -> Result<Vec<Stretch>, Error> {
+        let mut out = Vec::new();
+        for step in &self.later {
+            let kind = match step.head.what {
+                What::Whole(kind) => Some(kind),
+                _ => None,
+            };
+            if !push(&mut out, Stretch { at: step.head.body, len: step.head.len, kind }) {
+                return Err(Error::NoMemory);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Takes the bytes that it asked for, none at first, and says what is next. After an error, the walk is over. Of the objects that this one
+    /// is a difference to, the cache gets the nearest.
+    pub fn next(&mut self, outline: &Outline, got: &[u8], cache: &mut Cache) -> Result<Next, Error> {
+        if got.len() != self.asked {
+            return Err(Error::Invalid);
+        }
+        match self.state {
+            State::Begin => self.search(outline),
+            State::Name(low, high) => {
+                let middle = low.saturating_add(high.saturating_sub(low) / 2);
+                match got.cmp(self.id.as_bytes()) {
+                    Ordering::Less => self.narrow(outline, middle.saturating_add(1), high),
+                    Ordering::Greater => self.narrow(outline, low, middle),
+                    // Behind the ids and the checksums of four bytes.
+                    Ordering::Equal => self.ask(State::Near, outline.row(self.id.hash().len() + 4, 4, middle)),
+                }
+            }
+            State::Near => {
+                let Some(near) = word(got, 0) else { return Err(Error::Invalid) };
+                if near < 1 << 31 {
+                    return self.begin(outline, near as usize, cache);
+                }
+                let place = (near - (1 << 31)) as usize;
+                self.ask(State::Far, outline.row(self.id.hash().len() + 8, 8, place))
+            }
+            State::Far => {
+                let (Some(high), Some(low)) = (word(got, 0), word(got, 4)) else { return Err(Error::Invalid) };
+                self.begin(outline, (high as usize).saturating_mul(1 << 32).saturating_add(low as usize), cache)
+            }
+            State::Head(at) => {
+                let Some(head) = head_of(got, outline.hash, at) else { return Err(Error::Invalid) };
+                match head.what {
+                    What::Whole(_) if self.is_way => {
+                        self.keep(Step { at, head })?;
+                        self.state = State::End;
+                        self.asked = 0;
+                        Ok(Next::Found)
+                    }
+                    What::Whole(_) => self.body(outline, Step { at, head }),
+                    What::After(base) => {
+                        self.keep(Step { at, head })?;
+                        self.begin(outline, base, cache)
+                    }
+                    What::AfterId(base) => {
+                        self.keep(Step { at, head })?;
+                        self.id = base;
+                        self.search(outline)
+                    }
+                }
+            }
+            State::Body(step) => self.unpacked(outline, step, got, cache),
+            State::End => Err(Error::Invalid),
+        }
+    }
+
+    /// Where the object is, once the walk has found it.
+    pub fn place(&self) -> Place {
+        Place { pack: self.pack, at: self.at }
+    }
+
+    /// The object, once the walk has found it.
+    pub fn object(self, id: &Id) -> Result<Object, Error>
+        ensures { (it : _) → result ≡ Ok it → specs.has_id id.now it }
+    {
+        match (self.state, self.object) {
+            (State::End, Some(object)) => checked(object, id),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    fn ask(&mut self, state: State, piece: Option<Piece>) -> Result<Next, Error> {
+        let Some(piece) = piece else { return Err(Error::Invalid) };
+        self.state = state;
+        self.asked = piece.len;
+        Ok(Next::Read(piece))
+    }
+
+    /// Looks for `self.id` in the index.
+    fn search(&mut self, outline: &Outline) -> Result<Next, Error> {
+        if self.id.hash() != outline.hash {
+            return Err(Error::Invalid);
+        }
+        let Some(first) = self.id.as_bytes().first() else { return Err(Error::Invalid) };
+        let first = *first as usize;
+        let (Some(low), Some(high)) = (outline.before(first), outline.before(first + 1)) else { return Err(Error::Invalid) };
+        self.narrow(outline, low, high)
+    }
+
+    fn narrow(&mut self, outline: &Outline, low: usize, high: usize) -> Result<Next, Error> {
+        if low >= high {
+            // The differences in a pack on a disk are to objects of the same pack.
+            return if self.later.is_empty() { Ok(Next::NotHere) } else { Err(Error::Missing) };
+        }
+        self.ask(State::Name(low, high), outline.row(0, self.id.hash().len(), low + (high - low) / 2))
+    }
+
+    fn begin(&mut self, outline: &Outline, at: usize, cache: &mut Cache) -> Result<Next, Error> {
+        if self.is_way {
+            return self.ask(State::Head(at), outline.of_pack(at, HEAD_MOST));
+        }
+        if let Some(object) = cache.placed(&Place { pack: self.pack, at }) {
+            if object.data.len() > self.most {
+                return Err(Error::TooLong);
+            }
+            self.object = Some(object);
+            self.at = at;
+            return self.go_on(outline);
+        }
+        self.ask(State::Head(at), outline.of_pack(at, HEAD_MOST))
+    }
+
+    /// From the object so far to the next difference, or to the end.
+    fn go_on(&mut self, outline: &Outline) -> Result<Next, Error> {
+        match self.later.pop() {
+            Some(step) => self.body(outline, step),
+            None => {
+                self.state = State::End;
+                self.asked = 0;
+                Ok(Next::Found)
+            }
+        }
+    }
+
+    fn keep(&mut self, step: Step) -> Result<(), Error> {
+        if self.later.len() >= LONGEST_CHAIN {
+            return Err(Error::Invalid);
+        }
+        if push(&mut self.later, step) { Ok(()) } else { Err(Error::NoMemory) }
+    }
+
+    fn body(&mut self, outline: &Outline, step: Step) -> Result<Next, Error> {
+        let head = step.head;
+        // A delta can be longer than what it makes, but not by much.
+        let most = match head.what {
+            What::Whole(_) => self.most,
+            _ => self.most.saturating_mul(2).saturating_add(64),
+        };
+        if head.len > most {
+            return Err(Error::TooLong);
+        }
+        self.ask(State::Body(step), outline.of_pack(head.body, guess(head.len)))
+    }
+
+    fn unpacked(&mut self, outline: &Outline, step: Step, got: &[u8], cache: &mut Cache) -> Result<Next, Error> {
+        let head = step.head;
+        let data = match zlib::unpack(got, head.len) {
+            Ok((data, _)) => data,
+            Err(Error::Invalid) => {
+                // Damaged, or packed so badly that there is more of it. Then the last try has all that is left of the pack, or more than
+                // any object may have.
+                let longer = outline.of_pack(head.body, got.len().saturating_mul(2));
+                return match longer {
+                    Some(piece) if piece.len > got.len() && got.len() / 4 <= self.most => self.ask(State::Body(step), longer),
+                    _ => Err(Error::Invalid),
+                };
+            }
+            // Longer than the pack says, so it isn't this object.
+            Err(Error::TooLong) => return Err(Error::Invalid),
+            Err(e) => return Err(e),
+        };
+        if data.len() != head.len {
+            return Err(Error::Invalid);
+        }
+        let made = match (head.what, &self.object) {
+            (What::Whole(kind), None) => Object { kind, data },
+            (What::After(_), Some(old)) | (What::AfterId(_), Some(old)) => Object { kind: old.kind, data: apply(&old.data, &data, self.most)? },
+            _ => return Err(Error::Invalid),
+        };
+        if let (Some(old), true) = (self.object.take(), self.later.is_empty()) {
+            // Of a long chain, only the last one before the object is likely to be needed again.
+            cache.put(None, Some(Place { pack: self.pack, at: self.at }), old);
+        }
+        self.object = Some(made);
+        self.at = step.at;
+        self.go_on(outline)
+    }
+}

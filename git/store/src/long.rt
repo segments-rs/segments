@@ -1,0 +1,599 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One object that is too long for the memory, piece by piece.
+//!
+//! Nothing here reads or writes a file. A [`Long`] says what it needs next, and goes on once it has it:
+//!
+//! ```
+//! let mut long = Long::loose(Kind::Blob, Hash::Sha1, 1 << 40)?;       // a file under .git/objects
+//! let mut got = Vec::new();
+//! loop {
+//!     got = match long.next(got)? {
+//!         Next::Read(at, len) => .. up to len bytes of the file from at on, none only at its end ..,
+//!         Next::Old(at, len) => .. those len bytes of the object that this one is a difference to ..,
+//!         Next::Write => { .. write long.bytes() ..; Vec::new() }
+//!         Next::Again => Vec::new(),
+//!         Next::End => break,
+//!     };
+//! }
+//! if !long.is(&id) { .. what was written is wrong .. }
+//! ```
+//!
+//! For an object of a pack, [`Walk::way`](crate::part::Walk::way) says where to begin: with a whole object ([`Long::whole`]), and then with one
+//! difference after the other ([`Long::difference`]). What each one makes has to be somewhere where the next one can read any part of it,
+//! such as in a file.
+//!
+//! It takes about half a megabyte of memory, however long the object is.
+//!
+//! **The bytes come before it is known that they are right.** Only [`Long::is`] says so, at the end. If it says yes, all that was written is
+//! proved to have the id.
+
+use crate::Error;
+use crate::bytes::append;
+use byte_source::{Fault, Source};
+use git_object::{read_head, Check, Hash, Id, Kind};
+use inflater::Inflater;
+
+/// How much is read or written at a time.
+const PART: usize = 65536;
+/// How many steps one call takes at most.
+const STEPS: usize = 4096;
+/// More than the head of a loose object has: a word, a number and two more bytes.
+const HEAD_MOST: usize = 32;
+
+/// What comes next.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Next {
+    /// Read the file from this place on, up to so many bytes, and give what is there. Give nothing only if nothing is there.
+    Read(usize, usize),
+    /// Read the old object from this place on, exactly so many bytes.
+    Old(usize, usize),
+    /// Write [`Long::bytes`], and give nothing.
+    Write,
+    /// Give nothing.
+    Again,
+    /// All is written.
+    End,
+}
+
+/// What was read last of the file. It knows nothing of the rest, so it promises nothing about it: the id at the end does that.
+#[derive(Drop)]
+struct Loaded {
+    bytes: Vec<u8>,
+    at: usize,
+    /// Whether the file ends there.
+    is_end: bool,
+    /// Where the bytes are that were asked for last.
+    wanted: usize,
+}
+
+impl Source for Loaded {
+    ghost ready = { λ _. specs.Always };
+    ghost agrees = { λ _ _. ⊥ };
+    ghost fails = { λ _. ⊤ };
+
+    fn read_some(&mut self, at: usize, out: &mut [u8]) -> Result<usize, Fault> {
+        self.wanted = at;
+        let Some(skip) = at.checked_sub(self.at) else { return Err(Fault::Failed) };
+        let Some((_, rest)) = self.bytes.split_at_checked(skip) else { return Err(Fault::Failed) };
+        if rest.is_empty() && !self.is_end {
+            return Err(Fault::Failed);
+        }
+        let n = if rest.len() < out.len() { rest.len() } else { out.len() };
+        out.split_at_mut(n).0.copy_from_slice(rest.split_at(n).0);
+        Ok(n)
+    }
+
+    fn size(&mut self) -> Result<usize, Fault> {
+        Err(Fault::NoSize)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Byte {
+    Is(u8),
+    /// The stream is over.
+    End,
+    /// The file has to be read first.
+    Need,
+}
+
+/// The data of a zlib stream. Its checksum isn't compared, as the id says more.
+#[derive(Drop)]
+struct Stream {
+    inflater: Inflater,
+    loaded: Loaded,
+}
+
+impl Stream {
+    /// The stream that begins at this place of the file.
+    fn new(at: usize) -> Option<Stream>
+        ensures { (it : _) → result ≡ Some it → specs.Good it.inflater }
+    {
+        let mut inflater = Inflater::new()?;
+        inflater.move_to(at, None);
+        Some(Stream { inflater, loaded: Loaded { bytes: Vec::new(), at, is_end: false, wanted: at } })
+    }
+
+    fn give(&mut self, bytes: Vec<u8>)
+        ensures { self.new.inflater ≡ self.old.inflater }
+    {
+        self.loaded.is_end = bytes.is_empty();
+        self.loaded.at = self.loaded.wanted;
+        self.loaded.bytes = bytes;
+    }
+
+    /// Reads the two bytes in front. False if the file has to be read first.
+    fn open(&mut self) -> Result<bool, Error>
+        requires { specs.Good self.old.inflater }
+        ensures { specs.Good self.new.inflater }
+    {
+        let (a, b) = match self.inflater.front(&mut self.loaded, 2) {
+            Ok([a, b, ..]) => (*a as usize, *b as usize),
+            Ok(_) => return Err(Error::Invalid),
+            Err(Fault::NoMemory) => return Err(Error::NoMemory),
+            Err(_) => return Ok(false),
+        };
+        // DEFLATE, with at most 32 KiB to look back at, and without a dictionary.
+        if a % 16 != 8 || a / 16 > 7 || b / 32 % 2 == 1 || (a * 256 + b) % 31 != 0 {
+            return Err(Error::Invalid);
+        }
+        self.inflater.skip(2);
+        self.inflater.start();
+        Ok(true)
+    }
+
+    /// Sees to it that some data waits, and says how much: 0 at the end. None if the file has to be read first.
+    fn fill(&mut self) -> Result<Option<usize>, Error>
+        requires { specs.Good self.old.inflater }
+        ensures { specs.Good self.new.inflater }
+        ensures waits { (n : _) → result ≡ Ok (Some n) → n ≡ length (specs.waiting self.new.inflater) }
+    {
+        match self.inflater.fill(&mut self.loaded) {
+            Ok(n) => Ok(Some(n)),
+            Err(inflater::Error::Invalid) => Err(Error::Invalid),
+            Err(inflater::Error::Unread(_)) => Ok(None),
+        }
+    }
+
+    fn byte(&mut self) -> Result<Byte, Error>
+        requires { specs.Good self.old.inflater }
+        ensures { specs.Good self.new.inflater }
+    {
+        if self.fill()?.is_none() {
+            return Ok(Byte::Need);
+        }
+        let first = match self.inflater.waiting().split_first() {
+            Some((first, _)) => *first,
+            None => return Ok(Byte::End),
+        };
+        self.inflater.consume(1);
+        Ok(Byte::Is(first))
+    }
+
+    /// Moves up to `most` bytes to `out`, and says how many: 0 at the end, or if `most` is. None if the file has to be read first.
+    fn take(&mut self, out: &mut Vec<u8>, most: usize) -> Result<Option<usize>, Error>
+        requires { specs.Good self.old.inflater }
+        ensures { specs.Good self.new.inflater }
+        ensures few { (n : _) → result ≡ Ok (Some n) → n ≤ most }
+    {
+        let Some(there) = self.fill()? else { return Ok(None) };
+        let n = if there < most { there } else { most };
+        if !append(out, self.inflater.waiting().split_at(n).0) {
+            return Err(Error::NoMemory);
+        }
+        self.inflater.consume(n);
+        Ok(Some(n))
+    }
+}
+
+/// What the data are that come next.
+#[derive(Clone, Copy, Drop)]
+enum State {
+    /// The bytes in front of the data.
+    Front,
+    /// The head of a loose object.
+    Head,
+    /// One of the two lengths in front of a difference: whether it is the second one, how many bytes it may still have, what the next one
+    /// counts, and the sum so far.
+    Length(bool, u8, usize, usize),
+    /// A part of a difference.
+    Op,
+    /// Which bytes of a place and a length follow, as bits, how many bits are left, and both so far.
+    Field(u8, u8, usize, usize),
+    /// So many bytes of the old object, from this place on.
+    Copy(usize, usize),
+    /// So many bytes of the data.
+    Add(usize),
+    /// Nothing.
+    Last,
+    End,
+}
+
+/// What a step needs or has done.
+#[derive(Clone, Copy, Drop)]
+enum Step {
+    On,
+    Need,
+    Old(usize),
+    Write,
+    End,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Asked {
+    Nothing,
+    File,
+    Old(usize),
+}
+
+/// An object that is being unpacked.
+#[derive(Drop)]
+pub struct Long {
+    stream: Stream,
+    state: State,
+    asked: Asked,
+    hash: Hash,
+    kind: Kind,
+    /// The most bytes that the object may have.
+    most: usize,
+    /// How long the old object is, if this is a difference.
+    old: Option<usize>,
+    /// The part of the old object that was read last, and where it begins.
+    window: Vec<u8>,
+    window_at: usize,
+    head: Vec<u8>,
+    /// How long the object is, once that is known, and how much of it is made or on its way.
+    len: Option<usize>,
+    done: usize,
+    out: Vec<u8>,
+    is_out: bool,
+    check: Option<Check>,
+}
+
+impl Long {
+    fn new(at: usize, state: State, kind: Kind, hash: Hash, most: usize, old: Option<usize>, len: Option<usize>) -> Result<Long, Error>
+        ensures { (it : _) → result ≡ Ok it → specs.IsSound it × specs.Wrote it [] }
+    {
+        let Some(stream) = Stream::new(at) else { return Err(Error::NoMemory) };
+        Ok(Long {
+            stream, state, asked: Asked::Nothing, hash, kind, most, old, window: Vec::new(), window_at: 0, head: Vec::new(), len, done: 0,
+            out: Vec::new(), is_out: false, check: None,
+        })
+    }
+
+    /// The object in a file of its own. `Invalid` comes later if it is of another kind.
+    pub fn loose(kind: Kind, hash: Hash, most: usize) -> Result<Long, Error>
+        ensures { (it : _) → result ≡ Ok it → specs.IsSound it × specs.Wrote it [] }
+    {
+        Long::new(0, State::Front, kind, hash, most, None, None)
+    }
+
+    /// An object that is whole in a pack. Its stream begins at `at`, and it has `len` bytes.
+    pub fn whole(at: usize, len: usize, kind: Kind, hash: Hash, most: usize) -> Result<Long, Error>
+        ensures { (it : _) → result ≡ Ok it → specs.IsSound it × specs.Wrote it [] }
+    {
+        if len > most {
+            return Err(Error::TooLong);
+        }
+        Long::new(at, State::Front, kind, hash, most, None, Some(len))
+    }
+
+    /// An object that is the difference to one with `old` bytes. The difference begins at `at` of a pack.
+    pub fn difference(at: usize, old: usize, kind: Kind, hash: Hash, most: usize) -> Result<Long, Error>
+        ensures { (it : _) → result ≡ Ok it → specs.IsSound it × specs.Wrote it [] }
+    {
+        Long::new(at, State::Front, kind, hash, most, Some(old), None)
+    }
+
+    /// The bytes to write after `Next::Write`.
+    pub fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now.out }
+    {
+        &self.out
+    }
+
+    /// How many bytes the object has. None if that isn't known yet.
+    pub fn len(&self) -> Option<usize> {
+        self.len
+    }
+
+    /// Takes what it asked for, nothing at first, and says what is next. After an error it is over.
+    pub fn next(&mut self, got: Vec<u8>) -> Result<Next, Error>
+        requires { specs.IsSound self.old }
+        ensures { specs.IsSound self.new }
+        ensures writes {
+            (before : List ℕ) → specs.Wrote self.old before → result ≡ Ok types.long-Next.Write → specs.Wrote self.new (before ++ self.new.out)
+        }
+        ensures waits {
+            (before : List ℕ) (it : _) → specs.Wrote self.old before → result ≡ Ok it → it ≢ types.long-Next.Write → specs.Wrote self.new before
+        }
+    {
+        let next = self.next_unchecked(got)?;
+        if self.check.is_none() {
+            if let Some(len) = self.len {
+                self.check = Some(checked_from(self.hash, self.kind, len)?);
+            }
+        }
+        if let Next::Write = next {
+            let Some(check) = &mut self.check else { return Err(Error::Invalid) };
+            if !check.update(&self.out) {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(next)
+    }
+
+    /// The same for an object that only the next one is a difference to: it doesn't count for [`Long::is`], which saves the time for the hash.
+    pub fn next_unchecked(&mut self, got: Vec<u8>) -> Result<Next, Error>
+        requires { specs.IsSound self.old }
+        ensures { specs.IsSound self.new }
+        ensures same { self.new.check ≡ self.old.check }
+    {
+        match self.asked {
+            Asked::Nothing => {}
+            Asked::File => self.stream.give(got),
+            Asked::Old(len) => {
+                if got.len() != len {
+                    return Err(Error::Invalid);
+                }
+                self.window = got;
+            }
+        }
+        self.asked = Asked::Nothing;
+        if self.is_out {
+            self.out.clear();
+            self.is_out = false;
+        }
+        for _ in 0..STEPS {
+            match self.step()? {
+                Step::On => {}
+                Step::Need => {
+                    self.asked = Asked::File;
+                    return Ok(Next::Read(self.stream.loaded.wanted, PART));
+                }
+                Step::Old(at) => {
+                    let left = self.old.unwrap_or(0).saturating_sub(at);
+                    let len = if left < PART { left } else { PART };
+                    self.window_at = at;
+                    self.asked = Asked::Old(len);
+                    return Ok(Next::Old(at, len));
+                }
+                Step::Write => {
+                    self.is_out = true;
+                    return Ok(Next::Write);
+                }
+                Step::End => return Ok(Next::End),
+            }
+        }
+        Ok(Next::Again)
+    }
+
+    /// Whether the object is whole and has this id.
+    pub fn is(self, id: &Id) -> bool
+        ensures {
+            (all : List ℕ) → specs.Wrote self all → result ≡ true → specs.HasId id.now all
+        }
+    {
+        match (self.state, self.check) {
+            (State::End, Some(check)) => check.is(id),
+            _ => false,
+        }
+    }
+
+    /// Whether the whole object was read, and it looks like part of a collision attack on SHA-1. Then `is` says false.
+    pub fn is_attacked(&self) -> bool {
+        match (self.state, self.check) {
+            (State::End, Some(check)) => check.is_attacked(),
+            _ => false,
+        }
+    }
+
+    fn step(&mut self) -> Result<Step, Error>
+        requires { specs.IsSound self.old }
+        ensures { specs.IsSound self.new }
+        ensures same { self.new.check ≡ self.old.check }
+    {
+        if self.out.len() >= PART {
+            return Ok(Step::Write);
+        }
+        match self.state {
+            State::Front => {
+                if !self.stream.open()? {
+                    return Ok(Step::Need);
+                }
+                self.state = match (self.old, self.len) {
+                    (Some(_), _) => State::Length(false, 9, 1, 0),
+                    (None, Some(len)) => State::Add(len),
+                    (None, None) => State::Head,
+                };
+            }
+            State::Head => match self.stream.byte()? {
+                Byte::Need => return Ok(Step::Need),
+                Byte::End => return Err(Error::Invalid),
+                Byte::Is(c) => {
+                    if self.head.len() >= HEAD_MOST {
+                        return Err(Error::Invalid);
+                    }
+                    if !append(&mut self.head, &[c]) {
+                        return Err(Error::NoMemory);
+                    }
+                    if c == 0 {
+                        let Some((kind, len)) = read_head(&self.head) else { return Err(Error::Invalid) };
+                        if kind != self.kind {
+                            return Err(Error::Invalid);
+                        }
+                        self.begin(len)?;
+                        self.state = State::Add(len);
+                    }
+                }
+            },
+            State::Length(is_second, left, scale, sum) => match self.stream.byte()? {
+                Byte::Need => return Ok(Step::Need),
+                Byte::End => return Err(Error::Invalid),
+                Byte::Is(c) => {
+                    let sum = sum.saturating_add(((c % 128) as usize).saturating_mul(scale));
+                    if c >= 128 {
+                        if left <= 1 {
+                            return Err(Error::Invalid);
+                        }
+                        self.state = State::Length(is_second, left - 1, scale.saturating_mul(128), sum);
+                    } else if is_second {
+                        self.begin(sum)?;
+                        self.state = State::Op;
+                    } else {
+                        if self.old != Some(sum) {
+                            return Err(Error::Invalid);
+                        }
+                        self.state = State::Length(true, 9, 1, 0);
+                    }
+                }
+            },
+            State::Op => match self.stream.byte()? {
+                Byte::Need => return Ok(Step::Need),
+                Byte::End => self.state = State::Last,
+                Byte::Is(0) => return Err(Error::Invalid),
+                Byte::Is(op) => if op >= 128 {
+                    self.state = State::Field(op, 7, 0, 0);
+                } else {
+                    self.make(op as usize)?;
+                    self.state = State::Add(op as usize);
+                },
+            },
+            State::Field(bits, left, at, len) => {
+                if left == 0 {
+                    let len = if len == 0 { 65536 } else { len };
+                    if at.saturating_add(len) > self.old.unwrap_or(0) {
+                        return Err(Error::Invalid);
+                    }
+                    self.make(len)?;
+                    self.state = State::Copy(at, len);
+                    return Ok(Step::On);
+                }
+                let mut n: usize = 0;
+                if bits % 2 == 1 {
+                    n = match self.stream.byte()? {
+                        Byte::Need => return Ok(Step::Need),
+                        Byte::End => return Err(Error::Invalid),
+                        Byte::Is(c) => c as usize,
+                    };
+                }
+                // Four bytes for the place, and three for the length, the lowest first.
+                let (at, len) = match left {
+                    7 => (at.saturating_add(n), len),
+                    6 => (at.saturating_add(n * 256), len),
+                    5 => (at.saturating_add(n * 65536), len),
+                    4 => (at.saturating_add(n * 16777216), len),
+                    3 => (at, len.saturating_add(n)),
+                    2 => (at, len.saturating_add(n * 256)),
+                    _ => (at, len.saturating_add(n * 65536)),
+                };
+                self.state = State::Field(bits / 2, left - 1, at, len);
+            }
+            State::Copy(at, len) => {
+                if len == 0 {
+                    self.state = State::Op;
+                    return Ok(Step::On);
+                }
+                let Some(skip) = at.checked_sub(self.window_at) else { return Ok(Step::Old(at)) };
+                let Some((_, there)) = self.window.split_at_checked(skip) else { return Ok(Step::Old(at)) };
+                if there.is_empty() {
+                    return Ok(Step::Old(at));
+                }
+                let n = there.len().min(len).min(PART.saturating_sub(self.out.len()));
+                let Some((there, _)) = there.split_at_checked(n) else { return Err(Error::Invalid) };
+                if !append(&mut self.out, there) {
+                    return Err(Error::NoMemory);
+                }
+                self.state = State::Copy(at.saturating_add(n), len.saturating_sub(n));
+            }
+            State::Add(len) => {
+                if len == 0 {
+                    self.state = if self.old.is_some() { State::Op } else { State::Last };
+                    return Ok(Step::On);
+                }
+                let most = len.min(PART.saturating_sub(self.out.len()));
+                match self.stream.take(&mut self.out, most)? {
+                    None => return Ok(Step::Need),
+                    Some(0) => return Err(Error::Invalid),
+                    Some(n) => self.state = State::Add(len.saturating_sub(n)),
+                }
+            }
+            State::Last => {
+                match self.stream.fill()? {
+                    None => return Ok(Step::Need),
+                    Some(0) => {}
+                    Some(_) => return Err(Error::Invalid),
+                }
+                if self.old.is_some() && self.len != Some(self.done) {
+                    return Err(Error::Invalid);
+                }
+                self.state = State::End;
+            }
+            State::End => return Ok(if self.out.is_empty() { Step::End } else { Step::Write }),
+        }
+        Ok(Step::On)
+    }
+
+    /// Now it is known how long the object is.
+    fn begin(&mut self, len: usize) -> Result<(), Error>
+        ensures { (self.new.stream ≡ self.old.stream) × (self.new.check ≡ self.old.check) }
+    {
+        if len > self.most {
+            return Err(Error::TooLong);
+        }
+        self.len = Some(len);
+        Ok(())
+    }
+
+    /// Now so many bytes more are on their way.
+    fn make(&mut self, len: usize) -> Result<(), Error>
+        ensures { (self.new.stream ≡ self.old.stream) × (self.new.check ≡ self.old.check) }
+    {
+        self.done = self.done.saturating_add(len);
+        match self.len {
+            Some(most) if self.done <= most => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+/// How long a loose object is, from the first 4096 bytes of its file, or all of them if there are fewer.
+///
+/// None says only that it doesn't show there, not that the file is damaged: a stream may begin with many empty blocks. With less than 4096 bytes of
+/// a longer file it is often None, since the inflater takes the last 1024 bytes for the end of the stream.
+pub fn loose_len(front: Vec<u8>) -> Option<usize> {
+    let mut stream = Stream::new(0)?;
+    stream.give(front);
+    // There may be more, but this has to be enough.
+    stream.loaded.is_end = true;
+    if !stream.open().ok()? {
+        return None;
+    }
+    let mut head = Vec::new();
+    for _ in 0..HEAD_MOST {
+        match stream.byte().ok()? {
+            Byte::Is(c) => {
+                if !append(&mut head, &[c]) {
+                    return None;
+                }
+                if c == 0 {
+                    let (_, len) = read_head(&head)?;
+                    return Some(len);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn checked_from(hash: Hash, kind: Kind, len: usize) -> Result<Check, Error>
+    ensures { (it : _) → result ≡ Ok it → specs.Hashed it [] }
+{
+    match Check::new(hash, kind, len) {
+        Some(it) => Ok(it),
+        None => Err(Error::NoMemory),
+    }
+}
