@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The jobs: ping, timing connections, traceroute, and the search for the path's MTU. Each says on every `turn` what there is to
+//! tell next.
+
+use crate::wire::{now, Heard, Way, Wire};
+use probing::{Flight, Search, Slot, Trace, What};
+
+/// How long to wait between two probes of a trace or a search, so that routers don't drop them as too many: 5 ms.
+const GAP: u64 = 5000;
+/// How often a size is tried before it counts as too large.
+const TRIES: u32 = 3;
+/// How many routers may pass a probe on that isn't meant to end on the way.
+const FAR: u8 = 64;
+
+/// What there is to tell.
+#[derive(Clone, Copy, Drop)]
+pub enum Turn {
+    /// What became of this probe, or of all of this hop. They come in order.
+    Settled(u32),
+    /// The program's own descriptor has something to read, or ended.
+    Other,
+    Over,
+    /// The system can't wait for answers.
+    Broken,
+}
+
+/// The time until `end`.
+fn until(end: u64, now: u64) -> u64 {
+    end.saturating_sub(now)
+}
+
+/// Ping: a number of probes at a steady pace. Over TCP it times connections.
+#[derive(Drop)]
+pub struct Pinging {
+    pub flight: Flight,
+    pub count: u32,
+    pub interval: u64,
+    pub patience: u64,
+    pub size: usize,
+    next_at: u64,
+    told: u32,
+}
+
+/// The same with TCP.
+pub type Connecting = Pinging;
+
+impl Pinging {
+    /// `count` probes of `size` bytes, one every `interval` microseconds, each of which is lost if no answer comes in
+    /// `patience`.
+    pub fn new(count: u32, interval: u64, patience: u64, size: usize) -> Pinging {
+        Pinging { flight: Flight::new(), count, interval, patience, size, next_at: 0, told: 0 }
+    }
+
+    /// Goes on until there is something to tell, or until `other` has something to read.
+    pub fn turn(&mut self, wire: &mut Wire, other: Option<u32>) -> Turn
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        loop {
+            let at = now();
+            self.flight.expire(at, self.patience);
+            match self.flight.slots.get(self.told as usize) {
+                Some(Slot::Waiting(_)) => {}
+                Some(_) => {
+                    let number = self.told;
+                    self.told = number.saturating_add(1);
+                    return Turn::Settled(number);
+                }
+                None => if self.told >= self.count {
+                    return Turn::Over;
+                },
+            }
+            let sent = self.flight.slots.len();
+            let more = sent < self.count as usize;
+            let mut end = match self.flight.oldest() {
+                Some(first) => first.saturating_add(self.patience),
+                None => at.saturating_add(1_000_000),
+            };
+            if more && at >= self.next_at {
+                if wire.has_room(&self.flight) {
+                    if let Some(number) = self.flight.send(at) {
+                        self.next_at = at.saturating_add(self.interval);
+                        if let Some(what) = wire.send(number, FAR, self.size) {
+                            self.flight.answered(number, at, &[0; 16], what, None);
+                        }
+                        continue;
+                    }
+                }
+            } else if more && self.next_at < end {
+                end = self.next_at;
+            }
+            match wire.hear(until(end, at), other) {
+                Heard::Answer { number, at, from, what, left } => {
+                    self.flight.answered(number, at, &from, what, left);
+                }
+                Heard::Other => return Turn::Other,
+                Heard::Nothing => {}
+                Heard::Broken => return Turn::Broken,
+            }
+        }
+    }
+}
+
+/// Traceroute. `Turn::Settled` has the hop, whose probes are the slots of `trace.flight()` from `(hop - 1) * trace.tries`.
+#[derive(Drop)]
+pub struct Tracing {
+    pub trace: Trace,
+    pub patience: u64,
+    pub size: usize,
+    next_at: u64,
+}
+
+impl Tracing {
+    pub fn new(trace: Trace, patience: u64, size: usize) -> Tracing {
+        Tracing { trace, patience, size, next_at: 0 }
+    }
+
+    /// Goes on until there is something to tell, or until `other` has something to read.
+    pub fn turn(&mut self, wire: &mut Wire, other: Option<u32>) -> Turn
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        loop {
+            let at = now();
+            self.trace.expire(at, self.patience);
+            if let Some(hop) = self.trace.ready() {
+                return Turn::Settled(hop);
+            }
+            if self.trace.is_over() {
+                return Turn::Over;
+            }
+            let mut end = match self.trace.flight().oldest() {
+                Some(first) => first.saturating_add(self.patience),
+                None => at.saturating_add(GAP),
+            };
+            if at >= self.next_at {
+                if wire.has_room(self.trace.flight()) {
+                    if let Some((number, hop)) = self.trace.next(at) {
+                        self.next_at = at.saturating_add(GAP);
+                        if let Some(what) = wire.send(number, hop, self.size) {
+                            self.trace.answered(number, at, &[0; 16], what, None, false);
+                        }
+                        continue;
+                    }
+                }
+            } else if self.next_at < end {
+                end = self.next_at;
+            }
+            match wire.hear(until(end, at), other) {
+                Heard::Answer { number, at, from, what, left } => {
+                    self.trace.answered(number, at, &from, what, left, from == wire.to.bytes);
+                }
+                Heard::Other => return Turn::Other,
+                Heard::Nothing => {}
+                Heard::Broken => return Turn::Broken,
+            }
+        }
+    }
+}
+
+/// The search for the largest packet that gets through. `Turn::Settled` has a size, and `last` what became of it.
+#[derive(Drop)]
+pub struct Sizing {
+    pub search: Search,
+    pub flight: Flight,
+    pub patience: u64,
+    /// What became of the last size that was tried. Lost, if none of its probes was answered.
+    pub last: Slot,
+    /// Whether the least size got through. If not, there is no answer.
+    pub reached: bool,
+    size: u32,
+    tried: u32,
+    over: bool,
+}
+
+impl Sizing {
+    pub fn new(search: Search, patience: u64) -> Sizing {
+        Sizing { search, flight: Flight::new(), patience, last: Slot::Lost, reached: false, size: search.fits, tried: 0, over: false }
+    }
+
+    /// Goes on until there is something to tell, or until `other` has something to read.
+    pub fn turn(&mut self, wire: &mut Wire, other: Option<u32>) -> Turn
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        loop {
+            if self.over {
+                return Turn::Over;
+            }
+            let at = now();
+            self.flight.expire(at, self.patience);
+            let slot = match self.flight.slots.last() {
+                Some(slot) => *slot,
+                None => Slot::Lost,
+            };
+            let settled = match slot {
+                Slot::Waiting(sent) => {
+                    match wire.hear(until(sent.saturating_add(self.patience), at), other) {
+                        Heard::Answer { number, at, from, what, left } => {
+                            self.flight.answered(number, at, &from, what, left);
+                        }
+                        Heard::Other => return Turn::Other,
+                        Heard::Nothing => {}
+                        Heard::Broken => return Turn::Broken,
+                    }
+                    continue;
+                }
+                Slot::Lost => self.tried >= TRIES,
+                Slot::Done(_) => self.tried > 0,
+            };
+            if settled {
+                let size = self.size;
+                self.enter(slot);
+                return Turn::Settled(size);
+            }
+            let Some(number) = self.flight.send(at) else { return Turn::Broken };
+            self.tried = self.tried.saturating_add(1);
+            if let Some(what) = wire.send(number, FAR, self.size as usize) {
+                self.flight.answered(number, at, &[0; 16], what, None);
+            }
+        }
+    }
+
+    /// Enters what became of a size, and picks the next.
+    fn enter(&mut self, slot: Slot) {
+        self.last = slot;
+        self.tried = 0;
+        let (passed, says) = match slot {
+            Slot::Done(reply) => match reply.what {
+                What::Reply => (true, 0),
+                What::TooBig(says) => (false, says),
+                // The path itself is broken.
+                _ => {
+                    self.over = true;
+                    return;
+                }
+            },
+            _ => (false, 0),
+        };
+        if !self.reached {
+            self.reached = passed;
+            self.over = !passed;
+        } else if passed {
+            self.search.passed(self.size);
+        } else {
+            self.search.refused(self.size, says);
+        }
+        match self.search.next() {
+            Some(size) => self.size = size,
+            None => self.over = true,
+        }
+    }
+}

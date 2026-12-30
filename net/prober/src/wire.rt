@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Sends one probe, and waits for one answer.
+
+use dnsclient::Address;
+use probing::{Flight, Probe, Run, Slot, What, Why};
+use std::os::linux as sys;
+
+/// The largest packet that can be sent: a jumbo frame.
+pub const PACKET_MOST: usize = 9216;
+/// The first port that UDP probes go to, where hardly anybody listens.
+pub const PORT: u16 = 33434;
+
+/// How many connections can be under way at once.
+const STREAMS: usize = 8;
+const NOBODY: u32 = 0xffff_ffff;
+const POLLIN: u8 = 1;
+const POLLOUT: u8 = 4;
+
+const EINTR: isize = -4;
+const EMSGSIZE: isize = -90;
+const ENOBUFS: isize = -105;
+const EINPROGRESS: isize = -115;
+
+/// What a probe is.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Way {
+    /// An ICMP echo request.
+    Echo,
+    /// A UDP datagram.
+    Datagram,
+    /// The first packet of a TCP connection.
+    Stream,
+}
+
+/// A connection that is under way.
+#[derive(Clone, Copy, Drop)]
+struct Stream {
+    fd: u32,
+    number: u16,
+    port: u16,
+    /// What `connect` said at once: 0 for nothing yet.
+    said: u32,
+}
+
+const NO_STREAM: Stream = Stream { fd: NOBODY, number: 0, port: 0, said: 0 };
+
+/// The sockets of one job.
+#[derive(Drop)]
+pub struct Wire {
+    pub way: Way,
+    pub to: Address,
+    /// TCP probes go to this port, and UDP probes to this one and those after it.
+    pub port: u16,
+    run: Run,
+    raw: Option<u32>,
+    datagram: Option<u32>,
+    own_port: u16,
+    streams: [Stream; STREAMS],
+}
+
+/// What came.
+#[derive(Clone, Copy, Drop)]
+pub enum Heard {
+    Answer { number: u16, at: u64, from: [u8; 16], what: What, left: Option<u8> },
+    /// The program's own descriptor has something to read, or ended.
+    Other,
+    Nothing,
+    /// The system can't wait.
+    Broken,
+}
+
+/// The monotonic clock, in microseconds.
+pub fn now() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    sys::clock_gettime(1, &mut time);
+    let seconds = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let nanoseconds = u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]);
+    seconds.wrapping_mul(1_000_000).wrapping_add(nanoseconds / 1000)
+}
+
+/// Whether a descriptor is a raw socket.
+fn is_raw(fd: u32) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut kind = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    // SOL_SOCKET and SO_TYPE give SOCK_RAW.
+    sys::getsockopt_type(fd, 1, 3, &mut kind, &mut length) == 0 && kind[0] == 3
+}
+
+/// The raw sockets that the program was started with: for ICMP and for ICMPv6, among the descriptors from 3 to 7.
+pub fn raw_sockets() -> (Option<u32>, Option<u32>)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut v4 = None;
+    let mut v6 = None;
+    for fd in 3..8u32 {
+        if is_raw(fd) {
+            let mut address = [0u8; 128];
+            let mut length = [128u8, 0, 0, 0];
+            if sys::getsockname(fd, &mut address, &mut length) == 0 {
+                match address[0] {
+                    2 => if v4.is_none() {
+                        v4 = Some(fd);
+                    },
+                    10 => if v6.is_none() {
+                        v6 = Some(fd);
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    (v4, v6)
+}
+
+/// The port of a socket of ours. 0 if it has none.
+fn port_of(fd: u32) -> u16
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut address = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    if sys::getsockname(fd, &mut address, &mut length) != 0 {
+        return 0;
+    }
+    u16::from_be_bytes([address[2], address[3]])
+}
+
+fn limit_hops(fd: u32, v6: bool, hops: u8) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let value = [hops, 0, 0, 0];
+    let done = if v6 {
+        sys::setsockopt_ipv6_unicast_hops(fd, 41, 16, Some(&value), 4)
+    } else {
+        sys::setsockopt_ip_ttl(fd, 0, 2, Some(&value), 4)
+    };
+    done == 0
+}
+
+fn close(fd: u32)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if fd != NOBODY {
+        unsafe {
+            sys::close(fd);
+        }
+    }
+}
+
+/// `connect` or `sendto`, by whether there is a message.
+fn send_to(fd: u32, to: &Address, port: u16, message: Option<&[u8]>) -> isize
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let p = port.to_be_bytes();
+    let b = to.bytes;
+    if to.v6 {
+        let place = [
+            10u8, 0, p[0], p[1], 0, 0, 0, 0, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
+            b[12], b[13], b[14], b[15], 0, 0, 0, 0,
+        ];
+        return match message {
+            Some(m) => sys::sendto(fd, m, 0x40, Some(&place), 28),
+            None => sys::connect(fd, Some(&place), 28),
+        };
+    }
+    let place = [2u8, 0, p[0], p[1], b[0], b[1], b[2], b[3], 0, 0, 0, 0, 0, 0, 0, 0];
+    match message {
+        Some(m) => sys::sendto(fd, m, 0x40, Some(&place), 16),
+        None => sys::connect(fd, Some(&place), 16),
+    }
+}
+
+/// What an error of the system means for a probe.
+fn meaning(error: u32) -> What {
+    match error {
+        111 => What::Unreachable(Why::Port),
+        101 => What::Unreachable(Why::Network),
+        113 => What::Unreachable(Why::Host),
+        13 => What::Unreachable(Why::Prohibited),
+        1 => What::Unreachable(Why::Prohibited),
+        _ => What::Unsent,
+    }
+}
+
+impl Wire {
+    /// The sockets for probes of one kind to one address. `raw` is the raw socket for its family. None if one is needed and
+    /// isn't there, or if there are no random bytes.
+    pub fn new(way: Way, to: Address, port: u16, raw: Option<u32>) -> Option<Wire>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut dice = [0u8; 10];
+        if sys::getrandom(&mut dice, 0) != 10 {
+            return None;
+        }
+        let run = Run {
+            id: u16::from_be_bytes([dice[0], dice[1]]),
+            token: [dice[2], dice[3], dice[4], dice[5], dice[6], dice[7], dice[8], dice[9]],
+        };
+        if raw.is_none() && way != Way::Stream {
+            return None;
+        }
+        let mut datagram = None;
+        if way == Way::Datagram {
+            // SOCK_DGRAM | SOCK_CLOEXEC
+            let fd = sys::socket(if to.v6 { 10 } else { 2 }, 0x80002, 17);
+            if fd < 0 || fd > 0x7fff_ffff {
+                return None;
+            }
+            datagram = Some(fd as u32);
+        }
+        Some(Wire { way, to, port, run, raw, datagram, own_port: 0, streams: [NO_STREAM; STREAMS] })
+    }
+
+    /// Closes what this opened. The raw socket stays open.
+    pub fn close(self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        if let Some(fd) = self.datagram {
+            close(fd);
+        }
+        for stream in self.streams {
+            close(stream.fd);
+        }
+    }
+
+    /// Closes the connections that nobody waits for any more, and says whether another probe can go out.
+    pub fn has_room(&mut self, flight: &Flight) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        if self.way != Way::Stream {
+            return true;
+        }
+        let mut room = false;
+        for k in 0..STREAMS {
+            let stream = self.streams[k];
+            if stream.fd != NOBODY {
+                if let Some(Slot::Waiting(_)) = flight.slots.get(stream.number as usize) {
+                    continue;
+                }
+                close(stream.fd);
+                self.streams[k] = NO_STREAM;
+            }
+            room = true;
+        }
+        room
+    }
+
+    /// Sends probe `number`, which routers may pass on `hops` times. `size` is that of the whole packet with its headers, but
+    /// a TCP probe has the system's own size. What went wrong comes back if it can't be sent.
+    pub fn send(&mut self, number: u16, hops: u8, size: usize) -> Option<What>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let head: usize = if self.to.v6 { 40 } else { 20 };
+        let room = [0u8; PACKET_MOST];
+        let mut message = room;
+        let long = if size > PACKET_MOST { PACKET_MOST } else { size }.saturating_sub(head);
+        let sent = match self.way {
+            Way::Stream => return self.connect(number, hops),
+            Way::Echo => {
+                let long = if long < 16 { 16 } else { long };
+                let Some(fd) = self.raw else { return Some(What::Unsent) };
+                let Some(m) = message.get_mut(..long) else { return Some(What::Unsent) };
+                if !probing::echo(m, &self.run, number, self.to.v6) || !limit_hops(fd, self.to.v6, hops) {
+                    return Some(What::Unsent);
+                }
+                send_to(fd, &self.to, 0, Some(m))
+            }
+            Way::Datagram => {
+                let Some(fd) = self.datagram else { return Some(What::Unsent) };
+                let Some(m) = message.get(..long.saturating_sub(8)) else { return Some(What::Unsent) };
+                if !limit_hops(fd, self.to.v6, hops) {
+                    return Some(What::Unsent);
+                }
+                let sent = send_to(fd, &self.to, self.port.wrapping_add(number), Some(m));
+                if self.own_port == 0 {
+                    self.own_port = port_of(fd);
+                }
+                sent
+            }
+        };
+        if sent == EMSGSIZE {
+            return Some(What::TooBig(0));
+        }
+        // A queue that is full drops the packet, as a router would.
+        if sent < 0 && sent != ENOBUFS && sent > -4096 { Some(meaning((-sent) as u32)) } else { None }
+    }
+
+    fn connect(&mut self, number: u16, hops: u8) -> Option<What>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        for k in 0..STREAMS {
+            if self.streams[k].fd == NOBODY {
+                // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+                let fd = sys::socket(if self.to.v6 { 10 } else { 2 }, 0x80801, 6);
+                if fd < 0 || fd > 0x7fff_ffff {
+                    return Some(What::Unsent);
+                }
+                let fd = fd as u32;
+                if !limit_hops(fd, self.to.v6, hops) {
+                    close(fd);
+                    return Some(What::Unsent);
+                }
+                let said = send_to(fd, &self.to, self.port, None);
+                if said != 0 && said != EINPROGRESS {
+                    close(fd);
+                    return Some(if said < 0 && said > -4096 { meaning((-said) as u32) } else { What::Unsent });
+                }
+                self.streams[k] = Stream { fd, number, port: port_of(fd), said: 0 };
+                return None;
+            }
+        }
+        Some(What::Unsent)
+    }
+
+    /// Waits for an answer, or for `other` to have something to read, for at most so many microseconds.
+    pub fn hear(&mut self, most: u64, other: Option<u32>) -> Heard
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let wait = most / 1000 + 1;
+        let wait = if wait > 60_000 { 60_000 } else { wait as u32 };
+        let a = match other { Some(fd) => fd, None => NOBODY }.to_le_bytes();
+        let b = match self.raw { Some(fd) => fd, None => NOBODY }.to_le_bytes();
+        let c = self.streams[0].fd.to_le_bytes();
+        let d = self.streams[1].fd.to_le_bytes();
+        let e = self.streams[2].fd.to_le_bytes();
+        let f = self.streams[3].fd.to_le_bytes();
+        let g = self.streams[4].fd.to_le_bytes();
+        let h = self.streams[5].fd.to_le_bytes();
+        let i = self.streams[6].fd.to_le_bytes();
+        let j = self.streams[7].fd.to_le_bytes();
+        // Ten of struct pollfd: a descriptor, the events that are asked for, and room for those that came. Linux skips -1.
+        let mut asked = [
+            a[0], a[1], a[2], a[3], POLLIN, 0, 0, 0, b[0], b[1], b[2], b[3], POLLIN, 0, 0, 0,
+            c[0], c[1], c[2], c[3], POLLOUT, 0, 0, 0, d[0], d[1], d[2], d[3], POLLOUT, 0, 0, 0,
+            e[0], e[1], e[2], e[3], POLLOUT, 0, 0, 0, f[0], f[1], f[2], f[3], POLLOUT, 0, 0, 0,
+            g[0], g[1], g[2], g[3], POLLOUT, 0, 0, 0, h[0], h[1], h[2], h[3], POLLOUT, 0, 0, 0,
+            i[0], i[1], i[2], i[3], POLLOUT, 0, 0, 0, j[0], j[1], j[2], j[3], POLLOUT, 0, 0, 0,
+        ];
+        let n = sys::poll(&mut asked, 10, wait);
+        if n < 0 {
+            return if n == EINTR { Heard::Nothing } else { Heard::Broken };
+        }
+        let at = now();
+        // Of an ICMP message about a connection the system tells the connection itself too, but without who sent it. The raw socket has it by
+        // then, so that one comes first.
+        for _ in 0..64 {
+            match self.read(at) {
+                Some(Heard::Nothing) => {}
+                Some(heard) => return heard,
+                None => break,
+            }
+        }
+        for k in 0..STREAMS {
+            if asked[16 + 8 * k + 6] != 0 {
+                let stream = self.streams[k];
+                self.streams[k] = NO_STREAM;
+                let what = answer_of(stream.fd);
+                close(stream.fd);
+                // Only these two can't have come from anyone else.
+                let from = if what == What::Reply || what == What::Unreachable(Why::Port) { self.to.bytes } else { [0; 16] };
+                return Heard::Answer { number: stream.number, at, from, what, left: None };
+            }
+        }
+        if asked[6] != 0 { Heard::Other } else { Heard::Nothing }
+    }
+
+    /// The next packet that the raw socket has, or None. `Heard::Nothing` if it answers no probe of ours.
+    fn read(&mut self, at: u64) -> Option<Heard>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let fd = self.raw?;
+        let mut packet = [0u8; 2048];
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        // MSG_DONTWAIT
+        let n = sys::recvfrom(fd, &mut packet, 0x40, &mut address, &mut length);
+        if n <= 0 {
+            return None;
+        }
+        Some(match self.understand(packet.get(..n as usize)?, &address, at) {
+            Some(heard) => heard,
+            None => Heard::Nothing,
+        })
+    }
+
+    /// What a packet from this address answers, if that is a probe of ours.
+    fn understand(&self, packet: &[u8], address: &[u8; 128], at: u64) -> Option<Heard> {
+        let mut from = [0u8; 16];
+        if self.to.v6 {
+            for k in 0..16 {
+                from[k] = address[8 + k];
+            }
+        } else {
+            for k in 0..4 {
+                from[k] = address[4 + k];
+            }
+        }
+        let answer = probing::answer(packet, self.to.v6, &self.run, &self.to.bytes, &from)?;
+        let number = match answer.probe {
+            Probe::Echo(sequence) => if self.way == Way::Echo { sequence } else { return None },
+            Probe::Ports(17, own, port) => {
+                if self.way != Way::Datagram || own != self.own_port {
+                    return None;
+                }
+                port.wrapping_sub(self.port)
+            }
+            Probe::Ports(_, own, port) => {
+                if port != self.port {
+                    return None;
+                }
+                let mut number = None;
+                for stream in self.streams {
+                    if stream.fd != NOBODY && stream.port == own {
+                        number = Some(stream.number);
+                    }
+                }
+                number?
+            }
+        };
+        Some(Heard::Answer { number, at, from, what: answer.what, left: answer.left })
+    }
+}
+
+/// How an attempt to connect ended.
+fn answer_of(fd: u32) -> What
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut error = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    // SOL_SOCKET and SO_ERROR
+    if sys::getsockopt_error(fd, 1, 4, &mut error, &mut length) != 0 {
+        return What::Unsent;
+    }
+    let error = u32::from_le_bytes([error[0], error[1], error[2], error[3]]);
+    if error == 0 { What::Reply } else { meaning(error) }
+}
