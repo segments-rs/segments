@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! gzip (RFC 1952): read a file's data back, and write data as a gzip file, in memory or in pieces.
+//!
+//! `read` gives a file's data and never more than a limit, since a few bytes of gzip can stand for a thousand times as
+//! many. `read_into` does it in your own buffer, and `member` reads one part of a file with its header. `write` adds a
+//! gzip file to a `Vec`. A file may be several gzip files, one after another, and its data is then theirs together.
+//!
+//! The format is written down in `specs/Format.antt`, and it is proved that a file's data is read exactly as that says,
+//! that every other file is refused, and that what is written reads back as the same header and data. The checksums
+//! are compared, and so is the length. How small `write` makes a file isn't specified, only that it is hardly larger
+//! than the data.
+//!
+//! Strict means: no reserved bits, no wrong header checksum, and nothing after the last member, not even zeros.
+//!
+//! **Neither the file nor its data has to fit in memory.** A `Reader` takes the file from any `Source`, such as an open
+//! file or a connection, and gives the data in pieces. It needs about 300 KB. The data comes before its checksum is
+//! known, so don't trust any of it until `next` gives 0. It refuses a header of 1 MiB or more. A `Writer` takes data
+//! in pieces and adds to a `Vec` that you may empty into a file at any time:
+//!
+//! ```
+//! let mut writer = Writer::new(Header::PLAIN, 6)?;
+//! writer.add(piece, &mut out)?;
+//! writer.finish(&mut out)?;
+//! ```
+//!
+//! It makes one gzip file for each MiB of data, one after another, which is at most about 0.4% larger than one for all.
+//! `gzip` and most libraries read these as one file, but some programs, browsers among them, stop after the first.
+//! Data of 1 MiB or less gives the same file as `write`.
+//!
+//! DEFLATE is proved too: `read_into` and `member` use that of Rattle's own zlib example, `read` and a `Reader` use
+//! `inflater`, and writing uses `deflater`. The example sets no limit on system calls, so a program that proves which
+//! calls it makes can use all of this crate but `read_into` and `member`. **Writing may abort when memory runs out**, for
+//! the compressor's tables.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod header;
+mod members;
+mod reader;
+mod write;
+mod writer;
+
+#[cfg(test)]
+mod tests;
+
+use byte_source::{Bytes, Fault};
+use members::Members;
+
+pub use crc32::{crc32, crc32_more};
+pub use header::{Header, header};
+pub use reader::Reader;
+pub use write::write;
+pub use writer::Writer;
+
+/// Why there is no result.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// It isn't gzip, it was cut short or changed, or something follows it. For `write`: the header can't be written.
+    Invalid,
+    /// The data has more bytes than there is room for. The file may be invalid too, further on.
+    TooLong,
+    /// There is no memory for the result.
+    NoMemory,
+    /// The source gave nothing. Nothing is lost, so a `Reader` may be asked again.
+    Unread(Fault),
+}
+
+/// A member that was read.
+#[derive(Clone, Copy, Drop)]
+pub struct Member<'a> {
+    pub header: Header<'a>,
+    /// How many bytes of data it has.
+    pub len: usize,
+    /// What follows it in the file: nothing, or the next member.
+    pub rest: &'a [u8],
+}
+
+/// Reads the member at the front of `input`. Its data goes to the start of `out`, and the rest of `out` may change.
+pub fn member<'a>(input: &'a [u8], out: &mut [u8]) -> Result<Member<'a>, Error>
+    ensures { specs.ReadsMember input.now out.new result }
+{
+    let Some((header, body)) = header(input) else {
+        return Err(Error::Invalid)
+    };
+    let (len, used) = match codec::inflate(body, out) {
+        Ok(counts) => counts,
+        Err(codec::Error::Invalid) => return Err(Error::Invalid),
+        Err(codec::Error::TooSmall) => return Err(Error::TooLong),
+    };
+    let trailer = body.split_at(used).1;
+    if trailer.len() < 8 {
+        return Err(Error::Invalid);
+    }
+    let (sums, rest) = trailer.split_at(8);
+    let crc = crc32(out.split_at(len).0);
+    if u32::from_le_bytes([sums[0], sums[1], sums[2], sums[3]]) != crc
+        || u32::from_le_bytes([sums[4], sums[5], sums[6], sums[7]]) != (len % (1 << 32)) as u32
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(Member { header, len, rest })
+}
+
+/// Reads a whole file. Its data goes to the start of `out`, and this returns how many bytes it is. The rest of `out`
+/// may change, and all of it if there is an error.
+pub fn read_into(file: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures { specs.ReadsFile file.now out.new result }
+{
+    let mut rest = file;
+    let mut end = 0;
+    'members: loop {
+        let found = member(rest, out.split_at_mut(end).1)?;
+        end += found.len;
+        rest = found.rest;
+        if rest.len() == 0 {
+            return Ok(end);
+        }
+    }
+}
+
+/// How long the data probably is, from the last four bytes of the file. It is right for a file with one member and less
+/// than 4 GiB of data, and only a guess otherwise.
+fn guess(file: &[u8]) -> usize {
+    if file.len() < 4 {
+        return 0;
+    }
+    let last = file.split_at(file.len() - 4).1;
+    u32::from_le_bytes([last[0], last[1], last[2], last[3]]) as usize
+}
+
+/// No DEFLATE stream gives more bytes than this for each of its own.
+const MOST_RATIO: usize = 1032;
+
+/// Reads a whole file whose data has at most `limit` bytes. Memory for the result is asked for as it is needed, and
+/// never for more than `limit` bytes.
+///
+/// ```
+/// match gzip::read(&file, 16 << 20) {
+///     Ok(data) => ..,
+///     Err(_) => ..,
+/// }
+/// ```
+pub fn read(file: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    ensures { specs.ReadsWithin limit file.now result }
+{
+    let mut data = Vec::new();
+    let Some(mut members) = Members::new(usize::MAX) else {
+        return Err(Error::NoMemory)
+    };
+    let mut source = Bytes::new(file);
+    if data.try_reserve(guess(file).min(file.len().saturating_mul(MOST_RATIO)).min(limit)).is_err() {
+        return Err(Error::NoMemory);
+    }
+    'pieces: loop {
+        let n = members.fill(&mut source)?;
+        if n == 0 {
+            return Ok(data);
+        }
+        if n > limit - data.len() {
+            return Err(Error::TooLong);
+        }
+        if data.try_extend_from_copies(members.waiting()).is_err() {
+            return Err(Error::NoMemory);
+        }
+        members.consume(n);
+    }
+}
