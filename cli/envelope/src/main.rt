@@ -1,0 +1,827 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `envelope`: encrypts a document so that only the owners of some certificates can read it, and decrypts what others encrypted for
+//! a key. It does that for Ukrainian keys (DSTU 4145), in the format that Ukrainian programs use, and for RSA and elliptic-curve keys
+//! with AES.
+//!
+//! `seal` first looks at whose certificate each one is: an authority that the trust bundle confirms has to vouch for it, or one that
+//! `--root` names. `--store` takes the bundle's signed updates too. **Whether a certificate was taken back it doesn't know.**
+//!
+//! **What is encrypted isn't signed.** Nothing shows who made it, or whether it was changed on its way. Sign it first, with `sign`.
+//!
+//! It never changes a file, and only writes new ones. What `open` writes only the user's own account can read. It exits with 0 if it did what it was asked, 1 if not, and 2 if the command line
+//! is wrong.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`). It never panics, whatever is in the files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Slot, Takes};
+use bundle::{Bundle, Purpose};
+use certificate::Certificate;
+use certpath::{Anchor, Rules};
+use enveloped::{usage, AesWrap, Enveloped, Fault, Name, Sender, Suite, To, Way, Wrap};
+use files::{read_input, write_all, NotWritten};
+use hashes::Hash;
+use pkcs8::Key;
+use signing::{complain, first_line, now, number, refuse, shares_no_input, take, unpack};
+use std::os::linux as sys;
+use text::Text;
+use update::Trust;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+/// How a complaint begins.
+const ME: &[u8] = b"envelope";
+/// What an encrypted file's name ends with.
+const ENDING: &[u8] = b".p7e";
+
+const HELP: usize = 0;
+const TO: usize = 1;
+const KEY: usize = 2;
+const PIN: usize = 3;
+const PASSWORD: usize = 4;
+const CERTIFICATE: usize = 5;
+const ROOT: usize = 6;
+const UNCHECKED: usize = 7;
+const GOST: usize = 8;
+const CBC: usize = 9;
+const OUT: usize = 10;
+const STORE: usize = 11;
+const KEYS: usize = 12;
+
+/// For `openat2`: a path is relative to the working directory. And what Linux says if it doesn't know that call, or if the file is there.
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const ENOSYS: isize = -38;
+const EEXIST: isize = -17;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-t", b"--to"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"seal: the certificate of somebody who shall be able to read it. Give it once for each of them, and for yourself" },
+    Opt { names: &[b"-k", b"--key"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"open: the key file: .p12, .pfx, Key-6.dat, .jks, PEM or DER" },
+    Opt { names: &[b"--pin-fd"], takes: Takes::Value(b"N"), check: Check::Number { least: 0, most: 1000 }, required: false, repeats: false, stops: false, help: b"open: the open file descriptor whose first line is the key file's password" },
+    Opt { names: &[b"-p", b"--password-file"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"open: the file whose first line is the password" },
+    Opt { names: &[b"-c", b"--certificate"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"seal: certificates of authorities on the way to a known one. open: the sender's, or your own, if it is needed" },
+    Opt { names: &[b"-r", b"--root"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"seal: certificates of authorities that you trust, instead of those in the trust bundle" },
+    Opt { names: &[b"--unchecked"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"seal: encrypt even if nobody known vouches for a certificate" },
+    Opt { names: &[b"--gost"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"seal, for Ukrainian keys: with GOST 34.311 and GOST 28147 and not with Kupyna and Kalyna, for programs that don't know those" },
+    Opt { names: &[b"--cbc"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"seal, for other keys: with AES in CBC mode and not in GCM, for programs that don't know that. It doesn't show changes" },
+    Opt { names: &[b"-o", b"--out"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the new file (seal: DOCUMENT.p7e. open: the name without .p7e)" },
+    Opt { names: &[b"-S", b"--store"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"seal: the file that `trustupdate` keeps, with signed updates of the trust bundle in this program" },
+    Opt { names: &[b"--keys"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"with --store: whose signatures count, a list of keys in place of the one in this program. Take it only from somebody whom you trust" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"ACTION", check: Check::OneOf(&[b"seal", b"open", b"show"]), required: true, repeats: false, help: b"seal: encrypt a file. open: decrypt one. show: say for whom one is encrypted and how, without a key" },
+    Positional { name: b"FILE", check: Check::Any, required: true, repeats: false, help: b"the file, or - for standard input" },
+];
+
+const COMMAND: Command = Command {
+    program: b"envelope",
+    summary: b"Encrypts documents for the owners of certificates, and decrypts them.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"envelope --help",
+};
+
+/// Says why a file can't be used. The answer is the exit code.
+fn fail(path: &[u8], why: &Fault) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Fault::Refused(why) = why {
+        refuse(ME, path, why);
+        return 1;
+    }
+    let mut text = Text::new();
+    text.visible(path);
+    text.add(b": ");
+    text.add(why.text());
+    complain(ME, &text.bytes, b"");
+    1
+}
+
+/// Reads all files that this option names. `None` after a complaint.
+fn all_of(m: &args::Matches, option: usize) -> Option<Vec<Vec<u8>>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = Vec::new();
+    for i in 0..m.len() {
+        let Some(found) = m.get(i) else { break };
+        if let Slot::Option(own) = found.slot {
+            if own == option && !take(ME, found.value, &mut out) {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Adds the certificates that can be read in some elements.
+fn read_certificates<'a>(parts: &'a [Vec<u8>], out: &mut Vec<Certificate<'a>>) -> bool {
+    let mut ders: Vec<&'a [u8]> = Vec::new();
+    for part in parts {
+        if unpack(part.as_slice(), &mut ders).is_err() {
+            return false;
+        }
+    }
+    for der in &ders {
+        if let Ok(c) = certificate::read(der) {
+            if out.try_reserve(1).is_err() || out.push_within_capacity(c).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Writes a new file, and says it if that doesn't work.
+fn write(path: &[u8], bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    match files::write_new(path, bytes) {
+        Ok(()) => true,
+        Err(why) => {
+            complain(ME, match why {
+                NotWritten::IsThere => b"this file is there already, and envelope never writes over one: ",
+                NotWritten::CantMake => b"can't make the file ",
+                NotWritten::CantWrite => b"can't write all of ",
+            }, path);
+            false
+        }
+    }
+}
+
+/// Writes a new file that only the user's own account can read, for what was secret until now. Says it if that doesn't work.
+fn write_private(path: &[u8], bytes: &[u8]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; 4096];
+    let Some(string) = terminated(path, &mut name) else {
+        complain(ME, b"can't make the file ", path);
+        return false;
+    };
+    if !(ends_at_first_zero(string) && string.len() <= 4096) {
+        complain(ME, b"can't make the file ", path);
+        return false;
+    }
+    // struct open_how: O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY | O_CLOEXEC, and the mode 0600.
+    let how = [0xc1u8, 1, 8, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, string, &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, string, 0x801c1, 0x180);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        complain(ME, if fd == EEXIST { b"this file is there already, and envelope never writes over one: " } else { b"can't make the file " }, path);
+        return false;
+    }
+    let is_whole = write_all(fd as u32, bytes);
+    files::close(fd as u32);
+    if !is_whole {
+        complain(ME, b"can't write all of ", path);
+    }
+    is_whole
+}
+
+/// Whether `bytes` ends at its first zero, as Linux's paths do: `specs.linux`'s own definition, clause by clause.
+fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ linux.ends_at_first_zero bytes.now }
+{
+    match bytes.split_first() {
+        Some((first, rest)) => {
+            if *first == 0 { rest.is_empty() } else { ends_at_first_zero(rest) }
+        }
+        None => false,
+    }
+}
+
+/// `path` with its zero, in `buf`, if Linux can take it.
+fn terminated<'b>(path: &[u8], buf: &'b mut [u8; 4096]) -> Option<&'b [u8]> {
+    if path.len() >= buf.len() {
+        return None;
+    }
+    for k in 0..path.len() {
+        if path[k] == 0 || k >= buf.len() {
+            return None;
+        }
+        buf[k] = path[k];
+    }
+    buf[path.len()] = 0;
+    buf.get(..path.len() + 1)
+}
+
+/// The one certificate in a file to encrypt for: a person's, with a key for that, and what `usage` says of it. The second value says why
+/// there is none.
+fn recipient<'a>(list: &[Certificate<'a>]) -> (Option<(Certificate<'a>, u16, bool)>, &'static [u8]) {
+    let mut found = None;
+    let mut why: &'static [u8] = b"there is no certificate in it";
+    for c in list {
+        if c.extensions.authority {
+            if list.len() == 1 {
+                why = b"it is an authority's certificate, and nothing is encrypted for those. `openssl req -x509` makes them too, unless told otherwise";
+            }
+            continue;
+        }
+        match usage(c) {
+            Err(own) => why = own.text(),
+            Ok((usage, is_ukrainian)) => {
+                if found.is_some() {
+                    return (None, b"it has several certificates for encryption. Give a file with one");
+                }
+                found = Some((*c, usage, is_ukrainian));
+            }
+        }
+    }
+    (found, why)
+}
+
+/// Whether somebody who is trusted vouches for the certificate, now and for encryption. Adds to `text` why not.
+fn is_vouched<'a>(c: &Certificate<'a>, usage: u16, others: &[Certificate<'a>], roots: Option<&[Anchor<'a>]>, bundle: &Bundle<'a>, time: u64, text: &mut Text) -> bool {
+    let mut rules = Rules::at(time);
+    rules.usage = usage;
+    if let Some(roots) = roots {
+        return match certpath::find(c, others, roots, &rules) {
+            Ok(_) => true,
+            Err(fault) => {
+                text.add(fault.reason.text());
+                false
+            }
+        };
+    }
+    match bundle.documents().find(c, others, Purpose::Signature, None, time, &rules) {
+        Ok(_) => true,
+        Err(why) => {
+            text.add(why.text());
+            false
+        }
+    }
+}
+
+/// The store that was named, and the list of keys. `None` after a complaint.
+fn stored(m: &args::Matches) -> Option<(Vec<u8>, Vec<u8>)>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut store = Vec::new();
+    let mut keys = Vec::new();
+    for option in [STORE, KEYS] {
+        let Some(path) = m.value(option) else { continue };
+        let Ok(file) = read_input(path) else {
+            complain(ME, b"can't read ", path);
+            return None;
+        };
+        // Nothing isn't the same as a store without updates.
+        if file.is_empty() {
+            complain(ME, b"there is nothing in ", path);
+            return None;
+        }
+        if option == STORE {
+            store = file;
+        } else {
+            keys = file;
+        }
+    }
+    Some((store, keys))
+}
+
+/// What a store makes of the bundle in this program. `None` after a complaint.
+fn updated<'a>(m: &args::Matches, own: &'a [u8], store: &'a [u8], named: &'a [u8]) -> Option<Trust<'a>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let keys: &[u8] = if m.has(KEYS) { named } else { carried::KEYS };
+    if keys.is_empty() {
+        complain(ME, b"this program has no list of keys yet, so name one with --keys", b"");
+        return None;
+    }
+    match Trust::with(keys, own, store) {
+        Ok(trust) => Some(trust),
+        Err(_) => {
+            complain(ME, b"this isn't a store that enough of the right keys signed, and `trustupdate` says why: ", m.value(STORE).unwrap_or(b""));
+            None
+        }
+    }
+}
+
+/// Encrypts a file for everybody that `--to` names.
+fn seal(m: &args::Matches, path: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(given) = all_of(m, CERTIFICATE) else { return 1 };
+    let Some(trusted) = all_of(m, ROOT) else { return 1 };
+    // Each file is read once, since it can be a pipe. `ends` says where the elements of each end.
+    let mut people = Vec::new();
+    let mut ends: Vec<(&[u8], usize)> = Vec::new();
+    for i in 0..m.len() {
+        let Some(found) = m.get(i) else { break };
+        match found.slot {
+            Slot::Option(option) => if option != TO { continue },
+            _ => continue,
+        }
+        if !take(ME, found.value, &mut people) {
+            return 1;
+        }
+        if ends.try_reserve(1).is_err() || ends.push_within_capacity((found.value, people.len())).is_err() {
+            complain(ME, b"out of memory", b"");
+            return 1;
+        }
+    }
+    let Some(bytes) = carried::bundle() else {
+        complain(ME, b"out of memory", b"");
+        return 1;
+    };
+    let Some((store, named)) = stored(m) else { return 1 };
+    let trust = if m.has(STORE) {
+        let Some(trust) = updated(m, bytes.as_slice(), store.as_slice(), named.as_slice()) else { return 1 };
+        Some(trust)
+    } else {
+        None
+    };
+    let plain = match Bundle::read(bytes.as_slice()) {
+        Ok(bundle) => bundle,
+        Err(why) => {
+            refuse(ME, b"the trust bundle", &why);
+            return 1;
+        }
+    };
+    let bundle = match &trust {
+        Some(trust) => trust.bundle(),
+        None => &plain,
+    };
+    let mut others = Vec::new();
+    let mut roots = Vec::new();
+    if !read_certificates(&given, &mut others) || !read_certificates(&people, &mut others) || !read_certificates(&trusted, &mut roots) {
+        complain(ME, b"the certificates can't be read", b"");
+        return 1;
+    }
+    let mut anchors = Vec::new();
+    for c in &roots {
+        if anchors.try_reserve(1).is_err() || anchors.push_within_capacity(Anchor::new(*c)).is_err() {
+            complain(ME, b"out of memory", b"");
+            return 1;
+        }
+    }
+    let trusts = if m.value(ROOT).is_some() { Some(anchors.as_slice()) } else { None };
+
+    let time = now();
+    let mut to: Vec<To> = Vec::new();
+    let mut is_ukrainian = false;
+    let mut said = Text::new();
+    let mut start = 0usize;
+    for (path, end) in &ends {
+        let own = people.get(start..*end).unwrap_or(&[]);
+        start = *end;
+        let mut list = Vec::new();
+        let _ = read_certificates(own, &mut list);
+        let (chosen, why) = recipient(list.as_slice());
+        let mut text = Text::new();
+        text.visible(path);
+        text.add(b": ");
+        let Some((certificate, usage, own)) = chosen else {
+            text.add(why);
+            complain(ME, &text.bytes, b"");
+            return 1;
+        };
+        if time < certificate.from || time > certificate.until {
+            text.add(if time > certificate.until { b"the certificate has ended" } else { b"the certificate isn't valid yet" });
+            complain(ME, &text.bytes, b"");
+            return 1;
+        }
+        is_ukrainian = is_ukrainian || own;
+        text.add(b"nobody who is trusted here vouches for this certificate: ");
+        let is_known = is_vouched(&certificate, usage, others.as_slice(), trusts, bundle, time, &mut text);
+        if !is_known && !m.has(UNCHECKED) {
+            text.add(b". Look at it with certinfo. Then name its authority with --root, or say --unchecked");
+            complain(ME, &text.bytes, b"");
+            return 1;
+        }
+        let mut random = [0u8; 96];
+        if sys::getrandom(&mut random, 0) != 96 {
+            complain(ME, b"the system gives no random bytes", b"");
+            return 1;
+        }
+        if to.try_reserve(1).is_err() || to.push_within_capacity(To { certificate, random }).is_err() {
+            complain(ME, b"out of memory", b"");
+            return 1;
+        }
+        said.add(b"  for ");
+        said.called(certificate.subject);
+        said.add(b", certificate ");
+        said.hex(certificate.serial);
+        said.add(b" by ");
+        said.called(certificate.issuer);
+        said.add(if is_known { b"\n" } else { b". NOBODY WHO IS TRUSTED VOUCHES FOR IT\n" });
+    }
+    if to.is_empty() {
+        complain(ME, b"nobody could read it: name a certificate with --to", b"");
+        return 2;
+    }
+
+    let Ok(document) = read_input(path) else {
+        complain(ME, b"can't read ", path);
+        return 1;
+    };
+    let mut out = Text::new();
+    match m.value(OUT) {
+        Some(own) => out.add(own),
+        None => {
+            if path == b"-" {
+                complain(ME, b"give the new file's name with --out", b"");
+                return 2;
+            }
+            out.add(path);
+            out.add(ENDING);
+        }
+    }
+    let mut random = [0u8; 64];
+    if sys::getrandom(&mut random, 0) != 64 {
+        complain(ME, b"the system gives no random bytes", b"");
+        return 1;
+    }
+    let suite = if is_ukrainian {
+        if m.has(CBC) {
+            complain(ME, b"--cbc is for other keys than Ukrainian ones", b"");
+            return 2;
+        }
+        if m.has(GOST) { Suite::Gost } else { Suite::Kupyna }
+    } else {
+        if m.has(GOST) {
+            complain(ME, b"--gost is for Ukrainian keys, and none of these is one", b"");
+            return 2;
+        }
+        if m.has(CBC) { Suite::AesCbc } else { Suite::Aes }
+    };
+    // What is signed already says so in Ukraine's format, and whoever opens it knows what to do next. Elsewhere it is only data.
+    let kind = match cms::read(document.as_slice()) {
+        Ok(_) => if is_ukrainian { enveloped::SIGNED_DATA } else { enveloped::DATA },
+        Err(_) => enveloped::DATA,
+    };
+    let made = match enveloped::seal(kind, document.as_slice(), to.as_slice(), suite, &random) {
+        Ok(made) => made,
+        Err(why) => return fail(path, &why),
+    };
+    if !write(&out.bytes, made.as_slice()) {
+        return 1;
+    }
+    let mut text = Text::new();
+    text.visible(&out.bytes);
+    text.add(b": encrypted with ");
+    text.add(match suite {
+        Suite::Kupyna => b"Kalyna\n",
+        Suite::Gost => b"GOST 28147\n",
+        Suite::Aes => b"AES-256 GCM\n",
+        Suite::AesCbc => b"AES-256 CBC\n",
+    });
+    text.add(&said.bytes);
+    if let Some(trust) = &trust {
+        text.add(b"Judged by trust bundle ");
+        text.number(trust.bundle().number);
+        if let Some(block) = trust.block() {
+            text.add(b" and emergency block ");
+            text.number(block.number);
+        }
+        text.add(b".\n");
+        if trust.missing() != (None, None) {
+            text.add(b"The store isn't complete: newer changes ARE MISSING. `trustupdate` says which.\n");
+        }
+    }
+    if trusts.is_none() && time > bundle.until {
+        text.add(b"The trust bundle was up to date until ");
+        text.time(bundle.until);
+        text.add(b". What happened to authorities since isn't known here.\n");
+    }
+    text.add(b"Nobody asked whether these certificates were taken back.\n");
+    if write_all(1, &text.bytes) { 0 } else { 1 }
+}
+
+/// The message in a file. `None` after a complaint.
+fn message<'a>(path: &[u8], parts: &'a mut Vec<Vec<u8>>) -> Option<Enveloped<'a>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !take(ME, path, parts) {
+        return None;
+    }
+    let one: &'a [u8] = match parts.first() {
+        Some(one) => one.as_slice(),
+        None => &[],
+    };
+    match enveloped::read(one) {
+        Ok(m) => Some(m),
+        Err(why) => {
+            refuse(ME, path, &why);
+            None
+        }
+    }
+}
+
+/// Whether this is a message with somebody's signature in it, in DER, BER or PEM.
+fn is_signed(document: &[u8]) -> bool {
+    let mut own = Vec::new();
+    if parts::split(document, &mut own).is_err() {
+        return false;
+    }
+    let Some(first) = own.first() else { return false };
+    match cms::read(first.as_slice()) {
+        Ok(message) => !message.signers.is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Decrypts a file with whichever key of the key file it is for.
+fn open(m: &args::Matches, path: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(key_path) = m.value(KEY) else {
+        complain(ME, b"open needs a key: name its file with --key", b"");
+        return 2;
+    };
+    let mut parts = Vec::new();
+    let Some(sealed) = message(path, &mut parts) else { return 1 };
+    let mut out = Text::new();
+    match m.value(OUT) {
+        Some(own) => out.add(own),
+        None => {
+            if path.len() <= ENDING.len() || !path.ends_with(ENDING) {
+                complain(ME, b"the file's name doesn't end in .p7e, so give the new one's with --out", b"");
+                return 2;
+            }
+            out.add(&path[..path.len() - ENDING.len()]);
+        }
+    }
+    let mut password = None;
+    if let Some(digits) = m.value(PIN) {
+        password = match files::read_all(number(digits)) {
+            Ok(own) => Some(own),
+            Err(_) => {
+                complain(ME, b"can't read the password from descriptor ", digits);
+                return 1;
+            }
+        };
+    } else if let Some(file) = m.value(PASSWORD) {
+        password = match read_input(file) {
+            Ok(own) => Some(own),
+            Err(_) => {
+                complain(ME, b"can't read ", file);
+                return 1;
+            }
+        };
+    }
+    let secret = match &password {
+        Some(own) => match core::str::from_utf8(first_line(own.as_slice())) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                complain(ME, b"the password isn't UTF-8", b"");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let Ok(key_file) = read_input(key_path) else {
+        complain(ME, b"can't read ", key_path);
+        return 1;
+    };
+    let mut rounds = pbes::ROUNDS;
+    let file = match keyfile::open(key_file.as_slice(), secret, None, &mut rounds) {
+        Ok(file) => file,
+        Err(why) => {
+            refuse(ME, key_path, &why);
+            return 1;
+        }
+    };
+    let Some(given) = all_of(m, CERTIFICATE) else { return 1 };
+    let mut certificates = Vec::new();
+    if !read_certificates(&given, &mut certificates) {
+        complain(ME, b"the certificates can't be read", b"");
+        return 1;
+    }
+    for c in &file.contents.certificates {
+        if let Ok(c) = certificate::read(c.der.as_slice()) {
+            let _ = certificates.try_reserve(1).is_ok() && certificates.push_within_capacity(c).is_ok();
+        }
+    }
+
+    // A key file often has one key for signatures and one for this, and not all of them say which is which.
+    let mut why = Fault::KeyKind;
+    let mut found = None;
+    for item in &file.contents.keys {
+        let key = match pkcs8::read(item.der.as_slice()) {
+            Ok(info) => Key::read(&info),
+            Err(why) => Err(why),
+        };
+        let Ok(key) = key else { continue };
+        match sealed.open(&key, certificates.as_slice()) {
+            Ok(document) => {
+                found = Some(document);
+                break;
+            }
+            Err(own) => if own != Fault::KeyKind { why = own },
+        }
+    }
+    let Some(document) = found else { return fail(path, &why) };
+    if !write_private(&out.bytes, document.as_slice()) {
+        return 1;
+    }
+    let mut text = Text::new();
+    text.visible(&out.bytes);
+    text.add(b": decrypted, ");
+    text.number(document.len() as u64);
+    text.add(b" bytes. Only your account can read the file\n");
+    // What the message says of its content can be changed on the way, so only the content itself counts.
+    if is_signed(document.as_slice()) {
+        text.add(b"There are signatures in it. verify says whose they are.\n");
+    } else {
+        if sealed.kind == enveloped::SIGNED_DATA {
+            text.add(b"The message says that a signed one is inside, AND THAT ISN'T SO.\n");
+        }
+        text.add(if sealed.shows_changes() {
+            b"Nothing shows who encrypted it. Whoever can't read it couldn't change it, but could put another one in its place.\n"
+        } else {
+            b"Nothing shows who encrypted it, or whether it was changed on its way.\n"
+        });
+        text.add(b"If the document itself is signed, as a PDF can be, verify says by whom.\n");
+    }
+    if write_all(1, &text.bytes) { 0 } else { 1 }
+}
+
+fn add_name(name: &Name, text: &mut Text) {
+    match name {
+        Name::Issuer(issuer, serial) => {
+            text.add(b"certificate ");
+            text.hex(serial);
+            text.add(b" by ");
+            text.called(issuer);
+        }
+        Name::Key(id) => {
+            text.add(b"the key with the identifier ");
+            text.hex(id);
+        }
+    }
+}
+
+fn add_hash(hash: Hash, text: &mut Text) {
+    text.add(match hash {
+        Hash::Sha1 => b", SHA-1",
+        Hash::Sha224 => b", SHA-224",
+        Hash::Sha256 => b", SHA-256",
+        Hash::Sha384 => b", SHA-384",
+        Hash::Sha512 => b", SHA-512",
+        _ => b", SHA-3 or SHA-512/256",
+    });
+}
+
+/// Says for whom a message is encrypted, and how.
+fn show(path: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut parts = Vec::new();
+    let Some(sealed) = message(path, &mut parts) else { return 1 };
+    let recipients = match sealed.recipients() {
+        Ok(list) => list,
+        Err(why) => {
+            refuse(ME, path, &why);
+            return 1;
+        }
+    };
+    let mut text = Text::new();
+    text.visible(path);
+    text.add(b": encrypted with ");
+    match sealed.cipher() {
+        Ok(cipher) => text.add(cipher.name()),
+        Err(why) => text.reason(&why),
+    }
+    text.add(if sealed.shows_changes() { b", which shows changes" } else { b"" });
+    text.add(if sealed.kind == enveloped::SIGNED_DATA { b". It says that a signed message is inside\n" } else { b"\n" });
+    for r in &recipients {
+        text.add(b"  for ");
+        match &r.to {
+            Some(name) => add_name(name, &mut text),
+            None => text.add(match r.way {
+                Way::Shared => b"whoever has a shared key or password",
+                _ => b"somebody whom the message names in a way that isn't known here",
+            }),
+        }
+        text.add(b"\n    ");
+        match r.way {
+            Way::Dstu { hash, cofactor, wrap } => {
+                text.add(b"DSTU 4145 key agreement");
+                text.add(if cofactor { b"" } else { b" without the cofactor" });
+                text.add(match hash {
+                    dstu4145::Hash::Kupyna256 => b", Kupyna-256",
+                    dstu4145::Hash::Gost34311 => b", GOST 34.311",
+                });
+                text.add(match wrap {
+                    Wrap::Kalyna => b", key wrapped with Kalyna",
+                    Wrap::Gost => b", key wrapped with GOST 28147",
+                });
+            }
+            Way::Ec { hash, wrap } => {
+                text.add(b"key agreement on an elliptic curve");
+                add_hash(hash, &mut text);
+                text.add(match wrap {
+                    AesWrap::Aes128 => b", key wrapped with AES-128",
+                    AesWrap::Aes192 => b", key wrapped with AES-192",
+                    AesWrap::Aes256 => b", key wrapped with AES-256",
+                });
+            }
+            Way::Rsa(oaep) => {
+                text.add(b"RSA with OAEP");
+                add_hash(oaep.hash, &mut text);
+            }
+            Way::OldRsa => text.add(b"RSA with the older padding, PKCS#1 v1.5"),
+            Way::Other(id) => {
+                text.add(b"in a way that this program doesn't know: ");
+                text.id(id.bytes());
+            }
+            Way::Shared => text.add(b"this program doesn't know such keys"),
+            Way::Unknown => text.add(b"this part of the message can't be read. The others don't mind"),
+        }
+        match &r.sender {
+            Sender::Fresh(_) => text.add(b"\n    The sender used a new key, which says nothing about who it is"),
+            Sender::Own(name) => {
+                text.add(b"\n    The message says that the sender used the key of ");
+                add_name(name, &mut text);
+            }
+            Sender::Nobody => {}
+        }
+        text.add(b"\n");
+    }
+    if write_all(1, &text.bytes) { 0 } else { 1 }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut usage = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut usage);
+            let _ = write_all(2, &usage[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut usage);
+            let _ = write_all(2, &usage[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut usage);
+        let _ = write_all(1, &usage[..n]);
+        return 0;
+    }
+    let (Some(action), Some(path)) = (m.positional(0), m.positional(1)) else { return 2 };
+    if action == b"seal" {
+        if m.value(KEY).is_some() || m.value(PIN).is_some() || m.value(PASSWORD).is_some() {
+            complain(ME, b"seal needs no key of yours, only the certificates of those who shall read it", b"");
+            return 2;
+        }
+        if m.has(ROOT) && m.has(STORE) {
+            complain(ME, b"--root and --store both say whom to trust, so give one of them", b"");
+            return 2;
+        }
+        if m.has(KEYS) && !m.has(STORE) {
+            complain(ME, b"--keys says who signed a store, so it needs --store", b"");
+            return 2;
+        }
+        if !shares_no_input(ME, &m, &[TO, CERTIFICATE, ROOT, STORE, KEYS], PIN) {
+            return 2;
+        }
+        return seal(&m, path);
+    }
+    if m.value(TO).is_some() || m.value(ROOT).is_some() || m.has(UNCHECKED) || m.has(GOST) || m.has(CBC) || m.has(STORE) || m.has(KEYS) {
+        complain(ME, b"--to, --root, --store, --keys, --unchecked, --gost and --cbc are only for seal", b"");
+        return 2;
+    }
+    if action == b"show" {
+        if m.value(KEY).is_some() || m.value(OUT).is_some() {
+            complain(ME, b"show needs no key and writes no file", b"");
+            return 2;
+        }
+        return show(path);
+    }
+    if !shares_no_input(ME, &m, &[KEY, PASSWORD, CERTIFICATE], PIN) {
+        return 2;
+    }
+    open(&m, path)
+}
