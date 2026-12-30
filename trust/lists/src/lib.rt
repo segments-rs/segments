@@ -1,0 +1,714 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Countries' official lists of authorities: which file counts as whose, and the newest good one of each, kept in one file.
+//!
+//! ```
+//! let mut lists = Lists::with(&bundle, store, now)?;      // what was kept before, or nothing
+//! match lists.take(file) {                                // what somebody downloaded
+//!     Ok(taken) => write(lists.store()?),                 // the new file, to be swapped in whole
+//!     Err(why) => ..                                      // and `lists` is as it was
+//! }
+//! let poland = lists.open(b"eu-pl")?;
+//! ```
+//!
+//! **Who may sign a list, the trust bundle says.** It names some lists, their addresses, and the certificates of their signers. One of
+//! them is the EU's list of lists, which names the lists of the EU's countries and their signers. So nothing that a file says about
+//! itself makes it count. The bundle's rules hold for those signers too: one that no second source confirms, that is blocked by now, or
+//! whose certificate had ended when the list was made doesn't count.
+//!
+//! - A list never gets older: a file with a lower number or an earlier date than the one that is kept is refused. If the one that is kept
+//!   doesn't count any more, since its signer was blocked for example, it keeps nothing out.
+//! - A list from the future is refused, since every right one after it would seem old.
+//! - Each of the EU's lists of lists names who may sign the next one. So nobody counts whom the one that is kept doesn't name any more. When
+//!   the signers change, one of the old ones signs a list that names the new ones, a *pivot*. Those lists are kept too, since the way from
+//!   the bundle to today's signers leads through them. **If the bundle is newer than such a list, its own signers count,** so whoever makes
+//!   a bundle has to name today's.
+//! - A list that is out of date is kept. `List::next` says until when it was good, and what that means depends on the question.
+//! - What is kept is checked again whenever it is opened. Whoever can write to the file can bring back an older list, but can't make one.
+//!
+//! The crate never reads a file, a clock or the network.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod store;
+#[cfg(test)]
+mod tests;
+
+use bundle::{Bundle, Purpose};
+use certificate::Certificate;
+use certpath::Rules;
+use refusals::Refusal;
+use tsl::{Age, List, Signers, Trail, Trusted};
+
+const EU: &[u8] = b"EU";
+/// How the addresses of the kinds of the EU's lists end: the list of lists, and one of a country.
+const LISTS: &[u8] = b"/EUlistofthelists";
+const COUNTRY: &[u8] = b"/EUgeneric";
+/// How the names of lists begin that the EU's list names. Then come the two letters of the country.
+const FROM_EU: &[u8] = b"eu-";
+
+/// How many signers of one list are read.
+const SIGNERS_MOST: usize = 256;
+
+/// How far ahead the time in a list may be, in seconds: a day, for clocks and time zones.
+const AHEAD_MOST: u64 = 86400;
+
+/// Why a list isn't taken, or can't be used.
+#[derive(PartialEq, Eq, Drop)]
+pub enum Refused {
+    /// It isn't a list, or its signature isn't good.
+    List(tsl::Refused),
+    /// Neither the bundle nor the EU's list names such a list.
+    Unknown,
+    /// It is the list of one of the EU's countries, and the EU's list, which names its signers, isn't here yet.
+    First,
+    /// We have this very one.
+    Same,
+    /// We have a newer one, with this number.
+    Old(u64),
+    /// It has the same number and date as ours, and says something else.
+    Twice(u64),
+    /// It says that it was made at this time, which hasn't come yet.
+    Early(u64),
+    /// The certificate of its signer wasn't good yet when the list was made or signed, or not any more.
+    Ended,
+    /// The bundle doesn't let its signer sign it.
+    Signer(bundle::Refused),
+    /// None of the signers that are known signed it, and it names a pivot with this number that isn't here. If there is an address, it is
+    /// in the same place as the list's own.
+    Pivot(u64, Vec<u8>),
+    /// What was kept can't be read.
+    Store,
+    /// The file is too long, or there are too many lists.
+    TooMuch,
+    NoMemory,
+}
+
+impl Refused {
+    /// As the end of a sentence that begins with the file.
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Refused::List(why) => why.text(),
+            Refused::Unknown => b"no list of this kind is known, neither to the trust bundle nor to the EU's list",
+            Refused::First => b"it is one of the EU's countries', and the EU's own list has to come first, since it names who signs this one",
+            Refused::Same => b"it is there already",
+            Refused::Old(_) => b"there is a newer one",
+            Refused::Twice(_) => b"there is another one with the same number and date that says something else",
+            Refused::Early(_) => b"it says that it was made at a time that hasn't come yet",
+            Refused::Ended => b"the certificate of its signer wasn't good when the list was made or signed",
+            Refused::Signer(why) => why.text(),
+            Refused::Pivot(..) => b"its signers have changed, and the list that says so has to come first",
+            Refused::Store => b"it isn't a file with lists as this program keeps them",
+            Refused::TooMuch => b"it is too long to be a list, or there are too many lists already",
+            Refused::NoMemory => b"there is no memory for it",
+        }
+    }
+}
+
+impl From<tsl::Refused> for Refused {
+    fn from(why: tsl::Refused) -> Refused {
+        match why {
+            tsl::Refused::NoMemory => Refused::NoMemory,
+            why => Refused::List(why),
+        }
+    }
+}
+
+/// A list that is kept.
+#[derive(Drop)]
+struct Held<'a> {
+    id: Vec<u8>,
+    sequence: u64,
+    issued: u64,
+    /// Whether there is a newer one, and this is only kept since it names that one's signers.
+    is_step: bool,
+    file: &'a [u8],
+}
+
+/// What was taken.
+#[derive(Drop)]
+pub struct Taken {
+    /// The list's name here: the bundle's for it, or `eu-pl`.
+    pub id: Vec<u8>,
+    pub list: List,
+    /// The certificate that signed it, in DER.
+    pub signer: Vec<u8>,
+    /// The number of the one before, if there was one, and whether that one still counted.
+    pub before: Option<(u64, bool)>,
+}
+
+/// A list that could be here.
+#[derive(Drop)]
+pub struct Known {
+    pub id: Vec<u8>,
+    /// Where it is. Empty for one that is here, and that neither the bundle nor the EU's list names any more.
+    pub address: Vec<u8>,
+    /// The number of the one that is here, and when it was made.
+    pub held: Option<(u64, u64)>,
+}
+
+/// All lists that are kept.
+#[derive(Drop)]
+pub struct Lists<'a> {
+    bundle: &'a Bundle<'a>,
+    now: u64,
+    held: Vec<Held<'a>>,
+    /// The EU's list of lists, if there is one that counts.
+    eu: Option<List>,
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refused>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refused::NoMemory) } else { Ok(()) }
+}
+
+pub(crate) fn copy(bytes: &[u8]) -> Result<Vec<u8>, Refused> {
+    let mut out = Vec::new();
+    if der::append(&mut out, bytes) { Ok(out) } else { Err(Refused::NoMemory) }
+}
+
+/// The name here of the list that the EU's list has for a country. `None` if that isn't two letters.
+fn name(territory: &[u8]) -> Result<Option<Vec<u8>>, Refused> {
+    let [a, b] = territory else { return Ok(None) };
+    if !a.is_ascii_uppercase() || !b.is_ascii_uppercase() {
+        return Ok(None);
+    }
+    let mut out = copy(FROM_EU)?;
+    push(&mut out, a.to_ascii_lowercase())?;
+    push(&mut out, b.to_ascii_lowercase())?;
+    Ok(Some(out))
+}
+
+/// Whether a list is the EU's list of lists, or claims to be.
+fn is_eu(list: &List) -> bool {
+    list.kind.ends_with(LISTS) && list.territory.as_slice() == EU
+}
+
+/// Whether a file is a store of lists, going by its name inside. Whether everything in it is right, `Lists::with` says.
+pub fn is_store(file: &[u8]) -> bool {
+    store::is_one(file)
+}
+
+impl<'a> Lists<'a> {
+    /// Reads what was kept before, or begins with nothing if `store` is empty. `now` is in seconds since 1970.
+    pub fn with(bundle: &'a Bundle<'a>, store: &'a [u8], now: u64) -> Result<Lists<'a>, Refused> {
+        let held = if store.is_empty() { Vec::new() } else { store::read(store)? };
+        let mut out = Lists { bundle, now, held, eu: None };
+        // If the EU's list doesn't count any more, the others are still there, and `open` says what is wrong with it.
+        if let Some(own) = out.of_eu() {
+            match out.open(own.id) {
+                Ok(Some(eu)) => out.eu = Some(eu.list),
+                Err(Refused::NoMemory) => return Err(Refused::NoMemory),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// All that is kept, for `with`. `None` if there is no memory for it.
+    pub fn store(&self) -> Option<Vec<u8>> {
+        let out = store::write(self.held.as_slice())?;
+        // Nobody should be left with a file that can't be read any more.
+        let is_right = store::read(out.as_slice()).is_ok();
+        if is_right { Some(out) } else { None }
+    }
+
+    /// The file of a list, just as it was taken.
+    pub fn file(&self, id: &[u8]) -> Option<&'a [u8]> {
+        match self.held.get(self.place(id)?) {
+            Some(held) => Some(held.file),
+            None => None,
+        }
+    }
+
+    /// The country of a list in the bundle, as the lists write it: two of them have letters of their own there.
+    fn territory(&self, own: &bundle::List<'a>) -> &'a [u8] {
+        match self.bundle.regimes().get(own.regime) {
+            Some(regime) if regime.territory == b"GB" => b"UK",
+            Some(regime) if regime.territory == b"GR" => b"EL",
+            Some(regime) => regime.territory,
+            None => b"",
+        }
+    }
+
+    /// The bundle's row for the EU's list of lists.
+    fn of_eu(&self) -> Option<bundle::List<'a>> {
+        for own in self.bundle.lists() {
+            if self.territory(own) == EU {
+                return Some(*own);
+            }
+        }
+        None
+    }
+
+    fn place(&self, id: &[u8]) -> Option<usize> {
+        for n in 0..self.held.len() {
+            if let Some(held) = self.held.get(n) {
+                if !held.is_step && held.id.as_slice() == id {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    /// Every list that the bundle and the EU's list name, and then those that are here all the same.
+    pub fn known(&self) -> Result<Vec<Known>, Refused> {
+        let mut out = Vec::new();
+        for own in self.bundle.lists() {
+            push(&mut out, Known { id: copy(own.id)?, address: copy(own.address)?, held: self.state(own.id) })?;
+        }
+        if let Some(eu) = &self.eu {
+            for pointer in &eu.pointers {
+                if pointer.is_for_programs() && pointer.kind.ends_with(COUNTRY) {
+                    if let Some(id) = name(pointer.territory.as_slice())? {
+                        // The first one for a country counts, as it does for `take`.
+                        let mut is_there = false;
+                        for own in &out {
+                            is_there |= own.id == id;
+                        }
+                        if !is_there {
+                            let held = self.state(id.as_slice());
+                            push(&mut out, Known { id, address: copy(pointer.address.as_slice())?, held })?;
+                        }
+                    }
+                }
+            }
+        }
+        for held in &self.held {
+            let mut is_named = held.is_step;
+            for own in &out {
+                is_named |= own.id == held.id;
+            }
+            if !is_named {
+                push(&mut out, Known { id: copy(held.id.as_slice())?, address: Vec::new(), held: Some((held.sequence, held.issued)) })?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn state(&self, id: &[u8]) -> Option<(u64, u64)> {
+        match self.held.get(self.place(id)?) {
+            Some(held) => Some((held.sequence, held.issued)),
+            None => None,
+        }
+    }
+
+    /// Whether the bundle lets the signer of a list sign it.
+    fn may_sign(&self, own: &bundle::List<'a>, out: &Trusted) -> Result<(), Refused> {
+        let Ok(c) = certificate::read(out.certificate.as_slice()) else { return Err(Refused::List(tsl::Refused::OtherSigner)) };
+        self.is_unblocked(&c)?;
+        let time = made(out, &c)?;
+        match self.bundle.documents().find(&c, &[], Purpose::List, Some(own.regime), self.now, &Rules::at(time)) {
+            Ok(_) => Ok(()),
+            Err(bundle::Refused::NoMemory) => Err(Refused::NoMemory),
+            Err(why) => Err(Refused::Signer(why)),
+        }
+    }
+
+    /// A blocked signer doesn't count, whatever date is in the list: whoever has the key can write any.
+    fn is_unblocked(&self, c: &Certificate) -> Result<(), Refused> {
+        match self.bundle.blocked(c, Purpose::List.bit(), self.now) {
+            Some((_, event)) => Err(Refused::Signer(bundle::Refused::Blocked(event))),
+            None => Ok(()),
+        }
+    }
+
+    /// The same for a signer whom another list names.
+    fn is_good_signer(&self, out: &Trusted) -> Result<(), Refused> {
+        let Ok(c) = certificate::read(out.certificate.as_slice()) else { return Err(Refused::List(tsl::Refused::OtherSigner)) };
+        self.is_unblocked(&c)?;
+        let _ = made(out, &c)?;
+        Ok(())
+    }
+
+    fn is_timely(&self, out: Trusted) -> Result<Trusted, Refused> {
+        if out.list.issued > self.now.saturating_add(AHEAD_MOST) { Err(Refused::Early(out.list.issued)) } else { Ok(out) }
+    }
+
+    /// The way from the signers that the bundle names to those of the EU's list today, through the lists that are kept for that. The answer
+    /// also says how many of these are good, and why the next one isn't.
+    fn way(&self, own: &bundle::List<'a>) -> Result<(Trail, usize, Option<Refused>), Refused> {
+        let mut trail = Trail::new(hashes(own)?.as_slice())?;
+        let mut count = 0usize;
+        for held in &self.held {
+            if !held.is_step {
+                continue;
+            }
+            match self.step(own, &mut trail, held) {
+                Ok(()) => count = count.saturating_add(1),
+                Err(Refused::NoMemory) => return Err(Refused::NoMemory),
+                Err(why) => return Ok((trail, count, Some(why))),
+            }
+        }
+        Ok((trail, count, None))
+    }
+
+    /// Follows a list that is kept to those whom it names. If the bundle is newer, it knows better who may sign.
+    fn step(&self, own: &bundle::List<'a>, trail: &mut Trail, held: &Held<'a>) -> Result<(), Refused> {
+        if held.issued <= self.bundle.made {
+            return Ok(());
+        }
+        let list = self.arrive(own, trail, held.file)?;
+        Ok(trail.follow(&list)?)
+    }
+
+    fn arrive(&self, own: &bundle::List<'a>, trail: &Trail, file: &[u8]) -> Result<Trusted, Refused> {
+        let out = trail.arrive(file)?;
+        if trail.is_at_its_start() {
+            self.may_sign(own, &out)?;
+        } else {
+            self.is_good_signer(&out)?;
+        }
+        self.is_timely(out)
+    }
+
+    fn by_bundle(&self, own: &bundle::List<'a>, file: &[u8]) -> Result<Trusted, Refused> {
+        let out = tsl::open(file, Signers::Hashes(hashes(own)?.as_slice()))?;
+        self.may_sign(own, &out)?;
+        self.is_timely(out)
+    }
+
+    /// The list of a country by what the EU's list says of it. `kind` is how the address of its kind ends.
+    fn by_eu(&self, territory: &[u8], kind: &[u8], file: &[u8]) -> Result<Trusted, Refused> {
+        let Some(eu) = &self.eu else { return Err(Refused::First) };
+        let Some(pointer) = eu.pointer(territory, kind) else { return Err(Refused::Unknown) };
+        let out = tsl::open(file, Signers::Certificates(pointer.signers()?.as_slice()))?;
+        if out.list.territory.as_slice() != territory || out.list.kind != pointer.kind {
+            return Err(Refused::Unknown);
+        }
+        self.is_good_signer(&out)?;
+        self.is_timely(out)
+    }
+
+    /// Checks a list that is kept, and gives what it says. `None` if there is none.
+    pub fn open(&self, id: &[u8]) -> Result<Option<Trusted>, Refused> {
+        let Some(place) = self.place(id) else { return Ok(None) };
+        let Some(held) = self.held.get(place) else { return Ok(None) };
+        let mut found = None;
+        for own in self.bundle.lists() {
+            if own.id == id {
+                found = Some(if self.territory(own) != EU {
+                    self.by_bundle(own, held.file)?
+                } else {
+                    match self.way(own)? {
+                        (_, _, Some(why)) => return Err(why),
+                        (trail, _, None) => self.arrive(own, &trail, held.file)?,
+                    }
+                });
+                break;
+            }
+        }
+        let out = match (found, id) {
+            (Some(own), _) => own,
+            (None, [b'e', b'u', b'-', a, b]) => self.by_eu(&[a.to_ascii_uppercase(), b.to_ascii_uppercase()], COUNTRY, held.file)?,
+            _ => return Err(Refused::Unknown),
+        };
+        if out.list.sequence != held.sequence || out.list.issued != held.issued {
+            return Err(Refused::Store);
+        }
+        // One signer may sign several lists, so a good signature doesn't say which one this is.
+        if !is_eu(&out.list) && self.whose(&out.list)?.0.as_slice() != id {
+            return Err(Refused::Store);
+        }
+        Ok(Some(out))
+    }
+
+    /// Takes a file if it is a newer list from those who may sign it.
+    pub fn take(&mut self, file: &'a [u8]) -> Result<Taken, Refused> {
+        if file.len() > store::LONGEST || self.held.len() >= store::MOST {
+            return Err(Refused::TooMuch);
+        }
+        let claimed = tsl::look(file)?;
+        if is_eu(&claimed) {
+            return self.take_eu(file, &claimed);
+        }
+        let (id, own) = self.whose(&claimed)?;
+        let old = self.ours(id.as_slice())?;
+        let is_twin = self.is_twin(&old, id.as_slice(), &claimed, file)?;
+        let new = match own {
+            Some(own) => self.by_bundle(&own, file)?,
+            None => self.by_eu(claimed.territory.as_slice(), COUNTRY, file)?,
+        };
+        if let (true, Some(old)) = (is_twin, &old) {
+            return Err(twins(old, &new));
+        }
+        let before = self.put(id.as_slice(), &new.list, file, old.is_some(), false)?;
+        Ok(Taken { id, list: new.list, signer: new.certificate, before })
+    }
+
+    /// Whether a list is of the EU's kind, and for a country that the EU's list names. The United Kingdom has both: a list of its own, and
+    /// the last one that the EU made for it.
+    fn is_of_eu(&self, claimed: &List) -> bool {
+        match &self.eu {
+            Some(eu) => claimed.kind.ends_with(COUNTRY) && eu.pointer(claimed.territory.as_slice(), COUNTRY).is_some(),
+            None => false,
+        }
+    }
+
+    /// Which list a file claims to be: its name here, and its row in the bundle, if it has one. A country's several lists are told
+    /// apart by the addresses that they give for themselves.
+    fn whose(&self, claimed: &List) -> Result<(Vec<u8>, Option<bundle::List<'a>>), Refused> {
+        let mut count = 0usize;
+        let mut found = None;
+        let mut is_named = false;
+        for own in self.bundle.lists() {
+            let territory = self.territory(own);
+            // The EU's list of lists is no country's, and has a way of its own.
+            if territory != claimed.territory.as_slice() || territory.is_empty() || territory == EU {
+                continue;
+            }
+            count = count.saturating_add(1);
+            if is_named {
+                continue;
+            }
+            found = Some(*own);
+            for place in &claimed.places {
+                is_named |= place.as_slice() == own.itself;
+            }
+        }
+        match found {
+            Some(own) if is_named || (count == 1 && !self.is_of_eu(claimed)) => return Ok((copy(own.id)?, Some(own))),
+            Some(_) if !self.is_of_eu(claimed) => return Err(Refused::Unknown),
+            _ => {}
+        }
+        if !claimed.kind.ends_with(COUNTRY) {
+            return Err(Refused::Unknown);
+        }
+        match name(claimed.territory.as_slice())? {
+            Some(id) => Ok((id, None)),
+            None => Err(Refused::Unknown),
+        }
+    }
+
+    /// The list that is kept, if it still counts.
+    fn ours(&self, id: &[u8]) -> Result<Option<Trusted>, Refused> {
+        match self.open(id) {
+            Ok(own) => Ok(own),
+            Err(Refused::NoMemory) => Err(Refused::NoMemory),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether a list has the same number and date as the one that is kept. An older one is refused. A list that doesn't count any more
+    /// keeps nothing out: it can have any number.
+    fn is_twin(&self, old: &Option<Trusted>, id: &[u8], list: &List, file: &[u8]) -> Result<bool, Refused> {
+        let Some(old) = old else { return Ok(false) };
+        if self.file(id) == Some(file) {
+            return Err(Refused::Same);
+        }
+        match list.compare(old.list.sequence, old.list.issued) {
+            Age::Newer => Ok(false),
+            Age::Same => Ok(true),
+            Age::Older => Err(Refused::Old(old.list.sequence)),
+        }
+    }
+
+    /// Puts a list in the place of the one before, which is kept as a step if the new one's signers are only known from it.
+    fn put(&mut self, id: &[u8], list: &List, file: &'a [u8], was_good: bool, is_step: bool) -> Result<Option<(u64, bool)>, Refused> {
+        let new = Held { id: copy(id)?, sequence: list.sequence, issued: list.issued, is_step: false, file };
+        let Some(place) = self.place(id) else {
+            push(&mut self.held, new)?;
+            return Ok(None);
+        };
+        // The room comes first, so that nothing is half changed.
+        if is_step && self.held.try_reserve(1).is_err() {
+            return Err(Refused::NoMemory);
+        }
+        let mut before = None;
+        if let Some(held) = self.held.get_mut(place) {
+            before = Some((held.sequence, was_good));
+            if is_step {
+                held.is_step = true;
+            } else {
+                *held = new;
+                return Ok(before);
+            }
+        }
+        push(&mut self.held, new)?;
+        Ok(before)
+    }
+
+    fn take_eu(&mut self, file: &'a [u8], claimed: &List) -> Result<Taken, Refused> {
+        let Some(own) = self.of_eu() else { return Err(Refused::Unknown) };
+        let (mut trail, good, _) = self.way(&own)?;
+        let old = self.ours(own.id)?;
+        let is_twin = self.is_twin(&old, own.id, claimed, file)?;
+        let mut new = self.arrive(&own, &trail, file);
+        if let (true, Some(old)) = (is_twin, &old) {
+            return Err(twins(old, &new?));
+        }
+        // Whom the list that is here names, those may sign the next one, and nobody else. It is only needed for that later if the way
+        // before it doesn't lead to the new one's signer, or if the new one names nobody.
+        let mut is_step = false;
+        if let (Some(_), Some(place)) = (&old, self.place(own.id)) {
+            if let Some(held) = self.held.get(place) {
+                self.step(&own, &mut trail, held)?;
+                is_step = new.is_err() || !names_signers(claimed);
+                new = self.arrive(&own, &trail, file);
+            }
+        }
+        let new = match new {
+            Ok(new) => new,
+            Err(Refused::List(tsl::Refused::OtherSigner)) => {
+                let ours = match &old {
+                    Some(old) => old.list.sequence,
+                    None => 0,
+                };
+                return Err(missing(&own, ours.max(trail.sequence()), claimed)?);
+            }
+            Err(why) => return Err(why),
+        };
+        // `open` and `known` need it too.
+        let again = tsl::look(file)?;
+        // Again the room comes first.
+        let mut room = Vec::new();
+        if room.try_reserve(self.held.len().saturating_add(1)).is_err() {
+            return Err(Refused::NoMemory);
+        }
+        let before = self.put(own.id, &new.list, file, old.is_some(), is_step)?;
+        self.forget(if is_step { good.saturating_add(1) } else { good }, room);
+        self.eu = Some(again);
+        let id = copy(own.id)?;
+        Ok(Taken { id, list: new.list, signer: new.certificate, before })
+    }
+
+    /// Leaves out the steps after the first ones: they were a way that doesn't lead anywhere any more. Those from before the bundle was
+    /// made aren't needed either. `room` is for all that is kept.
+    fn forget(&mut self, first: usize, room: Vec<Held<'a>>) {
+        let mut room = room;
+        for _ in 0..self.held.len() {
+            if let Some(own) = self.held.pop() {
+                let _ = room.push_within_capacity(own);
+            }
+        }
+        let mut seen = 0usize;
+        for _ in 0..room.len() {
+            let Some(own) = room.pop() else { break };
+            if own.is_step {
+                seen = seen.saturating_add(1);
+                if seen > first || own.issued <= self.bundle.made {
+                    continue;
+                }
+            }
+            let _ = self.held.push_within_capacity(own);
+        }
+    }
+}
+
+/// Whether a list of lists says who may sign the next one.
+fn names_signers(list: &List) -> bool {
+    match list.pointer(EU, LISTS) {
+        Some(own) => !own.certificates.is_empty(),
+        None => false,
+    }
+}
+
+/// A time at which the list was there and its signer's certificate was good: when the list was made, or when it was signed, if that was
+/// done again later. The EU signed its last list for the United Kingdom of 2020 again in 2026.
+fn made(out: &Trusted, c: &Certificate) -> Result<u64, Refused> {
+    let issued = out.list.issued;
+    if issued >= c.from && issued <= c.until {
+        return Ok(issued);
+    }
+    match out.signed {
+        Some(time) if time >= issued && time >= c.from && time <= c.until => Ok(time),
+        _ => Err(Refused::Ended),
+    }
+}
+
+/// What two lists with the same number and date are, if both have good signatures: the same one in two files, or two that an authority
+/// has signed as one, which is worth knowing.
+fn twins(old: &Trusted, new: &Trusted) -> Refused {
+    if old.digest == new.digest { Refused::Same } else { Refused::Twice(old.list.sequence) }
+}
+
+/// What to say if none of the known signers signed the EU's list: which pivot is missing, if one is. After the list with the number
+/// `ours`, that is the first one. With 0 it is the last one, since nobody knows yet how far back the bundle's signers go. Nobody has
+/// checked what the list says, so its word is only good for a number, and for an address beside its own.
+fn missing(own: &bundle::List, ours: u64, claimed: &List) -> Result<Refused, Refused> {
+    let mut found: Option<(u64, &[u8])> = None;
+    for (number, address) in &Trail::pivots(claimed)? {
+        let is_nearer = match found {
+            Some((other, _)) => if ours > 0 { *number < other } else { *number > other },
+            None => true,
+        };
+        if *number > ours && *number < claimed.sequence && is_nearer {
+            found = Some((*number, *address));
+        }
+    }
+    let Some((number, address)) = found else { return Ok(Refused::List(tsl::Refused::OtherSigner)) };
+    let mut folder = 0usize;
+    for n in 0..own.address.len() {
+        if own.address.get(n) == Some(&b'/') {
+            folder = n.saturating_add(1);
+        }
+    }
+    let folder = own.address.get(..folder).unwrap_or(b"");
+    let is_beside = match address.strip_prefix(folder) {
+        Some(rest) => !folder.is_empty() && is_plain(rest),
+        None => false,
+    };
+    Ok(Refused::Pivot(number, copy(if is_beside { address } else { b"" })?))
+}
+
+/// In which order to take several files: by the numbers that they claim. So an older list of a kind comes before a newer one, and what
+/// can't be read comes last. `None` if there is no memory for it.
+pub fn order(files: &[Vec<u8>]) -> Option<Vec<usize>> {
+    let mut numbers = Vec::new();
+    let mut out = Vec::new();
+    if numbers.try_reserve(files.len()).is_err() || out.try_reserve(files.len()).is_err() {
+        return None;
+    }
+    for file in files {
+        let number = match tsl::look(file.as_slice()) {
+            Ok(list) => Some(list.sequence),
+            Err(tsl::Refused::NoMemory) => return None,
+            Err(_) => Some(u64::MAX),
+        };
+        let _ = numbers.push_within_capacity(number);
+    }
+    for _ in 0..files.len() {
+        let mut least: Option<(usize, u64)> = None;
+        for n in 0..numbers.len() {
+            if let Some(Some(number)) = numbers.get(n) {
+                match least {
+                    Some((_, other)) if other <= *number => {}
+                    _ => least = Some((n, *number)),
+                }
+            }
+        }
+        let Some((n, _)) = least else { break };
+        if let Some(own) = numbers.get_mut(n) {
+            *own = None;
+        }
+        let _ = out.push_within_capacity(n);
+    }
+    Some(out)
+}
+
+/// Whether the name of a file has only letters, digits, points and dashes.
+fn is_plain(name: &[u8]) -> bool {
+    for c in name {
+        if !c.is_ascii_alphanumeric() && *c != b'.' && *c != b'-' && *c != b'_' {
+            return false;
+        }
+    }
+    !name.is_empty()
+}
+
+/// The hashes of the certificates that may sign a list of the bundle.
+fn hashes<'a>(own: &bundle::List<'a>) -> Result<Vec<&'a [u8]>, Refused> {
+    let mut out = Vec::new();
+    let mut rest = own.signers;
+    for _ in 0..SIGNERS_MOST {
+        match bundle::next_hash(&mut rest) {
+            Some(hash) => push(&mut out, hash)?,
+            None => break,
+        }
+    }
+    Ok(out)
+}
