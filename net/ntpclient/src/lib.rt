@@ -1,0 +1,686 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The IO of a program that asks servers for the time: the key exchange of Network Time Security over TLS, one
+//! exchange of packets, and what it shows about this machine's clock.
+//!
+//! Each function that does IO keeps within `specs.allowed`: what `dnsclient` may do, and drawing random bytes. A
+//! program's own allowlist has to include those.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use dnsclient::{address_of, connected, hang_up, now_ms, now_seconds, write_all, Address, Failure};
+use dnswire::{Edns, Query};
+use ntp::{answered, stamp, Header, Span, HEADER};
+use nts::cookie::{Jar, JAR};
+use nts::packet::{PACKET_MOST, UNIQUE};
+use nts::{ke, packet, Keys};
+use std::os::linux as sys;
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+/// The port of the key exchange, and that of time servers.
+pub const KE_PORT: u16 = 4460;
+pub const NTP_PORT: u16 = 123;
+
+/// Why a server gave no time.
+#[derive(Clone, Copy, Drop)]
+pub enum Trouble {
+    /// Its name has no address.
+    NoAddress,
+    /// No connection for the key exchange, or no answer.
+    Unreachable(Failure),
+    /// TLS failed, with this alert.
+    Tls(u8),
+    /// The server ended the TLS connection with an alert.
+    Alert,
+    /// The key exchange took too long, or broke off.
+    Broken,
+    Exchange(ke::Fault),
+    /// The server is known, but no packet that answers ours came.
+    Silent(Failure),
+    /// What came was no answer from the server that we asked.
+    Forged,
+    /// The server can't open our cookie.
+    Cookie,
+    Answer(ntp::Fault),
+    /// The answer's time stamps contradict each other.
+    Impossible,
+    /// Somebody set this machine's clock while we waited.
+    Moved,
+    /// No random bytes, or no clock.
+    System,
+}
+
+/// A trouble in words, for the end of a line.
+pub fn words(trouble: Trouble) -> &'static [u8] {
+    match trouble {
+        Trouble::NoAddress => b"its name has no address".as_slice(),
+        Trouble::Unreachable(_) => b"the key exchange can't be reached: ".as_slice(),
+        Trouble::Tls(48) => b"its certificate doesn't lead to a trusted root".as_slice(),
+        Trouble::Tls(45) => b"its certificate has expired or isn't valid yet, unless this machine's clock is far off".as_slice(),
+        Trouble::Tls(42) => b"its certificate isn't valid for this name".as_slice(),
+        Trouble::Tls(120) => b"it doesn't do the key exchange of Network Time Security on this port".as_slice(),
+        Trouble::Tls(_) => b"the TLS handshake failed".as_slice(),
+        Trouble::Alert => b"it refused the TLS connection, which has to be TLS 1.3".as_slice(),
+        Trouble::Broken => b"the key exchange broke off".as_slice(),
+        Trouble::Exchange(ke::Fault::Malformed) => b"the key exchange's answer is malformed".as_slice(),
+        Trouble::Exchange(ke::Fault::Error(_)) => b"the key exchange was refused".as_slice(),
+        Trouble::Exchange(ke::Fault::Warning(_)) => b"the key exchange gave a warning that isn't known".as_slice(),
+        Trouble::Exchange(ke::Fault::Protocol) => b"it doesn't do NTP version 4".as_slice(),
+        Trouble::Exchange(ke::Fault::Algorithm) => b"it doesn't do AES-SIV-CMAC-256".as_slice(),
+        Trouble::Exchange(ke::Fault::Cookies) => b"the key exchange gave no cookie".as_slice(),
+        Trouble::Silent(_) => b"no answer to the question for the time: ".as_slice(),
+        Trouble::Forged => b"an answer came that the server didn't seal".as_slice(),
+        Trouble::Cookie => b"it can't open its own cookie, or says so".as_slice(),
+        Trouble::Answer(ntp::Fault::Refused(_)) => b"it refuses to give the time".as_slice(),
+        Trouble::Answer(ntp::Fault::NotSet) => b"it says that its own clock isn't set".as_slice(),
+        Trouble::Answer(_) => b"its answer is malformed".as_slice(),
+        Trouble::Impossible => b"its answer's times contradict each other".as_slice(),
+        Trouble::Moved => b"this machine's clock was set while waiting for the answer".as_slice(),
+        Trouble::System => b"no random bytes, or no clock".as_slice(),
+    }
+}
+
+/// A server as it is given: `NAME`, `NAME:PORT`, `NAME@ADDRESS` or `NAME@ADDRESS:PORT`, with an IPv6 address in brackets
+/// if a port follows. An address alone is its own name.
+#[derive(Clone, Copy, Drop)]
+pub struct Target<'a> {
+    pub name: &'a [u8],
+    pub address: Option<Address>,
+    pub port: Option<u16>,
+}
+
+/// Where a byte is first.
+fn find(text: &[u8], byte: u8) -> Option<usize>
+    ensures { elim result [ Some i ↦ i < length text.now | None ↦ ⊤ ] }
+{
+    for i in 0..text.len() {
+        if text[i] == byte {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn port_of(text: &[u8]) -> Option<u16> {
+    match args::number(text) {
+        Some(n) => if n >= 1 && n <= 65535 { Some(n as u16) } else { None },
+        None => None,
+    }
+}
+
+/// `ADDRESS`, `ADDRESS:PORT` or `[ADDRESS]:PORT`.
+fn place(text: &[u8]) -> Option<(Address, Option<u16>)> {
+    if let Some(a) = address_of(text) {
+        return Some((a, None));
+    }
+    if text.first() == Some(&b'[') {
+        let end = find(text, b']')?;
+        let a = address_of(text.get(1..end)?)?;
+        let rest = text.get(end.checked_add(1)?..)?;
+        if rest.is_empty() {
+            return Some((a, None));
+        }
+        if rest.first() != Some(&b':') {
+            return None;
+        }
+        return Some((a, Some(port_of(rest.get(1..)?)?)));
+    }
+    let colon = find(text, b':')?;
+    Some((address_of(text.get(..colon)?)?, Some(port_of(text.get(colon.checked_add(1)?..)?)?)))
+}
+
+pub fn target<'a>(text: &'a [u8]) -> Option<Target<'a>> {
+    if let Some((address, port)) = place(text) {
+        return Some(Target { name: text, address: Some(address), port });
+    }
+    if let Some(at) = find(text, b'@') {
+        let name = text.get(..at)?;
+        let (address, port) = place(text.get(at.checked_add(1)?..)?)?;
+        return if args::host_name(name) { Some(Target { name, address: Some(address), port }) } else { None };
+    }
+    let (name, port) = match find(text, b':') {
+        Some(colon) => (text.get(..colon)?, Some(port_of(text.get(colon.checked_add(1)?..)?)?)),
+        None => (text, None),
+    };
+    if args::host_name(name) { Some(Target { name, address: None, port }) } else { None }
+}
+
+/// The address of a name: the IPv4 one if there is one, and the IPv6 one otherwise or with `v6`.
+pub fn look_up(name: &[u8], v6: bool, seconds: u64) -> Option<Address>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !v6 {
+        if let Some(a) = address(name, false, seconds) {
+            return Some(a);
+        }
+    }
+    address(name, true, seconds)
+}
+
+/// Asks the system's resolver for a name's address, twice at most. `dnsclient::look_up` does this too, but writes its
+/// troubles to standard output.
+fn address(name: &[u8], v6: bool, seconds: u64) -> Option<Address>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; 64];
+    let n = dnsclient::resolver(0, &mut text)?;
+    let resolver = address_of(text.get(..n)?)?;
+    let mut id = [0u8; 2];
+    if sys::getrandom(&mut id, 0) != 2 {
+        return None;
+    }
+    let q = Query {
+        id: u16::from_be_bytes(id),
+        name,
+        kind: if v6 { dnswire::TYPE_AAAA } else { dnswire::TYPE_A },
+        class: dnswire::CLASS_IN,
+        recurse: true,
+        authentic: false,
+        checking_disabled: false,
+        edns: Some(Edns { udp_size: 1232, dnssec_ok: false }),
+        have: None,
+    };
+    let mut wire = [0u8; 512];
+    let len = dnswire::query(&mut wire, &q)?;
+    let question = wire.get(..len)?;
+    let mut answer = [0u8; 4096];
+    for _ in 0..2 {
+        let Ok(fd) = connected(false, &resolver, 53, seconds) else { return None };
+        let mut found = None;
+        let mut came = false;
+        if write_all(fd, question) {
+            for _ in 0..16 {
+                let n = sys::read(fd, &mut answer);
+                if n <= 0 {
+                    break;
+                }
+                if let Some(a) = answer.get(..n as usize) {
+                    if dnswire::answers_query(question, a) {
+                        came = true;
+                        found = dnsclient::first_address(a, v6);
+                        break;
+                    }
+                }
+            }
+        }
+        hang_up(fd);
+        if came {
+            return found;
+        }
+    }
+    None
+}
+
+/// The root certificates in a PEM file's text, in DER, one after another. Whatever else is in it is left out.
+pub fn roots(text: &[u8], out: &mut Vec<u8>) -> bool {
+    let mut rest = text;
+    for _ in 0..4096 {
+        match pem::next(rest) {
+            pem::Next::Block(block) => {
+                if block.label == b"CERTIFICATE" && pem::decode(block.body, out).is_err() {
+                    return false;
+                }
+                rest = block.rest;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// What a key exchange gave: the keys, the cookies, and where the time server is.
+#[derive(Clone, Copy, Drop)]
+pub struct Session {
+    pub keys: Keys,
+    pub jar: Jar,
+    pub address: Address,
+    pub port: u16,
+}
+
+/// Fills `buf` from a connection. False if it ends first, or `until` passes on the monotonic clock.
+fn read_exact(fd: u32, buf: &mut [u8], until: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got: usize = 0;
+    for _ in 0..RECORD_MOST {
+        if got >= buf.len() {
+            return true;
+        }
+        let Some(rest) = buf.get_mut(got..) else { return false };
+        let n = sys::read(fd, rest);
+        if n <= 0 || n as usize > rest.len() || now_ms() > until {
+            return false;
+        }
+        got += n as usize;
+    }
+    got >= buf.len()
+}
+
+/// The next TLS record, with its header, and its length.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST], until: u64) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, record.get_mut(..5)?, until) {
+        return None;
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    let end = len.checked_add(5)?;
+    if !read_exact(fd, record.get_mut(5..end)?, until) {
+        return None;
+    }
+    Some(end)
+}
+
+/// The key exchange with the server `name` at an address, whose certificate has to lead to one of `roots`: certificates
+/// in DER, one after another. The whole exchange may take three times `seconds`.
+pub fn exchange(name: &[u8], address: &Address, port: u16, seconds: u64, v6: bool, roots: &[u8]) -> Result<Session, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 128 {
+        return Err(Trouble::System);
+    }
+    let fd = match connected(true, address, port, seconds) {
+        Ok(fd) => fd,
+        Err(failure) => return Err(Trouble::Unreachable(failure)),
+    };
+    let until = now_ms().saturating_add(seconds.saturating_mul(3000));
+    let mut answer = [0u8; ke::ANSWER_MOST];
+    let mut keys = Keys { to_server: [0; 32], to_client: [0; 32] };
+    let result = talk(fd, name, &random, until, roots, &mut answer, &mut keys);
+    hang_up(fd);
+    let len = result?;
+    let Some(message) = answer.get(..len) else { return Err(Trouble::Broken) };
+    let mut jar = Jar::empty();
+    let grant = match ke::granted(message, &mut jar) {
+        Ok(g) => g,
+        Err(fault) => return Err(Trouble::Exchange(fault)),
+    };
+    let place = match message.get(grant.start..grant.end) {
+        Some(server) => {
+            if server.is_empty() {
+                *address
+            } else {
+                match address_of(server) {
+                    Some(a) => a,
+                    None => {
+                        if !args::host_name(server) {
+                            return Err(Trouble::Exchange(ke::Fault::Malformed));
+                        }
+                        match look_up(server, v6, seconds) {
+                            Some(a) => a,
+                            None => return Err(Trouble::NoAddress),
+                        }
+                    }
+                }
+            }
+        }
+        None => *address,
+    };
+    Ok(Session { keys, jar, address: place, port: grant.port })
+}
+
+/// The TLS connection of a key exchange: sends the request, and reads the answer to `answer` and the exported keys to
+/// `keys`. Returns the answer's length.
+fn talk(
+    fd: u32,
+    name: &[u8],
+    random: &[u8; RANDOM_LEN],
+    until: u64,
+    roots: &[u8],
+    answer: &mut [u8; ke::ANSWER_MOST],
+    keys: &mut Keys,
+) -> Result<usize, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut tls = Client::with_roots(random, now_seconds());
+    if !tls.offer_ntske() {
+        return Err(Trouble::Broken);
+    }
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let hello = match tls.start(name, &mut out) {
+        Some(n) => match out.get(..n) {
+            Some(hello) => write_all(fd, hello),
+            None => false,
+        },
+        None => false,
+    };
+    if !hello {
+        return Err(Trouble::Broken);
+    }
+    let mut asked = false;
+    let mut got: usize = 0;
+    // An answer has at most 65536 bytes, and a handshake is a few records. A server that sends smaller ones is cut off.
+    for _ in 0..1024 {
+        let Some(n) = read_record(fd, &mut record, until) else { return Err(Trouble::Broken) };
+        let Some(whole) = record.get(..n) else { return Err(Trouble::Broken) };
+        match tls.receive_with(whole, roots, &mut out, &mut data) {
+            Step::Nothing => {}
+            Step::Write(n) => {
+                let Some(reply) = out.get(..n) else { return Err(Trouble::Broken) };
+                if !write_all(fd, reply) {
+                    return Err(Trouble::Broken);
+                }
+            }
+            Step::Data(n) => {
+                let (Some(from), Some(to)) = (data.get(..n), answer.get_mut(got..)) else { return Err(Trouble::Broken) };
+                if from.len() > to.len() {
+                    return Err(Trouble::Broken);
+                }
+                for i in 0..from.len() {
+                    to[i] = from[i];
+                }
+                got += from.len();
+                let Some(so_far) = answer.get(..got) else { return Err(Trouble::Broken) };
+                match ke::whole(so_far) {
+                    ke::Whole::Yes(len) => {
+                        if let Some(n) = tls.close(&mut out) {
+                            if let Some(alert) = out.get(..n) {
+                                write_all(fd, alert);
+                            }
+                        }
+                        // Nothing may come after the answer.
+                        return if len == got { Ok(got) } else { Err(Trouble::Exchange(ke::Fault::Malformed)) };
+                    }
+                    ke::Whole::More => {}
+                    ke::Whole::Never => return Err(Trouble::Exchange(ke::Fault::Malformed)),
+                }
+            }
+            Step::Fatal(n) => {
+                if let Some(alert) = out.get(..n) {
+                    write_all(fd, alert);
+                }
+                return Err(Trouble::Tls(tls.alert));
+            }
+            Step::Closed => return Err(if asked { Trouble::Broken } else { Trouble::Alert }),
+        }
+        if tls.is_open() && !asked {
+            asked = true;
+            if !tls.export(&nts::LABEL[..], &nts::context(false), &mut keys.to_server)
+                || !tls.export(&nts::LABEL[..], &nts::context(true), &mut keys.to_client)
+            {
+                return Err(Trouble::Broken);
+            }
+            let sent = match tls.send(&ke::request(), &mut out) {
+                Some(n) => match out.get(..n) {
+                    Some(request) => write_all(fd, request),
+                    None => false,
+                },
+                None => false,
+            };
+            if !sent {
+                return Err(Trouble::Broken);
+            }
+        }
+    }
+    Err(Trouble::Broken)
+}
+
+/// What one exchange of packets shows.
+#[derive(Clone, Copy, Drop)]
+pub struct Sample {
+    pub header: Header,
+    /// The offsets that the server's clock, and true time as the server knows it, can have from this machine's clock.
+    pub span: Span,
+    /// How long the packets were under way, there and back, in units of 2^-32 seconds.
+    pub away: u64,
+}
+
+/// The real-time clock as a time stamp, rounded down, or up.
+fn clock(up: bool) -> Option<u64>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return None;
+    }
+    let s = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let ns = u32::from_le_bytes([time[8], time[9], time[10], time[11]]);
+    Some(stamp(s, ns, up))
+}
+
+/// A clock in nanoseconds: the monotonic one, or the real-time one.
+pub fn reading(monotonic: bool) -> Option<u64>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    let refused = if monotonic { sys::clock_gettime(1, &mut time) } else { sys::clock_gettime(0, &mut time) };
+    if refused != 0 {
+        return None;
+    }
+    let s = u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]);
+    let ns = u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]);
+    s.checked_mul(1_000_000_000)?.checked_add(ns)
+}
+
+/// 20 milliseconds, in units of 2^-32 seconds.
+const SLACK: u64 = 85_899_346;
+
+/// Asks a server for the time once, from a port of its own: with a cookie of `session`, or in plain NTP without one.
+///
+/// The span holds the true offset if the server is right about its own clock, and this machine's clock ran evenly for
+/// the few moments between.
+pub fn sample(address: &Address, port: u16, session: Option<&mut Session>, seconds: u64) -> Result<Sample, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; 56];
+    if sys::getrandom(&mut random, 0) != 56 {
+        return Err(Trouble::System);
+    }
+    let mut unique = [0u8; UNIQUE];
+    let mut nonce = [0u8; 16];
+    let mut stamp = [0u8; 8];
+    for i in 0..32usize {
+        unique[i] = random[i];
+    }
+    for i in 0..16usize {
+        nonce[i] = random[32 + i];
+    }
+    for i in 0..8usize {
+        stamp[i] = random[48 + i];
+    }
+    // The packet doesn't say what time it is here: its transmit time stamp is random, and we remember the real one.
+    let token = u64::from_be_bytes(stamp);
+    let request = Header::request(token);
+    let mut out = [0u8; PACKET_MOST];
+    let mut empty = Jar::empty();
+    let mut len = HEADER;
+    let (keys, jar) = match session {
+        Some(s) => {
+            let Some((cookie, cookie_len)) = s.jar.take() else { return Err(Trouble::Cookie) };
+            let Some(cookie) = cookie.get(..cookie_len) else { return Err(Trouble::Cookie) };
+            let room = (JAR - 1).saturating_sub(s.jar.count());
+            let keys = s.keys;
+            match packet::request(&request, &unique, cookie, room, &keys, &nonce, &mut out) {
+                Some(n) => len = n,
+                None => return Err(Trouble::Cookie),
+            }
+            (Some(keys), &mut s.jar)
+        }
+        None => {
+            let bytes = request.bytes();
+            for i in 0..HEADER {
+                out[i] = bytes[i];
+            }
+            (None, &mut empty)
+        }
+    };
+    let Some(question) = out.get(..len) else { return Err(Trouble::Cookie) };
+    let fd = match connected(false, address, port, seconds) {
+        Ok(fd) => fd,
+        Err(failure) => return Err(Trouble::Silent(failure)),
+    };
+    let result = ask(fd, question, token, &unique, keys.as_ref(), jar, seconds);
+    hang_up(fd);
+    result
+}
+
+/// Sends a request and waits for its answer, past packets that aren't it.
+fn ask(fd: u32, question: &[u8], token: u64, unique: &[u8; UNIQUE], keys: Option<&Keys>, jar: &mut Jar, seconds: u64) -> Result<Sample, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut packet = [0u8; PACKET_MOST];
+    let start = now_ms();
+    let Some(sent) = clock(false) else { return Err(Trouble::System) };
+    let n = sys::write(fd, question);
+    if n < 0 || n as usize != question.len() {
+        return Err(Trouble::Silent(dnsclient::failure_of(n)));
+    }
+    let mut last = Trouble::Silent(Failure::TimedOut);
+    for _ in 0..64 {
+        let n = sys::read(fd, &mut packet);
+        let Some(back) = clock(true) else { return Err(Trouble::System) };
+        let now = now_ms();
+        if n <= 0 {
+            return Err(match last {
+                Trouble::Silent(_) => Trouble::Silent(dnsclient::failure_of(n)),
+                other => other,
+            });
+        }
+        let Some(got) = packet.get(..n as usize) else { return Err(Trouble::System) };
+        let header = match keys {
+            Some(keys) => match packet::answer(got, token, unique, keys, jar) {
+                Ok(h) => Ok(h),
+                Err(packet::Fault::Header(fault)) => Err(Trouble::Answer(fault)),
+                Err(packet::Fault::Cookie) => Err(Trouble::Cookie),
+                Err(_) => Err(Trouble::Forged),
+            },
+            None => match answered(got, token) {
+                Ok(h) => Ok(h),
+                Err(fault) => Err(Trouble::Answer(fault)),
+            },
+        };
+        match header {
+            Ok(header) => return judged(&header, sent, back, now.saturating_sub(start)),
+            // Nobody has signed a refusal or a wrong packet, so the right one may still come.
+            Err(trouble) => last = trouble,
+        }
+        if now.saturating_sub(start) > seconds.saturating_mul(1000) {
+            return Err(last);
+        }
+    }
+    Err(last)
+}
+
+/// What an answer shows, if it can be true. `waited` is how long it took on the monotonic clock, in milliseconds.
+fn judged(header: &Header, sent: u64, back: u64, waited: u64) -> Result<Sample, Trouble> {
+    let elapsed = back.wrapping_sub(sent);
+    let real = if waited > 1_000_000 { return Err(Trouble::Moved) } else { waited * 4_294_967 };
+    if elapsed > real.saturating_add(SLACK) || elapsed.saturating_add(SLACK) < real {
+        return Err(Trouble::Moved);
+    }
+    let held = header.transmit.wrapping_sub(header.receive);
+    if held > elapsed {
+        return Err(Trouble::Impossible);
+    }
+    // What the server says of its own error, how finely it reads its clock, and what our clock's rate may add.
+    let error = header.distance().saturating_add(header.reading()).saturating_add(elapsed >> 16);
+    let span = Span::of(sent, header.receive, header.transmit, back).widened(error);
+    Ok(Sample { header: *header, span, away: elapsed - held })
+}
+
+/// How to ask.
+#[derive(Clone, Copy, Drop)]
+pub struct How {
+    /// In plain NTP, whose answers anybody on the way can forge.
+    pub plain: bool,
+    /// Looks up IPv6 addresses only.
+    pub v6: bool,
+    /// How often, and how long to wait for each answer.
+    pub samples: u64,
+    pub seconds: u64,
+}
+
+/// What a server showed: its best sample, or why there is none.
+pub type Seen = Result<Sample, Trouble>;
+
+/// Asks a server a few times, and returns its narrowest sample.
+pub fn best(server: &Target<'_>, how: &How, roots: &[u8]) -> Seen
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let address = match server.address {
+        Some(a) => a,
+        None => match look_up(server.name, how.v6, how.seconds) {
+            Some(a) => a,
+            None => return Err(Trouble::NoAddress),
+        },
+    };
+    let mut session: Option<Session> = None;
+    let mut at = address;
+    let mut port = server.port.unwrap_or(NTP_PORT);
+    if !how.plain {
+        match exchange(server.name, &address, server.port.unwrap_or(KE_PORT), how.seconds, how.v6, roots) {
+            Ok(s) => {
+                at = s.address;
+                port = s.port;
+                session = Some(s);
+            }
+            Err(trouble) => return Err(trouble),
+        }
+    }
+    let mut result: Seen = Err(Trouble::System);
+    for k in 0..how.samples {
+        match sample(&at, port, session.as_mut(), how.seconds) {
+            Ok(s) => {
+                result = match result {
+                    Ok(b) => if width(&s.span) < width(&b.span) { Ok(s) } else { Ok(b) },
+                    Err(_) => Ok(s),
+                };
+            }
+            Err(trouble) => {
+                if result.is_err() {
+                    result = Err(trouble);
+                    // A server that is silent twice stays silent.
+                    if k >= 1 {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// How far a span goes from its low end to its high end.
+pub fn width(span: &Span) -> u64 {
+    span.high.saturating_sub(span.low)
+}
+
+/// Where most systems keep the root certificates that they trust.
+const BUNDLES: [&[u8]; 3] = [b"/etc/ssl/certs/ca-certificates.crt", b"/etc/pki/tls/certs/ca-bundle.crt", b"/etc/ssl/cert.pem"];
+
+/// The root certificates in DER, from a file or from where the system keeps them.
+pub fn trusted(file: Option<&[u8]>, out: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(path) = file {
+        return match files::read_input(path) {
+            Ok(text) => roots(&text, out) && !out.is_empty(),
+            Err(_) => false,
+        };
+    }
+    for path in BUNDLES {
+        if let Ok(text) = files::read_input(path) {
+            return roots(&text, out) && !out.is_empty();
+        }
+    }
+    false
+}
