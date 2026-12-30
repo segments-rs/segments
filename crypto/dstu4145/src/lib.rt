@@ -1,0 +1,713 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! DSTU 4145-2002, Ukraine's digital signatures on elliptic curves over binary fields: making keys, signing, checking,
+//! and key agreement, on all fifteen curves of the standard. Qualified signatures use `M257`.
+//!
+//! **The byte order is the usual trap.** Here a public key, a private key and both halves of a signature have their
+//! lowest byte first, as in Ukrainian certificates and signed files. Only `agree` gives its result the other way
+//! round, since the key derivation wants that.
+//!
+//! **The standard signs a hash, and only as many bits of it as the field has.** On `M257` a 512-bit hash loses its
+//! upper half. Hash with Kupyna-256 there (or GOST 34.311 for old formats).
+//!
+//! The one-time secret of a signature gives the key away if it repeats or can be guessed, so `sign` never relies on
+//! the random bytes alone: it mixes them with the key and the hash.
+//!
+//! No branch or memory address depends on a private key or on a one-time secret, but for the cases that a random one
+//! hits with a chance below 2^-160. Checking a signature handles only public data.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod curves;
+#[cfg(test)]
+mod tests;
+
+use gf2m::{add, equal, is_zero, swap, Element, Field, ONE, ZERO};
+use gost28147::{Gost28147, Sbox};
+use gost34311::Gost34311;
+use kupyna::{Kmac512, Kupyna256, Kupyna512};
+
+/// The longest key, public or private, in bytes: that of `M431`.
+pub const KEY: usize = 54;
+/// The longest signature in bytes: that of `M431`.
+pub const SIGNATURE: usize = 108;
+
+/// A curve y² + xy = x³ + ax² + b with its base point (x, y). The module `curves` has them all.
+#[derive(Clone, Copy, Drop)]
+pub struct Curve {
+    // Its place in `curves::ALL`.
+    number: usize,
+    field: Field,
+    a: u64,
+    b: Element,
+    x: Element,
+    y: Element,
+    // For a normal-basis curve, the element whose squares are the basis, and 0 for the others.
+    root: Element,
+    // The base point's order n, -1/n modulo 2^64, and 2^896 modulo n.
+    order: Element,
+    order_inverse: u64,
+    order_square: Element,
+}
+
+/// A point other than the one at infinity.
+#[derive(Clone, Copy, Drop)]
+struct Point {
+    x: Element,
+    y: Element,
+}
+
+/// The x coordinates of kP and (k + 1)P, as fractions.
+#[derive(Clone, Copy, Drop)]
+struct Ladder {
+    x1: Element,
+    z1: Element,
+    x2: Element,
+    z2: Element,
+}
+
+/// Up to 64 bytes as a number, the lowest first.
+fn number(bytes: &[u8]) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for i in 0..64usize {
+        if i < bytes.len() {
+            out[i / 8] = out[i / 8] | ((bytes[i] as u64) << (8 * (i % 8)));
+        }
+    }
+    out
+}
+
+fn low(wide: &[u64; 8]) -> Element {
+    [wide[0], wide[1], wide[2], wide[3], wide[4], wide[5], wide[6]]
+}
+
+fn byte(a: &Element, i: usize) -> u8 {
+    if i < 56 { ((a[i / 8] >> (8 * (i % 8))) & 255) as u8 } else { 0 }
+}
+
+/// a - b and whether that is below 0, 1 or 0.
+fn subtract(a: &Element, b: &Element) -> (Element, u64) {
+    let mut out = ZERO;
+    let mut borrow = false;
+    for i in 0..7usize {
+        let (d, o) = a[i].borrowing_sub(b[i], borrow);
+        out[i] = d;
+        borrow = o;
+    }
+    (out, borrow as u64)
+}
+
+/// `a` where `mask` has ones, `b` where it has zeros.
+fn select(mask: u64, a: &Element, b: &Element) -> Element {
+    let mut out = ZERO;
+    for i in 0..7usize {
+        out[i] = (a[i] & mask) | (b[i] & !mask);
+    }
+    out
+}
+
+impl Curve {
+    /// The curve with this object identifier, given as DER has it, without the tag and the length.
+    pub fn from_oid(oid: &[u8]) -> Option<Curve> {
+        // 1.2.804.2.1.1.1.1.3.1, then 1.2.N for the polynomial basis and 2.2.N for the normal one.
+        let start = [0x2au8, 0x86, 0x24, 0x02, 0x01, 0x01, 0x01, 0x01, 0x03, 0x01];
+        if oid.len() != 13 || oid[11] != 2 {
+            return None;
+        }
+        for i in 0..10usize {
+            if oid[i] != start[i] {
+                return None;
+            }
+        }
+        let last = oid[12] as usize;
+        if oid[10] == 1 && last < 10 {
+            return Some(curves::ALL[last]);
+        }
+        if oid[10] == 2 && last < 5 {
+            return Some(curves::ALL[10 + last]);
+        }
+        None
+    }
+
+    /// The standard's curve with these parameters, which many certificates spell out: m, the exponents between m and 0
+    /// (none for a normal basis), a, then b and the base point with their lowest byte first, and the order with its
+    /// highest byte first. `None` for any other curve, which could be a weak one.
+    pub fn matching(m: usize, terms: &[usize], a: u64, b: &[u8], order: &[u8], base: &[u8]) -> Option<Curve> {
+        for i in 0..15usize {
+            let c = curves::ALL[i];
+            if c.has(m, terms, a, b, order, base) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn has(&self, m: usize, terms: &[usize], a: u64, b: &[u8], order: &[u8], base: &[u8]) -> bool {
+        let size = self.size();
+        if self.field.degree() != m || self.a != a || b.len() != size || base.len() != size {
+            return false;
+        }
+        let (k1, k2, k3, _) = self.field.terms();
+        let fits = if self.normal() {
+            terms.len() == 0
+        } else if k2 == 0 {
+            terms.len() == 1 && terms[0] == k1
+        } else {
+            terms.len() == 3 && ((terms[0] == k1 && terms[1] == k2 && terms[2] == k3) || (terms[0] == k3 && terms[1] == k2 && terms[2] == k1))
+        };
+        if !fits {
+            return false;
+        }
+        let own = self.outside(&self.b);
+        let point = self.compress(&Point { x: self.x, y: self.y });
+        for i in 0..size {
+            if b[i] != byte(&own, i) || base[i] != point[i] {
+                return false;
+            }
+        }
+        // The order may have leading zeros.
+        for i in 0..order.len() {
+            if order[order.len() - 1 - i] != byte(&self.order, i) {
+                return false;
+            }
+        }
+        order.len() >= self.half()
+    }
+
+    /// The length of a public key and of an agreed secret in bytes.
+    pub fn size(&self) -> usize
+        ensures { (21 ≤ result) × (result ≤ 54) }
+    {
+        self.field.size()
+    }
+
+    /// The bits of the base point's order.
+    fn bits(&self) -> usize
+        ensures { (163 ≤ result) × (result ≤ 430) }
+    {
+        match self.field {
+            Field::M163 => 163,
+            Field::M167 => 166,
+            Field::M173 => 172,
+            Field::M179 => 178,
+            Field::M191 => 191,
+            Field::M233 => 233,
+            Field::M257 => 256,
+            Field::M307 => 306,
+            Field::M367 => 367,
+            Field::M431 => 430,
+        }
+    }
+
+    /// The length of a private key, and of half a signature, in bytes.
+    pub fn half(&self) -> usize
+        ensures { (21 ≤ result) × (result ≤ 54) }
+    {
+        (self.bits() + 7) / 8
+    }
+
+    /// The degree of the field, which is in the curve's usual name: 257 for M257.
+    pub fn degree(&self) -> usize {
+        self.field.degree()
+    }
+
+    /// Whether elements are written in a normal basis (ONB) instead of a polynomial one (PB).
+    pub fn is_normal(&self) -> bool {
+        self.normal()
+    }
+
+    fn normal(&self) -> bool {
+        !is_zero(&self.root)
+    }
+
+    /// An element from its bits in the curve's basis.
+    fn inside(&self, v: &Element) -> Element {
+        if self.normal() { self.field.from_normal(&self.root, v) } else { *v }
+    }
+
+    /// The bits of an element in the curve's basis.
+    fn outside(&self, v: &Element) -> Element {
+        if self.normal() { self.field.to_normal(&self.root, v) } else { *v }
+    }
+
+    /// a·b/2^448 modulo the order, for `b` below it and any `a` (Montgomery).
+    fn times(&self, a: &Element, b: &Element) -> Element {
+        let n = &self.order;
+        let mut t = [0u64; 9];
+        for i in 0..7usize {
+            let mut c = 0u64;
+            for j in 0..7usize {
+                let (l, h) = b[j].carrying_mul_add(a[i], c, t[j]);
+                t[j] = l;
+                c = h;
+            }
+            let (l, o) = t[7].carrying_add(c, false);
+            t[7] = l;
+            t[8] = o as u64;
+            let q = t[0].wrapping_mul(self.order_inverse);
+            let (_, first) = q.carrying_mul_add(n[0], 0, t[0]);
+            c = first;
+            for j in 1..7usize {
+                let (l, h) = q.carrying_mul_add(n[j], c, t[j]);
+                t[j - 1] = l;
+                c = h;
+            }
+            let (l, o) = t[7].carrying_add(c, false);
+            t[6] = l;
+            t[7] = t[8].wrapping_add(o as u64);
+        }
+        let r = [t[0], t[1], t[2], t[3], t[4], t[5], t[6]];
+        let (d, borrow) = subtract(&r, n);
+        select(borrow.wrapping_sub(1), &d, &r)
+    }
+
+    /// (a + b) modulo the order, for both below it.
+    fn plus(&self, a: &Element, b: &Element) -> Element {
+        let mut s = ZERO;
+        let mut carry = false;
+        for i in 0..7usize {
+            let (d, o) = a[i].carrying_add(b[i], carry);
+            s[i] = d;
+            carry = o;
+        }
+        let (d, borrow) = subtract(&s, &self.order);
+        select(borrow.wrapping_sub(1), &d, &s)
+    }
+
+    /// 512 bits modulo the order.
+    fn reduce(&self, wide: &[u64; 8]) -> Element {
+        let first = self.times(&self.times(&low(wide), &self.order_square), &ONE);
+        self.plus(&first, &self.times(&[wide[7], 0, 0, 0, 0, 0, 0], &self.order_square))
+    }
+
+    /// Whether `a` is from 1 to n - 1.
+    fn in_range(&self, a: &Element) -> bool {
+        let (_, below) = subtract(a, &self.order);
+        below == 1 && !is_zero(a)
+    }
+
+    /// The x coordinates of kP and (k + 1)P, from P's (López and Dahab). It takes the same steps for each k.
+    fn ladder(&self, k: &Element, x: &Element) -> Ladder {
+        let f = self.field;
+        let bits = self.bits();
+        let mut l = Ladder { x1: ONE, z1: ZERO, x2: *x, z2: ONE };
+        let mut before = 0u64;
+        for i in 0..bits {
+            let at = bits - 1 - i;
+            let bit = (k[at / 64] >> (at % 64)) & 1;
+            let mask = (bit ^ before).wrapping_neg();
+            swap(mask, &mut l.x1, &mut l.x2);
+            swap(mask, &mut l.z1, &mut l.z2);
+            before = bit;
+            let a = f.mul(&l.x1, &l.z2);
+            let b = f.mul(&l.x2, &l.z1);
+            let z = f.square(&add(&a, &b));
+            l.x2 = add(&f.mul(x, &z), &f.mul(&a, &b));
+            l.z2 = z;
+            let (x1, z1) = self.double(&l.x1, &l.z1);
+            l.x1 = x1;
+            l.z1 = z1;
+        }
+        swap(before.wrapping_neg(), &mut l.x1, &mut l.x2);
+        swap(before.wrapping_neg(), &mut l.z1, &mut l.z2);
+        l
+    }
+
+    /// The x coordinate of twice a point, as a fraction.
+    fn double(&self, x: &Element, z: &Element) -> (Element, Element) {
+        let f = self.field;
+        let u = f.square(x);
+        let w = f.square(z);
+        (add(&f.square(&u), &f.mul(&self.b, &f.square(&w))), f.mul(&u, &w))
+    }
+
+    /// The point kP, for P whose x isn't 0. `None` is the one at infinity.
+    fn multiple(&self, k: &Element, p: &Point) -> Option<Point> {
+        let f = self.field;
+        let l = self.ladder(k, &p.x);
+        if is_zero(&l.z1) {
+            return None;
+        }
+        if is_zero(&l.z2) {
+            // (k + 1)P is at infinity, so kP is -P.
+            return Some(Point { x: p.x, y: add(&p.x, &p.y) });
+        }
+        let both = f.mul(&l.z1, &l.z2);
+        let inverse = f.invert(&f.mul(&both, &p.x));
+        let shared = f.mul(&inverse, &p.x);
+        let x1 = f.mul(&l.x1, &f.mul(&shared, &l.z2));
+        let x2 = f.mul(&l.x2, &f.mul(&shared, &l.z1));
+        let first = add(&x1, &p.x);
+        let inner = add(&f.mul(&first, &add(&x2, &p.x)), &add(&f.square(&p.x), &p.y));
+        let y = add(&f.mul(&f.mul(&first, &inner), &f.mul(&inverse, &both)), &p.y);
+        Some(Point { x: x1, y })
+    }
+
+    /// p + q. `None` is the point at infinity.
+    fn sum(&self, p: &Point, q: &Point) -> Option<Point> {
+        let f = self.field;
+        let mut a = ZERO;
+        a[0] = self.a;
+        if equal(&p.x, &q.x) {
+            if !equal(&p.y, &q.y) || is_zero(&p.x) {
+                return None;
+            }
+            let slope = add(&p.x, &f.mul(&p.y, &f.invert(&p.x)));
+            let x = add(&add(&f.square(&slope), &slope), &a);
+            return Some(Point { x, y: add(&f.square(&p.x), &add(&f.mul(&slope, &x), &x)) });
+        }
+        let slope = f.mul(&add(&p.y, &q.y), &f.invert(&add(&p.x, &q.x)));
+        let x = add(&add(&add(&f.square(&slope), &slope), &add(&p.x, &q.x)), &a);
+        Some(Point { x, y: add(&add(&f.mul(&slope, &add(&p.x, &x)), &x), &p.y) })
+    }
+
+    /// A point's x, whose lowest bit gives way to the trace of y/x: which of the two points it is.
+    fn compress(&self, p: &Point) -> [u8; KEY] {
+        let f = self.field;
+        let mut v = self.outside(&p.x);
+        v[0] = (v[0] & !1) | f.trace(&f.mul(&p.y, &f.invert(&p.x)));
+        let mut out = [0u8; KEY];
+        for i in 0..KEY {
+            out[i] = byte(&v, i);
+        }
+        out
+    }
+
+    /// The hash as an element: its lowest m bits, or 1 if those are 0.
+    fn element(&self, hash: &[u8]) -> Element {
+        let h = self.inside(&self.field.cut(&low(&number(hash))));
+        if is_zero(&h) { ONE } else { h }
+    }
+
+    /// A signature's first half, from the hash and the x coordinate of the one-time point: all but the highest bit of
+    /// as many as the order has.
+    fn first_half(&self, hash: &Element, x: &Element) -> Element {
+        let v = self.outside(&self.field.mul(hash, x));
+        let bits = self.bits() - 1;
+        let mut out = ZERO;
+        for i in 0..7usize {
+            if 64 * i + 64 <= bits {
+                out[i] = v[i];
+            } else if 64 * i < bits {
+                out[i] = v[i] & (1u64 << (bits - 64 * i)).wrapping_sub(1);
+            }
+        }
+        out
+    }
+
+    /// A private key from 64 random bytes, which have to come from the system's generator. `None` if they are zeros,
+    /// or as good as that.
+    pub fn generate(&self, random: &[u8; 64]) -> Option<PrivateKey> {
+        let d = self.reduce(&number(random));
+        if is_zero(&d) {
+            return None;
+        }
+        Some(PrivateKey { curve: *self, d })
+    }
+
+    /// A private key, its lowest byte first. `None` if it has another length than `half`, or isn't from 1 to n - 1.
+    pub fn private_key(&self, bytes: &[u8]) -> Option<PrivateKey> {
+        if bytes.len() != self.half() {
+            return None;
+        }
+        let d = low(&number(bytes));
+        if !self.in_range(&d) {
+            return None;
+        }
+        Some(PrivateKey { curve: *self, d })
+    }
+
+    /// A public key as certificates have it (inside its two OCTET STRINGs): compressed, the lowest byte first. `None`
+    /// if it has another length than `size`, or isn't a point that a private key can have.
+    pub fn public_key(&self, bytes: &[u8]) -> Option<PublicKey> {
+        let f = self.field;
+        if bytes.len() != self.size() {
+            return None;
+        }
+        let mut v = low(&number(bytes));
+        if !equal(&v, &f.cut(&v)) {
+            return None;
+        }
+        let bit = v[0] & 1;
+        v[0] = v[0] & !1;
+        let mut x = self.inside(&v);
+        if f.trace(&x) != self.a {
+            v[0] = v[0] | 1;
+            x = self.inside(&v);
+        }
+        if is_zero(&x) {
+            return None;
+        }
+        // With y = xz, the curve's equation is z² + z = x + a + b/x².
+        let mut w = add(&x, &f.mul(&self.b, &f.square(&f.invert(&x))));
+        w[0] = w[0] ^ self.a;
+        if f.trace(&w) != 0 {
+            return None;
+        }
+        let mut z = f.half_trace(&w);
+        z[0] = z[0] ^ f.trace(&z) ^ bit;
+        let q = Point { x, y: f.mul(&x, &z) };
+        // The point has the base point's order, so it isn't in one of the small groups.
+        if !is_zero(&self.ladder(&self.order, &x).z1) {
+            return None;
+        }
+        Some(PublicKey { curve: *self, q })
+    }
+}
+
+/// A private key with its curve.
+#[derive(Clone, Copy, Drop)]
+pub struct PrivateKey {
+    curve: Curve,
+    d: Element,
+}
+
+/// A public key with its curve: a point of the base point's order.
+#[derive(Clone, Copy, Drop)]
+pub struct PublicKey {
+    curve: Curve,
+    q: Point,
+}
+
+impl PrivateKey {
+    pub fn curve(&self) -> Curve {
+        self.curve
+    }
+
+    /// Writes the key, its lowest byte first, to the `half` bytes of `out`. False if that has another length.
+    pub fn write(&self, out: &mut [u8]) -> bool {
+        if out.len() != self.curve.half() {
+            return false;
+        }
+        for i in 0..out.len() {
+            out[i] = byte(&self.d, i);
+        }
+        true
+    }
+
+    /// The public key, -dP.
+    pub fn public_key(&self) -> PublicKey {
+        let c = &self.curve;
+        let base = Point { x: c.x, y: c.y };
+        let q = match c.multiple(&self.d, &base) {
+            Some(p) => Point { x: p.x, y: add(&p.x, &p.y) },
+            // Only 0 gives this, and no key is 0.
+            None => base,
+        };
+        PublicKey { curve: *c, q }
+    }
+
+    /// Signs a hash of 32, 48 or 64 bytes. `random` has to come from the system's generator, but a bad one doesn't give
+    /// the key away. `out` has twice `half` bytes. False if a length doesn't fit.
+    pub fn sign(&self, hash: &[u8], random: &[u8; 64], out: &mut [u8]) -> bool {
+        for attempt in 0..4u8 {
+            if self.sign_once(hash, &self.secret(hash, random, attempt), out) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Signs with one-time secrets from the generator that the standard itself describes, for rules that ask for it.
+    /// Prefer `sign`: here the key is only as safe as the generator's seed.
+    pub fn sign_prescribed(&self, hash: &[u8], generator: &mut Generator, out: &mut [u8]) -> bool {
+        for _ in 0..4u8 {
+            let mut e = ZERO;
+            for i in 0..self.curve.bits() - 1 {
+                e[i / 64] = e[i / 64] | (generator.bit() << (i % 64));
+            }
+            if self.sign_once(hash, &e, out) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A one-time secret from the key, the hash and the random bytes: Kupyna's keyed mode, 80 bits longer than the
+    /// longest order, so that no value is likelier than another.
+    fn secret(&self, hash: &[u8], random: &[u8; 64], attempt: u8) -> Element {
+        let mut h = Kupyna512::new();
+        h.update(b"rattle_web dstu4145 one-time secret");
+        h.update(&[(self.curve.number % 256) as u8]);
+        for i in 0..56usize {
+            h.update(&[byte(&self.d, i)]);
+        }
+        let mut mac = Kmac512::new(&h.finish());
+        mac.update(random);
+        mac.update(&[attempt]);
+        mac.update(hash);
+        self.curve.reduce(&number(&mac.finish()))
+    }
+
+    /// Signs with the one-time secret `e`. False if a length doesn't fit, or for one of the few secrets that give no
+    /// signature.
+    fn sign_once(&self, hash: &[u8], e: &Element, out: &mut [u8]) -> bool {
+        let c = &self.curve;
+        let half = c.half();
+        if !(hash.len() == 32 || hash.len() == 48 || hash.len() == 64) || out.len() != 2 * half || is_zero(e) {
+            return false;
+        }
+        let l = c.ladder(e, &c.x);
+        let r = c.first_half(&c.element(hash), &c.field.mul(&l.x1, &c.field.invert(&l.z1)));
+        let s = c.plus(e, &c.times(&c.times(&self.d, &c.order_square), &r));
+        if is_zero(&r) || is_zero(&s) {
+            return false;
+        }
+        for i in 0..half {
+            out[i] = byte(&r, i);
+            out[half + i] = byte(&s, i);
+        }
+        true
+    }
+
+    /// The secret shared with the owner of `other`: the x coordinate of their point times this key, and with `cofactor`
+    /// times the cofactor too, **its highest byte first**. `out` has the curve's `size` bytes. Never use it as a key by
+    /// itself: `derive` makes one. False if the curves differ or a length doesn't fit.
+    pub fn agree(&self, other: &PublicKey, cofactor: bool, out: &mut [u8]) -> bool {
+        let c = &self.curve;
+        if c.number != other.curve.number || out.len() != c.size() {
+            return false;
+        }
+        let l = c.ladder(&self.d, &other.q.x);
+        let mut x = l.x1;
+        let mut z = l.z1;
+        if cofactor {
+            // The cofactor is 4 on the curves whose a is 0, and 2 on the others.
+            for _ in 0..if c.a == 0 { 2 } else { 1 } {
+                let (x2, z2) = c.double(&x, &z);
+                x = x2;
+                z = z2;
+            }
+        }
+        if is_zero(&z) {
+            return false;
+        }
+        let v = c.outside(&c.field.mul(&x, &c.field.invert(&z)));
+        for i in 0..out.len() {
+            out[i] = byte(&v, out.len() - 1 - i);
+        }
+        true
+    }
+}
+
+impl PublicKey {
+    pub fn curve(&self) -> Curve {
+        self.curve
+    }
+
+    /// Writes the key as certificates have it to the `size` bytes of `out`. False if that has another length.
+    pub fn write(&self, out: &mut [u8]) -> bool {
+        if out.len() != self.curve.size() {
+            return false;
+        }
+        let b = self.curve.compress(&self.q);
+        for i in 0..out.len() {
+            out[i] = b[i];
+        }
+        true
+    }
+
+    /// Whether `signature` is the key owner's, for a hash of 32, 48 or 64 bytes. The standard leaves the length open, so
+    /// both halves may be longer or shorter than `half` by zero bytes at their ends, which some programs add or drop.
+    pub fn verify(&self, hash: &[u8], signature: &[u8]) -> bool {
+        let c = &self.curve;
+        let half = signature.len() / 2;
+        if !(hash.len() == 32 || hash.len() == 48 || hash.len() == 64) || signature.len() % 2 != 0 || half > 64 {
+            return false;
+        }
+        let r = number(&signature[..half]);
+        let s = number(&signature[half..]);
+        if r[7] != 0 || s[7] != 0 {
+            return false;
+        }
+        let (r, s) = (low(&r), low(&s));
+        if !c.in_range(&r) || !c.in_range(&s) {
+            return false;
+        }
+        let first = match c.multiple(&s, &Point { x: c.x, y: c.y }) {
+            Some(p) => p,
+            None => return false,
+        };
+        let second = match c.multiple(&r, &self.q) {
+            Some(p) => p,
+            None => return false,
+        };
+        match c.sum(&first, &second) {
+            Some(p) => equal(&c.first_half(&c.element(hash), &p.x), &r),
+            None => false,
+        }
+    }
+}
+
+/// The hash that `derive` uses, which the scheme's object identifier names.
+#[derive(Clone, Copy, Drop)]
+pub enum Hash {
+    Kupyna256,
+    Gost34311,
+}
+
+/// The key for a key wrap, from an agreed secret and the encoded `SharedInfo` of the message. With GOST 34.311 the
+/// secret loses its leading zero bytes, and with Kupyna it keeps them, as UAPKI and the older programs do.
+pub fn derive(hash: Hash, secret: &[u8], info: &[u8]) -> [u8; 32] {
+    match hash {
+        Hash::Kupyna256 => {
+            let mut h = Kupyna256::new();
+            h.update(secret);
+            h.update(&[0, 0, 0, 1]);
+            h.update(info);
+            h.finish()
+        }
+        Hash::Gost34311 => {
+            let mut h = Gost34311::new();
+            let mut started = false;
+            for &b in secret {
+                started = started || b != 0;
+                if started {
+                    h.update(&[b]);
+                }
+            }
+            h.update(&[0, 0, 0, 1]);
+            h.update(info);
+            h.finish()
+        }
+    }
+}
+
+/// The random generator of the standard's appendix A: one bit from two runs of GOST 28147. Only for rules that ask for
+/// it. It is as good as its key and seed, which have to come from the system's generator.
+#[derive(Clone, Copy, Drop)]
+pub struct Generator {
+    cipher: Gost28147,
+    fixed: [u8; 8],
+    state: [u8; 8],
+}
+
+impl Generator {
+    /// From a random key and seed, and the time, or anything else that differs from one start to the next.
+    pub fn new(key: &[u8; 32], seed: &[u8; 8], time: &[u8; 8]) -> Generator {
+        let cipher = Gost28147::new(key, &Sbox::ukraine());
+        let mut fixed = *time;
+        cipher.encrypt(&mut fixed);
+        Generator { cipher, fixed, state: *seed }
+    }
+
+    /// The next bit, 0 or 1.
+    pub fn bit(&mut self) -> u64
+        ensures { result ≤ 1 }
+    {
+        let mut x = self.state;
+        for i in 0..8usize {
+            x[i] = x[i] ^ self.fixed[i];
+        }
+        self.cipher.encrypt(&mut x);
+        let mut next = x;
+        for i in 0..8usize {
+            next[i] = next[i] ^ self.fixed[i];
+        }
+        self.cipher.encrypt(&mut next);
+        self.state = next;
+        (x[0] & 1) as u64
+    }
+}
