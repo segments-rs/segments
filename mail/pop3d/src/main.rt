@@ -1,0 +1,1715 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The POP3 shell: a threaded mailbox reader on loopback.
+//!
+//! It binds 127.0.0.1 twice, once plain (STLS) and once implicit TLS, and each accepted connection gets
+//! a thread. USER/PASS, APOP, AUTH PLAIN/LOGIN/CRAM-MD5, STAT/LIST/RETR/TOP/DELE/RSET, UIDL with
+//! persistent UIDs from the shared map, CAPA/STLS/QUIT/NOOP. Mail is read from the user's Maildir;
+//! DELE marks in memory and QUIT unlinks. Users come from the `users` file in the store. TLS 1.3 is
+//! the Rattle server in `//tls/server`: no foreign code takes part.
+//!
+//! ```sh
+//! pop3d --store DIR --plain PORT --tls PORT --cert CHAIN --key KEY --host NAME
+//! ```
+//!
+//! The chain and the key are DER files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod folder;
+
+use std::os::linux as sys;
+use folder::{delete_marked, folder_new, open_folder, open_row, Folder, Refusal, MSGS_MOST};
+use pop3::{
+    apop_response, b64_decode, b64_encode, cram_hex, parse_command, parse_num, parse_top, plain_parts, Server as Pop, V_APOP, V_AUTH, V_CAPA, V_DELE,
+    V_LIST, V_NOOP, V_PASS, V_QUIT, V_RETR, V_RSET, V_STAT, V_STLS, V_TOP, V_UIDL, V_USER,
+    Q_TRANSACTION,
+};
+use store::{
+    find_byte, find_user, push, put_dec, put_hex, start, valid_seg, MAX_PATH,
+};
+use tls_server::{Server as Tls, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const SOCK_CLOEXEC: u32 = 0x80000;
+const SO_REUSEADDR: u32 = 2;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const AT_FDCWD: u32 = 4294967196;
+const STACK: usize = 8388608;
+/// A command line holds this many bytes at most.
+const LINE_LIMIT: usize = 4096;
+/// The longest file name kept from a listing.
+const NAME_MOST: usize = 256;
+/// The longest users file read.
+const USERS_MOST: usize = 1048576;
+/// The longest certificate chain read.
+const CHAIN_MOST: usize = 65536;
+/// The longest key file read.
+const KEY_MOST: usize = 8192;
+/// One getdents64 call reads this much.
+const DENTS_MOST: usize = 65536;
+/// One RETR/TOP chunk reads this much.
+const CHUNK: usize = 32768;
+
+/// A decimal port number, 1 to 65535.
+fn parse_port(text: &[u8]) -> Option<u16>
+    ensures { elim result [ Some _ ↦ ⊤ | None ↦ ⊤ ] }
+{
+    if text.is_empty() || text.len() > 5 {
+        return None;
+    }
+    let mut port: u32 = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] < b'0' || text[i] > b'9' {
+            return None;
+        }
+        // Past 6553, any fifth digit already exceeds 65535.
+        if port > 6553 {
+            return None;
+        }
+        port = port * 10 + (text[i] - b'0') as u32;
+        i += 1;
+    }
+    if port == 0 || port > 65535 {
+        return None;
+    }
+    Some(port as u16)
+}
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≡ at + length bytes.now × end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Where the first CRLF ends in `buf[..filled]`, if it holds one: the dot after the LF.
+fn find_crlf(buf: &[u8], filled: usize) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ filled × 2 ≤ end | None ↦ ⊤ ] }
+{
+    if filled > buf.len() || filled < 2 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 1 < filled {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → linux.is_string bytes.now ≡ true }
+{
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1: the curve's OID must be present, and the key is
+/// the OCTET STRING of 32 bytes after the version, 1, of ECPrivateKey.
+fn private_key(der: &[u8]) -> Option<[u8; 32]> {
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    find_sub(der, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])?;
+    let at = find_sub(der, &[0x02, 0x01, 0x01, 0x04, 0x20])?;
+    if at + 5 + 32 > der.len() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = der[at + 5 + i];
+    }
+    Some(key)
+}
+
+/// Whether two byte strings hold the same bytes.
+fn arg_is(arg: &[u8], text: &[u8]) -> bool {
+    if arg.len() != text.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < arg.len() {
+        if arg[k] != text[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Where `needle` first stands in `hay`, if it does.
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some at ↦ at ≤ length hay.now | None ↦ ⊤ ] }
+{
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        let mut k = 0;
+        while k < needle.len() && hay[i + k] == needle[k] {
+            k += 1;
+        }
+        if k == needle.len() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads the whole file at `path` into `out`, and gives how much. Paths come from the command line.
+#[unconfined]
+fn load_file(path: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if !is_c_string(path) {
+        return None;
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve 0.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut got = 0;
+    while got < out.len() {
+        let n = sys::read(fd, &mut out[got..]);
+        if n <= 0 {
+            break;
+        }
+        if n as usize > out.len() - got {
+            unsafe {
+                sys::close(fd);
+            }
+            return None;
+        }
+        got += n as usize;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    Some(got)
+}
+
+/// The seconds since the epoch, or 0.
+#[unconfined]
+fn now_secs() -> u64 {
+    let mut ts = [0u8; 16];
+    if sys::clock_gettime(0, &mut ts) != 0 {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut k = 8;
+    while k > 0 {
+        k -= 1;
+        v = (v << 8) | ts[k] as u64;
+    }
+    v
+}
+
+/// Binds 127.0.0.1 and the port, and listens.
+#[unconfined]
+fn bind_loopback(port: u16) -> Option<u32> {
+    let fd = sys::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let one = [1u8, 0, 0, 0];
+    sys::setsockopt_reuseaddr(fd, SOL_SOCKET, SO_REUSEADDR, Some(&one), 4);
+    let addr = [
+        2u8, 0, (port >> 8) as u8, (port & 0xff) as u8, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    if sys::bind(fd, Some(&addr), 16) != 0 || sys::listen(fd, 64) != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+/// One connection: plain bytes, or TLS records once the handshake ran.
+#[derive(Drop)]
+struct Wire {
+    fd: u32,
+    tls: bool,
+    server: Tls,
+    out: [u8; OUT_MOST],
+    record: [u8; RECORD_MOST],
+    data: [u8; PLAIN],
+}
+
+impl Wire {
+    /// Writes all of `bytes`, unless the connection fails.
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> bool {
+        if !self.tls {
+            let mut sent = 0;
+            while sent < bytes.len() {
+                let n = sys::write(self.fd, &bytes[sent..]);
+                if n <= 0 || n as usize > bytes.len() - sent {
+                    return false;
+                }
+                sent += n as usize;
+            }
+            return true;
+        }
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let end = if bytes.len() - sent > PLAIN { sent + PLAIN } else { bytes.len() };
+            let Some(n) = self.server.send(&bytes[sent..end], &mut self.out) else {
+                return false;
+            };
+            if n > self.out.len() {
+                return false;
+            }
+            let mut w = 0;
+            while w < n {
+                let m = sys::write(self.fd, &self.out[w..n]);
+                if m <= 0 || m as usize > n - w {
+                    return false;
+                }
+                w += m as usize;
+            }
+            sent = end;
+        }
+        true
+    }
+
+    /// Reads application bytes into `data`: one plain read, or one TLS record.
+    #[unconfined]
+    fn read_more(&mut self, data: &mut [u8], chain: &[u8], key: &[u8; 32]) -> Option<usize> {
+        if !self.tls {
+            let n = sys::read(self.fd, data);
+            if n <= 0 || n as usize > data.len() {
+                return None;
+            }
+            return Some(n as usize);
+        }
+        let mut head = [0u8; 5];
+        let mut got = 0;
+        while got < 5 {
+            let n = sys::read(self.fd, &mut head[got..5]);
+            if n <= 0 || n as usize > 5 - got {
+                return None;
+            }
+            got += n as usize;
+        }
+        let len = ((head[3] as usize) << 8) | head[4] as usize;
+        if len == 0 || len > PLAIN + 256 || 5 + len > self.record.len() {
+            return None;
+        }
+        let mut k = 0;
+        while k < 5 {
+            self.record[k] = head[k];
+            k += 1;
+        }
+        got = 0;
+        while got < len {
+            let n = sys::read(self.fd, &mut self.record[5 + got..5 + len]);
+            if n <= 0 || n as usize > len - got {
+                return None;
+            }
+            got += n as usize;
+        }
+        let step = self.server.receive(&self.record[..5 + len], chain, key, &mut self.out, &mut self.data);
+        match step {
+            Step::Write(n) => {
+                if n > self.out.len() {
+                    return None;
+                }
+                let mut w = 0;
+                while w < n {
+                    let m = sys::write(self.fd, &self.out[w..n]);
+                    if m <= 0 || m as usize > n - w {
+                        return None;
+                    }
+                    w += m as usize;
+                }
+                Some(0)
+            }
+            Step::Data(got) => {
+                if got > self.data.len() || got > data.len() {
+                    return None;
+                }
+                let mut k = 0;
+                while k < got {
+                    data[k] = self.data[k];
+                    k += 1;
+                }
+                Some(got)
+            }
+            Step::Nothing => Some(0),
+            Step::Fatal(n) => {
+                if n <= self.out.len() {
+                    let mut w = 0;
+                    while w < n {
+                        let m = sys::write(self.fd, &self.out[w..n]);
+                        if m <= 0 || m as usize > n - w {
+                            break;
+                        }
+                        w += m as usize;
+                    }
+                }
+                None
+            }
+            Step::Closed => None,
+        }
+    }
+}
+
+/// What the command line said.
+#[derive(Clone, Copy, Drop)]
+struct Config {
+    store: [u8; 512],
+    store_len: usize,
+    plain: u16,
+    tls_port: u16,
+    cert: [u8; 512],
+    cert_len: usize,
+    key_path: [u8; 512],
+    key_len: usize,
+    host: [u8; 256],
+    host_len: usize,
+}
+
+/// Copies an argument into a fixed buffer, with a trailing NUL for the syscalls.
+#[unconfined]
+fn take_arg(out: &mut [u8], arg: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n + 1 ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if arg.len() + 1 > out.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < arg.len() {
+        out[k] = arg[k];
+        k += 1;
+    }
+    out[arg.len()] = 0;
+    Some(arg.len())
+}
+
+/// Reads the command line. Anything missing or malformed refuses to start.
+#[unconfined]
+fn read_config() -> Option<Config> {
+    let mut c = Config {
+        store: [0u8; 512],
+        store_len: 0,
+        plain: 0,
+        tls_port: 0,
+        cert: [0u8; 512],
+        cert_len: 0,
+        key_path: [0u8; 512],
+        key_len: 0,
+        host: [0u8; 256],
+        host_len: 0,
+    };
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    while let Some(flag) = args.next_bytes() {
+        let Some(val) = args.next_bytes() else {
+            return None;
+        };
+        if arg_is(flag, b"--store") {
+            c.store_len = take_arg(&mut c.store, val)?;
+        } else if arg_is(flag, b"--plain") {
+            c.plain = parse_port(val)?;
+        } else if arg_is(flag, b"--tls") {
+            c.tls_port = parse_port(val)?;
+        } else if arg_is(flag, b"--cert") {
+            c.cert_len = take_arg(&mut c.cert, val)?;
+        } else if arg_is(flag, b"--key") {
+            c.key_len = take_arg(&mut c.key_path, val)?;
+        } else if arg_is(flag, b"--host") {
+            c.host_len = take_arg(&mut c.host, val)?;
+            if !valid_seg(&c.host[..c.host_len]) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if c.store_len == 0 || c.plain == 0 || c.tls_port == 0 || c.cert_len == 0 || c.key_len == 0
+        || c.host_len == 0
+    {
+        return None;
+    }
+    if !is_c_string(&c.store[..c.store_len + 1]) {
+        return None;
+    }
+    Some(c)
+}
+
+/// Writes `bytes` to a fresh file at `path`, which must not exist.
+#[unconfined]
+fn write_new(path: &[u8], bytes: &[u8]) -> bool {
+    if !is_c_string(path) {
+        return false;
+    }
+    // struct open_how: flags O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY | O_CLOEXEC, mode 0600, resolve 0.
+    let how = [0xc1u8, 1, 8, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return false;
+    }
+    let fd = fd as u32;
+    let mut sent = 0;
+    let mut ok = true;
+    while sent < bytes.len() {
+        let n = sys::write(fd, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            ok = false;
+            break;
+        }
+        sent += n as usize;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    ok
+}
+
+/// Moves `from` to `to`, when both are NUL-terminated paths.
+#[unconfined]
+fn rename_checked(from: &[u8], to: &[u8]) -> bool {
+    if !is_c_string(from) || !is_c_string(to) {
+        return false;
+    }
+    sys::renameat(AT_FDCWD, from, AT_FDCWD, to) == 0
+}
+
+/// Reads one line without the CRLF into `line`, shifting `buf`. Gives the length, or nothing on failure or
+/// an overlong line.
+#[unconfined]
+fn read_line(
+    w: &mut Wire,
+    buf: &mut [u8],
+    filled: &mut usize,
+    line: &mut [u8],
+    chain: &[u8],
+    key: &[u8; 32],
+) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length line.new × filled.new ≤ length buf.new | None ↦ filled.new ≤ length buf.new ] }
+    ensures same { length buf.new ≡ length buf.old × length line.new ≡ length line.old }
+{
+    if *filled > buf.len() {
+        *filled = 0;
+        return None;
+    }
+    loop {
+        if let Some(end) = find_crlf(buf, *filled) {
+            if end > line.len() + 2 {
+                return None;
+            }
+            let mut k = 0;
+            while k + 2 < end {
+                line[k] = buf[k];
+                k += 1;
+            }
+            let mut k = 0;
+            while end + k < *filled {
+                buf[k] = buf[end + k];
+                k += 1;
+            }
+            *filled -= end;
+            return Some(end - 2);
+        }
+        if *filled >= buf.len() {
+            return None;
+        }
+        let Some(n) = w.read_more(&mut buf[*filled..], chain, key) else {
+            return None;
+        };
+        if n == 0 {
+            continue;
+        }
+        if n > buf.len() - *filled {
+            return None;
+        }
+        *filled += n;
+    }
+}
+
+/// Runs the TLS handshake on a plain wire, then marks it. Leftover bytes stay in the session.
+#[unconfined]
+fn start_tls(w: &mut Wire, chain: &[u8], key: &[u8; 32]) -> bool {
+    let mut random = [0u8; RANDOM_LEN];
+    let mut got = 0;
+    while got < RANDOM_LEN {
+        let mut one = [0u8; 64];
+        let end = if RANDOM_LEN - got > 64 { 64 } else { RANDOM_LEN - got };
+        if sys::getrandom(&mut one[..end], 0) != end as isize {
+            return false;
+        }
+        let mut k = 0;
+        while k < end {
+            random[got + k] = one[k];
+            k += 1;
+        }
+        got += end;
+    }
+    w.server = Tls::new(&random);
+    w.tls = true;
+    let mut tries = 0;
+    while !w.server.is_open() {
+        if tries > 64 {
+            return false;
+        }
+        let mut junk = [0u8; 64];
+        if w.read_more(&mut junk, chain, key).is_none() {
+            return false;
+        }
+        tries += 1;
+    }
+    true
+}
+
+/// Eight bytes at `at` as a little-endian number, or 0 past the end.
+fn word_le(buf: &[u8], at: usize) -> u64 {
+    if at > buf.len() || buf.len() - at < 8 {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut k = 8;
+    'le: while k > 0 {
+        k -= 1;
+        v = (v << 8) | buf[at + k] as u64;
+    }
+    v
+}
+
+/// The path `store/user/sub/name` into `out`, NUL-terminated: the length without the NUL.
+fn msg_path(c: &Config, user: &[u8], sub: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some p ↦ p + 1 ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if c.store_len > 512 {
+        return None;
+    }
+    let Some(p0) = start(out, &c.store[..c.store_len]) else {
+        return None;
+    };
+    let Some(p1) = push(out, p0, user) else {
+        return None;
+    };
+    let Some(p2) = push(out, p1, sub) else {
+        return None;
+    };
+    let Some(p3) = push(out, p2, name) else {
+        return None;
+    };
+    if p3 + 1 > out.len() {
+        return None;
+    }
+    out[p3] = 0;
+    Some(p3)
+}
+
+/// Opens the message at `path` for reading.
+#[unconfined]
+fn open_msg(path: &[u8]) -> Option<u32> {
+    if !is_c_string(path) {
+        return None;
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve 0.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    Some(fd as u32)
+}
+
+/// The size of the file at `path`, through an open, fstat and close.
+#[unconfined]
+fn file_size(path: &[u8]) -> Option<u64> {
+    let Some(fd) = open_msg(path) else {
+        return None;
+    };
+    let mut stat = [0u8; 144];
+    let ok = sys::fstat(fd, &mut stat) == 0;
+    unsafe {
+        sys::close(fd);
+    }
+    if !ok {
+        return None;
+    }
+    Some(word_le(&stat, 48))
+}
+
+/// One byte into the output buffer, flushing it when full.
+#[unconfined]
+fn emit_byte(w: &mut Wire, out: &mut [u8], o: &mut usize, b: u8) -> bool
+    requires { o.old ≤ length out.old }
+    requires out_nonempty { 0 < length out.old }
+    ensures { o.new ≤ length out.new }
+{
+    if *o >= out.len() {
+        if !w.write_all(&out[..*o]) {
+            return false;
+        }
+        *o = 0;
+    }
+    out[*o] = b;
+    *o += 1;
+    true
+}
+
+/// Streams the open message with dot-stuffing and the closing dot: all of it, or the headers and `top`
+/// body lines. Closes the descriptor either way.
+#[unconfined]
+fn send_open(w: &mut Wire, fd: u32, top: Option<u32>) -> bool {
+    let mut chunk = [0u8; CHUNK];
+    let mut out = [0u8; CHUNK * 2];
+    let mut o = 0;
+    let mut at_start = true;
+    let mut in_headers = true;
+    let mut line_len = 0;
+    let mut left = top.unwrap_or(0);
+    let mut done = false;
+    'read: loop {
+        if done {
+            break;
+        }
+        let r = sys::read(fd, &mut chunk);
+        if r < 0 {
+            unsafe {
+                sys::close(fd);
+            }
+            return false;
+        }
+        if r == 0 {
+            break;
+        }
+        if r as usize > CHUNK {
+            unsafe {
+                sys::close(fd);
+            }
+            return false;
+        }
+        let got = r as usize;
+        let mut k = 0;
+        'byte: while k < got && !done {
+            let b = chunk[k];
+            if at_start && b == b'.' && !emit_byte(w, &mut out, &mut o, b'.') {
+                unsafe {
+                    sys::close(fd);
+                }
+                return false;
+            }
+            if !emit_byte(w, &mut out, &mut o, b) {
+                unsafe {
+                    sys::close(fd);
+                }
+                return false;
+            }
+            if b == b'\n' {
+                if in_headers && line_len <= 1 {
+                    in_headers = false;
+                    if top == Some(0) {
+                        done = true;
+                    }
+                } else if !in_headers && top.is_some() {
+                    if left == 0 {
+                        done = true;
+                    } else {
+                        left -= 1;
+                        if left == 0 {
+                            done = true;
+                        }
+                    }
+                }
+                line_len = 0;
+            } else if line_len < 2 {
+                line_len += 1;
+            }
+            at_start = b == b'\n';
+            k += 1;
+        }
+    }
+    if !at_start {
+        if !emit_byte(w, &mut out, &mut o, b'\r') || !emit_byte(w, &mut out, &mut o, b'\n') {
+            unsafe {
+                sys::close(fd);
+            }
+            return false;
+        }
+    }
+    if o > 0 && !w.write_all(&out[..o]) {
+        unsafe {
+            sys::close(fd);
+        }
+        return false;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    w.write_all(b".\r\n")
+}
+
+/// How many messages stand, and their sizes added up (saturating): deleted ones don't count.
+fn stat_sum(folder: &Folder) -> (u32, u64) {
+    let mut n: u32 = 0;
+    let mut total: u64 = 0;
+    'sum: for i in 0..folder.rows.len() {
+        if !folder.rows[i].is_deleted && n < MSGS_MOST as u32 {
+            n += 1;
+            total = total.checked_add(folder.rows[i].size).unwrap_or(18446744073709551615u64);
+        }
+    }
+    (n, total)
+}
+
+/// The multi-line LIST: `n size` per live message, then the dot.
+#[unconfined]
+fn list_all(w: &mut Wire, folder: &Folder) -> bool {
+    'rows: for i in 0..folder.rows.len() {
+        if !folder.rows[i].is_deleted {
+            let mut line = [0u8; 64];
+            let Some(a) = put_dec(&mut line, 0, i as u64 + 1) else {
+                return false;
+            };
+            let Some(b) = put(&mut line, a, b" ") else {
+                return false;
+            };
+            let Some(e) = put_dec(&mut line, b, folder.rows[i].size) else {
+                return false;
+            };
+            let Some(e) = put(&mut line, e, b"\r\n") else {
+                return false;
+            };
+            if !w.write_all(&line[..e]) {
+                return false;
+            }
+        }
+    }
+    w.write_all(b".\r\n")
+}
+
+/// The multi-line UIDL: `n uid` per live message, then the dot.
+#[unconfined]
+fn uidl_all(w: &mut Wire, folder: &Folder) -> bool {
+    'rows: for i in 0..folder.rows.len() {
+        if !folder.rows[i].is_deleted {
+            let mut line = [0u8; 64];
+            let Some(a) = put_dec(&mut line, 0, i as u64 + 1) else {
+                return false;
+            };
+            let Some(b) = put(&mut line, a, b" ") else {
+                return false;
+            };
+            let Some(e) = put_dec(&mut line, b, folder.rows[i].uid as u64) else {
+                return false;
+            };
+            let Some(e) = put(&mut line, e, b"\r\n") else {
+                return false;
+            };
+            if !w.write_all(&line[..e]) {
+                return false;
+            }
+        }
+    }
+    w.write_all(b".\r\n")
+}
+
+/// Opens the mailbox after a passed login, and says how much stands, or why it can't be opened.
+#[unconfined]
+fn open_and_greet(w: &mut Wire, c: &Config, user: &[u8]) -> Option<Folder> {
+    let folder = match open_folder(c, user) {
+        Ok(folder) => folder,
+        Err(refusal) => {
+            let _ = w.write_all(match refusal {
+                Refusal::TooMany => b"-ERR more than 500000 messages: the mailbox can't be opened\r\n",
+                Refusal::Failed => b"-ERR the mailbox can't be opened\r\n",
+            });
+            return None;
+        }
+    };
+    let (live, total) = stat_sum(&folder);
+    let mut r = [0u8; 64];
+    let Some(a) = put(&mut r, 0, b"+OK ") else {
+        return None;
+    };
+    let Some(b) = put_dec(&mut r, a, live as u64) else {
+        return None;
+    };
+    let Some(e) = put(&mut r, b, b" ") else {
+        return None;
+    };
+    let Some(f) = put_dec(&mut r, e, total) else {
+        return None;
+    };
+    let Some(g) = put(&mut r, f, b" messages\r\n") else {
+        return None;
+    };
+    if !w.write_all(&r[..g]) {
+        return None;
+    }
+    Some(folder)
+}
+
+/// One POP3 connection.
+#[unconfined]
+fn serve(
+    fd: u32,
+    c: &Config,
+    chain: &[u8],
+    key: &[u8; 32],
+    users: &[u8],
+    implicit_tls: bool,
+) {
+    let mut w = Wire {
+        fd,
+        tls: false,
+        server: Tls::new(&[0u8; RANDOM_LEN]),
+        out: [0u8; OUT_MOST],
+        record: [0u8; RECORD_MOST],
+        data: [0u8; PLAIN],
+    };
+    if implicit_tls && !start_tls(&mut w, chain, key) {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    if c.host_len > 256 {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    // The APOP stamp, `<hex.clock@host>`, also greets the client.
+    let mut rand = [0u8; 8];
+    if sys::getrandom(&mut rand, 0) != 8 {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    let mut stamp = [0u8; 128];
+    let Some(s1) = put(&mut stamp, 0, b"<") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(s2) = put_hex(&mut stamp, s1, &rand) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(s3) = put(&mut stamp, s2, b".") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(s4) = put_dec(&mut stamp, s3, now_secs()) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(s5) = put(&mut stamp, s4, b"@") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(s6) = put(&mut stamp, s5, &c.host[..c.host_len]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(stamp_len) = put(&mut stamp, s6, b">") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let mut greet = [0u8; 160];
+    let Some(g1) = put(&mut greet, 0, b"+OK ") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(g2) = put(&mut greet, g1, &stamp[..stamp_len]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(glen) = put(&mut greet, g2, b" POP3 ready\r\n") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    if !w.write_all(&greet[..glen]) {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    let mut pop = Pop::new();
+    pop.greeting_sent();
+    let mut buf = [0u8; LINE_LIMIT * 2];
+    let mut filled = 0;
+    let mut line = [0u8; LINE_LIMIT];
+    let mut user = [0u8; 256];
+    let mut user_len = 0;
+    let mut folder = folder_new();
+    'conn: loop {
+        let Some(llen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key) else {
+            break 'conn;
+        };
+        let Some((verb, a0, a1)) = parse_command(&line[..llen]) else {
+            if !w.write_all(b"-ERR bad command\r\n") {
+                break 'conn;
+            }
+            continue 'conn;
+        };
+        if a0 > a1 || a1 > llen {
+            if !w.write_all(b"-ERR bad command\r\n") {
+                break 'conn;
+            }
+            continue 'conn;
+        }
+        if pop.check(verb) != 0 {
+            if !w.write_all(b"-ERR not now\r\n") {
+                break 'conn;
+            }
+            continue 'conn;
+        }
+        if verb == V_QUIT {
+            let was_trans = pop.state() == Q_TRANSACTION;
+            pop.quit();
+            if was_trans {
+                if delete_marked(c, &user[..user_len], &folder) {
+                    w.write_all(b"+OK bye\r\n");
+                } else {
+                    w.write_all(b"-ERR some mail kept\r\n");
+                }
+            } else {
+                w.write_all(b"+OK bye\r\n");
+            }
+            break 'conn;
+        } else if verb == V_USER {
+            let arg = &line[a0..a1];
+            if arg.is_empty() || arg.len() > 256 || !valid_seg(arg) {
+                if !w.write_all(b"-ERR bad user\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let Some(n) = put(&mut user, 0, arg) else {
+                break 'conn;
+            };
+            user_len = n;
+            pop.user_named();
+            if !w.write_all(b"+OK send PASS\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_PASS {
+            let arg = &line[a0..a1];
+            let mut ok = false;
+            if check_user(users, &user[..user_len], arg) {
+                if let Some(opened) = open_and_greet(&mut w, c, &user[..user_len]) {
+                    folder = opened;
+                    ok = true;
+                } else {
+                    break 'conn;
+                }
+            }
+            pop.pass_done(ok);
+            if !ok {
+                user_len = 0;
+                if !w.write_all(b"-ERR login failed\r\n") {
+                    break 'conn;
+                }
+            }
+        } else if verb == V_APOP {
+            let arg = &line[a0..a1];
+            let sp = find_byte(arg, 0, b' ');
+            let mut ok = false;
+            if sp < arg.len() && sp > 0 {
+                let name = &arg[..sp];
+                let digest = &arg[sp + 1..];
+                if valid_seg(name) && digest.len() == 32 {
+                    if let Some((ps, pe)) = find_user(users, name) {
+                        if pe <= users.len() {
+                            let mut expect = [0u8; 64];
+                            let stamp_now = &stamp[..stamp_len];
+                            if let Some(e) =
+                                apop_response(stamp_now, &users[ps..pe], &mut expect, 0)
+                            {
+                                if e <= expect.len() && arg_is(&expect[..e], digest) {
+                                    let Some(n) = put(&mut user, 0, name) else {
+                                        break 'conn;
+                                    };
+                                    user_len = n;
+                                    if let Some(opened) = open_and_greet(&mut w, c, &user[..user_len]) {
+                                        folder = opened;
+                                        ok = true;
+                                    } else {
+                                        break 'conn;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pop.apop_done(ok);
+            if !ok && !w.write_all(b"-ERR login failed\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_AUTH {
+            let arg = &line[a0..a1];
+            let sp = find_byte(arg, 0, b' ');
+            let mech = &arg[..sp];
+            let rest = if sp < arg.len() { &arg[sp + 1..] } else { &arg[arg.len()..] };
+            if arg_is(mech, b"PLAIN") || arg_is(mech, b"plain") {
+                let mut ok = false;
+                if !rest.is_empty() && rest != b"=" {
+                    pop.auth_begin();
+                    let mut raw = [0u8; 1024];
+                    if let Some(rlen) = b64_decode(rest, &mut raw, 0) {
+                        if let Some((_, _, u0, u1, p0, p1)) = plain_parts(&raw[..rlen]) {
+                            if !(u0 > u1 || p0 > p1 || u1 > rlen || p1 > rlen)
+                                && valid_seg(&raw[u0..u1])
+                                && check_user(users, &raw[u0..u1], &raw[p0..p1])
+                            {
+                                let Some(n) = put(&mut user, 0, &raw[u0..u1]) else {
+                                    break 'conn;
+                                };
+                                user_len = n;
+                                if let Some(opened) = open_and_greet(&mut w, c, &user[..user_len]) {
+                                    folder = opened;
+                                    ok = true;
+                                } else {
+                                    break 'conn;
+                                }
+                            }
+                        }
+                    }
+                    pop.auth_done(ok);
+                    if !ok && !w.write_all(b"-ERR login failed\r\n") {
+                        break 'conn;
+                    }
+                } else if rest == b"=" {
+                    if !w.write_all(b"-ERR login failed\r\n") {
+                        break 'conn;
+                    }
+                } else {
+                    pop.auth_begin();
+                    if !w.write_all(b"+ \r\n") {
+                        break 'conn;
+                    }
+                    let Some(llen2) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                    else {
+                        break 'conn;
+                    };
+                    if llen2 == 1 && line[0] == b'*' {
+                        pop.auth_done(false);
+                        if !w.write_all(b"-ERR auth aborted\r\n") {
+                            break 'conn;
+                        }
+                        continue 'conn;
+                    }
+                    let mut raw = [0u8; 1024];
+                    if let Some(rlen) = b64_decode(&line[..llen2], &mut raw, 0) {
+                        if let Some((_, _, u0, u1, p0, p1)) = plain_parts(&raw[..rlen]) {
+                            if !(u0 > u1 || p0 > p1 || u1 > rlen || p1 > rlen)
+                                && valid_seg(&raw[u0..u1])
+                                && check_user(users, &raw[u0..u1], &raw[p0..p1])
+                            {
+                                let Some(n) = put(&mut user, 0, &raw[u0..u1]) else {
+                                    break 'conn;
+                                };
+                                user_len = n;
+                                if let Some(opened) = open_and_greet(&mut w, c, &user[..user_len]) {
+                                    folder = opened;
+                                    ok = true;
+                                } else {
+                                    break 'conn;
+                                }
+                            }
+                        }
+                    }
+                    pop.auth_done(ok);
+                    if !ok && !w.write_all(b"-ERR login failed\r\n") {
+                        break 'conn;
+                    }
+                }
+            } else if arg_is(mech, b"LOGIN") || arg_is(mech, b"login") {
+                pop.auth_begin();
+                if !w.write_all(b"+ VXNlcm5hbWU6\r\n") {
+                    break 'conn;
+                }
+                let Some(ulen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                else {
+                    break 'conn;
+                };
+                if ulen == 1 && line[0] == b'*' {
+                    pop.auth_done(false);
+                    if !w.write_all(b"-ERR auth aborted\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let mut userb = [0u8; 256];
+                let Some(user_len2) = b64_decode(&line[..ulen], &mut userb, 0) else {
+                    pop.auth_done(false);
+                    if !w.write_all(b"-ERR login failed\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                };
+                if !w.write_all(b"+ UGFzc3dvcmQ6\r\n") {
+                    break 'conn;
+                }
+                let Some(plen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                else {
+                    break 'conn;
+                };
+                let mut ok = false;
+                if !(plen == 1 && line[0] == b'*') {
+                    let mut pass = [0u8; 256];
+                    if let Some(pass_len) = b64_decode(&line[..plen], &mut pass, 0) {
+                        if valid_seg(&userb[..user_len2])
+                            && check_user(users, &userb[..user_len2], &pass[..pass_len])
+                        {
+                            let Some(n) = put(&mut user, 0, &userb[..user_len2]) else {
+                                break 'conn;
+                            };
+                            user_len = n;
+                            if let Some(opened) = open_and_greet(&mut w, c, &user[..user_len]) {
+                                folder = opened;
+                                ok = true;
+                            } else {
+                                break 'conn;
+                            }
+                        }
+                    }
+                }
+                pop.auth_done(ok);
+                if !ok && !w.write_all(b"-ERR login failed\r\n") {
+                    break 'conn;
+                }
+            } else if arg_is(mech, b"CRAM-MD5") || arg_is(mech, b"cram-md5") {
+                if !rest.is_empty() {
+                    if !w.write_all(b"-ERR no initial response\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let mut crand = [0u8; 8];
+                if sys::getrandom(&mut crand, 0) != 8 {
+                    break 'conn;
+                }
+                let mut chal = [0u8; 128];
+                let Some(c1) = put(&mut chal, 0, b"<") else {
+                    break 'conn;
+                };
+                let Some(c2) = put_hex(&mut chal, c1, &crand) else {
+                    break 'conn;
+                };
+                let Some(c3) = put(&mut chal, c2, b"@") else {
+                    break 'conn;
+                };
+                let Some(c4) = put(&mut chal, c3, &c.host[..c.host_len]) else {
+                    break 'conn;
+                };
+                let Some(chal_len) = put(&mut chal, c4, b">") else {
+                    break 'conn;
+                };
+                let mut cline = [0u8; 256];
+                let Some(p1) = put(&mut cline, 0, b"+ ") else {
+                    break 'conn;
+                };
+                let Some(p2) = b64_encode(&chal[..chal_len], &mut cline, p1) else {
+                    break 'conn;
+                };
+                let Some(plen) = put(&mut cline, p2, b"\r\n") else {
+                    break 'conn;
+                };
+                pop.auth_begin();
+                if !w.write_all(&cline[..plen]) {
+                    break 'conn;
+                }
+                let Some(rlen) = read_line(&mut w, &mut buf, &mut filled, &mut line, chain, key)
+                else {
+                    break 'conn;
+                };
+                let mut ok = false;
+                if !(rlen == 1 && line[0] == b'*') {
+                    let mut resp = [0u8; 1024];
+                    if let Some(dlen) = b64_decode(&line[..rlen], &mut resp, 0) {
+                        let rsp = find_byte(&resp[..dlen], 0, b' ');
+                        if rsp < dlen && rsp > 0 {
+                            let name = &resp[..rsp];
+                            let digest = &resp[rsp + 1..dlen];
+                            if valid_seg(name) {
+                                if let Some((ps, pe)) = find_user(users, name) {
+                                    if pe <= users.len() {
+                                        let mut expect = [0u8; 64];
+                                        if let Some(e) = cram_hex(
+                                            &users[ps..pe],
+                                            &chal[..chal_len],
+                                            &mut expect,
+                                            0,
+                                        ) {
+                                            if e <= expect.len() && arg_is(&expect[..e], digest) {
+                                                let Some(n) = put(&mut user, 0, name) else {
+                                                    break 'conn;
+                                                };
+                                                user_len = n;
+                                                if let Some(opened) = open_and_greet(&mut w, c, &user[..user_len]) {
+                                                    folder = opened;
+                                                    ok = true;
+                                                } else {
+                                                    break 'conn;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pop.auth_done(ok);
+                if !ok && !w.write_all(b"-ERR login failed\r\n") {
+                    break 'conn;
+                }
+            } else if !w.write_all(b"-ERR unknown mechanism\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_STLS {
+            if w.tls {
+                if !w.write_all(b"-ERR already TLS\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            if !w.write_all(b"+OK begin TLS\r\n") {
+                break 'conn;
+            }
+            if !start_tls(&mut w, chain, key) {
+                break 'conn;
+            }
+            user_len = 0;
+        } else if verb == V_CAPA {
+            let trans = pop.state() == Q_TRANSACTION;
+            if !w.write_all(b"+OK capability list\r\n") {
+                break 'conn;
+            }
+            if !trans && !w.write_all(b"USER\r\n") {
+                break 'conn;
+            }
+            if !w.write_all(b"TOP\r\nUIDL\r\nPIPELINING\r\n") {
+                break 'conn;
+            }
+            if !trans {
+                if !w.write_all(b"SASL PLAIN LOGIN CRAM-MD5\r\n") {
+                    break 'conn;
+                }
+                if !w.tls && !w.write_all(b"STLS\r\n") {
+                    break 'conn;
+                }
+            }
+            if !w.write_all(b"IMPLEMENTATION rattlemail\r\n.\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_STAT {
+            let (live, total) = stat_sum(&folder);
+            let mut r = [0u8; 64];
+            let Some(a) = put(&mut r, 0, b"+OK ") else {
+                break 'conn;
+            };
+            let Some(b) = put_dec(&mut r, a, live as u64) else {
+                break 'conn;
+            };
+            let Some(e) = put(&mut r, b, b" ") else {
+                break 'conn;
+            };
+            let Some(f) = put_dec(&mut r, e, total) else {
+                break 'conn;
+            };
+            let Some(g) = put(&mut r, f, b"\r\n") else {
+                break 'conn;
+            };
+            if !w.write_all(&r[..g]) {
+                break 'conn;
+            }
+        } else if verb == V_LIST {
+            let arg = &line[a0..a1];
+            if arg.is_empty() {
+                if !w.write_all(b"+OK scan follows\r\n") {
+                    break 'conn;
+                }
+                if !list_all(&mut w, &folder) {
+                    break 'conn;
+                }
+            } else {
+                let Some(m) = parse_num(arg) else {
+                    if !w.write_all(b"-ERR bad number\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                };
+                if m < 1 || m as usize > folder.rows.len() || folder.rows[m as usize - 1].is_deleted {
+                    if !w.write_all(b"-ERR no such message\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let idx = m as usize - 1;
+                let mut r = [0u8; 64];
+                let Some(a) = put(&mut r, 0, b"+OK ") else {
+                    break 'conn;
+                };
+                let Some(b) = put_dec(&mut r, a, m as u64) else {
+                    break 'conn;
+                };
+                let Some(e) = put(&mut r, b, b" ") else {
+                    break 'conn;
+                };
+                let Some(f) = put_dec(&mut r, e, folder.rows[idx].size) else {
+                    break 'conn;
+                };
+                let Some(g) = put(&mut r, f, b"\r\n") else {
+                    break 'conn;
+                };
+                if !w.write_all(&r[..g]) {
+                    break 'conn;
+                }
+            }
+        } else if verb == V_UIDL {
+            let arg = &line[a0..a1];
+            if arg.is_empty() {
+                if !w.write_all(b"+OK unique ids follow\r\n") {
+                    break 'conn;
+                }
+                if !uidl_all(&mut w, &folder) {
+                    break 'conn;
+                }
+            } else {
+                let Some(m) = parse_num(arg) else {
+                    if !w.write_all(b"-ERR bad number\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                };
+                if m < 1 || m as usize > folder.rows.len() || folder.rows[m as usize - 1].is_deleted {
+                    if !w.write_all(b"-ERR no such message\r\n") {
+                        break 'conn;
+                    }
+                    continue 'conn;
+                }
+                let idx = m as usize - 1;
+                let mut r = [0u8; 64];
+                let Some(a) = put(&mut r, 0, b"+OK ") else {
+                    break 'conn;
+                };
+                let Some(b) = put_dec(&mut r, a, m as u64) else {
+                    break 'conn;
+                };
+                let Some(e) = put(&mut r, b, b" ") else {
+                    break 'conn;
+                };
+                let Some(f) = put_dec(&mut r, e, folder.rows[idx].uid as u64) else {
+                    break 'conn;
+                };
+                let Some(g) = put(&mut r, f, b"\r\n") else {
+                    break 'conn;
+                };
+                if !w.write_all(&r[..g]) {
+                    break 'conn;
+                }
+            }
+        } else if verb == V_RETR {
+            let arg = &line[a0..a1];
+            let Some(m) = parse_num(arg) else {
+                if !w.write_all(b"-ERR bad number\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if m < 1 || m as usize > folder.rows.len() || folder.rows[m as usize - 1].is_deleted {
+                if !w.write_all(b"-ERR no such message\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let idx = m as usize - 1;
+            let Some(mfd) = open_row(c, &user[..user_len], &folder, idx) else {
+                if !w.write_all(b"-ERR gone\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            let mut r = [0u8; 64];
+            let Some(a) = put(&mut r, 0, b"+OK ") else {
+                unsafe {
+                    sys::close(mfd);
+                }
+                break 'conn;
+            };
+            let Some(b) = put_dec(&mut r, a, folder.rows[idx].size) else {
+                unsafe {
+                    sys::close(mfd);
+                }
+                break 'conn;
+            };
+            let Some(g) = put(&mut r, b, b" octets\r\n") else {
+                unsafe {
+                    sys::close(mfd);
+                }
+                break 'conn;
+            };
+            if !w.write_all(&r[..g]) {
+                unsafe {
+                    sys::close(mfd);
+                }
+                break 'conn;
+            }
+            if !send_open(&mut w, mfd, None) {
+                break 'conn;
+            }
+        } else if verb == V_TOP {
+            let arg = &line[a0..a1];
+            let Some((m, nlines)) = parse_top(arg) else {
+                if !w.write_all(b"-ERR bad numbers\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if m < 1 || m as usize > folder.rows.len() || folder.rows[m as usize - 1].is_deleted {
+                if !w.write_all(b"-ERR no such message\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            let idx = m as usize - 1;
+            let Some(mfd) = open_row(c, &user[..user_len], &folder, idx) else {
+                if !w.write_all(b"-ERR gone\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if !w.write_all(b"+OK top follows\r\n") {
+                unsafe {
+                    sys::close(mfd);
+                }
+                break 'conn;
+            }
+            if !send_open(&mut w, mfd, Some(nlines)) {
+                break 'conn;
+            }
+        } else if verb == V_DELE {
+            let arg = &line[a0..a1];
+            let Some(m) = parse_num(arg) else {
+                if !w.write_all(b"-ERR bad number\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            };
+            if m < 1 || m as usize > folder.rows.len() || folder.rows[m as usize - 1].is_deleted {
+                if !w.write_all(b"-ERR no such message\r\n") {
+                    break 'conn;
+                }
+                continue 'conn;
+            }
+            folder.rows[m as usize - 1].is_deleted = true;
+            if !w.write_all(b"+OK marked\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_RSET {
+            'reset: for i in 0..folder.rows.len() {
+                if i < folder.rows.len() {
+                    folder.rows[i].is_deleted = false;
+                }
+            }
+            if !w.write_all(b"+OK reset\r\n") {
+                break 'conn;
+            }
+        } else if verb == V_NOOP {
+            if !w.write_all(b"+OK\r\n") {
+                break 'conn;
+            }
+        } else {
+            // Unreachable: `check` lets through only verbs handled above. Close anyway.
+            w.write_all(b"-ERR unknown command\r\n");
+            break 'conn;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+}
+
+/// Whether `user` with `pass` stands in the users file.
+#[unconfined]
+fn check_user(users: &[u8], user: &[u8], pass: &[u8]) -> bool {
+    let Some((ps, pe)) = find_user(users, user) else {
+        return false;
+    };
+    if pe > users.len() || pe - ps != pass.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < pass.len() {
+        if users[ps + k] != pass[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Loads the chain, the key and the users for one connection, then serves it.
+#[unconfined]
+fn serve_conn(fd: u32, implicit_tls: bool, c: Config) {
+    if c.store_len > 512 || c.cert_len >= 512 || c.key_len >= 512 {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    let mut chain = [0u8; CHAIN_MOST];
+    let Some(clen) = load_file(&c.cert[..c.cert_len + 1], &mut chain) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let mut key_der = [0u8; KEY_MOST];
+    let Some(klen) = load_file(&c.key_path[..c.key_len + 1], &mut key_der) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(key) = private_key(&key_der[..klen]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let mut users = [0u8; USERS_MOST];
+    let mut upath = [0u8; MAX_PATH];
+    let Some(at0) = start(&mut upath, &c.store[..c.store_len]) else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    let Some(at1) = push(&mut upath, at0, b"users") else {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    };
+    if at1 + 1 > upath.len() {
+        unsafe {
+            sys::close(fd);
+        }
+        return;
+    }
+    upath[at1] = 0;
+    let ulen = load_file(&upath[..at1 + 1], &mut users).unwrap_or(0);
+    serve(fd, &c, &chain[..clen], &key, &users[..ulen], implicit_tls);
+}
+
+/// Accepts forever on one socket; each connection gets a thread.
+#[unconfined]
+fn accept_loop(fd: u32, implicit_tls: bool, c: Config) {
+    let timeout = [30u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    loop {
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        let conn = sys::accept4(fd, &mut address, &mut length, SOCK_CLOEXEC);
+        if conn < 0 || conn > 0x7fff_ffff {
+            continue;
+        }
+        let conn = conn as u32;
+        sys::setsockopt_rcvtimeo(conn, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+        sys::setsockopt_sndtimeo(conn, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+        let spawned = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || serve_conn(conn, implicit_tls, c));
+        if spawned.is_err() {
+            unsafe {
+                sys::close(conn);
+            }
+        }
+    }
+}
+
+/// Binds the plain and the TLS port on loopback; the TLS accept loop runs on a thread.
+#[unconfined]
+fn main() {
+    let Some(c) = read_config() else {
+        return;
+    };
+    let Some(plain) = bind_loopback(c.plain) else {
+        return;
+    };
+    let Some(tls_fd) = bind_loopback(c.tls_port) else {
+        unsafe {
+            sys::close(plain);
+        }
+        return;
+    };
+    let held = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || accept_loop(tls_fd, true, c));
+    if held.is_err() {
+        unsafe {
+            sys::close(plain);
+            sys::close(tls_fd);
+        }
+        return;
+    }
+    accept_loop(plain, false, c);
+}

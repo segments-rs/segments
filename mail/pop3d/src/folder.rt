@@ -1,0 +1,708 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The user's INBOX on the disk: its messages in `new` and `cur`, and the UID map `uids`.
+//!
+//! `imapd` works in the same folder at the same time. Whatever gives out UIDs or removes a message does it between [`lock`]
+//! and [`unlock`], from the scan to the last rename. The lock is a file lock on `<store>/<user>/lock`, and `imapd` takes the
+//! same one. `smtpd` only adds files, and needs none. Functions that say "the caller holds the lock" never take it.
+//!
+//! The same code as in `mail/imapd/src/folder.rt`, but for `meta` and the other folders: change both.
+
+use std::cmp::Ordering;
+use std::os::linux as sys;
+use store::{find_byte, map_name_ok, parse_uids, push, put_dec, put_uid_head, put_uid_line, start, valid_seg, MAX_PATH};
+
+use crate::{
+    file_size, is_c_string, msg_path, open_msg, put, rename_checked, write_new, Config, AT_FDCWD, CHUNK, DENTS_MOST,
+    NAME_MOST,
+};
+
+/// How many messages a folder can have. One with more isn't opened.
+pub const MSGS_MOST: usize = 500000;
+/// How many lines the UID map can have, those of deleted messages included. Then it starts over. `imapd` does that at half
+/// of it, and takes the keywords along, which this program doesn't know.
+const LINES_MOST: usize = 2000000;
+/// The longest `uids` read.
+const FILE_MOST: usize = 800000000;
+/// What [`lock`] gives if the user has no folder yet, so that there is nothing to lock.
+const NOTHING_LOCKED: u32 = 0xffff_ffff;
+
+/// One message.
+#[derive(Clone, Copy, Drop)]
+pub struct Row {
+    name: [u8; NAME_MOST],
+    len: usize,
+    /// Whether the file is in `cur`, and not in `new`.
+    in_cur: bool,
+    pub size: u64,
+    pub uid: u32,
+    /// Whether DELE marked it.
+    pub is_deleted: bool,
+}
+
+/// An open folder: one row for each message, by rising UID.
+#[derive(Drop)]
+pub struct Folder {
+    pub rows: Vec<Row>,
+    valid: u32,
+    /// How many files have names that can't stand in the UID map. They aren't in `rows`.
+    left_out: usize,
+}
+
+/// Why a folder wasn't opened.
+#[derive(Clone, Copy, Drop)]
+pub enum Refusal {
+    /// It has more than `MSGS_MOST` messages.
+    TooMany,
+    /// A file can't be read or written, or there is no memory.
+    Failed,
+}
+
+/// A folder without messages.
+pub fn folder_new() -> Folder {
+    Folder { rows: Vec::new(), valid: 0, left_out: 0 }
+}
+
+/// The file name of a message, flags included.
+fn name_of(row: &Row) -> &[u8] {
+    if row.len > NAME_MOST {
+        return b"";
+    }
+    &row.name[..row.len]
+}
+
+/// Gives the message another file name. False if it is too long.
+fn set_name(row: &mut Row, name: &[u8]) -> bool {
+    let Some(len) = put(&mut row.name, 0, name) else {
+        return false;
+    };
+    row.len = len;
+    true
+}
+
+/// What of a file name stays when the flags change: up to the first colon.
+fn base(name: &[u8]) -> &[u8] {
+    let end = find_byte(name, 0, b':');
+    if end > name.len() {
+        return name;
+    }
+    &name[..end]
+}
+
+/// Appends `value`. False if there is no memory.
+fn push_one<T: Copy>(list: &mut Vec<T>, value: T) -> bool {
+    list.try_push(value).is_ok()
+}
+
+/// Appends all of `bytes`. False if there is no memory.
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    if out.try_reserve(bytes.len()).is_err() {
+        return false;
+    }
+    out.extend_from_slice(bytes);
+    true
+}
+
+/// `count` times `value`, or nothing if there is no memory.
+fn filled<T: Copy>(value: T, count: usize) -> Option<Vec<T>> {
+    let mut list = Vec::new();
+    'fill: for _ in 0..count {
+        if !push_one(&mut list, value) {
+            return None;
+        }
+    }
+    Some(list)
+}
+
+/// The row with this UID. The rows have rising UIDs.
+fn find_row(rows: &[Row], uid: u32) -> Option<usize> {
+    match rows.binary_search_by(|row| row.uid.cmp(&uid)) {
+        Ok(at) => Some(at),
+        Err(_) => None,
+    }
+}
+
+/// Builds the path `<store>/<user>/<leaf>` with a NUL behind it. Gives its length without that.
+#[unconfined]
+fn leaf_path(c: &Config, user: &[u8], leaf: &[u8], out: &mut [u8]) -> Option<usize> {
+    if c.store_len > 512 {
+        return None;
+    }
+    let at = start(out, &c.store[..c.store_len])?;
+    let at = push(out, at, user)?;
+    let at = push(out, at, leaf)?;
+    if at + 1 > out.len() {
+        return None;
+    }
+    out[at] = 0;
+    Some(at)
+}
+
+/// Waits until no other session or program changes this user's folders, and keeps them out until [`unlock`].
+#[unconfined]
+pub fn lock(c: &Config, user: &[u8]) -> Option<u32> {
+    let mut path = [0u8; MAX_PATH];
+    let end = leaf_path(c, user, b"lock", &mut path)?;
+    if end >= MAX_PATH || !is_c_string(&path[..end + 1]) {
+        return None;
+    }
+    // struct open_how: flags O_RDWR | O_CREAT | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC, mode 0600, resolve 0.
+    let how = [0x42u8, 1, 0x0a, 0, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, &path[..end + 1], &how, 24);
+    // ENOENT: the user has no folder.
+    if fd == -2 {
+        return Some(NOTHING_LOCKED);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    // LOCK_EX. A signal can end the wait early: -4 is EINTR.
+    'wait: loop {
+        let got = sys::flock(fd, 2);
+        if got == 0 {
+            return Some(fd);
+        }
+        if got != -4 {
+            break;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    None
+}
+
+/// Lets the others in again. Closing the file gives the lock back.
+#[unconfined]
+pub fn unlock(lock: u32) {
+    if lock != NOTHING_LOCKED {
+        unsafe {
+            sys::close(lock);
+        }
+    }
+}
+
+/// The whole file. Nothing at all if there is none, but `None` if it can't be read or is too long.
+#[unconfined]
+fn read_all(path: &[u8]) -> Option<Vec<u8>> {
+    if !is_c_string(path) {
+        return None;
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve 0.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, path, &how, 24);
+    // ENOENT: there is no such file.
+    if fd == -2 {
+        return Some(Vec::new());
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut all = Vec::new();
+    let mut chunk = [0u8; CHUNK];
+    let mut is_whole = false;
+    'read: loop {
+        let got = sys::read(fd, &mut chunk);
+        if got == 0 {
+            is_whole = true;
+            break;
+        }
+        if got < 0 || got as usize > CHUNK || all.len() > FILE_MOST {
+            break;
+        }
+        if !push_all(&mut all, &chunk[..got as usize]) {
+            break;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    if !is_whole {
+        return None;
+    }
+    Some(all)
+}
+
+/// Reads the file `leaf`, as [`read_all`] does.
+#[unconfined]
+fn read_leaf(c: &Config, user: &[u8], leaf: &[u8]) -> Option<Vec<u8>> {
+    let mut path = [0u8; MAX_PATH];
+    let end = leaf_path(c, user, leaf, &mut path)?;
+    if end >= MAX_PATH {
+        return None;
+    }
+    read_all(&path[..end + 1])
+}
+
+/// Puts `bytes` in place of the file `leaf`, by way of the file `new`. The caller holds the lock.
+#[unconfined]
+fn replace_leaf(c: &Config, user: &[u8], leaf: &[u8], new: &[u8], bytes: &[u8]) -> bool {
+    let mut to = [0u8; MAX_PATH];
+    let Some(to_end) = leaf_path(c, user, leaf, &mut to) else {
+        return false;
+    };
+    let mut from = [0u8; MAX_PATH];
+    let Some(from_end) = leaf_path(c, user, new, &mut from) else {
+        return false;
+    };
+    if to_end >= MAX_PATH || from_end >= MAX_PATH || !is_c_string(&from[..from_end + 1]) {
+        return false;
+    }
+    // One that a stopped program left there.
+    let _ = sys::unlinkat(AT_FDCWD, &from[..from_end + 1], 0);
+    write_new(&from[..from_end + 1], bytes) && rename_checked(&from[..from_end + 1], &to[..to_end + 1])
+}
+
+/// Appends the messages in `sub` to `rows`, by name only. Each gets its place in `rows` as its UID for now.
+#[unconfined]
+fn scan(c: &Config, user: &[u8], sub: &[u8], in_cur: bool, rows: &mut Vec<Row>, left_out: &mut usize) -> Option<Refusal> {
+    let mut path = [0u8; MAX_PATH];
+    let Some(end) = leaf_path(c, user, sub, &mut path) else {
+        return Some(Refusal::Failed);
+    };
+    if end >= MAX_PATH || !is_c_string(&path[..end + 1]) {
+        return Some(Refusal::Failed);
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve 0.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, &path[..end + 1], &how, 24);
+    // ENOENT: a folder without this part has no messages in it.
+    if fd == -2 {
+        return None;
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return Some(Refusal::Failed);
+    }
+    let fd = fd as u32;
+    let mut trouble = None;
+    let mut entries = [0u8; DENTS_MOST];
+    'dents: loop {
+        let got = sys::getdents64(fd, &mut entries, DENTS_MOST as u32);
+        if got == 0 {
+            break;
+        }
+        if got < 0 || got as usize > DENTS_MOST {
+            // An unread rest would look as if its messages were gone.
+            trouble = Some(Refusal::Failed);
+            break;
+        }
+        trouble = take_names(&entries[..got as usize], in_cur, rows, left_out);
+        if trouble.is_some() {
+            break;
+        }
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    trouble
+}
+
+/// Appends a row for each message in what one `getdents64` gave. A file whose name can't stand in the UID map is only
+/// counted, in `left_out`.
+fn take_names(entries: &[u8], in_cur: bool, rows: &mut Vec<Row>, left_out: &mut usize) -> Option<Refusal> {
+    let got = entries.len();
+    let mut at = 0;
+    'rec: while at < got {
+        if got - at < 19 {
+            break;
+        }
+        let reclen = entries[at + 16] as usize | ((entries[at + 17] as usize) << 8);
+        if reclen < 19 || reclen > got - at {
+            break;
+        }
+        let tail = &entries[at + 19..at + reclen];
+        at += reclen;
+        let end = find_byte(tail, 0, 0);
+        if end >= tail.len() {
+            continue;
+        }
+        let name = &tail[..end];
+        if !map_name_ok(name) {
+            // Not `.` and `..`, which every folder has.
+            if valid_seg(name) {
+                *left_out = left_out.saturating_add(1);
+            }
+            continue;
+        }
+        let place = rows.len();
+        if place >= MSGS_MOST {
+            return Some(Refusal::TooMany);
+        }
+        let mut row = Row {
+            name: [0u8; NAME_MOST],
+            len: 0,
+            in_cur,
+            size: 0,
+            uid: place as u32,
+            is_deleted: false,
+        };
+        if !set_name(&mut row, name) {
+            continue;
+        }
+        if !push_one(rows, row) {
+            return Some(Refusal::Failed);
+        }
+    }
+    None
+}
+
+/// By what stays of the names, and then by the place in the scan.
+fn by_base(a: &Row, b: &Row) -> Ordering {
+    match base(name_of(a)).cmp(base(name_of(b))) {
+        Ordering::Equal => a.uid.cmp(&b.uid),
+        other => other,
+    }
+}
+
+/// Puts the rows into the order that [`find_base`] needs.
+fn sort_by_base(rows: &mut Vec<Row>) {
+    rows.sort_unstable_by(|a, b| by_base(a, b));
+}
+
+/// The row whose file has this base name. The rows have rising base names.
+fn find_base(rows: &[Row], name: &[u8]) -> Option<usize> {
+    match rows.binary_search_by(|row| base(name_of(row)).cmp(name)) {
+        Ok(at) => Some(at),
+        Err(_) => None,
+    }
+}
+
+/// The rows by rising base name, each base name once, and without a UID. A program that doesn't take the lock can rename a
+/// file during the scan, which then shows it twice: the later name is the one that it has.
+fn once_each(rows: &mut Vec<Row>) -> Option<Vec<Row>> {
+    sort_by_base(rows);
+    let mut once = Vec::new();
+    'rows: for i in 0..rows.len() {
+        let mut row = rows[i];
+        if i + 1 < rows.len() && base(name_of(&row)).cmp(base(name_of(&rows[i + 1]))) == Ordering::Equal {
+            continue;
+        }
+        row.uid = 0;
+        if !push_one(&mut once, row) {
+            return None;
+        }
+    }
+    Some(once)
+}
+
+/// The map's lines: UID, and where the name starts and ends. The validity is 0 if the map is missing or damaged.
+fn map_lines(map: &[u8]) -> Option<(u32, Vec<(u32, usize, usize)>)> {
+    let mut count = 0;
+    'count: for i in 0..map.len() {
+        if map[i] == b'\n' && count < FILE_MOST {
+            count += 1;
+        }
+    }
+    let mut lines = filled((0u32, 0usize, 0usize), count)?;
+    match parse_uids(map, &mut lines) {
+        Some((valid, used)) => {
+            lines.truncate(used);
+            Some((valid, lines))
+        }
+        None => Some((0, Vec::new())),
+    }
+}
+
+/// Gives the rows, which stand by base name, the UIDs that the map has for them. If two lines name a message, the later one
+/// counts.
+fn known_uids(map: &[u8], lines: &[(u32, usize, usize)], rows: &mut [Row]) {
+    'lines: for j in 0..lines.len() {
+        let (uid, start, end) = lines[j];
+        if start > end || end > map.len() {
+            continue;
+        }
+        let name = base(&map[start..end]);
+        if let Some(at) = find_base(rows, name) {
+            if at < rows.len() {
+                rows[at].uid = uid;
+            }
+        }
+    }
+}
+
+/// A new validity: any number but 0, and not `old`.
+#[unconfined]
+fn new_validity(old: u32) -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    if sys::getrandom(&mut bytes, 0) != 4 {
+        return None;
+    }
+    let valid = (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24);
+    if valid != 0 && valid != old {
+        return Some(valid);
+    }
+    Some(if old == 1 { 2 } else { 1 })
+}
+
+/// Writes the map: `old` as it stands, or a head with the validity if that is empty, then a line for each row with a UID
+/// above `after`. The caller holds the lock.
+#[unconfined]
+fn save_map(c: &Config, user: &[u8], valid: u32, old: &[u8], rows: &[Row], after: u32) -> bool {
+    let mut text = Vec::new();
+    let mut line = [0u8; 300];
+    if old.is_empty() {
+        let Some(end) = put_uid_head(&mut line, 0, valid) else {
+            return false;
+        };
+        if !push_all(&mut text, &line[..end]) {
+            return false;
+        }
+    } else if !push_all(&mut text, old) {
+        return false;
+    }
+    'rows: for i in 0..rows.len() {
+        if rows[i].uid <= after {
+            continue;
+        }
+        let Some(end) = put_uid_line(&mut line, 0, rows[i].uid, name_of(&rows[i])) else {
+            return false;
+        };
+        if !push_all(&mut text, &line[..end]) {
+            return false;
+        }
+    }
+    replace_leaf(c, user, b"uids", b"uids.tmp", &text)
+}
+
+/// The rows with their sizes. A file that can't be read is left out.
+#[unconfined]
+fn with_sizes(c: &Config, user: &[u8], rows: &[Row]) -> Option<Vec<Row>> {
+    let mut sized = Vec::new();
+    'rows: for i in 0..rows.len() {
+        let mut row = rows[i];
+        let mut path = [0u8; MAX_PATH];
+        let Some(end) = msg_path(c, user, sub_of(&row), name_of(&row), &mut path) else {
+            continue;
+        };
+        let Some(size) = file_size(&path[..end + 1]) else {
+            continue;
+        };
+        row.size = size;
+        if !push_one(&mut sized, row) {
+            return None;
+        }
+    }
+    Some(sized)
+}
+
+/// The part of the folder that has the message's file.
+fn sub_of(row: &Row) -> &'static [u8] {
+    if row.in_cur { b"cur" } else { b"new" }
+}
+
+/// Reads the names in the folder, gives each new message a UID, and saves `uids` if that changed it. The caller holds the
+/// lock. The sizes aren't read.
+#[unconfined]
+fn open_names(c: &Config, user: &[u8]) -> Result<Folder, Refusal> {
+    let mut seen = Vec::new();
+    let mut left_out = 0;
+    if let Some(refusal) = scan(c, user, b"new", false, &mut seen, &mut left_out) {
+        return Err(refusal);
+    }
+    if let Some(refusal) = scan(c, user, b"cur", true, &mut seen, &mut left_out) {
+        return Err(refusal);
+    }
+    let Some(mut rows) = once_each(&mut seen) else {
+        return Err(Refusal::Failed);
+    };
+    let Some(map) = read_leaf(c, user, b"uids") else {
+        return Err(Refusal::Failed);
+    };
+    let Some((mut valid, lines)) = map_lines(&map) else {
+        return Err(Refusal::Failed);
+    };
+    let used = lines.len();
+    if used > FILE_MOST {
+        return Err(Refusal::Failed);
+    }
+    let mut old: &[u8] = &map;
+    let mut after = used as u32;
+    if used + rows.len() > LINES_MOST {
+        valid = 0;
+        after = 0;
+    }
+    if valid == 0 {
+        old = b"";
+        let Some(new) = new_validity(0) else {
+            return Err(Refusal::Failed);
+        };
+        valid = new;
+    } else {
+        known_uids(&map, &lines, &mut rows);
+    }
+    let mut next = after + 1;
+    let mut has_new = false;
+    'give: for i in 0..rows.len() {
+        if i >= rows.len() || next > 0xffff_fff0 {
+            return Err(Refusal::Failed);
+        }
+        if rows[i].uid == 0 {
+            rows[i].uid = next;
+            next += 1;
+            has_new = true;
+        }
+    }
+    rows.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
+    if has_new && !save_map(c, user, valid, old, &rows, after) {
+        return Err(Refusal::Failed);
+    }
+    Ok(Folder { rows, valid, left_out })
+}
+
+/// Opens the folder for a session, under the lock. If it has too many messages, or files that were left out for their
+/// names, a line on the standard error says so.
+#[unconfined]
+pub fn open_folder(c: &Config, user: &[u8]) -> Result<Folder, Refusal> {
+    let Some(held) = lock(c, user) else {
+        return Err(Refusal::Failed);
+    };
+    let opened = open_names(c, user);
+    unlock(held);
+    match opened {
+        Ok(folder) => {
+            if folder.left_out > 0 {
+                log_left_out(user, folder.left_out);
+            }
+            match with_sizes(c, user, &folder.rows) {
+                Some(rows) => Ok(Folder { rows, valid: folder.valid, left_out: folder.left_out }),
+                None => Err(Refusal::Failed),
+            }
+        }
+        Err(refusal) => {
+            if let Refusal::TooMany = refusal {
+                log_too_many(user);
+            }
+            Err(refusal)
+        }
+    }
+}
+
+/// Says on the standard error whose folder isn't opened, and why.
+#[unconfined]
+fn log_too_many(user: &[u8]) {
+    let mut text = Vec::new();
+    let mut digits = [0u8; 32];
+    let Some(end) = put_dec(&mut digits, 0, MSGS_MOST as u64) else {
+        return;
+    };
+    if end <= 32
+        && push_all(&mut text, b"pop3d: ")
+        && push_all(&mut text, user)
+        && push_all(&mut text, b": not opened, more than ")
+        && push_all(&mut text, &digits[..end])
+        && push_all(&mut text, b" messages\n")
+    {
+        let _ = sys::write(2, &text);
+    }
+}
+
+/// Says on the standard error in whose folder files were left out for their names, and how many.
+#[unconfined]
+fn log_left_out(user: &[u8], count: usize) {
+    let mut text = Vec::new();
+    let mut digits = [0u8; 32];
+    let Some(end) = put_dec(&mut digits, 0, count as u64) else {
+        return;
+    };
+    if end <= 32
+        && push_all(&mut text, b"pop3d: ")
+        && push_all(&mut text, user)
+        && push_all(&mut text, b": files left out for a space or a line break in the name: ")
+        && push_all(&mut text, &digits[..end])
+        && push_all(&mut text, b"\n")
+    {
+        let _ = sys::write(2, &text);
+    }
+}
+
+/// Opens the file of a message. If it isn't there, an IMAP session may have changed the flags, and with them the name: then
+/// the names are read again.
+#[unconfined]
+pub fn open_row(c: &Config, user: &[u8], folder: &Folder, at: usize) -> Option<u32> {
+    if at >= folder.rows.len() {
+        return None;
+    }
+    if let Some(fd) = open_file(c, user, &folder.rows[at]) {
+        return Some(fd);
+    }
+    let held = lock(c, user)?;
+    let now = open_names(c, user);
+    unlock(held);
+    let Ok(now) = now else {
+        return None;
+    };
+    if now.valid != folder.valid {
+        return None;
+    }
+    let here = find_row(&now.rows, folder.rows[at].uid)?;
+    if here >= now.rows.len() {
+        return None;
+    }
+    open_file(c, user, &now.rows[here])
+}
+
+/// Opens the file that a row names.
+#[unconfined]
+fn open_file(c: &Config, user: &[u8], row: &Row) -> Option<u32> {
+    let mut path = [0u8; MAX_PATH];
+    let end = msg_path(c, user, sub_of(row), name_of(row), &mut path)?;
+    open_msg(&path[..end + 1])
+}
+
+/// Removes the messages that DELE marked. Their files can have other names by now, so the folder is read again. False if one
+/// is still there.
+#[unconfined]
+pub fn delete_marked(c: &Config, user: &[u8], folder: &Folder) -> bool {
+    let mut is_any = false;
+    'any: for i in 0..folder.rows.len() {
+        if folder.rows[i].is_deleted {
+            is_any = true;
+        }
+    }
+    if !is_any {
+        return true;
+    }
+    let Some(held) = lock(c, user) else {
+        return false;
+    };
+    let done = delete_held(c, user, folder);
+    unlock(held);
+    done
+}
+
+/// What [`delete_marked`] does. The caller holds the lock.
+#[unconfined]
+fn delete_held(c: &Config, user: &[u8], folder: &Folder) -> bool {
+    let Ok(now) = open_names(c, user) else {
+        return false;
+    };
+    if now.valid != folder.valid {
+        return false;
+    }
+    let mut ok = true;
+    'rows: for i in 0..folder.rows.len() {
+        if !folder.rows[i].is_deleted {
+            continue;
+        }
+        // One that another session removed is gone, as asked.
+        let Some(at) = find_row(&now.rows, folder.rows[i].uid) else {
+            continue;
+        };
+        if at >= now.rows.len() {
+            continue;
+        }
+        let row = &now.rows[at];
+        let mut path = [0u8; MAX_PATH];
+        let Some(end) = msg_path(c, user, sub_of(row), name_of(row), &mut path) else {
+            ok = false;
+            continue;
+        };
+        if !is_c_string(&path[..end + 1]) || sys::unlinkat(AT_FDCWD, &path[..end + 1], 0) != 0 {
+            ok = false;
+        }
+    }
+    ok
+}
