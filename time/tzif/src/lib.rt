@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Compiled time zone files, such as `/usr/share/zoneinfo/Europe/Kyiv` (TZif, RFC 9636): from their bytes to a
+//! [`TimeZone`] and back.
+//!
+//! [`read`] promises that the zone shows at every second what the file says, also after its last change, where the rule in
+//! the file's last line counts. Many readers leave that rule out, and are wrong from 2038 on, or from the last change on if
+//! the file is a short one.
+//!
+//! Refused, because such a file doesn't say what comes after its last change: version 1, and one without a rule at the end.
+//! Refused too: files that count leap seconds, rules that name a day by its number (`J60` or `59`), and what a [`TimeZone`]
+//! doesn't take, such as changes less than 51 hours apart.
+//!
+//! From the last change on, the rule counts, as in Python, Go and the C library. So it also names the last kind. `zic -b slim` leaves
+//! out a change that alters only the abbreviation or the mark for daylight saving time, as in Vancouver on 1 November 2026. If the
+//! rule and the last change give different offsets, the file contradicts itself, and is refused.
+//!
+//! This crate opens no files. The caller brings the bytes.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use civil_time::year_of;
+use time_zone::{APART, Change, END, Event, Kind, TimeZone, UTC, Yearly, event_at, event_fine};
+
+mod footer;
+#[cfg(test)]
+mod tests;
+mod write;
+
+
+pub use write::write;
+
+/// What clocks show after a file's last change: one kind for ever, or two changes in each year, in the order of the year.
+#[derive(Clone, Copy, Drop)]
+pub enum After {
+    Always(Kind),
+    Turns(Event, Event),
+}
+
+/// Why a file isn't read.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Fault {
+    /// No memory was left.
+    Memory,
+    /// It ends too early, or has more than it says.
+    Length,
+    /// It doesn't start as such a file does.
+    Header,
+    /// It is of version 1.
+    Old,
+    /// It counts leap seconds.
+    Leap,
+    /// An offset, a mark or an abbreviation is out of range, or a kind isn't there.
+    Kind,
+    /// The changes aren't in order, or one is after the year 9999.
+    Order,
+    /// Its last line isn't a rule that this crate reads.
+    Footer,
+    /// The rule in its last line gives another offset at its last change than that change.
+    Conflict,
+    /// A [`TimeZone`] can't have these changes or this rule.
+    Table,
+}
+
+/// `TZif`, as a number.
+const MAGIC: u32 = 0x545A6966;
+
+/// The Unix epoch, counted from the start of the year 0.
+const UNIX: u64 = 62167219200;
+
+fn byte(file: &[u8], at: usize) -> Result<u8, Fault>
+    ensures { (n : ℕ) → result ≡ Ok n → n ≡ specs.byte at file.now }
+{
+    if at < file.len() { Ok(file[at]) } else { Err(Fault::Length) }
+}
+
+fn number(file: &[u8], at: usize) -> Result<u32, Fault>
+    ensures { (n : ℕ) → result ≡ Ok n → n ≡ specs.number 4 at file.now }
+{
+    if at >= file.len() {
+        return Err(Fault::Length);
+    }
+    match file[at..].first_chunk::<4>() {
+        Some(bytes) => Ok(u32::from_be_bytes(*bytes)),
+        None => Err(Fault::Length),
+    }
+}
+
+fn wide_number(file: &[u8], at: usize) -> Result<u64, Fault>
+    ensures { (n : ℕ) → result ≡ Ok n → n ≡ specs.number 8 at file.now }
+{
+    if at >= file.len() {
+        return Err(Fault::Length);
+    }
+    match file[at..].first_chunk::<8>() {
+        Some(bytes) => Ok(u64::from_be_bytes(*bytes)),
+        None => Err(Fault::Length),
+    }
+}
+
+/// A header's counts, and where what belongs to it ends.
+#[derive(Clone, Copy, Drop)]
+struct Header {
+    leaps: usize,
+    changes: usize,
+    kinds: usize,
+    letters: usize,
+    end: usize,
+}
+
+/// The header at `at`. A time has `wide` bytes in what follows it.
+fn header(file: &[u8], at: usize, wide: usize) -> Result<Header, Fault>
+    requires { (at ≤ 1000000000000) × (wide ≤ 8) }
+    ensures {
+        (h : _) → result ≡ Ok h →
+            specs.Header at file.now × (h.leaps ≡ specs.count 2 at file.now) × (h.changes ≡ specs.count 3 at file.now)
+                × (h.kinds ≡ specs.count 4 at file.now) × (h.letters ≡ specs.count 5 at file.now)
+                × (h.end ≡ at + specs.size wide at file.now)
+    }
+    ensures small {
+        (h : _) → result ≡ Ok h → (h.changes < 4294967296) × (h.kinds < 4294967296) × (h.end ≤ at + 200000000000)
+    }
+{
+    if number(file, at)? != MAGIC {
+        return Err(Fault::Header);
+    }
+    if byte(file, at + 4)? < b'2' {
+        return Err(Fault::Old);
+    }
+    let in_utc = number(file, at + 20)? as usize;
+    let standard = number(file, at + 24)? as usize;
+    let leaps = number(file, at + 28)? as usize;
+    let changes = number(file, at + 32)? as usize;
+    let kinds = number(file, at + 36)? as usize;
+    let letters = number(file, at + 40)? as usize;
+    let end = at + (44 + (wide + 1) * changes + 6 * kinds + letters + (wide + 4) * leaps + standard + in_utc);
+    Ok(Header { leaps, changes, kinds, letters, end })
+}
+
+/// Where the parts of a file start, and how much they hold.
+#[derive(Clone, Copy, Drop)]
+struct Places {
+    times: usize,
+    picks: usize,
+    kinds: usize,
+    names: usize,
+    footer: usize,
+    changes: usize,
+    held: usize,
+}
+
+fn places(file: &[u8]) -> Result<Places, Fault>
+    ensures { (p : _) → result ≡ Ok p → specs.At p file.now }
+{
+    let first = header(file, 0, 4)?;
+    let second = header(file, first.end, 8)?;
+    if second.leaps != 0 {
+        return Err(Fault::Leap);
+    }
+    if second.kinds == 0 || second.letters == 0 || second.end >= file.len() {
+        return Err(Fault::Length);
+    }
+    let times = first.end + 44;
+    let picks = times + 8 * second.changes;
+    let kinds = picks + second.changes;
+    let names = kinds + 6 * second.kinds;
+    // So that every abbreviation has an end.
+    if byte(file, names + (second.letters - 1))? != 0 {
+        return Err(Fault::Kind);
+    }
+    if byte(file, second.end)? != b'\n' {
+        return Err(Fault::Footer);
+    }
+    Ok(Places { times, picks, kinds, names, footer: second.end, changes: second.changes, held: second.kinds })
+}
+
+/// An offset in four bytes, as a shift.
+fn shift(offset: u32) -> Option<u32>
+    ensures { (n : ℕ) → result ≡ Some n → n ≡ specs.shift_of offset }
+{
+    if offset < APART - UTC {
+        Some(offset + UTC)
+    } else if offset > 4294967295 - (UTC - 1) {
+        Some(offset - (4294967295 - UTC) - 1)
+    } else {
+        None
+    }
+}
+
+/// The bytes up to a zero, packed as in a [`Kind`]. At most `most` of them.
+fn abbreviation(most: u32, text: &[u8]) -> Option<u64>
+    ensures { (n : ℕ) → result ≡ Some n → n ≡ specs.abbreviation text.now }
+{
+    let (&byte, rest) = text.split_first()?;
+    if byte == 0 {
+        return Some(0);
+    }
+    if most == 0 {
+        return None;
+    }
+    abbreviation(most - 1, rest)?.checked_mul(256)?.checked_add(byte as u64)
+}
+
+fn kind(file: &[u8], p: Places, which: u8) -> Result<Kind, Fault>
+    requires { specs.At p file.now }
+    ensures { (k : _) → result ≡ Ok k → k ≡ specs.kind which file.now }
+{
+    let at = p.kinds + 6 * which as usize;
+    let Some(shift) = shift(number(file, at)?) else { return Err(Fault::Kind) };
+    let daylight = byte(file, at + 4)?;
+    if daylight > 1 {
+        return Err(Fault::Kind);
+    }
+    let start = p.names + byte(file, at + 5)? as usize;
+    if start >= file.len() {
+        return Err(Fault::Kind);
+    }
+    let Some(letters) = abbreviation(8, &file[start..]) else { return Err(Fault::Kind) };
+    Ok(Kind { shift, daylight: daylight == 1, letters })
+}
+
+/// A time in eight bytes, from the start of the year 0. One before that is 0.
+fn second(time: u64) -> Option<u64>
+    ensures { (n : ℕ) → result ≡ Some n → (n ≡ specs.second_of time) × (n < 315569520000) }
+{
+    if time < END - UNIX {
+        Some(time + UNIX)
+    } else if time < 1 << 63 {
+        None
+    } else {
+        Some(UNIX.saturating_sub(18446744073709551615 - time + 1))
+    }
+}
+
+fn same(a: Kind, b: Kind) -> bool
+    ensures { result ≡ true ↔ a ≡ b }
+{
+    a == b
+}
+
+/// The changes of a file, without those that change nothing.
+#[derive(Drop)]
+struct Own {
+    first: Kind,
+    changes: Vec<Change>,
+    /// The kind after the last change.
+    now: Kind,
+    /// The second of the file's last change, or 0.
+    last: u64,
+}
+
+fn own(file: &[u8], p: Places) -> Result<Own, Fault>
+    requires { specs.At p file.now }
+    ensures { (own : _) → result ≡ Ok own → specs.Listed p.changes file.now × specs.Same own p.changes file.now }
+    ensures small { (own : _) → result ≡ Ok own → own.last < 315569520000 }
+{
+    let first = kind(file, p, 0)?;
+    let mut own = Own { first, changes: Vec::new(), now: first, last: 0 };
+    for i in 0..p.changes {
+        let Some(at) = second(wide_number(file, p.times + 8 * i)?) else { return Err(Fault::Order) };
+        let pick = byte(file, p.picks + i)?;
+        if pick as usize >= p.held {
+            return Err(Fault::Kind);
+        }
+        // Several may come before the year 0. The last of them counts.
+        if at <= own.last && own.last != 0 {
+            return Err(Fault::Order);
+        }
+        let kind = kind(file, p, pick)?;
+        if at == 0 {
+            own.first = kind;
+        } else if !same(kind, own.now) && own.changes.try_push(Change { at, kind }).is_err() {
+            return Err(Fault::Memory);
+        }
+        own.now = kind;
+        own.last = at;
+    }
+    Ok(own)
+}
+
+/// The kind that the rule says at the last change.
+fn kind_by(rule: After, last: u64) -> Option<Kind>
+    requires { last < 315569520000 }
+{
+    let (a, b) = match rule {
+        After::Always(kind) => return Some(kind),
+        After::Turns(a, b) => (a, b),
+    };
+    if !event_fine(a) || !event_fine(b) {
+        return None;
+    }
+    let year = year_of((last / 86400) as u32);
+    Some(if event_at(a, year) <= last && last < event_at(b, year) { a.kind } else { b.kind })
+}
+
+/// The same changes, with another kind from the last one on.
+fn renamed(own: Own, kind: Kind) -> Result<Own, Fault>
+    requires { specs.Settled own }
+    ensures { (new : _) → result ≡ Ok new → specs.Fits own new }
+{
+    let Own { mut changes, first, last, .. } = own;
+    if last == 0 {
+        return Ok(Own { first: kind, changes: Vec::new(), now: kind, last });
+    }
+    if let Some(change) = changes.pop() {
+        if change.at != last && changes.try_push(change).is_err() {
+            return Err(Fault::Memory);
+        }
+    }
+    if changes.try_push(Change { at: last, kind }).is_err() {
+        return Err(Fault::Memory);
+    }
+    Ok(Own { first, changes, now: kind, last })
+}
+
+/// The changes, with the last kind as the rule says it, if only the name or the mark for daylight saving time is another.
+fn fitted(own: Own, rule: After) -> Result<Own, Fault>
+    requires { specs.Settled own × (own.last < 315569520000) }
+    ensures { (new : _) → result ≡ Ok new → specs.Fits own new }
+{
+    match kind_by(rule, own.last) {
+        Some(kind) if !same(kind, own.now) && kind.shift == own.now.shift => renamed(own, kind),
+        _ => Ok(own),
+    }
+}
+
+/// The zone that shows its own changes, and from the last one on what the rule says.
+fn joined(own: Own, rule: After) -> Result<TimeZone, Fault>
+    requires { specs.Settled own × (own.last < 315569520000) }
+    ensures {
+        (zone : _) → result ≡ Ok zone → (t : ℕ) →
+            specs.at_time zone t ≡ cond (leb own.last t) (specs.ruled rule t) (specs.before own t)
+    }
+{
+    let Own { first, mut changes, now, last } = own;
+    let (a, b) = match rule {
+        After::Always(kind) => {
+            if !same(kind, now) {
+                return Err(Fault::Conflict);
+            }
+            return TimeZone::new(first, changes, None).ok_or(Fault::Table);
+        }
+        After::Turns(a, b) => (a, b),
+    };
+    if !event_fine(a) || !event_fine(b) || b.month < a.month + 3 {
+        return Err(Fault::Table);
+    }
+    let year = year_of((last / 86400) as u32);
+    let one = event_at(a, year);
+    let two = event_at(b, year);
+    if !same(now, if one <= last && last < two { a.kind } else { b.kind }) {
+        return Err(Fault::Conflict);
+    }
+    if last < one && changes.try_push(Change { at: one, kind: a.kind }).is_err() {
+        return Err(Fault::Memory);
+    }
+    if last < two && changes.try_push(Change { at: two, kind: b.kind }).is_err() {
+        return Err(Fault::Memory);
+    }
+    TimeZone::new(first, changes, Some(Yearly { from: year + 1, first: a, second: b })).ok_or(Fault::Table)
+}
+
+/// The zone that a file describes.
+pub fn read(file: &[u8]) -> Result<TimeZone, Fault>
+    ensures { (zone : _) → result ≡ Ok zone → specs.Means file.now zone }
+{
+    let p = places(file)?;
+    let own = own(file, p)?;
+    let Some((rule, rest)) = footer::after(&file[p.footer + 1..]) else { return Err(Fault::Footer) };
+    if rest.len() != 1 || rest[0] != b'\n' {
+        return Err(Fault::Length);
+    }
+    joined(fitted(own, rule)?, rule)
+}
