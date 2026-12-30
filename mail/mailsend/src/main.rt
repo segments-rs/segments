@@ -1,0 +1,460 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! mailsend: writes a mail, signs it with DKIM (RFC 6376), and hands it to a mail server.
+//!
+//! ```sh
+//! echo 'Dinner at eight?' | mailsend --from olena@example.com --to bob@example.net --subject Dinner \
+//!     --dkim-key dkim.pem --dkim-selector mail2026 --server smtp.example.com --user olena --password-file password
+//! ```
+//!
+//! The server is one that takes mail from its own users, on port 587 or 465, or a relay of your own. mailsend looks up no recipient's
+//! server by itself. It sends nothing without TLS, unless `--tls none` says so, and a password never. The server's certificate has to be for
+//! its name, and lead to a root that the system trusts, or to one in `--roots`. TLS is version 1.3 alone.
+//!
+//! `--dkim-record` prints the DNS record that receivers need to check the signatures, and `--print` prints the signed message instead of
+//! sending it. The mail goes to all recipients or to none: if the server refuses one, it gets no message.
+//!
+//! It exits with 0 if the server took the mail, or what was asked for was printed, with 1 if something failed, and with 2 if the command
+//! line is wrong.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod letter;
+mod out;
+mod session;
+mod wire;
+
+use args::{Check, Command, Matches, Opt, Positional, Problem, Reason, Slot, Takes, Validate};
+use dkim::Signer;
+use dnsclient::{address_of, connected, look_up, now_seconds, reason_text, Address};
+use mail_compose::{mailbox, Letter, Mailbox};
+use out::{add, say};
+use program::{EXIT_FAILURE, EXIT_SUCCESS, EXIT_USAGE, STDERR, STDOUT};
+use session::{Security, Server};
+use std::os::linux as sys;
+use wire::Wire;
+
+const HELP: usize = 0;
+const FROM: usize = 1;
+const TO: usize = 2;
+const CC: usize = 3;
+const BCC: usize = 4;
+const SUBJECT: usize = 5;
+const RAW: usize = 6;
+const KEY: usize = 7;
+const SELECTOR: usize = 8;
+const DOMAIN: usize = 9;
+const RECORD: usize = 10;
+const PRINT: usize = 11;
+const SERVER: usize = 12;
+const PORT: usize = 13;
+const TLS: usize = 14;
+const USER: usize = 15;
+const PASSWORD: usize = 16;
+const ROOTS: usize = 17;
+const HELLO: usize = 18;
+const ADDRESS: usize = 19;
+
+const MAILBOX: Check = Check::Custom(1);
+
+const fn value(names: &'static [&'static [u8]], what: &'static [u8], check: Check, repeats: bool, help: &'static [u8]) -> Opt {
+    Opt { names, takes: Takes::Value(what), check, required: false, repeats, stops: false, help }
+}
+
+const fn flag(names: &'static [&'static [u8]], stops: bool, help: &'static [u8]) -> Opt {
+    Opt { names, takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops, help }
+}
+
+const OPTIONS: &[Opt] = &[
+    flag(&[b"-h", b"--help"], true, b"show this help"),
+    value(&[b"--from"], b"WHO", MAILBOX, false, b"who it is from: ADDRESS, or 'NAME <ADDRESS>'"),
+    value(&[b"--to"], b"WHO", MAILBOX, true, b"who it is for. May be given several times, as --cc and --bcc"),
+    value(&[b"--cc"], b"WHO", MAILBOX, true, b"who gets a copy"),
+    value(&[b"--bcc"], b"WHO", MAILBOX, true, b"who gets a copy that the message doesn't show"),
+    value(&[b"--subject"], b"TEXT", Check::Any, false, b"what it is about, in UTF-8"),
+    flag(&[b"--raw"], false, b"FILE is a whole message with its header, which is sent as it is"),
+    value(&[b"--dkim-key"], b"FILE", Check::Any, false, b"sign with this private key, RSA or Ed25519, in PEM or DER"),
+    value(&[b"--dkim-selector"], b"NAME", Check::Any, false, b"the key's name in DNS, such as mail2026"),
+    value(&[b"--dkim-domain"], b"DOMAIN", Check::HostName, false, b"the domain that signs (default: that of --from)"),
+    flag(&[b"--dkim-record"], false, b"print the DNS record for the key, as a line of a zone file, and send nothing"),
+    flag(&[b"--print"], false, b"print the message with its signature, and send nothing"),
+    value(&[b"--server"], b"HOST", Check::Any, false, b"the mail server to hand it to"),
+    value(&[b"--port"], b"PORT", Check::Number { least: 1, most: 65535 }, false, b"its port (default: 587, or 465 with --tls implicit)"),
+    value(&[b"--tls"], b"WHEN", Check::OneOf(&[b"starttls", b"implicit", b"none"]), false, b"starttls, implicit (from the start), or none (default: starttls, or implicit for port 465)"),
+    value(&[b"--user"], b"NAME", Check::Any, false, b"sign in to the server with this name"),
+    value(&[b"--password-file"], b"FILE", Check::Any, false, b"the file with the password for it"),
+    value(&[b"--roots"], b"FILE", Check::Any, false, b"trust the certificates in this PEM file instead of the system's"),
+    value(&[b"--hello"], b"NAME", Check::HostName, false, b"how this computer names itself to the server (default: localhost)"),
+    value(&[b"--address"], b"ADDRESS", Check::Address, false, b"connect to this address, and don't look the server's name up"),
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"FILE", check: Check::Any, required: false, repeats: false, help: b"the text, in UTF-8 (default: standard input, as with -)" },
+];
+
+const COMMAND: Command = Command {
+    program: b"mailsend",
+    summary: b"Writes a mail, signs it with DKIM, and hands it to a mail server.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"mailsend --help",
+};
+
+/// The most recipients in one of `--to`, `--cc` and `--bcc`. The command line has no room for more.
+const PEOPLE: usize = args::ARGS_MOST;
+/// The seconds to wait for the server at each step
+const SECONDS: u64 = 60;
+/// Where Linux systems keep the roots that they trust.
+const BUNDLES: [&[u8]; 3] = [b"/etc/ssl/certs/ca-certificates.crt", b"/etc/pki/tls/certs/ca-bundle.crt", b"/etc/ssl/cert.pem"];
+
+/// The program's own check of a value
+struct Checks;
+
+impl Validate for Checks {
+    fn check(&self, _tag: u16, value: &[u8]) -> Result<(), Reason> {
+        if mailbox(value).is_some() { Ok(()) } else { Err(Reason::Says(b"it must be NAME@DOMAIN or 'NAME <NAME@DOMAIN>'")) }
+    }
+}
+
+/// The mailboxes of an option that repeats.
+fn people<'a>(m: &Matches<'a>, option: usize) -> Option<Vec<Mailbox<'a>>> {
+    let mut all = Vec::new();
+    for k in 0..PEOPLE {
+        let Some(found) = m.get(k) else { break };
+        if let Slot::Option(at) = found.slot {
+            if at == option {
+                all.try_push(mailbox(found.value)?).ok()?;
+            }
+        }
+    }
+    Some(all)
+}
+
+/// What comes after the `@`.
+fn domain_of<'a>(address: &'a [u8]) -> &'a [u8] {
+    let mut at: usize = 0;
+    for &c in address {
+        at = at.saturating_add(1);
+        if c == b'@' {
+            return address.get(at..).unwrap_or(b"");
+        }
+    }
+    b""
+}
+
+fn usage(why: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    say(&[why, b". See mailsend --help"]);
+    EXIT_USAGE
+}
+
+/// Writes to standard output: the status to exit with.
+fn show(bytes: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if files::write_all(STDOUT, bytes) { EXIT_SUCCESS } else { EXIT_FAILURE }
+}
+
+/// Prints the DNS record as a line of a zone file. A string in it has at most 255 characters (RFC 1035 section 3.3).
+fn show_record(signer: &Signer) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Vec::new();
+    let mut line = Vec::new();
+    if !dkim::is_domain(signer.domain) || !dkim::is_selector(signer.selector) {
+        say(&[b"the selector or the domain is no name in DNS"]);
+        return EXIT_FAILURE;
+    }
+    if !dkim::record(&signer.key, &mut text) || !dkim::record_name(signer, &mut line) || !add(&mut line, b". IN TXT") {
+        return EXIT_FAILURE;
+    }
+    for piece in text.chunks(255) {
+        if !add(&mut line, b" \"") || !add(&mut line, piece) || !add(&mut line, b"\"") {
+            return EXIT_FAILURE;
+        }
+    }
+    if !add(&mut line, b"\n") {
+        return EXIT_FAILURE;
+    }
+    show(&line)
+}
+
+/// The certificates in a PEM text, in DER one after another.
+fn certificates(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut left = text;
+    for _ in 0..text.len() {
+        match pem::next(left) {
+            pem::Next::Block(block) => {
+                if block.label == b"CERTIFICATE" {
+                    pem::decode(block.body, &mut out).ok()?;
+                }
+                left = block.rest;
+            }
+            pem::Next::Broken => return None,
+            pem::Next::Nothing => break,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The roots to trust. What fails is said.
+fn roots(m: &Matches<'_>) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(path) = m.value(ROOTS) {
+        let found = certificates(&letter::read(path)?);
+        if found.is_none() {
+            say(&[b"there are no certificates in ", path]);
+        }
+        return found;
+    }
+    for path in &BUNDLES {
+        if let Ok(text) = files::read_input(path) {
+            if let Some(found) = certificates(&text) {
+                return Some(found);
+            }
+        }
+    }
+    say(&[b"this system has no root certificates. Install ca-certificates, or give --roots"]);
+    None
+}
+
+/// The password: the file's text without a line break at its end. What fails is said.
+fn password(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = letter::read(path)?;
+    if text.last() == Some(&b'\n') {
+        text.pop();
+    }
+    if text.last() == Some(&b'\r') {
+        text.pop();
+    }
+    if text.is_empty() {
+        say(&[b"there is no password in ", path]);
+        return None;
+    }
+    Some(text)
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            files::write_all(STDERR, &text[..n]);
+            return EXIT_USAGE;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return EXIT_FAILURE };
+    let m = match args::parse(&COMMAND, given, &Checks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            files::write_all(STDERR, &text[..n]);
+            return EXIT_USAGE;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        return show(&text[..n]);
+    }
+    run(&m)
+}
+
+/// Does what the command line says.
+fn run(m: &Matches<'_>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let from = match m.value(FROM) {
+        Some(text) => mailbox(text),
+        None => None,
+    };
+    let from_domain = match &from {
+        Some(it) => domain_of(it.address),
+        None => b"",
+    };
+    let domain = m.value(DOMAIN).unwrap_or(from_domain);
+    if m.has(KEY) != m.has(SELECTOR) || m.has(RECORD) && !m.has(KEY) || m.has(DOMAIN) && !m.has(KEY) {
+        return usage(b"a signature needs --dkim-key and --dkim-selector");
+    }
+    let key = match m.value(KEY) {
+        Some(path) => match letter::key(path) {
+            Some(key) => Some(key),
+            None => return EXIT_FAILURE,
+        },
+        None => None,
+    };
+    let signer = match (&key, m.value(SELECTOR)) {
+        (Some(key), Some(selector)) => {
+            if domain.is_empty() {
+                return usage(b"say who signs, with --from or --dkim-domain");
+            }
+            match letter::for_dkim(key) {
+                Some(key) => Some(Signer { domain, selector, key }),
+                None => return EXIT_FAILURE,
+            }
+        }
+        _ => None,
+    };
+    if m.has(RECORD) {
+        return match &signer {
+            Some(signer) => show_record(signer),
+            None => EXIT_FAILURE,
+        };
+    }
+    let Some(from) = from else { return usage(b"say who it is from, with --from") };
+    let (Some(to), Some(cc), Some(bcc)) = (people(m, TO), people(m, CC), people(m, BCC)) else {
+        say(&[b"there is no memory left"]);
+        return EXIT_FAILURE;
+    };
+    let Some(everybody) = letter::everybody(&to, &cc, &bcc) else {
+        say(&[b"there is no memory left"]);
+        return EXIT_FAILURE;
+    };
+    if everybody.is_empty() && !m.has(PRINT) {
+        return usage(b"say who it is for, with --to");
+    }
+    if m.has(RAW) && m.has(SUBJECT) {
+        return usage(b"with --raw, the subject is in the file");
+    }
+    if !m.has(PRINT) && !m.has(SERVER) {
+        return usage(b"say which server to hand it to, with --server, or give --print");
+    }
+    if m.has(USER) != m.has(PASSWORD) {
+        return usage(b"--user and --password-file go together");
+    }
+    let Some(text) = letter::read(m.positional(0).unwrap_or(b"-")) else { return EXIT_FAILURE };
+    let time = now_seconds();
+    let message = if m.has(RAW) {
+        letter::whole(&text)
+    } else {
+        let mut unique = [0u8; 16];
+        if sys::getrandom(&mut unique, 0) != 16 {
+            say(&[b"the system gave no random bytes"]);
+            return EXIT_FAILURE;
+        }
+        letter::written(&Letter { from, to: &to, cc: &cc, subject: m.value(SUBJECT).unwrap_or(b""), text: &text, time, unique })
+    };
+    let Some(message) = message else { return EXIT_FAILURE };
+    let message = match &signer {
+        Some(signer) => match letter::signed(&message, signer, time) {
+            Some(signed) => signed,
+            None => return EXIT_FAILURE,
+        },
+        None => message,
+    };
+    if m.has(PRINT) {
+        return show(&message);
+    }
+    hand_over(m, from.address, &everybody, &message)
+}
+
+fn port_number(text: &[u8]) -> Option<u16> {
+    let n = args::number(text)?;
+    if n > 65535 { None } else { Some(n as u16) }
+}
+
+/// Connects to the server, and gives it the message.
+fn hand_over(m: &Matches<'_>, from: &[u8], people: &[Mailbox], message: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let host = m.value(SERVER).unwrap_or(b"");
+    let asked = m.value(PORT).and_then(port_number);
+    let security = match m.value(TLS) {
+        Some([b'i' | b'I', ..]) => Security::Implicit,
+        Some([b'n' | b'N', ..]) => Security::Without,
+        Some(_) => Security::StartTls,
+        None => if asked == Some(smtp::PORT_SMTPS) { Security::Implicit } else { Security::StartTls },
+    };
+    let port = match asked {
+        Some(port) => port,
+        None => if security == Security::Implicit { smtp::PORT_SMTPS } else { smtp::PORT_SUBMISSION },
+    };
+    let secret = match m.value(PASSWORD) {
+        Some(path) => match password(path) {
+            Some(secret) => secret,
+            None => return EXIT_FAILURE,
+        },
+        None => Vec::new(),
+    };
+    let login = match m.value(USER) {
+        Some(user) => {
+            if security == Security::Without {
+                return usage(b"a password isn't sent without TLS");
+            }
+            Some((user, &secret[..]))
+        }
+        None => None,
+    };
+    let roots = if security == Security::Without {
+        Vec::new()
+    } else {
+        match roots(m) {
+            Some(roots) => roots,
+            None => return EXIT_FAILURE,
+        }
+    };
+    let Some(address) = place(m, host) else { return EXIT_FAILURE };
+    let fd = match connected(true, &address, port, SECONDS) {
+        Ok(fd) => fd,
+        Err(why) => {
+            say(&[b"no connection to ", host, b": ", reason_text(why)]);
+            return EXIT_FAILURE;
+        }
+    };
+    let mut wire = Wire::new(fd);
+    let server = Server { host, security, roots: &roots, hello: m.value(HELLO).unwrap_or(b"localhost"), login };
+    let mut answer = Vec::new();
+    if !session::send(&mut wire, &server, from, people, message, &mut answer) {
+        return EXIT_FAILURE;
+    }
+    say(&[host, b" took the mail: ", &answer]);
+    EXIT_SUCCESS
+}
+
+/// The server's address. What fails is said.
+fn place(m: &Matches<'_>, host: &[u8]) -> Option<Address>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(text) = m.value(ADDRESS) {
+        return address_of(text);
+    }
+    if let Some(address) = address_of(host) {
+        return Some(address);
+    }
+    let mut id = [0u8; 2];
+    if sys::getrandom(&mut id, 0) != 2 {
+        say(&[b"the system gave no random bytes"]);
+        return None;
+    }
+    for v6 in [false, true] {
+        if let Some(address) = look_up(host, v6, 5, u16::from_be_bytes(id)) {
+            return Some(address);
+        }
+    }
+    say(&[b"DNS has no address for ", host]);
+    None
+}
