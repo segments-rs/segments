@@ -1,0 +1,345 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! timed answers the question for the time: a server for NTP version 4 (RFC 5905) with Network Time Security (RFC 8915),
+//! one long-running process on one UDP socket.
+//!
+//! It serves this machine's clock, which something else has to keep right, such as chrony: `timed` only reads it. If the
+//! kernel says that the clock isn't synchronized, the answers say so too. Otherwise they carry the largest error that the
+//! kernel gives, so a client's bounds hold.
+//!
+//! systemd binds the socket (`ListenDatagram=`, `Accept=no`) and passes it as fd 0 (`StandardInput=socket`). On a machine
+//! with several addresses, each gets its own socket and process, so that answers come from the address that was asked.
+//! The working directory is where `ntskeys` keeps `ring`, the keys that open cookies. Without it, only plain questions are
+//! answered. A file at fd 3 (`OpenFile=`) may say `stratum 5`, which is one more than that of the clock's source. Under rexecd that
+//! file has the program's settings, an `re.qed.servers.v1.TimeSettings`.
+//!
+//! The server keeps nothing about its clients. It answers clients' requests of version 3 and 4 and drops the rest: the
+//! control messages of other servers, known for how much they answer to how little, don't exist here.
+//!
+//! `main`'s allowlist (`specs.allowed`) has the calls for that. `specs.Answers` says what it does with them: each datagram
+//! that it sends answers one that it received, goes back to where that came from, and is no longer; it never changes the
+//! clock; and it opens no file but `ring`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use ntp::{stamp, Clock, Header, HEADER, NOT_SET};
+use nts::cookie::{Ring, FILE_MOST, LEN};
+use nts::packet::{asked, Asked, PACKET_MOST};
+use settings::{Next, Settings};
+use std::os::linux as sys;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const SOCKET: u32 = 0;
+const LOG: u32 = 2;
+const CONFIG: u32 = 3;
+const AT_FDCWD: u32 = 4294967196;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+/// `ring`, with the zero that ends a path.
+const RING: [u8; 5] = [114, 105, 110, 103, 0];
+/// How often the keys are read again, in seconds.
+const REFRESH: u64 = 10;
+/// The stratum if no file says it: far down, as for a clock whose source isn't known.
+const STRATUM: u8 = 10;
+/// How finely the clock is read, as a power of 2 in seconds: about a microsecond.
+const PRECISION: u8 = 0xec;
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    requires io { specs.Answers io.old }
+    ensures io { specs.Answers io.new }
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// A little-endian word of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize, size: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Seconds on the monotonic clock, or zero if Linux refuses.
+fn monotonic() -> u64
+    requires io { specs.Answers io.old }
+    ensures io { specs.Answers io.new }
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    word(&time, 0, 8)
+}
+
+/// The keys in `ring`. None if there is no such file, or it is something else.
+fn keys() -> Option<Ring>
+    requires io { specs.Answers io.old }
+    ensures io { specs.Answers io.new }
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC; RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, &RING, &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut file = [0u8; FILE_MOST + 1];
+    let n = sys::pread64(fd, &mut file, 0);
+    unsafe {
+        sys::close(fd);
+    }
+    if n <= 0 { None } else { Ring::read(file.get(..n as usize)?) }
+}
+
+/// The number in a file that says `stratum 5`, from 1 to 15.
+fn stratum_in(text: &[u8]) -> Option<u8> {
+    let digits = text.strip_prefix(b"stratum ")?;
+    let mut n: u32 = 0;
+    for &c in digits {
+        if c == b'\n' {
+            break;
+        }
+        if c < b'0' || c > b'9' || n > 9 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u32;
+    }
+    if n >= 1 && n <= 15 { Some(n as u8) } else { None }
+}
+
+/// The stratum in an `re.qed.servers.v1.TimeSettings`. None if it isn't from 1 to 15, or the text is something else.
+fn settled(text: &[u8]) -> Option<u8> {
+    let mut settings = Settings::new(text, b"re.qed.servers.v1.TimeSettings")?;
+    match settings.next() {
+        Next::Field(b"stratum", value) => {
+            let n = value.number()?;
+            match settings.next() {
+                Next::End if n >= 1 && n <= 15 => Some(n as u8),
+                _ => None,
+            }
+        }
+        Next::End => Some(STRATUM),
+        _ => None,
+    }
+}
+
+/// None if there are settings, and they are wrong.
+fn stratum() -> Option<u8>
+    requires io { specs.Answers io.old }
+    ensures io { specs.Answers io.new }
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    let mut text = [0u8; 256];
+    // Only a regular file, so that nothing else at fd 3 is read.
+    if sys::fstat(CONFIG, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return Some(STRATUM);
+    }
+    let n = sys::pread64(CONFIG, &mut text, 0);
+    if n <= 0 {
+        return Some(STRATUM);
+    }
+    let text = text.get(..n as usize)?;
+    if text.starts_with(b"[") { settled(text) } else { Some(stratum_in(text).unwrap_or(STRATUM)) }
+}
+
+/// What the kernel says of the clock (struct timex, and the result of `adjtimex`), as an answer has to say it.
+fn state(result: isize, timex: &[u8; 208], stratum: u8, now: u64) -> Clock {
+    let most = word(timex, 24, 8);
+    let status = word(timex, 40, 4);
+    // TIME_ERROR, STA_UNSYNC, or an error of 16 seconds or more, which says the same.
+    if result < 0 || result > 4 || status & 0x40 != 0 || most >= 16_000_000 {
+        return Clock {
+            leap: NOT_SET,
+            stratum: 16,
+            precision: PRECISION,
+            root_delay: 0,
+            root_dispersion: 16 << 16,
+            reference_id: [0; 4],
+            reference: 0,
+        };
+    }
+    Clock {
+        // STA_INS and STA_DEL.
+        leap: if status & 0x10 != 0 { 1 } else if status & 0x20 != 0 { 2 } else { 0 },
+        stratum,
+        precision: PRECISION,
+        root_delay: 0,
+        // From microseconds to units of 2^-16 seconds, rounded up.
+        root_dispersion: ((most * 65536 + 999_999) / 1_000_000) as u32,
+        reference_id: [127, 0, 0, 1],
+        reference: now,
+    }
+}
+
+/// The real-time clock's struct timespec as a time stamp.
+fn stamped(time: &[u8; 16], up: bool) -> u64 {
+    stamp(word(time, 0, 8), (word(time, 8, 8) % 1_000_000_000) as u32, up)
+}
+
+/// What is left of an answer's work once its time stamps are known, and all that takes time before.
+#[derive(Clone, Copy, Drop)]
+enum Work {
+    Plain,
+    /// With the session's keys, and new cookies: how many.
+    Sealed(nts::packet::Request, nts::Keys, [[u8; LEN]; 8], usize),
+    /// A cookie that can't be opened.
+    Refused(nts::packet::Request),
+}
+
+/// Looks at a packet, and makes the cookies for its answer. `random` is new.
+fn prepare(packet: &[u8], ring: &Ring, random: &[u8; 144]) -> Option<Work> {
+    let request = match asked(packet) {
+        Asked::Nothing => return None,
+        Asked::Plain => return Some(Work::Plain),
+        Asked::Secured(request) => request,
+    };
+    let keys = match ring.open(request.cookie(packet)) {
+        Some(keys) => keys,
+        None => return Some(Work::Refused(request)),
+    };
+    if !request.is_sealed(packet, &keys) {
+        return Some(Work::Refused(request));
+    }
+    let count = request.cookies();
+    let mut cookies = [[0u8; LEN]; 8];
+    for k in 0..8usize {
+        if k < count {
+            let mut nonce = [0u8; 16];
+            for i in 0..16usize {
+                nonce[i] = random[16 * k + i];
+            }
+            cookies[k] = ring.seal(&keys, &nonce)?;
+        }
+    }
+    Some(Work::Sealed(request, keys, cookies, count))
+}
+
+/// Writes the answer. It is no longer than the request.
+fn answer(packet: &[u8], work: &Work, header: &Header, random: &[u8; 144], out: &mut [u8; PACKET_MOST]) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n ≤ length out.new) × (n ≤ length packet.now) | None ↦ ⊤ ] }
+{
+    match work {
+        Work::Plain => {
+            if packet.len() < HEADER {
+                return None;
+            }
+            let bytes = header.bytes();
+            for i in 0..HEADER {
+                out[i] = bytes[i];
+            }
+            Some(HEADER)
+        }
+        Work::Sealed(request, keys, cookies, count) => {
+            let mut nonce = [0u8; 16];
+            for i in 0..16usize {
+                nonce[i] = random[128 + i];
+            }
+            request.answer(packet, header, keys, cookies.get(..*count)?, &nonce, out)
+        }
+        Work::Refused(request) => request.refusal(packet, header, out),
+    }
+}
+
+/// Waits for a datagram, and answers it if it asks for the time.
+fn serve(ring: &Ring, stratum: u8)
+    requires io { specs.Answers io.old }
+    ensures io { specs.Answers io.new }
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut packet = [0u8; PACKET_MOST];
+    let mut from = [0u8; 128];
+    let mut from_len = [128u8, 0, 0, 0];
+    let mut came = [0u8; 16];
+    let mut left = [0u8; 16];
+    let mut timex = [0u8; 208];
+    let mut random = [0u8; 144];
+    let mut out = [0u8; PACKET_MOST];
+    let n = sys::recvfrom(SOCKET, &mut packet, 0, &mut from, &mut from_len);
+    // The clock at once: whatever comes before it looks like time on the way.
+    if sys::clock_gettime(0, &mut came) != 0 || n < 48 || n > 2048 {
+        return;
+    }
+    let packet = &packet[..n as usize];
+    let Some(request) = Header::read(packet) else { return };
+    // struct sockaddr_in or sockaddr_in6.
+    let to = word(&from_len, 0, 4);
+    if !request.is_request() || (to != 16 && to != 28) {
+        return;
+    }
+    let to = if to == 16 { &from[..16] } else { &from[..28] };
+    let result = sys::adjtimex(Some(&mut timex));
+    if sys::getrandom(&mut random, 0) != 144 {
+        return;
+    }
+    let Some(work) = prepare(packet, ring, &random) else { return };
+    let receive = stamped(&came, true);
+    let clock = state(result, &timex, stratum, receive);
+    if sys::clock_gettime(0, &mut left) != 0 {
+        return;
+    }
+    let header = clock.answer(&request, receive, stamped(&left, false));
+    let Some(len) = answer(packet, &work, &header, &random, &mut out) else { return };
+    sys::sendto(SOCKET, &out[..len], 0, Some(to), to.len() as u32);
+}
+
+fn main() -> u8
+    always io { specs.Own specs.Answers io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // A receive ends after this many seconds without a datagram, so that the keys are read again.
+    let timeout = [REFRESH as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if sys::setsockopt_rcvtimeo(SOCKET, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16) != 0 {
+        log(b"timed: fd 0 is no socket\n");
+        return 1;
+    }
+    let Some(stratum) = stratum() else {
+        log(b"timed: its settings aren't good: the stratum is from 1 to 15\n");
+        return 1;
+    };
+    let mut ring = Ring::empty();
+    // Whether the keys were read, whether that worked the last time, and when it was.
+    let mut tried = false;
+    let mut works = false;
+    let mut read: u64 = 0;
+    'serving: loop {
+        let now = monotonic();
+        if !tried || now < read || now - read >= REFRESH {
+            read = now;
+            match keys() {
+                Some(r) => {
+                    if !works {
+                        log(b"timed: answers with Network Time Security\n");
+                    }
+                    ring = r;
+                    works = true;
+                }
+                None => {
+                    if works || !tried {
+                        log(b"timed: ring can't be read; no new keys until it can\n");
+                    }
+                    works = false;
+                }
+            }
+            tried = true;
+        }
+        serve(&ring, stratum);
+    }
+}
