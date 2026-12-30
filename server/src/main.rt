@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The M2 shell: a threaded static file server.
+//!
+//! systemd passes the listening socket as fd 3 and sets the working directory to the document root. Each
+//! accepted connection gets a thread with a small stack. A request head is read into a 16 KiB buffer and
+//! checked by `http_head::scan`, the target is mapped by `static_path::map`, and the file is opened with
+//! `openat2` beneath the root, without symbolic links. Only regular files are served, read with `pread64`
+//! and written with `write`.
+//! hermes terminates TLS in front of it and speaks HTTP/1.1 to it.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use http_head::{scan, Head, Method, Scan};
+use static_path::map;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+const LISTEN_FD: u32 = 3;
+const HEAD_LIMIT: usize = 16384;
+const PATH_LIMIT: usize = 1024;
+/// A file is sent in pieces of this many bytes.
+const CHUNK: usize = 16384;
+const STACK: usize = 262144;
+const AT_FDCWD: u32 = 4294967196;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const SOCK_CLOEXEC: u32 = 0x80000;
+
+/// The bytes before the first NUL, and the NUL, as a string for `os::linux`.
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → linux.is_string bytes.now ≡ true }
+{
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Writes `n` in decimal to `out` at `at`.
+fn put_number(out: &mut [u8], at: usize, n: u64) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+{
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[19 - count] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        count += 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    put(out, at, &digits[20 - count..])
+}
+
+/// The media type of a path, by its extension.
+fn media_type(path: &[u8]) -> &'static [u8] {
+    let mut dot = path.len();
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            break;
+        }
+        if path[i] == b'.' {
+            dot = i;
+            break;
+        }
+    }
+    if dot == path.len() {
+        return b"application/octet-stream";
+    }
+    let ext = &path[dot + 1..];
+    if ext == b"html".as_slice() || ext == b"htm".as_slice() {
+        b"text/html; charset=utf-8"
+    } else if ext == b"css".as_slice() {
+        b"text/css; charset=utf-8"
+    } else if ext == b"js".as_slice() || ext == b"mjs".as_slice() {
+        b"text/javascript; charset=utf-8"
+    } else if ext == b"json".as_slice() {
+        b"application/json"
+    } else if ext == b"txt".as_slice() {
+        b"text/plain; charset=utf-8"
+    } else if ext == b"svg".as_slice() {
+        b"image/svg+xml"
+    } else if ext == b"png".as_slice() {
+        b"image/png"
+    } else if ext == b"jpg".as_slice() || ext == b"jpeg".as_slice() {
+        b"image/jpeg"
+    } else if ext == b"webp".as_slice() {
+        b"image/webp"
+    } else if ext == b"ico".as_slice() {
+        b"image/x-icon"
+    } else if ext == b"woff2".as_slice() {
+        b"font/woff2"
+    } else if ext == b"xml".as_slice() {
+        b"application/xml"
+    } else if ext == b"pdf".as_slice() {
+        b"application/pdf"
+    } else if ext == b"wasm".as_slice() {
+        b"application/wasm"
+    } else {
+        b"application/octet-stream"
+    }
+}
+
+fn reason(status: u16) -> &'static [u8] {
+    match status {
+        200 => b"OK",
+        400 => b"Bad Request",
+        404 => b"Not Found",
+        405 => b"Method Not Allowed",
+        408 => b"Request Timeout",
+        431 => b"Request Header Fields Too Large",
+        _ => b"Internal Server Error",
+    }
+}
+
+/// A response head with no body of its own, for a body of `length` bytes.
+fn response_head(out: &mut [u8], status: u16, media: &[u8], size: u64, close: bool) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+{
+    let at = put(out, 0, b"HTTP/1.1 ")?;
+    let at = put_number(out, at, status as u64)?;
+    let at = put(out, at, b" ")?;
+    let at = put(out, at, reason(status))?;
+    let at = put(out, at, b"\r\nContent-Type: ")?;
+    let at = put(out, at, media)?;
+    let at = put(out, at, b"\r\nContent-Length: ")?;
+    let at = put_number(out, at, size)?;
+    let at = put(out, at, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n")?;
+    let at = if close { put(out, at, b"Connection: close\r\n")? } else { at };
+    put(out, at, b"\r\n")
+}
+
+/// Writes all of `bytes`, unless the connection fails.
+#[unconfined]
+fn write_all(conn: u32, bytes: &[u8]) -> bool {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(conn, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// A response with a short text body, and the connection closes or stays as `close` says.
+#[unconfined]
+fn send_status(conn: u32, status: u16, head_only: bool, close: bool) -> bool {
+    let body = reason(status);
+    let mut out = [0u8; 512];
+    let Some(end) = response_head(&mut out, status, b"text/plain; charset=utf-8", body.len() as u64 + 2, close) else {
+        return false;
+    };
+    if !write_all(conn, &out[..end]) {
+        return false;
+    }
+    head_only || (write_all(conn, body) && write_all(conn, b"\r\n"))
+}
+
+/// A little-endian word of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize, size: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Answers one request whose head `scan` accepted. It gives whether the connection may serve another.
+#[unconfined]
+fn respond(conn: u32, root: u32, buf: &[u8], head: Head) -> bool {
+    let head_only = head.method == Method::Head;
+    if head.method == Method::Other {
+        return send_status(conn, 405, false, true) && false;
+    }
+    if head.target_end > buf.len() || head.target_start > head.target_end {
+        return false;
+    }
+    let mut path = [0u8; PATH_LIMIT];
+    let Some(n) = map(&buf[head.target_start..head.target_end], &mut path[..PATH_LIMIT - 1]) else {
+        return send_status(conn, 404, head_only, head.close) && !head.close;
+    };
+    path[n] = 0;
+    let media = media_type(&path[..n]);
+    if !is_c_string(&path[..n + 1]) {
+        return send_status(conn, 404, head_only, head.close) && !head.close;
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS
+    // | RESOLVE_BENEATH.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &path[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return send_status(conn, 404, head_only, head.close) && !head.close;
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    let kept = if sys::fstat(file, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        send_status(conn, 404, head_only, head.close) && !head.close
+    } else {
+        let size = word(&stat, 48, 8);
+        let mut out = [0u8; 512];
+        match response_head(&mut out, 200, media, size, head.close) {
+            None => false,
+            Some(end) => write_all(conn, &out[..end]) && (head_only || send_file(conn, file, size)) && !head.close,
+        }
+    };
+    unsafe {
+        sys::close(file);
+    }
+    kept
+}
+
+/// Sends `size` bytes of `file` from its start, read by `pread64` and written with `write_all`.
+#[unconfined]
+fn send_file(conn: u32, file: u32, size: u64) -> bool {
+    let mut chunk = [0u8; CHUNK];
+    let mut done: u64 = 0;
+    while done < size {
+        let want = if size - done > CHUNK as u64 { CHUNK } else { (size - done) as usize };
+        let n = sys::pread64(file, &mut chunk[..want], done as usize);
+        if n <= 0 || n as usize > want {
+            return false;
+        }
+        if !write_all(conn, &chunk[..n as usize]) {
+            return false;
+        }
+        done += n as u64;
+    }
+    true
+}
+
+/// Serves one connection until it closes, fails or times out.
+#[unconfined]
+fn serve(conn: u32, root: u32) {
+    // 10 seconds for each read and each write.
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(conn, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    sys::setsockopt_sndtimeo(conn, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    let mut buf = [0u8; HEAD_LIMIT];
+    let mut filled = 0;
+    'requests: loop {
+        let head = 'reading: loop {
+            match scan(&buf[..filled], HEAD_LIMIT) {
+                Scan::Done(head) => break 'reading head,
+                Scan::Refuse(status) => {
+                    send_status(conn, status, false, true);
+                    break 'requests;
+                }
+                Scan::More => {
+                    if filled >= HEAD_LIMIT {
+                        break 'requests;
+                    }
+                    let n = sys::read(conn, &mut buf[filled..]);
+                    if n <= 0 || n as usize > HEAD_LIMIT - filled {
+                        if n < 0 && filled > 0 {
+                            send_status(conn, 408, false, true);
+                        }
+                        break 'requests;
+                    }
+                    filled += n as usize;
+                }
+            }
+        };
+        if head.len > filled || !respond(conn, root, &buf[..filled], head) {
+            break 'requests;
+        }
+        // Keep what the client sent after this request.
+        let mut k = 0;
+        'keep: while head.len + k < filled {
+            buf[k] = buf[head.len + k];
+            k += 1;
+        }
+        filled = k;
+    }
+    unsafe {
+        sys::close(conn);
+    }
+}
+
+/// The program makes these system calls: openat2, accept4, read, write, pread64, fstat, close and two
+/// setsockopt rows, and it spawns threads. A whole-program `limited_to` can't say so yet: a confined function
+/// may call `os::linux` only with `io` clauses, which describe one thread, so the workers are unconfined.
+/// The per-connection shell (M3) is where that limit and a trace claim fit.
+#[unconfined]
+fn main() -> u8
+{
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let root = sys::openat2(AT_FDCWD, b".\0".as_slice(), &how, 24);
+    if root < 0 || root > 0x7fff_ffff {
+        return 1;
+    }
+    let root = root as u32;
+    loop {
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        let conn = sys::accept4(LISTEN_FD, &mut address, &mut length, SOCK_CLOEXEC);
+        if conn < 0 || conn > 0x7fff_ffff {
+            continue;
+        }
+        let conn = conn as u32;
+        let spawned = std::thread::Builder::new().stack_size(STACK).spawn(move || serve(conn, root));
+        if spawned.is_err() {
+            unsafe {
+                sys::close(conn);
+            }
+        }
+    }
+}
