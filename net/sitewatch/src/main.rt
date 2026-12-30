@@ -1,0 +1,361 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `sitewatch` checks a service at each of its sites, and keeps a small note on which of them are up. `authd --health` reads the note, and
+//! sends clients to the sites that are.
+//!
+//! - **A check** is an HTTPS request to a site's own address, for the service's name: the certificate has to be right, the status 200, and the
+//!   body has to have a text. See `ask`.
+//! - **A site is down** after several failures in a row, and up again after several good checks (`//net/dnssites`, `Watch`, where that is
+//!   proved). One that has fallen three times within an hour has to be good for longer.
+//! - **The note** is written after each round, and at once if a site falls or rises: under another name first, then renamed. `authd` says in
+//!   its log if it gets old.
+//! - **When it starts again,** it goes on from its last note: a site that was down stays so until it was good often enough. Without a note, all
+//!   sites are up at first.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it can't listen on anything. It never panics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod ask;
+
+use args::{Check, Command, Opt, Positional, Problem, Reason, Slot, Takes, Validate};
+use ask::{clock, Question};
+use dnsclient::{address_of, now_seconds, Address};
+use dnssites::{Limits, Watch, NOTE_MOST, SITES_MOST};
+use keep::Lock;
+use std::os::linux as sys;
+use zonetool::{append, write_all};
+
+/// Where Linux systems keep the roots that they trust.
+const BUNDLES: [&[u8]; 3] = [b"/etc/ssl/certs/ca-certificates.crt", b"/etc/pki/tls/certs/ca-bundle.crt", b"/etc/ssl/cert.pem"];
+/// The roots are read again after a day, in milliseconds.
+const DAY: u64 = 86400000;
+
+const TAG_SITE: u16 = 0;
+const TAG_PATH: u16 = 1;
+
+const HELP: usize = 0;
+const HOST: usize = 1;
+const TEXT: usize = 2;
+const NOTE: usize = 3;
+const PATH: usize = 4;
+const ROOTS: usize = 5;
+const EVERY: usize = 6;
+const TIMEOUT: usize = 7;
+const DOWN: usize = 8;
+const UP: usize = 9;
+const STEADY: usize = 10;
+const ONCE: usize = 11;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"--host"], takes: Takes::Value(b"NAME"), check: Check::HostName, required: true, repeats: false, stops: false, help: b"the service's name, which its certificate has to be for" },
+    Opt { names: &[b"--text"], takes: Takes::Value(b"TEXT"), check: Check::Any, required: true, repeats: false, stops: false, help: b"what the body of a good answer has somewhere in its first 64 KiB" },
+    Opt { names: &[b"--note"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"where to keep the note for authd --health" },
+    Opt { names: &[b"--path"], takes: Takes::Value(b"PATH"), check: Check::Custom(TAG_PATH), required: false, repeats: false, stops: false, help: b"what to ask for (default: /)" },
+    Opt { names: &[b"--roots"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the root certificates to trust, in PEM (default: the system's)" },
+    Opt { names: &[b"--every"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 1, most: 30 }, required: false, repeats: false, stops: false, help: b"how often each site is checked (default: 10)" },
+    Opt { names: &[b"--timeout"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 1, most: 30 }, required: false, repeats: false, stops: false, help: b"how long a check may take (default: 3). Sites are checked one after the other, so all of them together have to fit in --every" },
+    Opt { names: &[b"--down"], takes: Takes::Value(b"N"), check: Check::Number { least: 1, most: 100 }, required: false, repeats: false, stops: false, help: b"a site is down after so many failures in a row (default: 3)" },
+    Opt { names: &[b"--up"], takes: Takes::Value(b"N"), check: Check::Number { least: 1, most: 1000 }, required: false, repeats: false, stops: false, help: b"it is up again after so many good checks in a row (default: 6)" },
+    Opt { names: &[b"--steady"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 0, most: 86400 }, required: false, repeats: false, stops: false, help: b"and if it fell three times within an hour, only after so many good seconds (default: 1800)" },
+    Opt { names: &[b"--once"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"check each site once, say what came out, and end: with 0 if all are good. No note is written" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"SITE=ADDRESS[@PORT]", check: Check::Custom(TAG_SITE), required: true, repeats: true, help: b"a site by its name in authd's table of rules, and the address of the service there (port 443, if there is none)" },
+];
+
+const COMMAND: Command = Command {
+    program: b"sitewatch",
+    summary: b"Checks a service at each of its sites over HTTPS, and keeps a note for authd on which of them are up.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"sitewatch --help",
+};
+
+/// Where the service is at a site.
+#[derive(Clone, Copy, Drop)]
+struct Place {
+    address: Address,
+    port: u16,
+}
+
+/// What is before the first `at` and after it.
+fn split(text: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    for k in 0..text.len() {
+        if text[k] == at {
+            return Some((text.get(..k)?, text.get(k + 1..)?));
+        }
+    }
+    None
+}
+
+/// `SITE=ADDRESS[@PORT]`
+fn place(text: &[u8]) -> Option<(&[u8], Place)> {
+    let (name, rest) = split(text, b'=')?;
+    let (address, port) = match split(rest, b'@') {
+        Some((address, port)) => (address, args::number(port)?),
+        None => (rest, 443),
+    };
+    if name.is_empty() || name.len() > dnssites::NAME_MOST || port == 0 || port > 65535 {
+        return None;
+    }
+    for &c in name {
+        // Each name is a word of the note.
+        if c <= b' ' || c > b'~' {
+            return None;
+        }
+    }
+    Some((name, Place { address: address_of(address)?, port: port as u16 }))
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Checks;
+
+impl Validate for Checks {
+    fn check(&self, tag: u16, value: &[u8]) -> Result<(), Reason> {
+        if tag == TAG_SITE {
+            return if place(value).is_some() { Ok(()) } else { Err(Reason::Says(b"it must be a site's name, =, an IPv4 or IPv6 address, and @ and a port if that isn't 443")) };
+        }
+        let mut good = value.first() == Some(&b'/') && value.len() <= 1024;
+        for k in 0..value.len() {
+            good = good && value[k] > b' ' && value[k] <= b'~';
+        }
+        if good { Ok(()) } else { Err(Reason::Says(b"it must begin with / and have no spaces")) }
+    }
+}
+
+/// `sitewatch: ` and these parts, on a line of standard error.
+fn say(parts: &[&[u8]])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut line: Vec<u8> = Vec::new();
+    let _ = append(&mut line, b"sitewatch: ");
+    for k in 0..parts.len() {
+        let _ = append(&mut line, parts[k]);
+    }
+    let _ = append(&mut line, b"\n");
+    let _ = write_all(2, line.as_slice());
+}
+
+/// The certificates in a PEM text, in DER one after another.
+fn certificates(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut left = text;
+    for _ in 0..text.len() {
+        match pem::next(left) {
+            pem::Next::Block(block) => {
+                if block.label == b"CERTIFICATE" {
+                    pem::decode(block.body, &mut out).ok()?;
+                }
+                left = block.rest;
+            }
+            pem::Next::Broken => return None,
+            pem::Next::Nothing => break,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The roots to trust: those in the file that was given, or the system's.
+fn roots(given: Option<&[u8]>) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(path) = given {
+        return certificates(zonetool::read_file(path)?.as_slice());
+    }
+    for k in 0..BUNDLES.len() {
+        if let Some(text) = zonetool::read_file(BUNDLES[k]) {
+            if let Some(found) = certificates(text.as_slice()) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn sleep(milliseconds: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let (s, n) = ((milliseconds / 1000).to_le_bytes(), (milliseconds % 1000 * 1000000).to_le_bytes());
+    let time = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]];
+    sys::nanosleep(Some(&time), None);
+}
+
+/// Writes the note, and says so if it can't.
+fn keep_note(lock: &Lock, sites: &Vec<Vec<u8>>, up: &[bool; SITES_MOST], path: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; NOTE_MOST];
+    let n = dnssites::write_note(sites.as_slice(), up, now_seconds(), &mut text);
+    if !lock.replace(text.get(..n).unwrap_or(b"")) {
+        say(&[b"the note can't be written: ", path]);
+    }
+}
+
+/// Checks each site once, and says what came out.
+fn once(sites: &Vec<Vec<u8>>, places: &[Place; SITES_MOST], q: &Question, trusted: &[u8]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut code = 0;
+    for k in 0..SITES_MOST {
+        let Some(site) = sites.get(k) else { break };
+        let mut line: Vec<u8> = Vec::new();
+        let _ = append(&mut line, site.as_slice());
+        match ask::check(&places[k].address, places[k].port, q, trusted) {
+            Ok(()) => {
+                let _ = append(&mut line, b": good");
+            }
+            Err(why) => {
+                let _ = append(&mut line, b": failed: ");
+                let _ = append(&mut line, why);
+                code = 1;
+            }
+        }
+        let _ = append(&mut line, b"\n");
+        let _ = write_all(1, line.as_slice());
+    }
+    code
+}
+
+fn number(m: &args::Matches<'_>, option: usize, otherwise: u64) -> u64 {
+    match m.value(option) {
+        Some(text) => args::number(text).unwrap_or(otherwise),
+        None => otherwise,
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut screen = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            say(&[b"there are too many arguments"]);
+            return 1;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 1 };
+    let m = match args::parse(&COMMAND, given, &Checks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut screen);
+            let _ = write_all(2, screen.get(..n).unwrap_or(b""));
+            return 1;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut screen);
+        let _ = write_all(1, screen.get(..n).unwrap_or(b""));
+        return 0;
+    }
+    let nowhere = Place { address: Address { bytes: [0; 16], v6: false }, port: 0 };
+    let mut places = [nowhere; SITES_MOST];
+    let mut sites: Vec<Vec<u8>> = Vec::new();
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        let Slot::Positional(_) = found.slot else { continue };
+        let Some((name, at)) = place(found.value) else { return 1 };
+        for j in 0..sites.len() {
+            if sites[j].as_slice() == name {
+                say(&[b"given twice: ", name]);
+                return 1;
+            }
+        }
+        let next = sites.len();
+        if next >= SITES_MOST {
+            say(&[b"more than 8 sites"]);
+            return 1;
+        }
+        places[next] = at;
+        let mut copy: Vec<u8> = Vec::new();
+        if append(&mut copy, name).is_none() || sites.try_reserve(1).is_err() || sites.push_within_capacity(copy).is_err() {
+            return 1;
+        }
+    }
+    let (Some(host), Some(text)) = (m.value(HOST), m.value(TEXT)) else { return 1 };
+    let q = Question { host, text, path: m.value(PATH).unwrap_or(b"/"), seconds: number(&m, TIMEOUT, 3) };
+    let every = number(&m, EVERY, 10);
+    if q.seconds.saturating_mul(sites.len() as u64) > every {
+        say(&[b"the checks of all sites may take longer than --every: make --timeout shorter"]);
+        return 1;
+    }
+    let Some(mut trusted) = roots(m.value(ROOTS)) else {
+        say(&[b"there are no root certificates: install ca-certificates, or give --roots"]);
+        return 1;
+    };
+    if m.has(ONCE) {
+        return once(&sites, &places, &q, trusted.as_slice());
+    }
+    let Some(path) = m.value(NOTE) else {
+        say(&[b"give --note, the file to write to, or --once"]);
+        return 1;
+    };
+    let lock = match Lock::take(path, b"sitewatch") {
+        Ok(lock) => lock,
+        Err(why) => {
+            say(&[why.text(), path]);
+            return 1;
+        }
+    };
+    let limits = Limits {
+        down_after: (number(&m, DOWN, 3) % (1 << 32)) as u32,
+        up_after: (number(&m, UP, 6) % (1 << 32)) as u32,
+        within: 3600,
+        steady: number(&m, STEADY, 1800),
+    };
+    let mut up = match zonetool::read_file(path) {
+        Some(text) => match dnssites::read_note(text.as_slice(), sites.as_slice()) {
+            Some(note) => note.up,
+            None => [true; SITES_MOST],
+        },
+        None => [true; SITES_MOST],
+    };
+    let mut watches = [Watch::new(true); SITES_MOST];
+    for k in 0..SITES_MOST {
+        watches[k] = Watch::new(up[k]);
+    }
+    let mut read = clock();
+    say(&[b"checking ", host]);
+    loop {
+        let begun = clock();
+        if begun.saturating_sub(read) > DAY {
+            read = begun;
+            // If they can't be read now, the ones from before stay.
+            if let Some(new) = roots(m.value(ROOTS)) {
+                trusted = new;
+            }
+        }
+        for k in 0..SITES_MOST {
+            let Some(site) = sites.get(k) else { break };
+            let result = ask::check(&places[k].address, places[k].port, &q, trusted.as_slice());
+            if watches[k].take(&limits, result.is_ok(), clock() / 1000) {
+                up[k] = watches[k].is_up();
+                match result {
+                    Ok(()) => say(&[site.as_slice(), b" is up"]),
+                    Err(why) => say(&[site.as_slice(), b" is down: ", why]),
+                }
+                keep_note(&lock, &sites, &up, path);
+            }
+        }
+        keep_note(&lock, &sites, &up, path);
+        let due = begun.saturating_add(every.saturating_mul(1000));
+        sleep(due.saturating_sub(clock()));
+    }
+}
