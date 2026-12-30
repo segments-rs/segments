@@ -1,0 +1,776 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What a program and `p11-kit server` say to each other about tokens: smart cards and USB keys that sign, and never give their
+//! private keys away. The makers' libraries for them have an interface in C, PKCS#11. `p11-kit server` loads such a library in a
+//! process of its own, and takes the same calls as messages over a socket. So a program that uses this crate has none of a
+//! maker's code in it.
+//!
+//! ```
+//! let mut request = Request::open(slot);
+//! send(request.message(serial)?);             // to the socket, however the program does that
+//! let (options, body) = header(&receive::<HEADER>(), serial)?;
+//! let session = Answer::read(&request, receive_vec(options + body), options)?.session()?;
+//! ```
+//!
+//! First each side sends one byte, `VERSION`. A message is a header, options that nobody uses yet, and a body: the call's
+//! number, letters that say which values follow, and the values.
+//!
+//! | Letter | Value |
+//! |---|---|
+//! | `u` | A number, in 8 bytes |
+//! | `y` | One byte |
+//! | `s` | A text: its length in 4 bytes, and its bytes |
+//! | `ay`, `au` | Whether it is there, the length, and the bytes or numbers |
+//! | `fy`, `fu` | How many the caller has room for |
+//! | `aA`, `fA` | Attributes of an object, and what they are asked for |
+//! | `M` | A mechanism, which is what PKCS#11 calls a way to sign |
+//!
+//! **A trap:** after a mechanism's number comes a byte that says whether it has a parameter, but not for those on a list inside
+//! p11-kit. The server closes the connection if that byte is missing, and misreads the rest if there is one too many. `Mechanism`
+//! has only ways to sign for which this is known: plain RSA and ECDSA are on the list, and the others here aren't.
+//!
+//! The answers come from another program, so nothing in them is believed: they can be damaged or made up, and are then refused.
+//! No request asks for the value of a private key.
+//!
+//! The crate does no IO, and knows nothing of sockets.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod public;
+#[cfg(test)]
+mod tests;
+
+pub use public::public_key;
+
+/// The version of the protocol, which each side sends first.
+pub const VERSION: u8 = 0;
+/// How long a message's header is.
+pub const HEADER: usize = 12;
+/// The most of an answer: its options, and its body. A list of objects or a certificate takes far less.
+pub const OPTIONS_MOST: usize = 4096;
+pub const BODY_MOST: usize = 1 << 20;
+/// The most numbers in one answer, and the most objects that one request finds.
+pub const NUMBERS_MOST: usize = 4096;
+pub const FOUND_MOST: usize = 64;
+
+/// What the first call has to say, or the server answers no other.
+const HELLO: &[u8] = b"PRIVATE-GNOME-KEYRING-PKCS11-PROTOCOL-V-1";
+/// CKF_SERIAL_SESSION alone: such a session can't change what is on the token.
+const READ_ONLY: u64 = 4;
+/// CKU_USER, and CKU_CONTEXT_SPECIFIC for a key that wants the PIN before each signature.
+const USER: u64 = 1;
+const THIS_SIGNATURE: u64 = 2;
+
+const CLASS: u32 = 0;
+const LABEL: u32 = 3;
+const VALUE: u32 = 0x11;
+const KEY_TYPE: u32 = 0x100;
+const ID: u32 = 0x102;
+const SIGNS: u32 = 0x108;
+const MODULUS: u32 = 0x120;
+const EXPONENT: u32 = 0x122;
+const PARAMETERS: u32 = 0x180;
+const POINT: u32 = 0x181;
+const ALWAYS: u32 = 0x202;
+
+/// Why there is no answer to use.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Failure {
+    /// The token or its library says no, with this number of PKCS#11's.
+    Refused(u64),
+    /// This isn't an answer to the request, or it breaks the protocol.
+    Malformed,
+    /// It is longer than any real one.
+    TooLarge,
+    NoMemory,
+}
+
+/// CKR_PIN_INCORRECT, which also counts against the PIN's last tries.
+pub const WRONG_PIN: u64 = 0xa0;
+pub const PIN_LOCKED: u64 = 0xa4;
+
+impl Failure {
+    /// What it means, in words. For a number that has none here, ask PKCS#11's own list.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Failure::Refused(number) => match number {
+                2 | 0x31 => b"the token's library is out of memory",
+                3 => b"there is no such reader any more",
+                5 | 6 => b"the token's library failed",
+                7 => b"the token's library doesn't take what it was asked",
+                0x30 => b"the token failed",
+                0x32 => b"the token was taken out",
+                0x54 => b"the token's library can't do this",
+                0x60 | 0x82 => b"the key isn't on the token any more",
+                0x63 => b"the key is of another kind",
+                0x68 => b"the token doesn't let this key sign",
+                0x70 | 0x71 => b"the token can't sign this way",
+                WRONG_PIN => b"wrong PIN",
+                0xa1 | 0xa2 => b"no PIN of this token looks like that",
+                0xa3 => b"the PIN has to be changed before it can be used",
+                PIN_LOCKED => b"the PIN is locked after too many wrong ones",
+                0xb3 => b"the token's library has ended the session",
+                0xe0 => b"there is no token in the reader",
+                0xe1 => b"the library doesn't know this token",
+                0x101 => b"the token wants the PIN",
+                0x102 => b"the token has no PIN yet",
+                0x105 => b"another program uses the token",
+                _ => b"the token's library refuses",
+            },
+            Failure::Malformed => b"the server's answer isn't one to this request",
+            Failure::TooLarge => b"the server's answer is too long",
+            Failure::NoMemory => b"out of memory",
+        }
+    }
+}
+
+/// A reader with a token in it, by the server's number for it.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Slot(u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Session(u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Object(u64);
+
+/// What to look for on a token.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Class {
+    Certificate,
+    PublicKey,
+    PrivateKey,
+}
+
+/// How a token signs. It is always given a hash, never the document.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Mechanism {
+    /// CKM_RSA_PKCS, over a DigestInfo.
+    RsaPkcs1,
+    /// CKM_RSA_PKCS_PSS, with the same hash everywhere and as much salt. The value is its size in bits: 256, 384 or 512.
+    RsaPss(u16),
+    /// CKM_ECDSA. The signature is the two numbers, one after the other.
+    Ecdsa,
+    /// Ukraine's DSTU 4145, by the number that UAPKI gives it and IIT's library for Almaz-1K has in it too. **No standard
+    /// has it, and no real token was tried.** The signature is as a signed document has it.
+    Dstu4145,
+}
+
+impl Mechanism {
+    /// Its number in PKCS#11, by which a token lists what it can do.
+    pub fn number(self) -> u64 {
+        match self {
+            Mechanism::RsaPkcs1 => 1,
+            Mechanism::RsaPss(_) => 0xd,
+            Mechanism::Ecdsa => 0x1041,
+            Mechanism::Dstu4145 => 0x8042_0031,
+        }
+    }
+}
+
+/// The kind of a key.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kind {
+    Rsa,
+    Ec,
+    Dstu4145,
+    /// Another, with this number of PKCS#11's.
+    Other(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Call {
+    Initialize,
+    Finalize,
+    Slots,
+    Token,
+    Mechanisms,
+    Open,
+    Login,
+    Attributes,
+    Find,
+    Found,
+    FindEnd,
+    SignInit,
+    Sign,
+}
+
+impl Call {
+    /// Its number, and the letters of the request and of the answer.
+    fn shape(self) -> (u32, &'static [u8], &'static [u8]) {
+        match self {
+            Call::Initialize => (1, b"ayyay", b""),
+            Call::Finalize => (2, b"", b""),
+            Call::Slots => (4, b"yfu", b"au"),
+            Call::Token => (6, b"u", b"ssssuuuuuuuuuuuvvs"),
+            Call::Mechanisms => (7, b"ufu", b"au"),
+            Call::Open => (10, b"uu", b"u"),
+            Call::Login => (18, b"uuay", b""),
+            Call::Attributes => (24, b"uufA", b"aAu"),
+            Call::Find => (26, b"uaA", b""),
+            Call::Found => (27, b"ufu", b"au"),
+            Call::FindEnd => (28, b"u", b""),
+            Call::SignInit => (42, b"uMu", b""),
+            Call::Sign => (43, b"uayfy", b"ay"),
+        }
+    }
+}
+
+/// A call to the token's library.
+#[derive(Drop)]
+pub struct Request {
+    call: Call,
+    bytes: Vec<u8>,
+    /// False once memory ran out.
+    is_whole: bool,
+}
+
+impl Request {
+    fn new(call: Call) -> Request {
+        let mut out = Request { call, bytes: Vec::new(), is_whole: true };
+        let (number, takes, _) = call.shape();
+        out.add(&[0; HEADER]);
+        out.short(number);
+        out.counted(takes);
+        out
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        self.is_whole = self.is_whole && der::append(&mut self.bytes, bytes);
+    }
+
+    fn short(&mut self, value: u32) {
+        self.add(&value.to_be_bytes());
+    }
+
+    fn long(&mut self, value: u64) {
+        self.add(&value.to_be_bytes());
+    }
+
+    /// Nothing that a request has comes near the limit.
+    fn counted(&mut self, bytes: &[u8]) {
+        if bytes.len() > REQUEST_MOST {
+            self.is_whole = false;
+            return;
+        }
+        self.short(bytes.len() as u32);
+        self.add(bytes);
+    }
+
+    /// Bytes that are there, as `ay`.
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.add(&[1]);
+        self.counted(bytes);
+    }
+
+    /// The first call.
+    pub fn initialize() -> Request {
+        let mut out = Request::new(Call::Initialize);
+        out.bytes(HELLO);
+        // No flags for the library, and nothing else to say.
+        out.add(&[0]);
+        out.bytes(b"");
+        out
+    }
+
+    /// The last call: the library logs out of every token and ends every session of this connection.
+    pub fn finalize() -> Request {
+        Request::new(Call::Finalize)
+    }
+
+    /// The readers that have a token in them.
+    pub fn slots() -> Request {
+        let mut out = Request::new(Call::Slots);
+        out.add(&[1]);
+        out.short(FOUND_MOST as u32);
+        out
+    }
+
+    pub fn token(slot: Slot) -> Request {
+        let mut out = Request::new(Call::Token);
+        out.long(slot.0);
+        out
+    }
+
+    /// Which mechanisms the token has.
+    pub fn mechanisms(slot: Slot) -> Request {
+        let mut out = Request::new(Call::Mechanisms);
+        out.long(slot.0);
+        out.short(NUMBERS_MOST as u32);
+        out
+    }
+
+    /// Opens a session, in which nothing on the token can be changed.
+    pub fn open(slot: Slot) -> Request {
+        let mut out = Request::new(Call::Open);
+        out.long(slot.0);
+        out.long(READ_ONLY);
+        out
+    }
+
+    /// Gives the token its PIN. **A wrong one uses up one of its few tries,** and some tokens destroy their keys after the last.
+    pub fn login(session: Session, pin: &[u8]) -> Request {
+        let mut out = Request::new(Call::Login);
+        out.long(session.0);
+        out.long(USER);
+        out.bytes(pin);
+        out
+    }
+
+    /// The same once more for one signature, after `sign_init`, with a key that wants that.
+    pub fn login_again(session: Session, pin: &[u8]) -> Request {
+        let mut out = Request::new(Call::Login);
+        out.long(session.0);
+        out.long(THIS_SIGNATURE);
+        out.bytes(pin);
+        out
+    }
+
+    /// Starts to look for all objects of a class. Then ask for those `found` until there are no more, and end it with `find_end`.
+    pub fn find(session: Session, class: Class) -> Request {
+        let mut out = Request::new(Call::Find);
+        out.long(session.0);
+        out.short(1);
+        out.short(CLASS);
+        out.add(&[1]);
+        out.short(8);
+        out.long(match class {
+            Class::Certificate => 1,
+            Class::PublicKey => 2,
+            Class::PrivateKey => 3,
+        });
+        out
+    }
+
+    pub fn found(session: Session) -> Request {
+        let mut out = Request::new(Call::Found);
+        out.long(session.0);
+        out.short(FOUND_MOST as u32);
+        out
+    }
+
+    pub fn find_end(session: Session) -> Request {
+        let mut out = Request::new(Call::FindEnd);
+        out.long(session.0);
+        out
+    }
+
+    /// Everything about an object that `Item` has. A certificate's value is the certificate, and only for one is it asked for.
+    pub fn attributes(session: Session, object: Object, class: Class) -> Request {
+        let mut out = Request::new(Call::Attributes);
+        out.long(session.0);
+        out.long(object.0);
+        let asked: &[u32] = match class {
+            Class::Certificate => &[LABEL, ID, VALUE],
+            Class::PublicKey => &[LABEL, ID, KEY_TYPE, MODULUS, EXPONENT, PARAMETERS, POINT],
+            Class::PrivateKey => &[LABEL, ID, KEY_TYPE, MODULUS, EXPONENT, PARAMETERS, POINT, SIGNS, ALWAYS],
+        };
+        out.short(asked.len() as u32);
+        for which in asked {
+            out.short(*which);
+            out.short(room(*which));
+        }
+        out
+    }
+
+    /// Says which key signs next, and how.
+    pub fn sign_init(session: Session, how: Mechanism, key: Object) -> Request {
+        let mut out = Request::new(Call::SignInit);
+        out.long(session.0);
+        out.short((how.number() & 0xffff_ffff) as u32);
+        match how {
+            Mechanism::RsaPkcs1 | Mechanism::Ecdsa => {}
+            Mechanism::Dstu4145 => out.add(&[0]),
+            Mechanism::RsaPss(bits) => {
+                // CKM_SHA256 or a longer one, CKG_MGF1_ with the same, and the salt's length in bytes.
+                let (hash, mask) = if bits >= 512 { (0x270, 4) } else if bits >= 384 { (0x260, 3) } else { (0x250, 2) };
+                out.add(&[1]);
+                out.long(hash);
+                out.long(mask);
+                out.long(if bits >= 512 { 64 } else if bits >= 384 { 48 } else { 32 });
+            }
+        }
+        out.long(key.0);
+        out
+    }
+
+    /// Signs this hash, or DigestInfo.
+    pub fn sign(session: Session, hash: &[u8]) -> Request {
+        let mut out = Request::new(Call::Sign);
+        out.long(session.0);
+        out.bytes(hash);
+        out.short(SIGNATURE_MOST as u32);
+        out
+    }
+
+    /// The message to send. The answer has the same `serial`, so each request on a connection should have another.
+    pub fn message(&mut self, serial: u32) -> Result<&[u8], Failure> {
+        if !self.is_whole {
+            return Err(Failure::NoMemory);
+        }
+        let size = self.bytes.len().saturating_sub(HEADER);
+        if size > REQUEST_MOST {
+            return Err(Failure::TooLarge);
+        }
+        let size = (size as u32).to_be_bytes();
+        let Some(header) = self.bytes.as_mut_slice().first_chunk_mut::<HEADER>() else { return Err(Failure::NoMemory) };
+        let own = serial.to_be_bytes();
+        // Between the two is how many options there are: none.
+        for i in 0..4usize {
+            header[i] = own[i];
+            header[8 + i] = size[i];
+        }
+        Ok(self.bytes.as_slice())
+    }
+}
+
+/// How many bytes an attribute may have. A token leaves out what is longer.
+fn room(which: u32) -> u32 {
+    match which {
+        VALUE => 65536,
+        PARAMETERS => 4096,
+        MODULUS | EXPONENT | POINT => 1024,
+        KEY_TYPE => 8,
+        SIGNS | ALWAYS => 1,
+        _ => 256,
+    }
+}
+
+/// The longest request, and the longest thing in one: a PIN or a DigestInfo is far shorter.
+const REQUEST_MOST: usize = 4096;
+/// The longest signature: RSA's, with 8,192 bits.
+const SIGNATURE_MOST: usize = 1024;
+
+/// How long an answer's options and body are, by its header. It has to be the answer to the request with this serial number.
+pub fn header(bytes: &[u8; HEADER], serial: u32) -> Result<(usize, usize), Failure>
+    ensures { elim result [ Ok it ↦ (it.0 ≤ types.OPTIONS_MOST) × (it.1 ≤ types.BODY_MOST) | Err _ ↦ ⊤ ] }
+{
+    if u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != serial {
+        return Err(Failure::Malformed);
+    }
+    let options = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let body = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if options > OPTIONS_MOST || body > BODY_MOST { Err(Failure::TooLarge) } else { Ok((options, body)) }
+}
+
+/// What a token says about itself. Whoever made it chose the texts, so they may have any characters.
+#[derive(Drop)]
+pub struct Token {
+    pub slot: Slot,
+    pub label: Vec<u8>,
+    pub maker: Vec<u8>,
+    pub model: Vec<u8>,
+    pub serial: Vec<u8>,
+    flags: u64,
+}
+
+impl Token {
+    /// Whether this is what the same token said before, whatever happened to its PIN since.
+    pub fn is_same(&self, other: &Token) -> bool {
+        self.slot == other.slot && self.label == other.label && self.maker == other.maker && self.model == other.model && self.serial == other.serial
+    }
+
+    fn has(&self, flag: u64) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// A reader may show an empty token, which nobody has set up.
+    pub fn is_set_up(&self) -> bool {
+        self.has(0x400)
+    }
+
+    pub fn wants_pin(&self) -> bool {
+        self.has(4)
+    }
+
+    /// Its PIN is typed on the reader or the token.
+    pub fn has_keypad(&self) -> bool {
+        self.has(0x100)
+    }
+
+    /// Somebody gave a wrong PIN since the last right one.
+    pub fn had_wrong_pin(&self) -> bool {
+        self.has(0x1_0000)
+    }
+
+    /// One more wrong PIN, and it is locked, or its keys are gone.
+    pub fn is_last_try(&self) -> bool {
+        self.has(0x2_0000)
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.has(0x4_0000)
+    }
+
+    /// The PIN is still the first one, or too old.
+    pub fn wants_new_pin(&self) -> bool {
+        self.has(0x8_0000)
+    }
+}
+
+/// An object on a token. What the token doesn't say is empty.
+#[derive(Drop)]
+pub struct Item {
+    pub object: Object,
+    /// What it is called. Makers disagree about these names, so nothing should depend on them.
+    pub label: Vec<u8>,
+    /// What a key and its certificate share, if whoever put them there was careful.
+    pub id: Vec<u8>,
+    pub kind: Option<Kind>,
+    /// A certificate, in DER.
+    pub value: Vec<u8>,
+    pub modulus: Vec<u8>,
+    pub exponent: Vec<u8>,
+    pub parameters: Vec<u8>,
+    pub point: Vec<u8>,
+    /// False if the token says that this key doesn't sign.
+    pub signs: bool,
+    /// Whether the key wants the PIN before each signature.
+    pub wants_pin: bool,
+}
+
+/// An answer that belongs to its request.
+#[derive(Drop)]
+pub struct Answer {
+    bytes: Vec<u8>,
+    /// How far it has been read.
+    at: usize,
+}
+
+impl Answer {
+    /// Takes the options and the body that came after a header, of which the first `options` bytes are the options.
+    pub fn read(request: &Request, bytes: Vec<u8>, options: usize) -> Result<Answer, Failure> {
+        let mut out = Answer { bytes, at: options };
+        let (number, _, gives) = request.call.shape();
+        let answered = out.short()?;
+        if answered == 0 {
+            if out.counted()? != b"u" {
+                return Err(Failure::Malformed);
+            }
+            let why = out.long()?;
+            out.end()?;
+            // 0 says that all went well, and then this would be another answer.
+            return Err(if why == 0 { Failure::Malformed } else { Failure::Refused(why) });
+        }
+        if answered != number || out.counted()? != gives {
+            return Err(Failure::Malformed);
+        }
+        Ok(out)
+    }
+
+    fn take(&mut self, count: usize) -> Result<&[u8], Failure> {
+        let rest = self.bytes.len().saturating_sub(self.at);
+        if count > rest {
+            return Err(Failure::Malformed);
+        }
+        let from = self.at;
+        self.at = from.saturating_add(count);
+        self.bytes.get(from..self.at).ok_or(Failure::Malformed)
+    }
+
+    fn byte(&mut self) -> Result<u8, Failure> {
+        match self.take(1)?.first() {
+            Some(b) => Ok(*b),
+            None => Err(Failure::Malformed),
+        }
+    }
+
+    fn short(&mut self) -> Result<u32, Failure> {
+        match self.take(4)?.first_chunk::<4>() {
+            Some(b) => Ok(u32::from_be_bytes(*b)),
+            None => Err(Failure::Malformed),
+        }
+    }
+
+    fn long(&mut self) -> Result<u64, Failure> {
+        match self.take(8)?.first_chunk::<8>() {
+            Some(b) => Ok(u64::from_be_bytes(*b)),
+            None => Err(Failure::Malformed),
+        }
+    }
+
+    fn counted(&mut self) -> Result<&[u8], Failure> {
+        let count = self.short()? as usize;
+        self.take(count)
+    }
+
+    /// Whether something is there.
+    fn there(&mut self) -> Result<bool, Failure> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Failure::Malformed),
+        }
+    }
+
+    fn end(&self) -> Result<(), Failure> {
+        if self.at == self.bytes.len() { Ok(()) } else { Err(Failure::Malformed) }
+    }
+
+    /// Nothing but that it worked.
+    pub fn done(self) -> Result<(), Failure> {
+        self.end()
+    }
+
+    fn numbers(mut self, most: usize) -> Result<Vec<u64>, Failure> {
+        let there = self.there()?;
+        let count = self.short()? as usize;
+        // Without the numbers, this says how many there would have been, had there been room.
+        if !there || count > most {
+            return Err(Failure::TooLarge);
+        }
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let n = self.long()?;
+            if out.try_reserve(1).is_err() || out.push_within_capacity(n).is_err() {
+                return Err(Failure::NoMemory);
+            }
+        }
+        self.end()?;
+        Ok(out)
+    }
+
+    pub fn slots(self) -> Result<Vec<Slot>, Failure> {
+        let mut out = Vec::new();
+        for n in &self.numbers(FOUND_MOST)? {
+            if out.try_reserve(1).is_err() || out.push_within_capacity(Slot(*n)).is_err() {
+                return Err(Failure::NoMemory);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn objects(self) -> Result<Vec<Object>, Failure> {
+        let mut out = Vec::new();
+        for n in &self.numbers(FOUND_MOST)? {
+            if out.try_reserve(1).is_err() || out.push_within_capacity(Object(*n)).is_err() {
+                return Err(Failure::NoMemory);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The numbers of the mechanisms that a token has.
+    pub fn mechanisms(self) -> Result<Vec<u64>, Failure> {
+        self.numbers(NUMBERS_MOST)
+    }
+
+    pub fn session(mut self) -> Result<Session, Failure> {
+        let n = self.long()?;
+        self.end()?;
+        Ok(Session(n))
+    }
+
+    /// A text of this length, without the blanks that fill it up.
+    fn text(&mut self, size: usize) -> Result<Vec<u8>, Failure> {
+        let text = self.counted()?;
+        if text.len() != size {
+            return Err(Failure::Malformed);
+        }
+        let mut end: usize = 0;
+        for i in 0..text.len() {
+            if text[i] != b' ' && text[i] != 0 {
+                end = i + 1;
+            }
+        }
+        copy(text.get(..end).unwrap_or(&[]))
+    }
+
+    pub fn token(mut self, slot: Slot) -> Result<Token, Failure> {
+        let label = self.text(32)?;
+        let maker = self.text(32)?;
+        let model = self.text(16)?;
+        let serial = self.text(16)?;
+        let flags = self.long()?;
+        // Ten numbers about sessions, lengths of PINs and memory, two versions, and the time.
+        self.take(84)?;
+        self.counted()?;
+        self.end()?;
+        Ok(Token { slot, label, maker, model, serial, flags })
+    }
+
+    /// The attributes that `Request::attributes` asked for. A token leaves out what it doesn't have or won't say.
+    pub fn item(mut self, object: Object) -> Result<Item, Failure> {
+        let mut out = Item {
+            object,
+            label: Vec::new(),
+            id: Vec::new(),
+            kind: None,
+            value: Vec::new(),
+            modulus: Vec::new(),
+            exponent: Vec::new(),
+            parameters: Vec::new(),
+            point: Vec::new(),
+            signs: true,
+            wants_pin: false,
+        };
+        let count = self.short()?;
+        if count > 16 {
+            return Err(Failure::Malformed);
+        }
+        for _ in 0..count {
+            let which = self.short()?;
+            if !self.there()? {
+                continue;
+            }
+            let size = self.short()? as usize;
+            match which {
+                KEY_TYPE => {
+                    let kind = self.long()?;
+                    out.kind = Some(match kind {
+                        0 => Kind::Rsa,
+                        3 => Kind::Ec,
+                        0x8042_0131 => Kind::Dstu4145,
+                        _ => Kind::Other(kind),
+                    });
+                }
+                SIGNS => out.signs = self.byte()? != 0,
+                ALWAYS => out.wants_pin = self.byte()? != 0,
+                _ => {
+                    let bytes = self.counted()?;
+                    if bytes.len() != size {
+                        return Err(Failure::Malformed);
+                    }
+                    if size > room(which) as usize {
+                        return Err(Failure::TooLarge);
+                    }
+                    let own = copy(bytes)?;
+                    match which {
+                        LABEL => out.label = own,
+                        ID => out.id = own,
+                        VALUE => out.value = own,
+                        MODULUS => out.modulus = own,
+                        EXPONENT => out.exponent = own,
+                        PARAMETERS => out.parameters = own,
+                        POINT => out.point = own,
+                        // Nobody asked for this.
+                        _ => return Err(Failure::Malformed),
+                    }
+                }
+            }
+        }
+        // 0x11 and 0x12 say that something was left out, and 0x150 that this is because it is longer than there was room for.
+        match self.long()? {
+            0 | 0x11 | 0x12 | 0x150 => {}
+            why => return Err(Failure::Refused(why)),
+        }
+        self.end()?;
+        Ok(out)
+    }
+
+    pub fn signature(mut self) -> Result<Vec<u8>, Failure> {
+        if !self.there()? {
+            return Err(Failure::TooLarge);
+        }
+        let own = copy(self.counted()?)?;
+        self.end()?;
+        if own.is_empty() { Err(Failure::Malformed) } else { Ok(own) }
+    }
+}
+
+fn copy(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut out = Vec::new();
+    if der::append(&mut out, bytes) { Ok(out) } else { Err(Failure::NoMemory) }
+}
