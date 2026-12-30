@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Learns a dictionary from samples, for compressing many small and similar files with Brotli or Zstandard. Text that many samples
+//! have goes into it once, and then takes next to no room in each file.
+//!
+//! ```
+//! let text = dictionary_trainer::train(&samples, 16 << 10)?;
+//! let bytes = zstd::add_tables(&text, &samples, 9, 1)?;
+//! let dictionary = zstd::Dictionary::new(&bytes)?.for_writing()?;
+//! for file in files {
+//!     zstd::write_with(file, &dictionary, 9, &mut out)?;
+//! }
+//! ```
+//!
+//! Take samples of what you will compress, some hundred of them at least, and about a hundred times as many bytes as the
+//! dictionary may have. Both sides need the same dictionary: keep it as long as there are files that were made with it. For a new
+//! version of one file, the old version is a better dictionary than a learned one.
+//!
+//! **The dictionary holds text of the samples, word for word.** That is all it holds, as the contract says, so don't learn from data
+//! that not everybody may see who gets the dictionary.
+//!
+//! The program `traindict` does all this for files.
+//!
+//! # How it learns
+//!
+//! Other trainers rate a stretch of text by how often its parts come in the samples, as `zstd --train` does after "Effective
+//! Construction of Relative Lempel-Ziv Dictionaries" (Liao, Petri, Moffat and Wirth, 2016). This one measures what a dictionary
+//! does for the samples, and mends it:
+//!
+//! 1. Each byte of the dictionary has a price. Stretches of any length are taken that save more than their price, the best one
+//!    first, and the price is set so that they fill the dictionary, and a little more.
+//! 2. All samples are written with that dictionary, by the cheapest way that Brotli and Zstandard would have. No sample may use text
+//!    that came from itself, since a new file couldn't either.
+//! 3. What earns least is dropped, until the size is right. The next round fills the dictionary by what the samples still cost.
+//!
+//! The dictionary of the best round is the result, with the text last that is used most, since a short way back costs least.
+//!
+//! The same samples in the same order always give the same dictionary. It is plain content, and the programs `zstd -D` and `brotli -D`
+//! take it as it is. For Zstandard `zstd::add_tables` can put tables in front of it, as `zstd --train` does, and small files get smaller
+//! still. For Brotli leave them out: they would only be more text. Learning needs about 40 bytes of memory for each byte of the samples, and
+//! only the first gigabyte of them counts.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from std.List use map };
+
+mod choose;
+mod parse;
+mod small;
+#[cfg(test)]
+mod tests;
+mod text;
+
+use crate::choose::Chooser;
+use crate::parse::{Draft, Parser, Use};
+use crate::small::{at, is};
+use crate::text::{BLOCK, Blocks, Text};
+use std::vec::Vec;
+
+/// Why there is no dictionary.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// There is not enough memory to learn.
+    NoMemory,
+}
+
+/// How often the dictionary is mended
+const ROUNDS: usize = 3;
+
+/// A dictionary of at most `size` bytes for files like these samples. It is shorter if there is not so much text worth taking.
+///
+/// ```
+/// let lent = train(&[b"{\"name\":\"Ann\",\"age\":31}", b"{\"name\":\"Bo\",\"age\":7}"], 1 << 10)?;
+/// ```
+pub fn train(samples: &[&[u8]], size: usize) -> Result<Vec<u8>, Error>
+    ensures fits { (made : _) → result ≡ Ok made → length made ≤ size }
+    ensures only_samples { (made : _) → result ≡ Ok made → specs.TextOf (map (λ sample. sample.now) samples.now) made }
+{
+    let Some(stretches) = learn(samples, size) else {
+        return Err(Error::NoMemory);
+    };
+    let mut made: Vec<u8> = Vec::new();
+    for k in 0..stretches.len() {
+        let (j, from, to) = stretches[k];
+        if j < samples.len() && to <= samples[j].len() && from < to {
+            let len = to - from;
+            if len >= BLOCK && len <= size - made.len() && made.try_extend_from_copies(&samples[j][from..to]).is_err() {
+                return Err(Error::NoMemory);
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// The stretches of the best dictionary that was found: of which sample, from where and up to where. None if there is no memory.
+fn learn(samples: &[&[u8]], size: usize) -> Option<Vec<(usize, usize, usize)>> {
+    let text = Text::of(samples)?;
+    // No dictionary needs more bytes than the samples have.
+    let size = if size < text.raw.len() { size } else { text.raw.len() };
+    let blocks = Blocks::of(&text)?;
+    let mut parser = Parser::new(&text)?;
+    let mut chooser = Chooser::new(&text, &blocks)?;
+    let mut used = Use { gains: Vec::new(), copies: Vec::new() };
+    let mut alone: Vec<u16> = Vec::new();
+    let mut costs: Vec<u16> = Vec::new();
+    if alone.try_resize(text.raw.len(), 0).is_err() || costs.try_resize(text.raw.len(), 0).is_err() {
+        return None;
+    }
+    // Twice, since the first time shows which literals are frequent
+    let empty = Draft { bytes: Vec::new(), starts: Vec::new() };
+    for _ in 0..2 {
+        parser.run(&text, &empty, &[], &mut alone, &mut used)?;
+    }
+    if costs.len() == alone.len() {
+        costs.copy_from_slice(&alone);
+    }
+    let mut least = u64::MAX;
+    let mut marks: Vec<bool> = Vec::new();
+    let mut copies: Vec<u32> = Vec::new();
+    let mut price: u64 = 0;
+    for round in 0..ROUNDS + 1 {
+        let more = size.saturating_mul(30) / 100 * (ROUNDS - round) / ROUNDS;
+        chooser.weigh(&costs)?;
+        price = chooser.fill(size.saturating_add(more), price)?;
+        let mut all = parser.run(&text, &chooser.draft()?, &alone, &mut costs, &mut used)?;
+        if more > 0 {
+            price = chooser.drop_to(size, &used, price)?;
+            all = parser.run(&text, &chooser.draft()?, &alone, &mut costs, &mut used)?;
+        }
+        if all < least {
+            least = all;
+            marks.clear();
+            copies.clear();
+            if marks.try_extend_from_copies(&chooser.marks).is_err() || copies.try_extend_from_copies(&used.copies).is_err() {
+                return None;
+            }
+        }
+        if round < ROUNDS {
+            chooser.drop_below(&used, price)?;
+            parser.run(&text, &chooser.draft()?, &alone, &mut costs, &mut used)?;
+        }
+    }
+    in_order(&text, &marks, &copies)
+}
+
+/// The marked stretches, those last that start the most copies for their length.
+fn in_order(text: &Text, marks: &[bool], copies: &[u32]) -> Option<Vec<(usize, usize, usize)>> {
+    let mut found: Vec<(usize, usize, usize)> = Vec::new();
+    // How good each is, and above that its number
+    let mut keys: Vec<u64> = Vec::new();
+    let mut n: usize = 0;
+    for j in 0..text.samples() {
+        let (from, to) = text.span(j);
+        let (mut len, mut count): (usize, usize) = (0, 0);
+        for i in from..to {
+            if is(marks, i) {
+                len = len.saturating_add(1);
+                count = count.saturating_add(at(copies, n));
+                n = n.saturating_add(1);
+                if i.wrapping_add(1) >= to || !is(marks, i.wrapping_add(1)) {
+                    let end = i.saturating_sub(from).saturating_add(1);
+                    let rate = count.saturating_mul(65536) / len;
+                    let rate = if rate < 4294967295 { rate } else { 4294967295 };
+                    let key = (rate as u64).wrapping_mul(4294967296).wrapping_add(found.len() as u64);
+                    if found.try_push((j, end.saturating_sub(len), end)).is_err() || keys.try_push(key).is_err() {
+                        return None;
+                    }
+                    len = 0;
+                    count = 0;
+                }
+            }
+        }
+    }
+    keys.sort_unstable();
+    let mut ordered: Vec<(usize, usize, usize)> = Vec::new();
+    for i in 0..keys.len() {
+        let place = (keys[i] % 4294967296) as usize;
+        if place < found.len() && ordered.try_push(found[place]).is_err() {
+            return None;
+        }
+    }
+    Some(ordered)
+}
