@@ -1,0 +1,738 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ECDSA signing on P-256 (FIPS 186-5) with deterministic nonces (RFC 6979), as TLS 1.3's
+//! `ecdsa_secp256r1_sha256` uses it, and ECDH (SP 800-56A), for the `SecP256r1MLKEM768` hybrid.
+//!
+//! Numbers are four 64-bit limbs in Montgomery form, multiplied with `carrying_mul_add`. Points are projective,
+//! and sums and doublings use the complete formulas of Renes, Costello and Batina (2016, Algorithms 4 and 6), which
+//! have no exceptional case. A multiple of the generator takes 64 sums of precomputed points, and a multiple of
+//! another point takes four bits of the number at a time. Both read every entry of their table each time and keep
+//! one by a mask, so no branch and no index depends on the private key or the nonce. Branches on public values
+//! remain: the bits of the fixed exponents, and RFC 6979's retry, which happens with probability about 2^-32.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod table;
+#[cfg(test)]
+mod tests;
+
+use sha256::{digest, Hmac, LEN};
+use table::MULTIPLES;
+
+type Limbs = [u64; 4];
+
+/// The field's prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1, as four little-endian 64-bit limbs.
+const P: Limbs = [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001];
+/// R^2 mod p, with R = 2^256: multiplying by it enters Montgomery form.
+const P_R2: Limbs = [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd];
+/// The group's order n.
+const N: Limbs = [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+/// -1/n mod 2^64.
+const N_INV: u64 = 0xccd1c8aaee00bc4f;
+/// R^2 mod n.
+const N_R2: Limbs = [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620];
+/// n - 2, the exponent that inverts a scalar.
+const N_MINUS_2: Limbs = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+/// 1 in Montgomery form mod p: R mod p.
+const ONE: Limbs = [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe];
+/// The curve's b, in Montgomery form.
+const B: Limbs = [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834];
+
+/// All ones when `bit` is 1, zero when it is 0.
+fn mask_of(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit & 1)
+}
+
+/// `a` where the mask is all ones, `b` where it is zero.
+fn select(mask: u64, a: &Limbs, b: &Limbs) -> Limbs {
+    let mut r = [0u64; 4];
+    for i in 0..4 {
+        r[i] = (a[i] & mask) | (b[i] & !mask);
+    }
+    r
+}
+
+/// a - b and the borrow out, 1 or 0.
+fn subtract(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let mut r = [0u64; 4];
+    let mut borrow = false;
+    for i in 0..4 {
+        let (d, o) = a[i].borrowing_sub(b[i], borrow);
+        r[i] = d;
+        borrow = o;
+    }
+    (r, borrow as u64)
+}
+
+/// a + b and the carry out, 1 or 0.
+fn sum(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let mut r = [0u64; 4];
+    let mut carry = false;
+    for i in 0..4 {
+        let (s, o) = a[i].carrying_add(b[i], carry);
+        r[i] = s;
+        carry = o;
+    }
+    (r, carry as u64)
+}
+
+/// (a + b) mod m, for a and b below m.
+fn add_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
+    let (s, carry) = sum(a, b);
+    let (d, borrow) = subtract(&s, m);
+    // Keep the difference when the sum carried out, or when it didn't go below zero.
+    select(mask_of(carry | (borrow ^ 1)), &d, &s)
+}
+
+/// (a - b) mod m, for a and b below m.
+fn sub_mod(a: &Limbs, b: &Limbs, m: &Limbs) -> Limbs {
+    let (d, borrow) = subtract(a, b);
+    let (back, _) = sum(&d, m);
+    select(mask_of(borrow), &back, &d)
+}
+
+/// a·b/R mod m, for a and b below m (Montgomery multiplication, CIOS).
+fn mont_mul(a: &Limbs, b: &Limbs, m: &Limbs, m_inv: u64) -> Limbs {
+    let mut t = [0u64; 6];
+    for i in 0..4 {
+        let mut c: u64 = 0;
+        for j in 0..4 {
+            let (lo, hi) = a[j].carrying_mul_add(b[i], c, t[j]);
+            t[j] = lo;
+            c = hi;
+        }
+        let (s4, o4) = t[4].carrying_add(c, false);
+        t[4] = s4;
+        t[5] = o4 as u64;
+        let q = t[0].wrapping_mul(m_inv);
+        let (_, first) = q.carrying_mul_add(m[0], 0, t[0]);
+        c = first;
+        for j in 1..4 {
+            let (lo, hi) = q.carrying_mul_add(m[j], c, t[j]);
+            t[j - 1] = lo;
+            c = hi;
+        }
+        let (s3, o3) = t[4].carrying_add(c, false);
+        t[3] = s3;
+        t[4] = t[5].wrapping_add(o3 as u64);
+    }
+    let r = [t[0], t[1], t[2], t[3]];
+    let (d, borrow) = subtract(&r, m);
+    // The result is below 2m: subtract m when the top limb carried, or when that doesn't go below zero.
+    select(mask_of(t[4] | (borrow ^ 1)), &d, &r)
+}
+
+/// a^e mod n in Montgomery form, by four bits of a public exponent at a time.
+fn pow_n(a: &Limbs, e: &Limbs, one: &Limbs) -> Limbs {
+    let mut table = [*one; 16];
+    for i in 1..16usize {
+        table[i] = mont_mul(&table[i - 1], a, &N, N_INV);
+    }
+    let mut r = *one;
+    for step in 0..64usize {
+        let at = 63 - step;
+        for _ in 0..4u8 {
+            r = mont_mul(&r, &r, &N, N_INV);
+        }
+        let digit = ((e[at / 16] >> (4 * (at % 16)) as u32) % 16) as usize;
+        if digit != 0 {
+            r = mont_mul(&r, &table[digit], &N, N_INV);
+        }
+    }
+    r
+}
+
+/// The top limb of p.
+const P_TOP: u64 = 0xffffffff00000001;
+
+/// One step of the reduction mod p: t + t[0]·p, less its lowest limb, which is zero. -1/p is 1 mod 2^64, so the
+/// multiple of p to add is t[0] itself. And p = 2^96 - 1 + 2^192·P_TOP, so one product is enough.
+#[inline(always)]
+fn reduce_step(t0: u64, t1: u64, t2: u64, t3: u64) -> Limbs {
+    let (r0, c) = t1.carrying_add(t0 << 32, false);
+    let (r1, c) = t2.carrying_add(t0 >> 32, c);
+    let (r2, high) = t0.carrying_mul_add(P_TOP, t3, c as u64);
+    [r0, r1, r2, high]
+}
+
+/// A number below 2p·R, eight limbs, times 1/R mod p. The four low limbs are cleared one at a time, and what is left of
+/// them stays below 2^256, so the four high ones are added once.
+#[inline(always)]
+fn reduce(low: Limbs, high: Limbs) -> Limbs {
+    let [a0, a1, a2, a3] = reduce_step(low[0], low[1], low[2], low[3]);
+    let [a0, a1, a2, a3] = reduce_step(a0, a1, a2, a3);
+    let [a0, a1, a2, a3] = reduce_step(a0, a1, a2, a3);
+    let [a0, a1, a2, a3] = reduce_step(a0, a1, a2, a3);
+    let (r0, c) = a0.carrying_add(high[0], false);
+    let (r1, c) = a1.carrying_add(high[1], c);
+    let (r2, c) = a2.carrying_add(high[2], c);
+    let (r3, c) = a3.carrying_add(high[3], c);
+    let r = [r0, r1, r2, r3];
+    let (d, borrow) = subtract(&r, &P);
+    // Below 2p: subtract p when the top limb carried, or when that doesn't go below zero.
+    select(mask_of(c as u64 | (borrow ^ 1)), &d, &r)
+}
+
+/// a·b/R mod p, for a and b below p.
+#[inline(never)]
+fn fmul(a: &Limbs, b: &Limbs) -> Limbs {
+    let [a0, a1, a2, a3] = *a;
+    let [b0, b1, b2, b3] = *b;
+    let (r0, c) = a0.carrying_mul(b0, 0);
+    let (t1, c) = a1.carrying_mul(b0, c);
+    let (t2, c) = a2.carrying_mul(b0, c);
+    let (t3, t4) = a3.carrying_mul(b0, c);
+    let (r1, c) = a0.carrying_mul_add(b1, 0, t1);
+    let (t2, c) = a1.carrying_mul_add(b1, c, t2);
+    let (t3, c) = a2.carrying_mul_add(b1, c, t3);
+    let (t4, t5) = a3.carrying_mul_add(b1, c, t4);
+    let (r2, c) = a0.carrying_mul_add(b2, 0, t2);
+    let (t3, c) = a1.carrying_mul_add(b2, c, t3);
+    let (t4, c) = a2.carrying_mul_add(b2, c, t4);
+    let (t5, t6) = a3.carrying_mul_add(b2, c, t5);
+    let (r3, c) = a0.carrying_mul_add(b3, 0, t3);
+    let (t4, c) = a1.carrying_mul_add(b3, c, t4);
+    let (t5, c) = a2.carrying_mul_add(b3, c, t5);
+    let (t6, t7) = a3.carrying_mul_add(b3, c, t6);
+    reduce([r0, r1, r2, r3], [t4, t5, t6, t7])
+}
+
+/// a²/R mod p, for a below p: the products of two different limbs once, doubled, and then the squares.
+#[inline(never)]
+fn fsquare(a: &Limbs) -> Limbs {
+    let [a0, a1, a2, a3] = *a;
+    let (t1, c) = a0.carrying_mul(a1, 0);
+    let (t2, c) = a0.carrying_mul(a2, c);
+    let (t3, t4) = a0.carrying_mul(a3, c);
+    let (t3, c) = a1.carrying_mul_add(a2, 0, t3);
+    let (t4, t5) = a1.carrying_mul_add(a3, c, t4);
+    let (t5, t6) = a2.carrying_mul_add(a3, 0, t5);
+    let t7 = t6 >> 63;
+    let t6 = (t6 << 1) | (t5 >> 63);
+    let t5 = (t5 << 1) | (t4 >> 63);
+    let t4 = (t4 << 1) | (t3 >> 63);
+    let t3 = (t3 << 1) | (t2 >> 63);
+    let t2 = (t2 << 1) | (t1 >> 63);
+    let t1 = t1 << 1;
+    let (r0, h0) = a0.carrying_mul(a0, 0);
+    let (l1, h1) = a1.carrying_mul(a1, 0);
+    let (l2, h2) = a2.carrying_mul(a2, 0);
+    let (l3, h3) = a3.carrying_mul(a3, 0);
+    let (r1, c) = t1.carrying_add(h0, false);
+    let (r2, c) = t2.carrying_add(l1, c);
+    let (r3, c) = t3.carrying_add(h1, c);
+    let (r4, c) = t4.carrying_add(l2, c);
+    let (r5, c) = t5.carrying_add(h2, c);
+    let (r6, c) = t6.carrying_add(l3, c);
+    let (r7, _) = t7.carrying_add(h3, c);
+    reduce([r0, r1, r2, r3], [r4, r5, r6, r7])
+}
+
+/// a squared `n` times.
+fn fsquares(a: &Limbs, n: usize) -> Limbs {
+    let mut r = *a;
+    for _ in 0..n {
+        r = fsquare(&r);
+    }
+    r
+}
+
+/// a^(p - 2) in Montgomery form, which is 1/a, or 0 for 0. `eN` is a^(2^N - 1), and p - 2 is, from its top bit down, 32
+/// ones, 31 zeros and a one, 96 zeros, 94 ones, a zero and a one.
+fn finvert(a: &Limbs) -> Limbs {
+    let e2 = fmul(&fsquare(a), a);
+    let e4 = fmul(&fsquares(&e2, 2), &e2);
+    let e8 = fmul(&fsquares(&e4, 4), &e4);
+    let e16 = fmul(&fsquares(&e8, 8), &e8);
+    let e32 = fmul(&fsquares(&e16, 16), &e16);
+    let mut r = fmul(&fsquares(&e32, 32), a);
+    r = fmul(&fsquares(&r, 128), &e32);
+    r = fmul(&fsquares(&r, 32), &e32);
+    r = fmul(&fsquares(&r, 16), &e16);
+    r = fmul(&fsquares(&r, 8), &e8);
+    r = fmul(&fsquares(&r, 4), &e4);
+    r = fmul(&fsquares(&r, 2), &e2);
+    fmul(&fsquares(&r, 2), a)
+}
+
+fn fadd(a: &Limbs, b: &Limbs) -> Limbs {
+    add_mod(a, b, &P)
+}
+
+fn fsub(a: &Limbs, b: &Limbs) -> Limbs {
+    sub_mod(a, b, &P)
+}
+
+/// Big-endian bytes to limbs.
+fn from_bytes(bytes: &[u8; 32]) -> Limbs {
+    let mut r = [0u64; 4];
+    for i in 0..4 {
+        let mut v: u64 = 0;
+        for j in 0..8 {
+            v = (v << 8) | (bytes[24 - 8 * i + j] as u64);
+        }
+        r[i] = v;
+    }
+    r
+}
+
+/// Limbs to big-endian bytes.
+fn to_bytes(a: &Limbs) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        let bytes = a[i].to_be_bytes();
+        for j in 0..8 {
+            out[24 - 8 * i + j] = bytes[j];
+        }
+    }
+    out
+}
+
+/// A projective point (X : Y : Z), each coordinate in Montgomery form; Z = 0 is the point at infinity.
+#[derive(Clone, Copy, Drop)]
+struct Point {
+    x: Limbs,
+    y: Limbs,
+    z: Limbs,
+}
+
+/// P + Q by the complete formula, which also doubles and handles infinity.
+fn add(p: &Point, q: &Point) -> Point {
+    let mut t0 = fmul(&p.x, &q.x);
+    let mut t1 = fmul(&p.y, &q.y);
+    let mut t2 = fmul(&p.z, &q.z);
+    let mut t3 = fadd(&p.x, &p.y);
+    let mut t4 = fadd(&q.x, &q.y);
+    t3 = fmul(&t3, &t4);
+    t4 = fadd(&t0, &t1);
+    t3 = fsub(&t3, &t4);
+    t4 = fadd(&p.y, &p.z);
+    let mut x3 = fadd(&q.y, &q.z);
+    t4 = fmul(&t4, &x3);
+    x3 = fadd(&t1, &t2);
+    t4 = fsub(&t4, &x3);
+    x3 = fadd(&p.x, &p.z);
+    let mut y3 = fadd(&q.x, &q.z);
+    x3 = fmul(&x3, &y3);
+    y3 = fadd(&t0, &t2);
+    y3 = fsub(&x3, &y3);
+    let mut z3 = fmul(&B, &t2);
+    x3 = fsub(&y3, &z3);
+    z3 = fadd(&x3, &x3);
+    x3 = fadd(&x3, &z3);
+    z3 = fsub(&t1, &x3);
+    x3 = fadd(&t1, &x3);
+    y3 = fmul(&B, &y3);
+    t1 = fadd(&t2, &t2);
+    t2 = fadd(&t1, &t2);
+    y3 = fsub(&y3, &t2);
+    y3 = fsub(&y3, &t0);
+    t1 = fadd(&y3, &y3);
+    y3 = fadd(&t1, &y3);
+    t1 = fadd(&t0, &t0);
+    t0 = fadd(&t1, &t0);
+    t0 = fsub(&t0, &t2);
+    t1 = fmul(&t4, &y3);
+    t2 = fmul(&t0, &y3);
+    y3 = fmul(&x3, &z3);
+    y3 = fadd(&y3, &t2);
+    x3 = fmul(&t3, &x3);
+    x3 = fsub(&x3, &t1);
+    z3 = fmul(&t4, &z3);
+    t1 = fmul(&t3, &t0);
+    z3 = fadd(&z3, &t1);
+    Point { x: x3, y: y3, z: z3 }
+}
+
+/// 2P by the complete formula, which also handles infinity.
+fn double(p: &Point) -> Point {
+    let t0 = fsquare(&p.x);
+    let t1 = fsquare(&p.y);
+    let t2 = fsquare(&p.z);
+    let t3 = fmul(&p.x, &p.y);
+    let t3 = fadd(&t3, &t3);
+    let z3 = fmul(&p.x, &p.z);
+    let z3 = fadd(&z3, &z3);
+    let y3 = fsub(&fmul(&B, &t2), &z3);
+    let y3 = fadd(&fadd(&y3, &y3), &y3);
+    let x3 = fsub(&t1, &y3);
+    let y3 = fmul(&x3, &fadd(&t1, &y3));
+    let x3 = fmul(&x3, &t3);
+    let t2 = fadd(&fadd(&t2, &t2), &t2);
+    let z3 = fsub(&fsub(&fmul(&B, &z3), &t2), &t0);
+    let z3 = fadd(&fadd(&z3, &z3), &z3);
+    let t0 = fsub(&fadd(&fadd(&t0, &t0), &t0), &t2);
+    let y3 = fadd(&y3, &fmul(&t0, &z3));
+    let t0 = fmul(&p.y, &p.z);
+    let t0 = fadd(&t0, &t0);
+    let x3 = fsub(&x3, &fmul(&t0, &z3));
+    let z3 = fmul(&t0, &t1);
+    let z3 = fadd(&z3, &z3);
+    Point { x: x3, y: y3, z: fadd(&z3, &z3) }
+}
+
+const INFINITY: Point = Point { x: [0u64; 4], y: ONE, z: [0u64; 4] };
+
+/// All ones when a = b, zero otherwise, without a branch, for numbers below 2^63.
+#[inline(always)]
+fn mask_equal(a: u64, b: u64) -> u64 {
+    0u64.wrapping_sub((a ^ b).wrapping_sub(1) >> 63)
+}
+
+/// Bit `at` of `k`, 0 or 1.
+#[inline(always)]
+fn bit_of(k: &Limbs, at: usize) -> u64
+    requires { at < 256 }
+{
+    (k[at / 64] >> (at % 64) as u32) & 1
+}
+
+/// The entry of a part of `MULTIPLES` that `digit` names. It reads all sixteen.
+#[inline(never)]
+fn multiple(part: &[[Limbs; 2]; 16], digit: u64) -> Point {
+    let mut x = [0u64; 4];
+    let mut y = [0u64; 4];
+    for j in 0..16usize {
+        let keep = mask_equal(j as u64, digit);
+        for l in 0..4usize {
+            x[l] = x[l] | (part[j][0][l] & keep);
+            y[l] = y[l] | (part[j][1][l] & keep);
+        }
+    }
+    // Entry 0 is infinity.
+    let some = !mask_equal(0, digit);
+    let mut z = ONE;
+    for l in 0..4usize {
+        z[l] = z[l] & some;
+    }
+    Point { x, y, z }
+}
+
+/// k·G. Bit i + 16t + 64b of k is bit b of the entry that part t adds in step i, and the doublings are for all parts.
+fn base_times(k: &Limbs) -> Point {
+    let mut r = INFINITY;
+    for step in 0..16usize {
+        let i = 15 - step;
+        r = double(&r);
+        for t in 0..4usize {
+            let at = i + 16 * t;
+            let digit = bit_of(k, at) | (bit_of(k, at + 64) << 1) | (bit_of(k, at + 128) << 2) | (bit_of(k, at + 192) << 3);
+            r = add(&r, &multiple(&MULTIPLES[t], digit));
+        }
+    }
+    r
+}
+
+/// The entry of a table of points that `digit` names. It reads all sixteen.
+#[inline(never)]
+fn entry(table: &[Point; 16], digit: u64) -> Point {
+    let mut r = Point { x: [0u64; 4], y: [0u64; 4], z: [0u64; 4] };
+    for j in 0..16usize {
+        let keep = mask_equal(j as u64, digit);
+        for l in 0..4usize {
+            r.x[l] = r.x[l] | (table[j].x[l] & keep);
+            r.y[l] = r.y[l] | (table[j].y[l] & keep);
+            r.z[l] = r.z[l] | (table[j].z[l] & keep);
+        }
+    }
+    r
+}
+
+/// k·P, four bits of k at a time.
+fn times(p: &Point, k: &Limbs) -> Point {
+    let mut table = [INFINITY; 16];
+    for i in 1..16usize {
+        table[i] = add(&table[i - 1], p);
+    }
+    let mut r = INFINITY;
+    for step in 0..64usize {
+        let at = 63 - step;
+        for _ in 0..4u8 {
+            r = double(&r);
+        }
+        let digit = (k[at / 16] >> (4 * (at % 16)) as u32) & 15;
+        r = add(&r, &entry(&table, digit));
+    }
+    r
+}
+
+/// The affine coordinates of a point, out of Montgomery form. Infinity gives (0, 0), which no point has.
+fn affine(p: &Point) -> (Limbs, Limbs) {
+    let z_inv = finvert(&p.z);
+    let one = [1u64, 0, 0, 0];
+    let x = fmul(&fmul(&p.x, &z_inv), &one);
+    let y = fmul(&fmul(&p.y, &z_inv), &one);
+    (x, y)
+}
+
+/// Reduces a number below 2^256 modulo n, which takes at most one subtraction.
+fn reduce_n(a: &Limbs) -> Limbs {
+    let (d, borrow) = subtract(a, &N);
+    select(mask_of(borrow), a, &d)
+}
+
+fn is_zero(a: &Limbs) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+/// Whether 1 ≤ a < n.
+fn is_scalar(a: &Limbs) -> bool {
+    let (_, borrow) = subtract(a, &N);
+    borrow == 1 && !is_zero(a)
+}
+
+/// The uncompressed public key, 04 ‖ x ‖ y, of a private key, if it is one (1 ≤ d < n).
+pub fn public_key(private: &[u8; 32]) -> Option<[u8; 65]> {
+    let d = from_bytes(private);
+    if !is_scalar(&d) {
+        return None;
+    }
+    let (x, y) = affine(&base_times(&d));
+    let xb = to_bytes(&x);
+    let yb = to_bytes(&y);
+    let mut out = [0u8; 65];
+    out[0] = 4;
+    for i in 0..32 {
+        out[1 + i] = xb[i];
+        out[33 + i] = yb[i];
+    }
+    Some(out)
+}
+
+fn hmac_of(key: &[u8; LEN], parts_a: &[u8], parts_b: &[u8], parts_c: &[u8], parts_d: &[u8]) -> [u8; LEN] {
+    let mut h = Hmac::new(key);
+    h.update(parts_a);
+    h.update(parts_b);
+    h.update(parts_c);
+    h.update(parts_d);
+    h.finish()
+}
+
+/// How many nonces RFC 6979 may draw before giving up. A draw fails with probability about 2^-32.
+const DRAWS: usize = 8;
+
+/// The signature (r, s) of a SHA-256 digest, each 32 bytes big-endian, with the nonce of RFC 6979 section 3.2.
+/// `None` if the private key is not one, or if every draw fails, which doesn't happen in practice.
+pub fn sign_digest(private: &[u8; 32], hash: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+    let d = from_bytes(private);
+    if !is_scalar(&d) {
+        return None;
+    }
+    // bits2octets(h1): the digest as a number, reduced mod n. With qlen = hlen = 256, bits2int takes it whole.
+    let e = reduce_n(&from_bytes(hash));
+    let h1 = to_bytes(&e);
+    let mut v = [1u8; LEN];
+    let mut k = [0u8; LEN];
+    k = hmac_of(&k, &v, &[0], private, &h1);
+    v = hmac_of(&k, &v, &[], &[], &[]);
+    k = hmac_of(&k, &v, &[1], private, &h1);
+    v = hmac_of(&k, &v, &[], &[], &[]);
+    for _ in 0..DRAWS {
+        v = hmac_of(&k, &v, &[], &[], &[]);
+        let nonce = from_bytes(&v);
+        if is_scalar(&nonce) {
+            let (x, _) = affine(&base_times(&nonce));
+            let r = reduce_n(&x);
+            if !is_zero(&r) {
+                // s = (e + r·d) / k mod n, in Montgomery form mod n.
+                let one = [1u64, 0, 0, 0];
+                let n_one = mont_mul(&one, &N_R2, &N, N_INV);
+                let k_m = mont_mul(&nonce, &N_R2, &N, N_INV);
+                let r_m = mont_mul(&r, &N_R2, &N, N_INV);
+                let d_m = mont_mul(&d, &N_R2, &N, N_INV);
+                let e_m = mont_mul(&e, &N_R2, &N, N_INV);
+                let k_inv = pow_n(&k_m, &N_MINUS_2, &n_one);
+                let total = add_mod(&e_m, &mont_mul(&r_m, &d_m, &N, N_INV), &N);
+                let s = mont_mul(&mont_mul(&k_inv, &total, &N, N_INV), &one, &N, N_INV);
+                if !is_zero(&s) {
+                    return Some((to_bytes(&r), to_bytes(&s)));
+                }
+            }
+        }
+        k = hmac_of(&k, &v, &[0], &[], &[]);
+        v = hmac_of(&k, &v, &[], &[], &[]);
+    }
+    None
+}
+
+/// The longest DER signature: SEQUENCE of two INTEGERs of up to 33 bytes each.
+pub const DER_MOST: usize = 72;
+
+/// Writes a DER INTEGER of a 32-byte unsigned number at `at`: no leading zero bytes, but one if the top bit is
+/// set. Returns where it ends. The lengths depend only on the signature, which is public.
+fn der_integer(out: &mut [u8; DER_MOST], at: usize, value: &[u8; 32]) -> usize
+    requires { at ≤ 37 }
+    ensures { (at + 3 ≤ result) × (result ≤ at + 35) }
+{
+    let mut first: usize = 31;
+    for i in 0..31 {
+        let j = 30 - i;
+        if value[j] != 0 {
+            first = j;
+        }
+    }
+    let first = if first > 31 { 31 } else { first };
+    let pad: usize = if value[first] >= 0x80 { 1 } else { 0 };
+    let len = 32 - first + pad;
+    out[at] = 0x02;
+    out[at + 1] = len as u8;
+    out[at + 2] = 0;
+    for i in 0..32 {
+        if i >= first {
+            out[at + 2 + pad + (i - first)] = value[i];
+        }
+    }
+    at + 2 + len
+}
+
+/// The ECDSA signature of a message, as TLS sends it: SHA-256 of the message, signed, in DER. Returns the bytes
+/// and how many of them are used.
+pub fn sign(private: &[u8; 32], message: &[u8]) -> Option<([u8; DER_MOST], usize)>
+    ensures { elim result [ Some v ↦ v.1 ≤ 72 | None ↦ ⊤ ] }
+{
+    let (r, s) = sign_digest(private, &digest(message))?;
+    let mut out = [0u8; DER_MOST];
+    let end_r = der_integer(&mut out, 2, &r);
+    let end = der_integer(&mut out, end_r, &s);
+    out[0] = 0x30;
+    out[1] = (end - 2) as u8;
+    Some((out, end))
+}
+
+// ---- Verification, for a TLS client: every input here is public.
+
+/// Whether a < b.
+fn less(a: &Limbs, b: &Limbs) -> bool {
+    let (_, borrow) = subtract(a, b);
+    borrow == 1
+}
+
+/// The point of an uncompressed public key 04 ‖ x ‖ y, in Montgomery form, if it is on the curve.
+fn point_of(public: &[u8; 65]) -> Option<Point> {
+    if public[0] != 4 {
+        return None;
+    }
+    let mut xb = [0u8; 32];
+    let mut yb = [0u8; 32];
+    for i in 0..32 {
+        xb[i] = public[1 + i];
+        yb[i] = public[33 + i];
+    }
+    let x = from_bytes(&xb);
+    let y = from_bytes(&yb);
+    if !less(&x, &P) || !less(&y, &P) {
+        return None;
+    }
+    let xm = fmul(&x, &P_R2);
+    let ym = fmul(&y, &P_R2);
+    // y² = x³ - 3x + b
+    let left = fmul(&ym, &ym);
+    let x3 = fmul(&fmul(&xm, &xm), &xm);
+    let three_x = fadd(&fadd(&xm, &xm), &xm);
+    let right = fadd(&fsub(&x3, &three_x), &B);
+    if left != right {
+        return None;
+    }
+    Some(Point { x: xm, y: ym, z: ONE })
+}
+
+/// The ECDH shared secret: the x coordinate of d·Q, big-endian (SP 800-56A section 5.7.1.2). None if the
+/// private key isn't one (1 ≤ d < n), the peer's key isn't an uncompressed point on the curve, or the product is
+/// infinity. The multiplication is `times`, with no branch or index on `private`.
+pub fn shared(private: &[u8; 32], peer: &[u8; 65]) -> Option<[u8; 32]> {
+    let d = from_bytes(private);
+    if !is_scalar(&d) {
+        return None;
+    }
+    let q = point_of(peer)?;
+    let r = times(&q, &d);
+    if is_zero(&r.z) {
+        return None;
+    }
+    let (x, _) = affine(&r);
+    Some(to_bytes(&x))
+}
+
+/// Whether (r, s) is an ECDSA signature of a SHA-256 digest under an uncompressed public key (FIPS 186-5
+/// section 6.4.2).
+pub fn verify_digest(public: &[u8; 65], hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32]) -> bool {
+    let q = match point_of(public) {
+        Some(q) => q,
+        None => return false,
+    };
+    let r_n = from_bytes(r);
+    let s_n = from_bytes(s);
+    if !is_scalar(&r_n) || !is_scalar(&s_n) {
+        return false;
+    }
+    let e = reduce_n(&from_bytes(hash));
+    let one = [1u64, 0, 0, 0];
+    let n_one = mont_mul(&one, &N_R2, &N, N_INV);
+    let s_m = mont_mul(&s_n, &N_R2, &N, N_INV);
+    let w = pow_n(&s_m, &N_MINUS_2, &n_one);
+    let u1 = mont_mul(&mont_mul(&mont_mul(&e, &N_R2, &N, N_INV), &w, &N, N_INV), &one, &N, N_INV);
+    let u2 = mont_mul(&mont_mul(&mont_mul(&r_n, &N_R2, &N, N_INV), &w, &N, N_INV), &one, &N, N_INV);
+    let sum = add(&base_times(&u1), &times(&q, &u2));
+    if is_zero(&sum.z) {
+        return false;
+    }
+    let (x, _) = affine(&sum);
+    reduce_n(&x) == r_n
+}
+
+/// One DER INTEGER of at most 32 bytes' value at `at`, in strict DER: no needless leading zero, not negative.
+/// Returns the value and where the INTEGER ends.
+fn der_unsigned(der: &[u8], at: usize) -> Option<([u8; 32], usize)> {
+    if at >= der.len() || at + 2 > der.len() || der[at] != 0x02 {
+        return None;
+    }
+    let len = der[at + 1] as usize;
+    let start = at + 2;
+    if len == 0 || len > 33 || start + len > der.len() {
+        return None;
+    }
+    let first = der[start];
+    if first >= 0x80 {
+        return None;
+    }
+    if len > 1 && first == 0 && der[start + 1] < 0x80 {
+        return None;
+    }
+    if len == 33 && first != 0 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..len {
+        let to = 32 + i;
+        if to >= len {
+            let k = to - len;
+            if k < 32 {
+                out[k] = der[start + i];
+            }
+        }
+    }
+    Some((out, start + len))
+}
+
+/// The (r, s) of a DER ECDSA signature, SEQUENCE { INTEGER r, INTEGER s }, exactly.
+pub fn parse_signature(der: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+    if der.len() < 8 || der.len() > DER_MOST || der[0] != 0x30 || der[1] as usize != der.len() - 2 {
+        return None;
+    }
+    let (r, after_r) = der_unsigned(der, 2)?;
+    let (s, after_s) = der_unsigned(der, after_r)?;
+    if after_s != der.len() {
+        return None;
+    }
+    Some((r, s))
+}
+
+/// Whether a DER ECDSA signature is valid for `message` under `public`, with SHA-256: ecdsa_secp256r1_sha256.
+pub fn verify(public: &[u8; 65], message: &[u8], signature: &[u8]) -> bool {
+    match parse_signature(signature) {
+        Some((r, s)) => verify_digest(public, &digest(message), &r, &s),
+        None => false,
+    }
+}
