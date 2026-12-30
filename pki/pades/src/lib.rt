@@ -1,0 +1,324 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The signatures and time stamps in a PDF file, as European and Ukrainian rules have them (PAdES, ETSI EN 319 142).
+//!
+//! ```
+//! let file = Document::open(bytes)?;
+//! let found = signatures(&file)?;
+//! let evidence = evidence(&file)?;
+//! for one in judge(&file, &found, &evidence, Trust::World(&world), None, now)?.iter() {
+//!     one.judged;         // who signed, when, whether that holds, and under which laws, from `regimes`
+//!     one.changes;        // what was changed in the file since
+//! }
+//! ```
+//!
+//! **A signature in a PDF covers the file as it was then.** `Covered` is that part, and every byte of it was signed, but for the one
+//! string that is the signature's own value. A signature that leaves out anything else isn't judged at all, and `others` says so.
+//!
+//! **What came after it isn't covered.** A program has to look at `changes` too: a signature can be good and the file still not say
+//! what the signer saw.
+//!
+//! Nothing here uses the network or asks for the time.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod judge;
+mod make;
+mod range;
+#[cfg(test)]
+mod tests;
+
+pub use changes::{Change, What as Changed};
+pub use judge::{evidence, judge, Level, Outcome, Trust};
+pub use appearance::{Appearance, Why};
+pub use make::{add_evidence, joined, last, with_value, Barred, Draft, Wish};
+pub use range::Covered;
+
+use document::{Dict, Document, Object, Trouble, Value, What};
+use form::{Form, Kind as FieldKind};
+use refusals::Refusal;
+
+/// How long a signature may be, in bytes.
+const VALUE_MOST: usize = 1 << 22;
+
+/// What stands in the file.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kind {
+    /// A signature as European rules have it: `ETSI.CAdES.detached`.
+    Cades,
+    /// The older kind, whose certificate isn't always named: `adbe.pkcs7.detached`.
+    Pkcs7,
+    /// A time stamp over the whole file: `ETSI.RFC3161`.
+    Stamp,
+}
+
+impl Kind {
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Kind::Cades => b"PAdES",
+            Kind::Pkcs7 => b"PDF, of the older kind",
+            Kind::Stamp => b"PDF, a time stamp over the whole file",
+        }
+    }
+}
+
+/// Why a signature isn't judged.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Fault {
+    /// It has no value, or no list of what it covers.
+    Incomplete,
+    /// It leaves out more than its own value, or covers something that isn't there.
+    Range,
+    /// The part that it covers isn't a file by itself, or doesn't have this signature.
+    NotAFile,
+    /// There is something behind the value, where only zeros may be.
+    Padding,
+    /// It is of a kind that isn't known here.
+    Kind,
+    /// `adbe.pkcs7.sha1` and `adbe.x509.rsa_sha1`: whoever can choose what is signed can make two files that they are right for.
+    Sha1,
+    /// The value can't be read.
+    Value(Refusal),
+    /// It isn't one signature by one person, over a file that stands beside it.
+    Shape,
+}
+
+impl Fault {
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Fault::Incomplete => b"it has no value, or doesn't say what it covers",
+            Fault::Range => b"it leaves out more of the file than its own value",
+            Fault::NotAFile => b"what it covers isn't a whole earlier state of this file",
+            Fault::Padding => b"there is something hidden behind its value",
+            Fault::Kind => b"it is of a kind that isn't supported",
+            Fault::Sha1 => b"it is of an old kind that uses SHA-1, for which two files with one signature can be made",
+            Fault::Value(r) => r.text(),
+            Fault::Shape => b"it isn't one signature by one person",
+        }
+    }
+}
+
+/// A signature or time stamp that covers a whole state of the file.
+#[derive(Drop)]
+pub struct Signature {
+    /// The name of its field, in UTF-8.
+    pub field: Vec<u8>,
+    /// The number of the object that has it.
+    pub number: u32,
+    pub kind: Kind,
+    pub covered: Covered,
+    /// The signature itself, a CMS message in DER.
+    pub value: Vec<u8>,
+    /// What the signer's program wrote beside it. It is signed, but only the signer's word: when, who, why and where.
+    pub claimed: Option<u64>,
+    pub name: Option<Vec<u8>>,
+    pub reason: Option<Vec<u8>>,
+    pub place: Option<Vec<u8>>,
+}
+
+/// One that isn't judged, and why.
+#[derive(Drop)]
+pub struct Other {
+    pub field: Vec<u8>,
+    pub number: u32,
+    pub why: Fault,
+}
+
+#[derive(Drop)]
+pub struct Found {
+    /// In the order in which they were made.
+    pub signatures: Vec<Signature>,
+    pub others: Vec<Other>,
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Trouble>
+    where T: Drop
+{
+    if list.try_reserve(1).is_ok() && list.push_within_capacity(item).is_ok() { Ok(()) } else { Err(Trouble { what: What::NoMemory, at: 0 }) }
+}
+
+/// What a step came to: a result, a fault of this one signature, or trouble with the file or the memory.
+pub(crate) type Step<T> = Result<Result<T, Fault>, Trouble>;
+
+/// All signatures and time stamps that the file's form has.
+pub fn signatures(file: &Document) -> Result<Found, Trouble> {
+    let form = Form::read(file)?;
+    let mut out = Found { signatures: Vec::new(), others: Vec::new() };
+    let mut seen: Vec<u32> = Vec::new();
+    for field in &form.fields {
+        if field.kind != FieldKind::Signature {
+            continue;
+        }
+        let Some(value) = field.dict.get(b"V")? else { continue };
+        let mut name = Vec::new();
+        for b in &field.name {
+            push(&mut name, *b)?;
+        }
+        // A signature is an object of its own, and stands in the file itself: one that is compressed can't be covered.
+        let Value::Ref(number, generation) = value else {
+            push(&mut out.others, Other { field: name, number: field.number, why: Fault::Incomplete })?;
+            continue;
+        };
+        if seen.as_slice().contains(&number) {
+            continue;
+        }
+        push(&mut seen, number)?;
+        let object = file.object(number, generation)?;
+        let read = match (object.value, object.place) {
+            (Value::Dict(dict), Some(place)) => one(file, number, generation, &dict, place)?,
+            _ => Err(Fault::Incomplete),
+        };
+        match read {
+            Ok(signature) => {
+                let mut place = out.signatures.len();
+                for n in 0..out.signatures.len() {
+                    if let Some(other) = out.signatures.get(n) {
+                        if other.covered.end() > signature.covered.end() {
+                            place = n;
+                            break;
+                        }
+                    }
+                }
+                push(&mut out.signatures, signature)?;
+                if let Some(rest) = out.signatures.as_mut_slice().get_mut(place..) {
+                    if !rest.is_empty() {
+                        rest.rotate_right(1);
+                    }
+                }
+            }
+            Err(why) => push(&mut out.others, Other { field: name, number, why })?,
+        }
+    }
+    Ok(out)
+}
+
+/// One signature, from its dictionary, which stands at `place` in the file.
+fn one(file: &Document, number: u32, generation: u32, dict: &Dict, place: usize) -> Step<Signature> {
+    let kind = match file.at(dict, b"SubFilter")?.value {
+        Value::Name(name) if name.is(b"ETSI.CAdES.detached") => Kind::Cades,
+        Value::Name(name) if name.is(b"adbe.pkcs7.detached") => Kind::Pkcs7,
+        Value::Name(name) if name.is(b"ETSI.RFC3161") => Kind::Stamp,
+        Value::Name(name) if name.is(b"adbe.pkcs7.sha1") || name.is(b"adbe.x509.rsa_sha1") => return Ok(Err(Fault::Sha1)),
+        _ => return Ok(Err(Fault::Kind)),
+    };
+    let Some((Value::Hex(hex), from, to)) = dict.place(b"Contents")? else { return Ok(Err(Fault::Incomplete)) };
+    let ranges = match numbers(dict)? {
+        Some(ranges) => ranges,
+        None => return Ok(Err(Fault::Incomplete)),
+    };
+    let Some(covered) = Covered::new(file.bytes(), ranges, from, to) else { return Ok(Err(Fault::Range)) };
+    if hex.to.saturating_sub(hex.from) > VALUE_MOST {
+        return Ok(Err(Fault::Value(Refusal::TooLarge)));
+    }
+    // The part that it covers has to be a file by itself, in which a field has this signature. That field is the one it belongs to. In
+    // the file as it is now, anybody could have put it into another one too, which is told as a change.
+    let own = match file.earlier(covered.end()) {
+        Ok(state) => signed_field(&state, number, generation, place)?,
+        Err(why) => return if why.what == What::NoMemory { Err(why) } else { Ok(Err(Fault::NotAFile)) },
+    };
+    let Some(field) = own else { return Ok(Err(Fault::NotAFile)) };
+    let Some(bytes) = Value::Hex(hex).written()? else { return Ok(Err(Fault::Incomplete)) };
+    let mut value = Vec::new();
+    let used = match ber::to_der(bytes.as_slice(), &mut value) {
+        Ok(used) => used,
+        Err(ber::Refusal::NoMemory) => return Err(Trouble { what: What::NoMemory, at: from }),
+        Err(_) => return Ok(Err(Fault::Value(Refusal::Malformed))),
+    };
+    for b in bytes.as_slice().get(used..).unwrap_or(b"") {
+        if *b != 0 {
+            return Ok(Err(Fault::Padding));
+        }
+    }
+    match shape(kind, value.as_slice()) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Err(Fault::Shape)),
+        Err(why) => return Ok(Err(Fault::Value(why))),
+    }
+    let claimed = match file.at(dict, b"M")?.value.string() {
+        Ok(Some(text)) => edit::read_date(text.as_slice()),
+        Ok(None) => None,
+        Err(why) => match unread(why) {
+            Ok(_) => None,
+            Err(why) => return Err(why),
+        },
+    };
+    let name = said(file, dict, b"Name")?;
+    let reason = said(file, dict, b"Reason")?;
+    let place = said(file, dict, b"Location")?;
+    Ok(Ok(Signature { field, number, kind, covered, value, claimed, name, reason, place }))
+}
+
+/// What the signer's program wrote beside the signature under a name. Some leave it as it is in an encrypted file, where it can't be read.
+fn said(file: &Document, dict: &Dict, name: &[u8]) -> Result<Option<Vec<u8>>, Trouble> {
+    match file.at(dict, name)?.value.text() {
+        Ok(text) => Ok(text),
+        Err(why) => unread(why),
+    }
+}
+
+/// Nothing, for what can't be decrypted. Everything else is still wrong.
+fn unread(why: Trouble) -> Result<Option<Vec<u8>>, Trouble> {
+    if why.what == What::Locked { Ok(None) } else { Err(why) }
+}
+
+/// The four numbers that say what a signature covers. They stand in its own dictionary, not in another object.
+fn numbers(dict: &Dict) -> Result<Option<[usize; 4]>, Trouble> {
+    let Some(Value::List(list)) = dict.get(b"ByteRange")? else { return Ok(None) };
+    let mut items = list.items();
+    let mut out = [0usize; 4];
+    for place in out.iter_mut() {
+        match items.next()? {
+            Some(Value::Int(n)) if n >= 0 => *place = n as usize,
+            _ => return Ok(None),
+        }
+    }
+    Ok(if items.next()?.is_none() { Some(out) } else { None })
+}
+
+/// The name of the first field of a file that has this signature, if it is at this place.
+fn signed_field(state: &Document, number: u32, generation: u32, place: usize) -> Result<Option<Vec<u8>>, Trouble> {
+    let lost = |why: Trouble| if why.what == What::NoMemory { Err(why) } else { Ok(None) };
+    match state.object(number, generation) {
+        Ok(Object { value: _, data: None, place: Some(at) }) if at == place => {}
+        Ok(_) => return Ok(None),
+        Err(why) => return lost(why),
+    }
+    let form = match Form::read(state) {
+        Ok(form) => form,
+        Err(why) => return lost(why),
+    };
+    for field in &form.fields {
+        if field.kind != FieldKind::Signature {
+            continue;
+        }
+        match field.dict.get(b"V") {
+            Ok(Some(Value::Ref(n, g))) if n == number && g == generation => {}
+            _ => continue,
+        }
+        let mut name = Vec::new();
+        for b in &field.name {
+            push(&mut name, *b)?;
+        }
+        return Ok(Some(name));
+    }
+    Ok(None)
+}
+
+/// Whether a value is one signature by one person over a file beside it, or one time stamp.
+fn shape(kind: Kind, value: &[u8]) -> Result<bool, Refusal> {
+    let message = cms::read(value)?;
+    message.only_signer()?;
+    Ok(match kind {
+        Kind::Stamp => tsp::read(value).is_ok(),
+        _ => message.kind == cms::DATA && message.content.is_none(),
+    })
+}
+
+impl Signature {
+    /// The file as it was when this was made.
+    pub fn state<'a>(&self, file: &Document<'a>) -> Result<Document<'a>, Trouble> {
+        file.earlier(self.covered.end())
+    }
+}
