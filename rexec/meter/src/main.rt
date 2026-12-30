@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! rexec-meter: counts once a second what each service of a machine does, and writes it to their history (rexec/README.md). rexecd tells it
+//! of the processes, and the kernel of the TCP connections. It opens nothing and has no rights of its own: what it uses, rexecd gave it.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod services;
+#[cfg(test)]
+mod tests;
+
+use std::os::linux as sys;
+use history::{begins, cell_at, name_at, Cell, CELL, HEAD, NAME, RANGES, SERVICES};
+use services::{Service, Services};
+use sock_diag::{question, Messages, Next};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+ghost { from RattleDescriptions.Mode use no_effects };
+
+/// The descriptors, as rexecd always gives them: its ticks, a socket to ask the kernel, one on which the kernel tells of connections that
+/// ended, and the file.
+const REXECD: u32 = 3;
+const SOCKETS: u32 = 4;
+const ENDED: u32 = 5;
+const HISTORY: u32 = 6;
+const LOG: u32 = 2;
+
+/// The longest tick, with room for 64 services.
+const TICK_MOST: usize = 131_072;
+/// What one read of the kernel's words may have.
+const WORDS_MOST: usize = 32_768;
+const AGAIN: isize = -11;
+/// Words were dropped, since too many came at once.
+const NO_ROOM: isize = -105;
+
+fn log(why: &[u8])
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, why);
+}
+
+/// Fills `buf` from rexecd. It waits as long as that takes, and gives false once rexecd is gone.
+fn hear(buf: &mut [u8]) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(REXECD, &mut buf[got..]);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// Waits for the next tick, and gives its length.
+fn next_tick(buf: &mut [u8; TICK_MOST]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ 131072 | None ↦ ⊤ ] }
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut head = [0u8; 5];
+    if !hear(&mut head) {
+        return None;
+    }
+    let len = ((head[1] as usize) << 24) | ((head[2] as usize) << 16) | ((head[3] as usize) << 8) | head[4] as usize;
+    if len > TICK_MOST {
+        log(b"rexec-meter: a tick is too long\n");
+        return None;
+    }
+    if hear(&mut buf[..len]) { Some(len) } else { None }
+}
+
+/// Takes the kernel's words on connections that ended. False if some were dropped.
+fn take_ended(all: &mut Services, words: &mut [u8; WORDS_MOST]) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut complete = true;
+    // As many as there are, but the tick has to be done some time.
+    for _ in 0..200_000 {
+        let n = sys::read(ENDED, words);
+        if n == NO_ROOM {
+            complete = false;
+            continue;
+        }
+        if n <= 0 || n as usize > WORDS_MOST {
+            return complete && n == AGAIN;
+        }
+        let mut messages = Messages::new(&words[..n as usize]);
+        for _ in 0..WORDS_MOST {
+            match messages.next() {
+                Next::Connection(c) => all.connection(&c, true),
+                Next::End => break,
+                _ => {}
+            }
+        }
+    }
+    complete
+}
+
+/// Asks the kernel for the open connections of a port. False if it doesn't answer.
+fn take_open(all: &mut Services, words: &mut [u8; WORDS_MOST], family: u8, port: u16) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let q = question(family, port);
+    if sys::write(SOCKETS, &q) != 72 {
+        return false;
+    }
+    for _ in 0..1_000_000 {
+        let n = sys::read(SOCKETS, words);
+        if n <= 0 || n as usize > WORDS_MOST {
+            return false;
+        }
+        let mut messages = Messages::new(&words[..n as usize]);
+        for _ in 0..WORDS_MOST {
+            match messages.next() {
+                Next::Connection(c) => all.connection(&c, false),
+                Next::Done(_) => return true,
+                Next::Refused(_) => return false,
+                Next::Other => {}
+                Next::End => break,
+            }
+        }
+    }
+    false
+}
+
+/// Reads as much of the file as `buf` has. False if there is less, as in a file that hasn't come so far.
+fn read_at(buf: &mut [u8; CELL], at: usize) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    sys::pread64(HISTORY, buf, at) == 512
+}
+
+fn write_at(bytes: &[u8; CELL], at: usize) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    sys::pwrite64(HISTORY, bytes, at) == 512
+}
+
+/// Reads which services the file has. A file that is empty gets its head. False if it is something else.
+fn begin(all: &mut Services) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut head = [0u8; CELL];
+    for i in 0..HEAD.len() {
+        head[i] = HEAD[i];
+    }
+    let mut found = [0u8; CELL];
+    if !read_at(&mut found, 0) {
+        return found == [0u8; CELL] && write_at(&head, 0);
+    }
+    if found != head {
+        return false;
+    }
+    for slot in 0..SERVICES {
+        if read_at(&mut found, name_at(slot)) {
+            let mut len = 0;
+            while len < NAME && found[len] != 0 {
+                all.slots[slot].name[len] = found[len];
+                len += 1;
+            }
+            all.slots[slot].len = len;
+        }
+    }
+    true
+}
+
+/// Gives the slot to a service: first nobody has it, then what was there is removed, and then it has the name.
+fn give(service: &Service, slot: usize) -> bool
+    requires { slot < 64 }
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let nothing = [0u8; CELL];
+    if !write_at(&nothing, name_at(slot)) {
+        return false;
+    }
+    for range in 0..RANGES {
+        for turn in 0..history::cells(range) {
+            if !write_at(&nothing, cell_at(slot, range, turn as u64 * history::seconds(range))) {
+                return false;
+            }
+        }
+    }
+    let mut name = [0u8; CELL];
+    for i in 0..NAME {
+        if i < service.len {
+            name[i] = service.name[i];
+        }
+    }
+    write_at(&name, name_at(slot))
+}
+
+/// Adds this second to its cell in each range.
+fn keep(cell: &Cell, slot: usize) -> bool
+    requires { slot < 64 }
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for range in 0..RANGES {
+        let at = cell_at(slot, range, cell.begins);
+        let mut now = Cell::new(begins(range, cell.begins));
+        let mut bytes = [0u8; CELL];
+        if read_at(&mut bytes, at) {
+            if let Some(before) = Cell::read(&bytes) {
+                if before.begins == now.begins {
+                    now = before;
+                }
+            }
+        }
+        now.add(cell);
+        if !write_at(&now.write(), at) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The whole program keeps to `specs.allowed`: it reads only what rexecd and the kernel tell it, and writes only questions to the
+/// kernel, the history, and its log.
+fn main() -> u8
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let mut all = Services::new();
+    if !begin(&mut all) {
+        log(b"rexec-meter: the file isn't a history\n");
+        return 1;
+    }
+    // Whose name each slot of the file has.
+    let mut kept = [true; SERVICES];
+    let mut buf = [0u8; TICK_MOST];
+    let mut words = [0u8; WORDS_MOST];
+    loop {
+        // rexecd ends its processes when it wants to.
+        let Some(len) = next_tick(&mut buf) else { return 0; };
+        if len > buf.len() || !all.tick(&buf[..len], &mut kept) {
+            log(b"rexec-meter: this isn't a tick\n");
+            return 1;
+        }
+        // Those that ended first: one that ends right now is then missing for a second, and not there twice.
+        let complete = take_ended(&mut all, &mut words);
+        for i in 0..services::PLACES {
+            if i < all.placed && !all.asked(i) {
+                let (family, port) = (all.places[i].family, all.places[i].port);
+                if !take_open(&mut all, &mut words, family, port) {
+                    log(b"rexec-meter: the kernel doesn't tell of its connections\n");
+                    return 1;
+                }
+            }
+        }
+        for slot in 0..SERVICES {
+            if all.slots[slot].here {
+                all.slots[slot].finish(!complete);
+                if !kept[slot] {
+                    if !give(&all.slots[slot], slot) {
+                        log(b"rexec-meter: the history can't be written\n");
+                        return 1;
+                    }
+                    kept[slot] = true;
+                }
+                if !keep(&all.slots[slot].cell, slot) {
+                    log(b"rexec-meter: the history can't be written\n");
+                    return 1;
+                }
+            }
+        }
+    }
+}
