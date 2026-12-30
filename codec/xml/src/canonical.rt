@@ -1,0 +1,523 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Canonical XML 1.0 and 1.1, and Exclusive XML Canonicalization 1.0: one way to write a document, so that everybody hashes the same
+//! bytes.
+
+use crate::parse::{piece, prefix, put_character, How};
+use crate::{push, put, Attribute, Document, Kind, Node, Span, Trouble, What};
+use core::cmp::Ordering;
+
+/// How long the list of prefixes may be that comes with an exclusive form.
+const PREFIXES_MOST: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Way {
+    Inclusive,
+    /// Canonical XML 1.1. It differs in which `xml:` attributes a part takes over from the elements around it.
+    Eleven,
+    Exclusive,
+}
+
+/// Which canonical form.
+#[derive(Clone, Copy, Drop)]
+pub struct Form<'p> {
+    way: Way,
+    comments: bool,
+    prefixes: &'p [u8],
+}
+
+impl<'p> Form<'p> {
+    pub const INCLUSIVE: Form<'static> = Form { way: Way::Inclusive, comments: false, prefixes: b"" };
+    pub const INCLUSIVE_11: Form<'static> = Form { way: Way::Eleven, comments: false, prefixes: b"" };
+    pub const EXCLUSIVE: Form<'static> = Form { way: Way::Exclusive, comments: false, prefixes: b"" };
+
+    /// The form that a signature names. `prefixes` is the `PrefixList` that may come with an exclusive one.
+    pub fn named(uri: &[u8], prefixes: &'p [u8]) -> Option<Form<'p>> {
+        let (way, comments) = match uri {
+            b"http://www.w3.org/TR/2001/REC-xml-c14n-20010315" => (Way::Inclusive, false),
+            b"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments" => (Way::Inclusive, true),
+            b"http://www.w3.org/2006/12/xml-c14n11" => (Way::Eleven, false),
+            b"http://www.w3.org/2006/12/xml-c14n11#WithComments" => (Way::Eleven, true),
+            b"http://www.w3.org/2001/10/xml-exc-c14n#" => (Way::Exclusive, false),
+            b"http://www.w3.org/2001/10/xml-exc-c14n#WithComments" => (Way::Exclusive, true),
+            _ => return None,
+        };
+        Some(Form { way, comments, prefixes })
+    }
+
+    /// The same form, with comments or without.
+    pub fn with_comments(self, comments: bool) -> Form<'p> {
+        Form { way: self.way, comments, prefixes: self.prefixes }
+    }
+
+    /// Whether a declaration of this prefix is written wherever it is, and not only where it is used.
+    fn has(&self, name: &[u8]) -> bool {
+        if self.way != Way::Exclusive {
+            return true;
+        }
+        let name = if name.is_empty() { b"#default" } else { name };
+        let mut from = 0usize;
+        for n in 0..=self.prefixes.len() {
+            if let Some(9 | 10 | 13 | 32) | None = self.prefixes.get(n) {
+                if self.prefixes.get(from..n).unwrap_or(b"") == name {
+                    return true;
+                }
+                from = n.saturating_add(1);
+            }
+        }
+        false
+    }
+}
+
+/// What a prefix stands for, and the element that this was written at.
+#[derive(Clone, Copy, Drop)]
+struct Shown {
+    prefix: Span,
+    space: u32,
+    owner: usize,
+}
+
+#[derive(Drop)]
+struct Writer<'d, 'a, 'o> {
+    file: &'d Document<'a>,
+    form: Form<'d>,
+    out: &'o mut Vec<u8>,
+    /// The elements that are open, and the declarations that were written at them.
+    open: Vec<usize>,
+    shown: Vec<Shown>,
+}
+
+impl<'a> Document<'a> {
+    /// Adds a canonical form to `out`: of an element with everything in it, or of the whole document for `None`. The elements
+    /// `without` are left out, with everything in them, as a signature leaves out itself.
+    pub fn canonical(&self, apex: Option<usize>, without: &[usize], form: &Form, out: &mut Vec<u8>) -> Result<(), Trouble> {
+        if form.prefixes.len() > PREFIXES_MOST {
+            return Err(Trouble { what: What::TooLarge, at: 0 });
+        }
+        let (from, to) = match apex {
+            Some(apex) => match self.nodes.get(apex) {
+                Some(node) => (apex, node.end as usize),
+                None => return Ok(()),
+            },
+            None => (0, self.nodes.len()),
+        };
+        let form = Form { way: form.way, comments: form.comments, prefixes: form.prefixes };
+        let mut own = Writer { file: self, form, out, open: Vec::new(), shown: Vec::new() };
+        let mut next = from;
+        for n in from..to {
+            let Some(node) = self.nodes.get(n) else { break };
+            own.close(n)?;
+            if n < next {
+                continue;
+            }
+            if without.contains(&n) {
+                next = node.end as usize;
+                continue;
+            }
+            own.node(n, node, apex)?;
+        }
+        own.close(usize::MAX)
+    }
+}
+
+/// How many prefixes `unwritten` names at most.
+const NAMED_MOST: usize = 16;
+
+/// The prefix of a value that looks like a name with one, such as `xs:date`.
+fn prefix_of(word: &[u8]) -> Option<&[u8]> {
+    for n in 1..word.len() {
+        if word.get(n) == Some(&b':') {
+            let rest = word.get(n.saturating_add(1)..).unwrap_or(b"");
+            return if rest.is_empty() || rest.starts_with(b"/") || rest.contains(&b':') { None } else { word.get(..n) };
+        }
+    }
+    None
+}
+
+impl<'a> Document<'a> {
+    /// The prefixes in values, such as `xs` in `xsi:type="xs:date"`, whose meaning isn't in the canonical form of what `canonical` takes:
+    /// an exclusive form only has what the names of elements and attributes use. Somebody can change such a declaration, and the form stays
+    /// the same. At most 16 are named.
+    pub fn unwritten(&self, apex: Option<usize>, without: &[usize], form: &Form) -> Result<Vec<Vec<u8>>, Trouble> {
+        let mut out = Vec::new();
+        if form.way != Way::Exclusive {
+            return Ok(out);
+        }
+        let top = apex.unwrap_or(self.root);
+        let mut next = top;
+        for n in top..self.end(top) {
+            let Some(node) = self.nodes.get(n) else { break };
+            if n < next {
+                continue;
+            }
+            match node.kind {
+                Kind::Element { attributes, .. } => {
+                    if without.contains(&n) {
+                        next = node.end as usize;
+                        continue;
+                    }
+                    for k in attributes.0 as usize..attributes.1 as usize {
+                        if let Some(own) = self.attributes.get(k) {
+                            self.look_for(own.value, How::Attribute, n, top, form, &mut out)?;
+                        }
+                    }
+                }
+                Kind::Text => self.look_for(node.span, How::Text, node.parent as usize, top, form, &mut out)?,
+                Kind::Plain => self.look_for(node.span, How::Plain, node.parent as usize, top, form, &mut out)?,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds the prefixes in one value at an element, if they have a meaning there that isn't written.
+    fn look_for(&self, value: Span, how: How, at: usize, top: usize, form: &Form, out: &mut Vec<Vec<u8>>) -> Result<(), Trouble> {
+        let raw = self.part(value);
+        // Most texts have none, and needn't be put together.
+        if !raw.contains(&b':') || out.len() >= NAMED_MOST {
+            return Ok(());
+        }
+        let mut text = Vec::new();
+        crate::parse::decode(raw, value.from, how, &mut text)?;
+        let mut from = 0usize;
+        for n in 0..=text.len() {
+            if let Some(9 | 10 | 13 | 32) | None = text.get(n) {
+                let word = text.as_slice().get(from..n).unwrap_or(b"");
+                from = n.saturating_add(1);
+                let Some(name) = prefix_of(word) else { continue };
+                if out.len() >= NAMED_MOST || form.has(name) || self.is_written(at, top, name) {
+                    continue;
+                }
+                let mut is_there = false;
+                for own in out.iter() {
+                    is_there |= own.as_slice() == name;
+                }
+                if !is_there {
+                    let mut own = Vec::new();
+                    put(&mut own, name)?;
+                    push(out, own)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an exclusive form says what a prefix means at an element, or it means nothing there.
+    fn is_written(&self, at: usize, top: usize, name: &[u8]) -> bool {
+        let Some(space) = self.space_of(at, name) else { return true };
+        let mut element = at;
+        for _ in 0..=crate::DEEPEST {
+            if self.uses(element, name) {
+                return self.space_of(element, name) == Some(space);
+            }
+            match self.parent(element) {
+                Some(above) if element != top => element = above,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// Whether the name of an element, or of one of its attributes, has this prefix.
+    fn uses(&self, element: usize, prefix_: &[u8]) -> bool {
+        let Some(Node { kind: Kind::Element { name, attributes, .. }, .. }) = self.nodes.get(element) else { return false };
+        if self.part(prefix(name.whole, name.local)) == prefix_ {
+            return true;
+        }
+        for n in attributes.0 as usize..attributes.1 as usize {
+            if let Some(own) = self.attributes.get(n) {
+                if own.name.local > own.name.whole.from && self.part(prefix(own.name.whole, own.name.local)) == prefix_ {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl<'d, 'a, 'o> Writer<'d, 'a, 'o> {
+    /// Writes the ends of all elements that end before the node with this number.
+    fn close(&mut self, next: usize) -> Result<(), Trouble> {
+        for _ in 0..self.open.len() {
+            let Some(number) = self.open.last().copied() else { break };
+            let Some(Node { kind: Kind::Element { name, .. }, end, .. }) = self.file.nodes.get(number) else { break };
+            if *end as usize > next {
+                break;
+            }
+            put(self.out, b"</")?;
+            put(self.out, self.file.part(name.whole))?;
+            put(self.out, b">")?;
+            self.open.pop();
+            for _ in 0..self.shown.len() {
+                match self.shown.last() {
+                    Some(own) if own.owner == number => self.shown.pop(),
+                    _ => break,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn node(&mut self, number: usize, node: &Node, apex: Option<usize>) -> Result<(), Trouble> {
+        // What stands around the outermost element gets a line of its own.
+        let is_outside = apex.is_none() && self.open.is_empty();
+        let is_after = is_outside && number > self.file.root;
+        match node.kind {
+            Kind::Element { .. } => return self.element(number, node, apex),
+            Kind::Text => return self.words(node.span, How::Text),
+            Kind::Plain => return self.words(node.span, How::Plain),
+            Kind::Comment if !self.form.comments => return Ok(()),
+            Kind::Comment => {
+                if is_after {
+                    put(self.out, b"\n")?;
+                }
+                put(self.out, b"<!--")?;
+                self.raw(node.span)?;
+                put(self.out, b"-->")?;
+            }
+            Kind::Instruction { target } => {
+                if is_after {
+                    put(self.out, b"\n")?;
+                }
+                put(self.out, b"<?")?;
+                put(self.out, self.file.part(target))?;
+                if node.span.to > node.span.from {
+                    put(self.out, b" ")?;
+                    self.raw(node.span)?;
+                }
+                put(self.out, b"?>")?;
+            }
+        }
+        if is_outside && !is_after { put(self.out, b"\n") } else { Ok(()) }
+    }
+
+    /// Writes what is in a comment or an instruction, where nothing is escaped.
+    fn raw(&mut self, span: Span) -> Result<(), Trouble> {
+        crate::parse::decode(self.file.part(span), span.from, How::Plain, self.out)
+    }
+
+    fn words(&mut self, span: Span, how: How) -> Result<(), Trouble> {
+        let text = self.file.part(span);
+        let mut from = 0usize;
+        for _ in 0..text.len() {
+            if from >= text.len() {
+                break;
+            }
+            let (c, bytes) = match piece(text.get(from..).unwrap_or(b""), how) {
+                Ok(own) => own,
+                Err(what) => return Err(Trouble { what, at: span.from.saturating_add(from) }),
+            };
+            from = from.saturating_add(bytes);
+            self.escaped(c, how == How::Attribute)?;
+        }
+        Ok(())
+    }
+
+    fn escaped(&mut self, c: u32, is_attribute: bool) -> Result<(), Trouble> {
+        let text: &[u8] = match (c, is_attribute) {
+            (38, _) => b"&amp;",
+            (60, _) => b"&lt;",
+            (62, false) => b"&gt;",
+            (13, _) => b"&#xD;",
+            (34, true) => b"&quot;",
+            (9, true) => b"&#x9;",
+            (10, true) => b"&#xA;",
+            _ => return put_character(self.out, c),
+        };
+        put(self.out, text)
+    }
+
+    /// What a prefix stands for in what was written so far.
+    fn meaning(&self, name: &[u8]) -> Option<u32> {
+        let mut n = self.shown.len();
+        for _ in 0..self.shown.len() {
+            n = n.saturating_sub(1);
+            if let Some(own) = self.shown.get(n) {
+                if self.file.part(own.prefix) == name {
+                    return Some(own.space);
+                }
+            }
+        }
+        None
+    }
+
+    /// Notes a declaration for the element with this number, unless a nearer one of the same prefix is there.
+    fn note(&self, list: &mut Vec<Shown>, prefix: Span, space: u32, owner: usize) -> Result<(), Trouble> {
+        let name = self.file.part(prefix);
+        if name == b"xml" {
+            return Ok(());
+        }
+        for own in list.iter() {
+            if self.file.part(own.prefix) == name {
+                return Ok(());
+            }
+        }
+        push(list, Shown { prefix, space, owner })
+    }
+
+    fn element(&mut self, number: usize, node: &Node, apex: Option<usize>) -> Result<(), Trouble> {
+        let file = self.file;
+        let Kind::Element { name, attributes, .. } = node.kind else { return Ok(()) };
+        let is_apex = apex == Some(number);
+        let mut list: Vec<Shown> = Vec::new();
+        let mut order: Vec<Attribute> = Vec::new();
+        for n in attributes.0 as usize..attributes.1 as usize {
+            if let Some(own) = file.attributes.get(n) {
+                push(&mut order, *own)?;
+            }
+        }
+        // The declarations here, and for the first element that is written those that it has from around it.
+        let mut at = number;
+        for _ in 0..=crate::DEEPEST {
+            let Some(Node { kind: Kind::Element { attributes, spaces, .. }, .. }) = file.nodes.get(at) else { break };
+            for n in spaces.0 as usize..spaces.1 as usize {
+                if let Some(own) = file.declared.get(n) {
+                    if self.form.has(file.part(own.prefix)) {
+                        self.note(&mut list, own.prefix, own.space, number)?;
+                    }
+                }
+            }
+            if at != number && self.form.way != Way::Exclusive {
+                self.take_over(&mut order, *attributes)?;
+            }
+            match file.parent(at) {
+                Some(above) if is_apex => at = above,
+                _ => break,
+            }
+        }
+        // An exclusive form declares what the element uses itself.
+        self.note(&mut list, prefix(name.whole, name.local), name.space, number)?;
+        for own in order.iter() {
+            if own.name.local > own.name.whole.from {
+                self.note(&mut list, prefix(own.name.whole, own.name.local), own.name.space, number)?;
+            }
+        }
+        sort(&mut list, file);
+        sort(&mut order, file);
+        put(self.out, b"<")?;
+        put(self.out, file.part(name.whole))?;
+        for own in list.iter() {
+            let name = file.part(own.prefix);
+            if self.meaning(name).unwrap_or(0) == own.space {
+                continue;
+            }
+            let uri = file.uri(own.space);
+            if !is_absolute(uri) {
+                return Err(Trouble { what: What::Unsupported, at: node.span.from });
+            }
+            put(self.out, if name.is_empty() { b" xmlns" } else { b" xmlns:" })?;
+            put(self.out, name)?;
+            put(self.out, b"=\"")?;
+            self.uri(uri)?;
+            put(self.out, b"\"")?;
+            push(&mut self.shown, *own)?;
+        }
+        for own in order.iter() {
+            put(self.out, b" ")?;
+            put(self.out, file.part(own.name.whole))?;
+            put(self.out, b"=\"")?;
+            self.words(own.value, How::Attribute)?;
+            put(self.out, b"\"")?;
+        }
+        put(self.out, b">")?;
+        push(&mut self.open, number)
+    }
+
+    /// The `xml:` attributes that a part of a document has from an element around it.
+    fn take_over(&self, order: &mut Vec<Attribute>, from: (u32, u32)) -> Result<(), Trouble> {
+        for n in from.0 as usize..from.1 as usize {
+            let Some(own) = self.file.attributes.get(n) else { break };
+            if own.name.space != 1 {
+                continue;
+            }
+            let name = self.file.part(own.name.local_part());
+            if self.form.way == Way::Eleven {
+                match name {
+                    b"lang" | b"space" => {}
+                    // The addresses would have to be joined.
+                    b"base" => return Err(Trouble { what: What::Unsupported, at: own.name.whole.from }),
+                    _ => continue,
+                }
+            }
+            let mut is_there = false;
+            for other in order.iter() {
+                is_there = is_there || other.name.space == 1 && self.file.part(other.name.local_part()) == name;
+            }
+            if !is_there {
+                push(order, *own)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a namespace as the value of an attribute.
+    fn uri(&mut self, uri: &[u8]) -> Result<(), Trouble> {
+        let mut from = 0usize;
+        for _ in 0..uri.len() {
+            let Some((c, bytes)) = crate::names::first(uri.get(from..).unwrap_or(b"")) else { break };
+            self.escaped(c, true)?;
+            from = from.saturating_add(bytes);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a namespace begins with a scheme, or is none. Canonical forms aren't defined for others.
+fn is_absolute(uri: &[u8]) -> bool {
+    for (n, b) in uri.iter().enumerate() {
+        match b {
+            b':' => return n > 0,
+            b'a'..=b'z' | b'A'..=b'Z' => {}
+            b'0'..=b'9' | b'+' | b'-' | b'.' if n > 0 => {}
+            _ => return false,
+        }
+    }
+    uri.is_empty()
+}
+
+/// What declarations and attributes are put in order by.
+trait Sorted {
+    fn key<'k>(&self, file: &'k Document) -> (&'k [u8], &'k [u8]);
+}
+
+impl Sorted for Shown {
+    fn key<'k>(&self, file: &'k Document) -> (&'k [u8], &'k [u8]) {
+        (file.part(self.prefix), b"")
+    }
+}
+
+impl Sorted for Attribute {
+    fn key<'k>(&self, file: &'k Document) -> (&'k [u8], &'k [u8]) {
+        (file.uri(self.name.space), file.part(self.name.local_part()))
+    }
+}
+
+/// Puts a short list in order.
+fn sort<T>(list: &mut Vec<T>, file: &Document)
+    where T: Sorted + Copy + Drop
+{
+    let all = list.as_mut_slice();
+    for n in 1..all.len() {
+        let mut at = n;
+        for _ in 0..n {
+            let before = at.saturating_sub(1);
+            let (Some(a), Some(b)) = (all.get(before).copied(), all.get(at).copied()) else { break };
+            let (one, other) = (a.key(file), b.key(file));
+            let order = match one.0.cmp(other.0) {
+                Ordering::Equal => one.1.cmp(other.1),
+                order => order,
+            };
+            if at == 0 || order != Ordering::Greater {
+                break;
+            }
+            if let Some(slot) = all.get_mut(before) {
+                *slot = b;
+            }
+            if let Some(slot) = all.get_mut(at) {
+                *slot = a;
+            }
+            at = before;
+        }
+    }
+}
