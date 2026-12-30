@@ -1,0 +1,750 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! seg_rsync makes one folder like another on the same computer, and copies only what has changed.
+//!
+//!     seg_rsync photos/ backup/                       # what is in photos, into backup
+//!     seg_rsync photos backup                         # the folder itself, as backup/photos
+//!     seg_rsync -n --delete photos/ backup/           # what would change, and change nothing
+//!     seg_rsync --delete --exclude '*.tmp' --exclude /cache photos/ backup/
+//!
+//! It copies folders and files with their times and modes. A file is copied if its size or its time differs. The new
+//! contents go into a file `.seg_rsync-000` beside the old one and take its name when they are complete, so nobody ever sees
+//! half a file. With `--delete`, what is only in the copy goes, except names that `--exclude` leaves out.
+//!
+//! Symbolic links, devices, pipes and sockets are not copied. It names each one that it leaves out and then exits with 2.
+//! Owners, extended attributes and access lists aren't copied either, and a copy never gets the set-user-ID and
+//! set-group-ID bits, since it may have another owner. Hard links become files of their own. It knows no network yet.
+//!
+//! Give it a copy where nobody else can write. Someone who can could put a link in the place of a new file just before
+//! its mode is set.
+//!
+//! It exits with 0 if the copy is complete, with 1 if something failed, with 2 if it only left out links and the like, and
+//! with 3 if it was called wrongly.
+//!
+//! What is proved: it never panics, and makes no system calls but those it lists. Apart from the two folders of the command
+//! line, whatever it opens, makes, renames, deletes or changes is one entry of a folder that is open already: no such call
+//! has a path with a `/` or a `..` in it. It opens no symbolic link in these folders, and writes only to files that it
+//! has just made. That these folders lie in the two that you named is not part of the claim.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod system;
+
+ghost { from Rattle.archive_names.specs use IsInOrder };
+ghost { from Rattle.archive_names.types use Entry as TheEntry };
+
+use archive_names::{Entry, fit};
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Slot, Takes};
+use mirror::{Facts, Kind, Pattern, excluded, is_extra, is_name, is_same, is_same_time, mode_of_copy, needs_copy};
+use system::{EEXIST, ENOENT, How, PART, write_all};
+
+/// The copy is complete.
+const FINE: u8 = 0;
+const FAILED: u8 = 1;
+/// Nothing failed, but something was left out that can't be copied.
+const LEFT_OUT: u8 = 2;
+/// It was called wrongly.
+const USAGE: u8 = 3;
+
+/// How deep folders may lie in each other. Each takes two descriptors, and Linux gives a program 1024 at first.
+const DEEPEST: usize = 400;
+/// How many names a new file may try, if others have been left behind.
+const NEW_NAMES: usize = 1000;
+
+const HELP: usize = 0;
+const DRY_RUN: usize = 2;
+const VERBOSE: usize = 3;
+const DELETE: usize = 4;
+const EXCLUDE: usize = 5;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-a", b"--archive"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"copy folders, times and modes, which it always does" },
+    Opt { names: &[b"-n", b"--dry-run"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"show what would change, and change nothing" },
+    Opt { names: &[b"-v", b"--verbose"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"show what changes" },
+    Opt { names: &[b"--delete"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"delete what is only in DST" },
+    Opt { names: &[b"--exclude"], takes: Takes::Value(b"PATTERN"), check: Check::Any, required: false, repeats: true, stops: false, help: b"leave these names out, as in *.o, /top or folder/" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"SRC", check: Check::Any, required: true, repeats: false, help: b"the folder to copy; with a / at the end, what is in it" },
+    Positional { name: b"DST", check: Check::Any, required: true, repeats: false, help: b"the folder to copy it into, made if it isn't there" },
+];
+
+const COMMAND: Command = Command {
+    program: b"seg_rsync",
+    summary: b"Makes one folder like another, and copies only what has changed.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"seg_rsync --help",
+};
+
+#[derive(Drop)]
+struct Run {
+    dry: bool,
+    tells: bool,
+    delete: bool,
+    patterns: Vec<Pattern>,
+    /// The two folders of the command line. The second isn't there yet in a dry run that would make it.
+    original: Facts,
+    copy: Option<Facts>,
+    /// Where it is, from the top of what is copied, for patterns and messages.
+    path: Vec<u8>,
+    failed: bool,
+    left_out: bool,
+}
+
+/// Writes a line with a path in it, in one piece. A byte that a terminal would obey is shown as `\#` and its number in
+/// octal.
+fn say(fd: u32, before: &[u8], path: &[u8], after: &[u8])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line: Vec<u8> = Vec::new();
+    let mut whole = line.try_extend_from_copies(before).is_ok();
+    for &byte in path {
+        if byte < 32 || byte == 127 {
+            let shown = [b'\\', b'#', b'0' + byte / 64, b'0' + byte / 8 % 8, b'0' + byte % 8];
+            whole = whole && line.try_extend_from_copies(&shown).is_ok();
+        } else {
+            whole = whole && line.try_push(byte).is_ok();
+        }
+    }
+    whole = whole && line.try_extend_from_copies(after).is_ok() && line.try_push(b'\n').is_ok();
+    if whole {
+        let _ = write_all(fd, line.as_slice());
+    } else {
+        let _ = write_all(fd, b"(no memory for a line)\n");
+    }
+}
+
+/// Notes a failure and goes on.
+fn fail(job: &mut Run, what: &[u8])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    job.failed = true;
+    say(2, b"seg_rsync: ", job.path.as_slice(), what);
+}
+
+fn leave_out(job: &mut Run, what: &[u8])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    job.left_out = true;
+    say(2, b"seg_rsync: ", job.path.as_slice(), what);
+}
+
+/// Says that the path changes, if that was asked for.
+fn tell(job: &Run, before: &[u8], after: &[u8])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if job.tells {
+        say(1, before, job.path.as_slice(), after);
+    }
+}
+
+/// Goes to an entry of the folder that the path names. Returns how long the path was, for `leave`.
+fn enter(job: &mut Run, name: &[u8]) -> Option<usize> {
+    let before = job.path.len();
+    if (before > 0 && job.path.try_push(b'/').is_err()) || job.path.try_extend_from_copies(name).is_err() {
+        job.path.truncate(before);
+        return None;
+    }
+    Some(before)
+}
+
+/// The names as entries in order. The sort is what makes `is_extra` right, so it is made here and nowhere else.
+fn in_order(names: &[Vec<u8>]) -> Option<Vec<Entry<'_>>>
+    ensures { (it : List TheEntry) → result ≡ Some it → IsInOrder it }
+{
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    for index in 0..names.len() {
+        if entries.try_push(Entry { path: names[index].as_slice(), is_folder: true, index }).is_err() {
+            return None;
+        }
+    }
+    // Whether a name comes twice doesn't matter: Linux may list one again that is renamed meanwhile.
+    let _ = fit(entries.as_mut_slice());
+    Some(entries)
+}
+
+/// Deletes an entry of the copy with all that is in it, except what the patterns leave out and the original itself.
+/// Returns whether it is gone, or would be.
+fn delete(job: &mut Run, folder: u32, name: &[u8], depth: usize) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(before) = enter(job, name) else {
+        fail(job, b": no memory for a longer path");
+        return false;
+    };
+    let gone = delete_here(job, folder, name, depth);
+    job.path.truncate(before);
+    gone
+}
+
+fn delete_here(job: &mut Run, folder: u32, name: &[u8], depth: usize) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let known = match system::look(folder, name) {
+        Ok(known) => known,
+        Err(_) => {
+            fail(job, b": can't see what this is, so it stays");
+            return false;
+        }
+    };
+    let is_folder = known.kind == Kind::Folder;
+    if excluded(job.patterns.as_slice(), job.path.as_slice(), is_folder) {
+        return false;
+    }
+    if is_folder {
+        if is_same(&known, &job.original) {
+            leave_out(job, b": this is the folder that is copied, so it stays");
+            return false;
+        }
+        if depth >= DEEPEST {
+            fail(job, b": too deep, so it stays");
+            return false;
+        }
+        // To take entries out of a folder, its owner needs all rights to it.
+        let is_shut = !job.dry && known.mode / 64 % 8 != 7;
+        if is_shut {
+            let _ = system::set_mode(folder, name, known.mode % 64 + 448);
+        }
+        let Ok(inner) = system::open(folder, name, How::Folder) else {
+            fail(job, b": can't open this folder, so it stays");
+            return false;
+        };
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let listed = system::list(inner, &mut names);
+        let mut empty = listed;
+        if !listed {
+            fail(job, b": can't list this folder, so it stays");
+        } else {
+            for index in 0..names.len() {
+                if index < names.len() {
+                    let gone = delete(job, inner, names[index].as_slice(), depth + 1);
+                    empty = empty && gone;
+                }
+            }
+        }
+        if !empty && is_shut && !system::dress_folder(inner, &known, false, Some(known.mode % 4096)) {
+            fail(job, b": can't give this folder its mode back");
+        }
+        system::close(inner);
+        if !empty {
+            return false;
+        }
+    }
+    tell(job, b"deleting ", if is_folder { b"/" } else { b"" });
+    if job.dry || system::remove(folder, name, is_folder) {
+        return true;
+    }
+    fail(job, b": can't delete this");
+    false
+}
+
+/// Copies what is in one folder into another. Without `to`, which is so in a dry run, it only says what is new.
+fn copy_all(job: &mut Run, from: u32, to: Option<u32>, depth: usize)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    if !system::list(from, &mut names) {
+        // Without the whole list, nothing may be deleted.
+        fail(job, b": can't list this folder of the original");
+        return;
+    }
+    let Some(entries) = in_order(names.as_slice()) else {
+        fail(job, b": no memory for this folder's list");
+        return;
+    };
+    if job.delete {
+        if let Some(to) = to {
+            delete_extra(job, entries.as_slice(), to, depth);
+        }
+    }
+    for index in 0..entries.len() {
+        if index < entries.len() {
+            let name = entries[index].path;
+            match enter(job, name) {
+                Some(before) => {
+                    copy_entry(job, from, to, name, depth);
+                    job.path.truncate(before);
+                }
+                None => fail(job, b": no memory for a longer path"),
+            }
+        }
+    }
+}
+
+/// Deletes the entries of the copy that the original doesn't have.
+fn delete_extra(job: &mut Run, original: &[Entry], to: u32, depth: usize)
+    requires { IsInOrder original.now }
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    if !system::list(to, &mut names) {
+        fail(job, b": can't list this folder of the copy, so nothing is deleted in it");
+        return;
+    }
+    let Some(there) = in_order(names.as_slice()) else {
+        fail(job, b": no memory for this folder's list");
+        return;
+    };
+    for index in 0..there.len() {
+        if index < there.len() {
+            let name = there[index].path;
+            if is_extra(original, name) {
+                let _ = delete(job, to, name, depth);
+            }
+        }
+    }
+}
+
+/// Copies the entry that the path names, if it has changed.
+fn copy_entry(job: &mut Run, from: u32, to: Option<u32>, name: &[u8], depth: usize)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let known = match system::look(from, name) {
+        Ok(known) => known,
+        Err(_) => {
+            fail(job, b": can't see what this is");
+            return;
+        }
+    };
+    if excluded(job.patterns.as_slice(), job.path.as_slice(), known.kind == Kind::Folder) {
+        return;
+    }
+    match known.kind {
+        Kind::Other => leave_out(job, b": not a file or a folder, so it isn't copied"),
+        Kind::File => {
+            let Some(old) = old_of(job, to, name) else { return };
+            copy_file(job, from, to, name, &known, old, depth);
+        }
+        Kind::Folder => {
+            let Ok(inner) = system::open(from, name, How::Folder) else {
+                fail(job, b": can't open this folder of the original");
+                return;
+            };
+            copy_folder(job, inner, &known, to, name, depth);
+            system::close(inner);
+        }
+    }
+}
+
+/// What the copy has under this name: `Some(None)` if nothing. `None` is a failure, which it has noted.
+fn old_of(job: &mut Run, to: Option<u32>, name: &[u8]) -> Option<Option<Facts>>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(to) = to else { return Some(None) };
+    match system::look(to, name) {
+        Ok(known) => Some(Some(known)),
+        Err(error) => {
+            if error == ENOENT {
+                return Some(None);
+            }
+            fail(job, b": can't see what the copy has here");
+            None
+        }
+    }
+}
+
+fn copy_file(job: &mut Run, from: u32, to: Option<u32>, name: &[u8], known: &Facts, old: Option<Facts>, depth: usize)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mode = mode_of_copy(known.mode);
+    if let Some(old) = old {
+        if old.kind == Kind::Folder {
+            let Some(to) = to else { return };
+            if !job.delete {
+                fail(job, b": the copy has a folder here, which only --delete takes away");
+                return;
+            }
+            if !delete_here(job, to, name, depth) {
+                fail(job, b": the copy has a folder here, and something in it stays");
+                return;
+            }
+        }
+        if old.kind == Kind::File && !needs_copy(known, &old) {
+            if old.mode != mode {
+                tell(job, b"", b"");
+                let Some(to) = to else { return };
+                if !job.dry && !system::set_mode(to, name, mode) {
+                    fail(job, b": can't set the mode of the copy");
+                }
+            }
+            return;
+        }
+    }
+    tell(job, b"", b"");
+    if job.dry {
+        return;
+    }
+    let Some(to) = to else { return };
+    let Ok(source) = system::open(from, name, How::Read) else {
+        fail(job, b": can't open this file");
+        return;
+    };
+    copy_open(job, source, to, name);
+    system::close(source);
+}
+
+/// The name of a new file, until its contents are complete.
+fn new_name(number: usize) -> [u8; 14] {
+    let digit = |n: usize| -> u8 { b'0' + (n % 10) as u8 };
+    [
+        b'.', b's', b'e', b'g', b'_', b'r', b's', b'y', b'n', b'c', b'-', digit(number / 100), digit(number / 10),
+        digit(number),
+    ]
+}
+
+/// Copies an open file: its contents into a new file, then its time and mode, and at last its name.
+fn copy_open(job: &mut Run, source: u32, to: u32, name: &[u8])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // It may be another one by now.
+    let known = match system::facts_of(source) {
+        Some(known) => known,
+        None => {
+            fail(job, b": can't see what this is");
+            return;
+        }
+    };
+    if known.kind != Kind::File {
+        fail(job, b": this was a file a moment ago");
+        return;
+    }
+    'names: for number in 0..NEW_NAMES {
+        let new = new_name(number);
+        match system::open(to, &new, How::Make) {
+            Ok(target) => {
+                let copied = copy_bytes(source, target);
+                system::close(target);
+                if !copied {
+                    let _ = system::remove(to, &new, false);
+                    fail(job, b": can't copy the contents");
+                    return;
+                }
+                if system::set_time(to, &new, &known)
+                    && system::set_mode(to, &new, mode_of_copy(known.mode))
+                    && system::rename(to, &new, name)
+                {
+                    return;
+                }
+                let _ = system::remove(to, &new, false);
+                fail(job, b": can't put the copy in its place");
+                return;
+            }
+            Err(error) => {
+                if error != EEXIST {
+                    fail(job, b": can't make a file in the copy");
+                    return;
+                }
+            }
+        }
+    }
+    fail(job, b": too many files .seg_rsync-* are in this folder of the copy");
+}
+
+fn copy_bytes(source: u32, target: u32) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut part = [0u8; PART];
+    // 2 ^ 48 parts are more than a file can have.
+    'parts: for _k in 0..1u64 << 48 {
+        let Some(n) = system::read_part(source, &mut part) else { return false };
+        if n == 0 {
+            return true;
+        }
+        let Some(bytes) = part.get(..n) else { return false };
+        if !write_all(target, bytes) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Copies an open folder of the original, `inner`, to this name.
+fn copy_folder(job: &mut Run, inner: u32, known: &Facts, to: Option<u32>, name: &[u8], depth: usize)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(copy) = &job.copy {
+        if is_same(known, copy) {
+            leave_out(job, b": this is the copy itself, so it isn't copied");
+            return;
+        }
+    }
+    if depth >= DEEPEST {
+        fail(job, b": too deep");
+        return;
+    }
+    let Some(old) = old_of(job, to, name) else { return };
+    let mode = mode_of_copy(known.mode);
+    let is_there = match old {
+        Some(old) => old.kind == Kind::Folder,
+        None => false,
+    };
+    let differs = match old {
+        Some(old) => !is_there || old.mode != mode || !is_same_time(known, &old),
+        None => true,
+    };
+    if differs {
+        tell(job, b"", b"/");
+    }
+    let mut target = None;
+    if let Some(to) = to {
+        if !job.dry && !is_there {
+            if old.is_some() && !system::remove(to, name, false) {
+                fail(job, b": can't delete what the copy has here");
+                return;
+            }
+            if !system::make_folder(to, name) {
+                fail(job, b": can't make this folder");
+                return;
+            }
+        }
+        if is_there || !job.dry {
+            // The owner needs all rights to a folder while it is filled.
+            if let Some(old) = old {
+                if is_there && !job.dry && old.mode / 64 % 8 != 7 {
+                    let _ = system::set_mode(to, name, mode % 64 + 448);
+                }
+            }
+            let Ok(opened) = system::open(to, name, How::Folder) else {
+                fail(job, b": can't open this folder of the copy");
+                return;
+            };
+            target = Some(opened);
+        }
+    }
+    copy_all(job, inner, target, depth + 1);
+    if let Some(target) = target {
+        if !job.dry {
+            finish(job, target, known);
+        }
+        system::close(target);
+    }
+}
+
+/// Gives a folder of the copy its time and mode, once all in it is done, since each new entry changes its time.
+fn finish(job: &mut Run, target: u32, known: &Facts)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mode = mode_of_copy(known.mode);
+    let Some(now) = system::facts_of(target) else {
+        fail(job, b": can't see what this folder of the copy is");
+        return;
+    };
+    if !system::dress_folder(target, known, !is_same_time(known, &now), if now.mode != mode { Some(mode) } else { None }) {
+        fail(job, b": can't set the time and mode of this folder of the copy");
+    }
+}
+
+/// The name of the folder itself in a path of the command line, if the folder itself is meant and not what is in it.
+fn own_name(path: &[u8]) -> Option<&[u8]> {
+    let mut start = 0;
+    for k in 0..path.len() {
+        if path[k] == b'/' {
+            start = k + 1;
+        }
+    }
+    let name = path.get(start..)?;
+    if is_name(name) { Some(name) } else { None }
+}
+
+fn complain(what: &[u8], path: &[u8], after: &[u8]) -> u8
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    say(2, what, path, after);
+    FAILED
+}
+
+fn copy(source: &[u8], target: &[u8], dry: bool, tells: bool, delete: bool, patterns: Vec<Pattern>) -> u8
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Ok(from) = system::open_top(source) else {
+        return complain(b"seg_rsync: can't open the folder ", source, b"");
+    };
+    let Some(original) = system::facts_of(from) else {
+        return complain(b"seg_rsync: can't see what this is: ", source, b"");
+    };
+    let own = own_name(source);
+    let mut to = None;
+    let mut is_new = false;
+    match system::open_top(target) {
+        Ok(opened) => to = Some(opened),
+        Err(error) => {
+            if error != ENOENT {
+                return complain(b"seg_rsync: can't open the folder ", target, b"");
+            }
+            is_new = true;
+            if !dry {
+                // 0777 less the umask, or 0700 until it has the original's.
+                if !system::make_top(target, if own.is_some() { 0x1ff } else { 0x1c0 }) {
+                    return complain(b"seg_rsync: can't make the folder ", target, b"");
+                }
+                let Ok(opened) = system::open_top(target) else {
+                    return complain(b"seg_rsync: can't open the folder ", target, b"");
+                };
+                to = Some(opened);
+            }
+        }
+    }
+    let copy = match to {
+        Some(to) => system::facts_of(to),
+        None => None,
+    };
+    if to.is_some() && copy.is_none() {
+        return complain(b"seg_rsync: can't see what this is: ", target, b"");
+    }
+    if let Some(copy) = &copy {
+        if is_same(&original, copy) {
+            return complain(b"seg_rsync: both are the same folder: ", source, b"");
+        }
+    }
+    let mut job =
+        Run { dry, tells, delete, patterns, original, copy, path: Vec::new(), failed: false, left_out: false };
+    match own {
+        Some(name) => {
+            if enter(&mut job, name).is_none() {
+                return complain(b"seg_rsync: no memory for ", source, b"");
+            }
+            if !excluded(job.patterns.as_slice(), job.path.as_slice(), true) {
+                copy_folder(&mut job, from, &original, to, name, 0);
+            }
+        }
+        None => {
+            let differs = match &job.copy {
+                Some(copy) => is_new || copy.mode != mode_of_copy(original.mode) || !is_same_time(&original, copy),
+                None => true,
+            };
+            if differs {
+                tell(&job, b".", b"/");
+            }
+            // The owner needs all rights to it while it is filled, as `copy_folder` does for those in it.
+            if let (Some(to), Some(copy)) = (to, &job.copy) {
+                if !dry && copy.mode / 64 % 8 != 7 {
+                    let _ = system::dress_folder(to, &original, false, Some(copy.mode % 64 + 448));
+                }
+            }
+            copy_all(&mut job, from, to, 0);
+            if let Some(to) = to {
+                if !dry {
+                    finish(&mut job, to, &original);
+                }
+            }
+        }
+    }
+    if job.failed {
+        FAILED
+    } else if job.left_out {
+        LEFT_OUT
+    } else {
+        FINE
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 4096];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            write_all(2, &text[..n]);
+            return USAGE;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return USAGE };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            write_all(2, &text[..n]);
+            return USAGE;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        write_all(1, &text[..n]);
+        return FINE;
+    }
+    let mut patterns: Vec<Pattern> = Vec::new();
+    for k in 0..args::ARGS_MOST {
+        let Some(found) = m.get(k) else { break };
+        if let Slot::Option(EXCLUDE) = found.slot {
+            match Pattern::read(found.value) {
+                Ok(pattern) => {
+                    if patterns.try_push(pattern).is_err() {
+                        say(2, b"seg_rsync: no memory for the pattern ", found.value, b"");
+                        return FAILED;
+                    }
+                }
+                Err(problem) => {
+                    say(2, b"seg_rsync: can't use the pattern '", found.value, why(problem));
+                    return USAGE;
+                }
+            }
+        }
+    }
+    let (Some(source), Some(target)) = (m.positional(0), m.positional(1)) else { return USAGE };
+    if source.is_empty() || target.is_empty() {
+        write_all(2, b"seg_rsync: SRC and DST can't be empty\n");
+        return USAGE;
+    }
+    if has_host(source) || has_host(target) {
+        write_all(2, b"seg_rsync: it can't copy to or from another computer yet. For a folder with a colon, write ./ first\n");
+        return USAGE;
+    }
+    let dry = m.has(DRY_RUN);
+    copy(source, target, dry, dry || m.has(VERBOSE), m.has(DELETE), patterns)
+}
+
+/// Whether rsync would take this as `HOST:PATH` or `rsync://HOST/PATH`: a colon comes before any `/`.
+fn has_host(path: &[u8]) -> bool {
+    for &byte in path {
+        if byte == b'/' {
+            return false;
+        }
+        if byte == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+fn why(problem: mirror::Problem) -> &'static [u8] {
+    match problem {
+        mirror::Problem::Memory => b"': there is no memory for it",
+        mirror::Problem::Empty => b"': it names nothing",
+        mirror::Problem::TooLong => b"': it is longer than 1023 bytes",
+        mirror::Problem::LastBackslash => b"': nothing comes after its last \\",
+        mirror::Problem::Set => b"': it can't read sets such as [a-z]. For the byte itself, write \\[",
+        mirror::Problem::Stars => b"': it can't read ***. Write ** for what is in a folder, or the folder's name with a / after it",
+        mirror::Problem::Rule => b"': rules that begin with + or - aren't read, only patterns",
+    }
+}
