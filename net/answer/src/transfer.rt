@@ -1,0 +1,180 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Transfers of a zone (RFC 5936), and the NOTIFY that tells a secondary to ask for one (RFC 1996). The zone goes out whole,
+//! which RFC 1995 allows as the answer to IXFR too, unless the client has it already.
+
+use dnssec::{Name, TYPE_SOA};
+use dnswire::HEADER_LEN;
+use zone::{compare_names, Zone};
+
+use crate::ask::TYPE_IXFR;
+use crate::write::{begin, end, put_record, At, Head};
+use crate::{Asked, FORMERR, NOERROR, NOTAUTH, REFUSED};
+
+/// How long a message of a transfer gets, unless one record is longer. Names can only be pointed to in the first 16384 bytes.
+const MESSAGE_MOST: usize = 16384;
+
+/// A transfer under way: which records are still to come.
+#[derive(Clone, Copy, Drop)]
+pub struct Transfer {
+    /// The zone's SOA record.
+    soa: usize,
+    /// The next: 0 is the SOA record, `k` + 1 the zone's record `k`, and one after those the SOA record again.
+    next: usize,
+    /// Where it ends.
+    end: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Begun {
+    Sends(Transfer),
+    /// The response code to refuse it with.
+    Refused(u16),
+}
+
+fn soa_of(zone: &Zone) -> Option<usize> {
+    for k in 0..zone.len() {
+        let rr = zone.get(k)?;
+        if rr.kind == TYPE_SOA && compare_names(rr.owner, zone.origin()) == 0 {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// The serial number in an SOA record's data, whose names start at `at`.
+fn serial(msg: &[u8], at: usize) -> Option<u32> {
+    let p = dnswire::skip_name(msg, dnswire::skip_name(msg, at)?)?;
+    let s = msg.get(p..p.checked_add(4)?)?;
+    Some(u32::from_be_bytes([*s.get(0)?, *s.get(1)?, *s.get(2)?, *s.get(3)?]))
+}
+
+/// The serial number that an IXFR query says the client has.
+fn has(query: &[u8], asked: &Asked) -> Option<u32> {
+    let h = dnswire::header(query)?;
+    let mut at = asked.question_end;
+    for _ in 0..h.answers {
+        at = dnswire::record(query, at)?.end;
+    }
+    if h.authority == 0 {
+        return None;
+    }
+    let r = dnswire::record(query, at)?;
+    if r.kind != TYPE_SOA {
+        return None;
+    }
+    serial(query, r.data)
+}
+
+/// Begins the transfer that `asked` asks for (`Asked::is_transfer`) of a zone the client may have. Over UDP only IXFR is
+/// answered, with the SOA record alone: the client then asks over TCP if it wants the zone (RFC 1995 section 2).
+pub fn transfer(zone: Option<&Zone>, asked: &Asked, query: &[u8], stream: bool) -> Begun {
+    let Some(zone) = zone else { return Begun::Refused(NOTAUTH) };
+    if compare_names(zone.origin(), asked.name.wire()) != 0 {
+        return Begun::Refused(NOTAUTH);
+    }
+    let Some(soa) = soa_of(zone) else { return Begun::Refused(NOTAUTH) };
+    let whole = Transfer { soa, next: 0, end: zone.len().saturating_add(2) };
+    let alone = Transfer { soa, next: 0, end: 1 };
+    if asked.kind != TYPE_IXFR {
+        return if stream { Begun::Sends(whole) } else { Begun::Refused(REFUSED) };
+    }
+    let Some(theirs) = has(query, asked) else { return Begun::Refused(FORMERR) };
+    let Some(rr) = zone.get(soa) else { return Begun::Refused(NOTAUTH) };
+    let Some(ours) = serial(rr.data, 0) else { return Begun::Refused(NOTAUTH) };
+    // Serial numbers go round (RFC 1982): theirs is ours or later.
+    if !stream || theirs.wrapping_sub(ours) < 0x8000_0000 {
+        return Begun::Sends(alone);
+    }
+    Begun::Sends(whole)
+}
+
+impl Transfer {
+    /// Whether no message was made yet. Only the first has an OPT record.
+    pub fn is_first(&self) -> bool {
+        self.next == 0
+    }
+
+    /// The next message, in at most `room` bytes of `out`: its length, and the rest of the transfer, if there is more. Only
+    /// the first has the question, and OPT if the query had it. `None` if a record fits in no message.
+    pub fn message(&self, zone: &Zone, asked: &Asked, query: &[u8], room: usize, out: &mut [u8]) -> Option<(usize, Option<Transfer>)> {
+        let short = if room < MESSAGE_MOST { room } else { MESSAGE_MOST };
+        match self.fill(zone, asked, query, short, out) {
+            Some(made) => Some(made),
+            None => self.fill(zone, asked, query, room, out),
+        }
+    }
+
+    fn fill(&self, zone: &Zone, asked: &Asked, query: &[u8], room: usize, out: &mut [u8]) -> Option<(usize, Option<Transfer>)> {
+        let mut asked = *asked;
+        if self.next > 0 {
+            asked.question_end = HEADER_LEN;
+            asked.name = Name::root();
+            asked.edns = None;
+        }
+        let mut m = begin(&asked, query, room, out)?;
+        let mut count: usize = 0;
+        let mut rest = *self;
+        for next in self.next..self.end {
+            let last = zone.len().saturating_add(1);
+            let k = if next == 0 || next == last { self.soa } else { next.saturating_sub(1) };
+            rest.next = next;
+            if k == self.soa && next != 0 && next != last {
+                continue;
+            }
+            let rr = zone.get(k)?;
+            let before = m;
+            if put_record(out, &mut m, &asked, rr.owner, rr.kind, rr.ttl, rr.data).is_none() {
+                if count == 0 {
+                    return None;
+                }
+                m = before;
+                let n = finish(&asked, &mut m, count, out)?;
+                return Some((n, Some(rest)));
+            }
+            count = count.saturating_add(1);
+        }
+        Some((finish(&asked, &mut m, count, out)?, None))
+    }
+}
+
+fn finish(asked: &Asked, m: &mut At, count: usize, out: &mut [u8]) -> Option<usize> {
+    end(asked, m, &Head { rcode: NOERROR, authoritative: true, truncated: false, counts: [count, 0, 0] }, out)
+}
+
+/// A NOTIFY for the zone, with its SOA record as a hint (RFC 1996 section 3.7), in `out`: its length, 0 if it doesn't fit.
+pub fn notice(zone: &Zone, id: u16, out: &mut [u8]) -> usize {
+    made(zone, id, out).unwrap_or(0)
+}
+
+fn made(zone: &Zone, id: u16, out: &mut [u8]) -> Option<usize> {
+    let origin = zone.origin();
+    // The question, as if it had come in a query: `end` turns it into a response, which this isn't.
+    let mut question = [0u8; HEADER_LEN + 255 + 4];
+    let name_end = HEADER_LEN.checked_add(origin.len())?;
+    let place = question.get_mut(HEADER_LEN..name_end)?;
+    for k in 0..origin.len() {
+        if k < place.len() {
+            place[k] = origin[k];
+        }
+    }
+    let question_end = name_end.checked_add(4)?;
+    let tail = question.get_mut(name_end..question_end)?;
+    *tail.get_mut(1)? = TYPE_SOA as u8;
+    *tail.get_mut(3)? = 1;
+    let (name, _) = Name::read(&question, HEADER_LEN)?;
+    // Opcode 4.
+    let asked = Asked { id, flags: 0x2000, rcode: NOERROR, question_end, name, kind: TYPE_SOA, class: 1, edns: None };
+    let mut m = begin(&asked, &question, 512, out)?;
+    let empty = m;
+    let rr = zone.get(soa_of(zone)?)?;
+    let mut count: usize = 1;
+    if put_record(out, &mut m, &asked, rr.owner, rr.kind, rr.ttl, rr.data).is_none() {
+        m = empty;
+        count = 0;
+    }
+    let n = finish(&asked, &mut m, count, out)?;
+    *out.get_mut(2)? &= 0x7f;
+    Some(n)
+}
