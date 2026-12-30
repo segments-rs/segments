@@ -1,0 +1,390 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ntpcheck asks several time servers how far this machine's clock is off, and says within what bounds.
+//!
+//!     ntpcheck                                        # three public servers
+//!     ntpcheck --within 100 time.cloudflare.com ptbtime1.ptb.de nts.netnod.se
+//!     ntpcheck --root lab.pem time.lab.test@192.0.2.1:4460
+//!     ntpcheck --offset | sudo timeset                # and then set the clock
+//!
+//! The servers prove who they are (Network Time Security, RFC 8915): each has a certificate for its name, and seals its
+//! answers with keys from a TLS connection. Without `--plain`, no answer counts that isn't sealed, and ntpcheck never
+//! falls back by itself, since falling back is what an attacker would like it to do.
+//!
+//! Each server's answer gives a span that the clock's error is in if that server is right. What more than half of the
+//! servers agree on is the result, so one wrong server of three can't change it.
+//!
+//! It exits with 0 if the clock is within the limit, with 1 if it certainly isn't, with 2 if that can't be told, and
+//! with 3 if it was called wrongly. It can't set the clock: none of the calls that do are in its allowlist.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Check, Command, Matches, NoCustom, Opt, Positional, Problem, Slot, Takes};
+use dnsclient::{print_number, say, write_all, STDOUT};
+use ntp::{common, holding, nanoseconds, Span, SAME, SECOND};
+use ntpclient::{best, target, trusted, width, words, How, Seen, Target, Trouble};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+/// The most servers.
+const MOST: usize = 16;
+/// The servers without any given: Cloudflare's, and those of Germany's and Sweden's national time.
+const SERVERS: [&[u8]; 3] = [b"time.cloudflare.com", b"ptbtime1.ptb.de", b"nts.netnod.se"];
+
+const HELP: usize = 0;
+const JSON: usize = 1;
+const PLAIN: usize = 2;
+const WITHIN: usize = 3;
+const ROOT: usize = 4;
+const SAMPLES: usize = 5;
+const TIMEOUT: usize = 6;
+const V6: usize = 7;
+const OFFSET: usize = 8;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-j", b"--json"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"write one JSON object" },
+    Opt { names: &[b"--plain"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"ask in plain NTP, whose answers anybody on the way can forge" },
+    Opt { names: &[b"-w", b"--within"], takes: Takes::Value(b"MILLISECONDS"), check: Check::Number { least: 1, most: 86400000 }, required: false, repeats: false, stops: false, help: b"how far the clock may be off (default 1000)" },
+    Opt { names: &[b"-r", b"--root"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the root certificates to trust, in PEM (default: the system's)" },
+    Opt { names: &[b"-n", b"--samples"], takes: Takes::Value(b"COUNT"), check: Check::Number { least: 1, most: 8 }, required: false, repeats: false, stops: false, help: b"how often to ask each server (default 4); the narrowest answer counts" },
+    Opt { names: &[b"-t", b"--timeout"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 1, most: 60 }, required: false, repeats: false, stops: false, help: b"how long to wait for each answer (default 3)" },
+    Opt { names: &[b"-6"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"look up IPv6 addresses only" },
+    Opt { names: &[b"--offset"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"write only the line that timeset reads" },
+];
+
+const POSITIONALS: &[Positional] =
+    &[Positional { name: b"SERVER", check: Check::Any, required: false, repeats: true, help: b"NAME, NAME:PORT, NAME@ADDRESS or NAME@ADDRESS:PORT, to skip the lookup; the port is the key exchange's, or with --plain the time server's" }];
+
+const COMMAND: Command = Command {
+    program: b"ntpcheck",
+    summary: b"Asks several time servers how far this machine's clock is off, and says within what bounds.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"ntpcheck --help",
+};
+
+fn number_of(m: &Matches<'_>, option: usize, default: u64, most: u64) -> u64
+    ensures { default ≤ most → result ≤ most }
+{
+    match m.value(option) {
+        Some(v) => match args::number(v) {
+            Some(n) => if n == 0 || n > most { default } else { n },
+            None => default,
+        },
+        None => default,
+    }
+}
+
+fn put(text: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(STDOUT, text);
+}
+
+/// A length of time in units of 2^-32 seconds: `0.123 ms`, or from ten seconds on `12.345 s`.
+fn put_time(units: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let long = units >= 10 * SECOND;
+    let thousandths = nanoseconds(units) / if long { 1_000_000 } else { 1000 };
+    put_thousandths(thousandths);
+    put(if long { b" s".as_slice() } else { b" ms".as_slice() });
+}
+
+/// A number with three decimals, from its thousandths.
+fn put_thousandths(n: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = print_number(STDOUT, n / 1000);
+    let digits = [b'.', b'0' + (n / 100 % 10) as u8, b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8];
+    put(&digits);
+}
+
+/// Where this machine's clock is, if a right one has this offset from it: `0.123 ms slow`.
+fn put_offset(offset: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if offset >= SAME {
+        put_time(offset - SAME);
+        put(b" slow");
+    } else {
+        put_time(SAME - offset);
+        put(b" fast");
+    }
+}
+
+/// An offset in JSON, in milliseconds: what has to be added to this machine's clock.
+fn put_signed(offset: u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if offset < SAME {
+        put(b"-");
+        put_thousandths(nanoseconds(SAME - offset) / 1000);
+    } else {
+        put_thousandths(nanoseconds(offset - SAME) / 1000);
+    }
+}
+
+/// `the clock is 1.234 ms slow, give or take 6.000 ms`
+fn put_span(span: &Span)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    put(b"the clock is ");
+    put_offset(span.middle());
+    put(b", give or take ");
+    put_time(width(span) / 2);
+}
+
+/// The line that timeset reads: the bounds, the monotonic clock in nanoseconds, and how far the real-time clock is
+/// ahead of it, by which timeset sees whether somebody has set the clock since.
+fn put_line(span: &Span)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let (Some(real), Some(at)) = (ntpclient::reading(false), ntpclient::reading(true)) else { return };
+    put(b"ntpcheck-offset ");
+    let _ = print_number(STDOUT, span.low);
+    put(b" ");
+    let _ = print_number(STDOUT, span.high);
+    put(b" ");
+    let _ = print_number(STDOUT, at);
+    put(b" ");
+    let _ = print_number(STDOUT, real.wrapping_sub(at));
+    put(b"\n");
+}
+
+/// The reason why there is no time from a server, in whole.
+fn put_trouble(trouble: Trouble)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    put(words(trouble));
+    match trouble {
+        Trouble::Unreachable(failure) => put(dnsclient::reason_text(failure)),
+        Trouble::Silent(failure) => put(dnsclient::reason_text(failure)),
+        _ => {}
+    }
+}
+
+fn put_server(server: &Target<'_>, seen: &Seen, json: bool, first: bool)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if json {
+        put(if first { b"{\"server\":\"".as_slice() } else { b",{\"server\":\"".as_slice() });
+        put(server.name);
+        match seen {
+            Ok(s) => {
+                put(b"\",\"stratum\":");
+                let _ = print_number(STDOUT, s.header.stratum as u64);
+                put(b",\"away_ms\":");
+                put_thousandths(nanoseconds(s.away) / 1000);
+                put(b",\"low_ms\":");
+                put_signed(s.span.low);
+                put(b",\"high_ms\":");
+                put_signed(s.span.high);
+            }
+            Err(trouble) => {
+                put(b"\",\"error\":\"");
+                put_trouble(*trouble);
+                put(b"\"");
+            }
+        }
+        put(b"}");
+        return;
+    }
+    put(server.name);
+    match seen {
+        Ok(s) => {
+            put(b": ");
+            put_span(&s.span);
+            put(b" (stratum ");
+            let _ = print_number(STDOUT, s.header.stratum as u64);
+            put(b", ");
+            put_time(s.away);
+            put(b" away)\n");
+        }
+        Err(trouble) => {
+            put(b": no time, ");
+            put_trouble(*trouble);
+            put(b"\n");
+        }
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return 3;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 3 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            say(&text[..n]);
+            return 3;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let how = How {
+        plain: m.has(PLAIN),
+        v6: m.has(V6),
+        samples: number_of(&m, SAMPLES, 4, 8),
+        seconds: number_of(&m, TIMEOUT, 3, 60),
+    };
+    let limit = number_of(&m, WITHIN, 1000, 86_400_000);
+    let json = m.has(JSON);
+    let bare = m.has(OFFSET);
+
+    // Every name first, so that a typing error is found before anybody is asked.
+    let mut servers: [Option<Target<'static>>; MOST] = [None; MOST];
+    let mut asked: usize = 0;
+    for k in 0..args::ARGS_MOST {
+        let Some(found) = m.get(k) else { break };
+        if let Slot::Positional(_) = found.slot {
+            if asked >= MOST {
+                say(b"ntpcheck: at most 16 servers\n");
+                return 3;
+            }
+            let Some(server) = target(found.value) else {
+                say(b"ntpcheck: this is no server: ");
+                say(found.value);
+                say(b"\n");
+                return 3;
+            };
+            servers[asked] = Some(server);
+            asked += 1;
+        }
+    }
+    if asked == 0 {
+        for name in SERVERS {
+            if asked < MOST {
+                servers[asked] = target(name);
+                asked += 1;
+            }
+        }
+    }
+    let mut roots: Vec<u8> = Vec::new();
+    if !how.plain && !trusted(m.value(ROOT), &mut roots) {
+        say(b"ntpcheck: no root certificates to trust: --root names a PEM file that has some\n");
+        return 3;
+    }
+
+    let mut spans = [Span { low: 0, high: 0 }; MOST];
+    let mut told: usize = 0;
+    if json && !bare {
+        put(b"{\"servers\":[");
+    }
+    for k in 0..MOST {
+        if let Some(server) = &servers[k] {
+            let seen = best(server, &how, &roots);
+            if !bare {
+                put_server(server, &seen, json, k == 0);
+            }
+            if let Ok(s) = seen {
+                if told < MOST {
+                    spans[told] = s.span;
+                    told += 1;
+                }
+            }
+        }
+    }
+    let spans = match spans.get(..told) {
+        Some(s) => s,
+        None => return 2,
+    };
+    // More than half of the servers that were asked have to agree, not only of those that answered.
+    let agreed = common(spans, asked / 2 + 1);
+    let within = limit * SECOND / 1000;
+    let verdict: u8 = match agreed {
+        Some(s) => {
+            if s.low >= SAME - within && s.high <= SAME + within {
+                0
+            } else if s.high < SAME - within || s.low > SAME + within {
+                1
+            } else {
+                2
+            }
+        }
+        None => 2,
+    };
+    if bare {
+        if let Some(s) = &agreed {
+            put_line(s);
+        }
+        return verdict;
+    }
+    if json {
+        put(b"]");
+        if let Some(s) = &agreed {
+            put(b",\"agree\":");
+            let _ = print_number(STDOUT, holding(s.middle(), spans) as u64);
+            put(b",\"low_ms\":");
+            put_signed(s.low);
+            put(b",\"high_ms\":");
+            put_signed(s.high);
+        }
+        put(b",\"within_ms\":");
+        let _ = print_number(STDOUT, limit);
+        put(b",\"verdict\":");
+        put(match verdict {
+            0 => b"\"within\"}\n".as_slice(),
+            1 => b"\"off\"}\n".as_slice(),
+            _ => b"\"unknown\"}\n".as_slice(),
+        });
+        return verdict;
+    }
+    match &agreed {
+        Some(s) => {
+            let _ = print_number(STDOUT, holding(s.middle(), spans) as u64);
+            put(b" of ");
+            let _ = print_number(STDOUT, asked as u64);
+            put(b" agree: ");
+            put_span(s);
+            put(match verdict {
+                0 => b". That is within ".as_slice(),
+                1 => b". That is more than ".as_slice(),
+                _ => b". That may or may not be within ".as_slice(),
+            });
+            let _ = print_number(STDOUT, limit);
+            put(b" ms.\n");
+        }
+        None => {
+            put(b"No more than half of the ");
+            let _ = print_number(STDOUT, asked as u64);
+            put(b" agree on a time, so this says nothing about the clock.\n");
+        }
+    }
+    if asked < 3 {
+        put(b"With fewer than three servers, one that is wrong isn't found out.\n");
+    }
+    verdict
+}
