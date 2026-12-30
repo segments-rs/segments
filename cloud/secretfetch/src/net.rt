@@ -1,0 +1,434 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! One HTTP request on a connection of its own: by TLS 1.3 to a server found by DNS, or plainly to a metadata server.
+
+use std::os::linux as sys;
+use super::{files, say, write_all};
+use cloud_secrets::aws;
+use dns::{answers, query, Refusal, A};
+use http_reader::{Reader, Step as Found};
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// The longest body of an answer: a secret of 64 KiB fits, written in JSON.
+const BODY_MOST: usize = 524288;
+/// How many addresses of a server are tried.
+const ADDRESSES: usize = 4;
+
+/// What to connect to.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum To {
+    /// A DNS server.
+    Dns,
+    /// Port 443.
+    Web,
+    /// Port 8200, where OpenBao and Vault listen.
+    Bao,
+    /// The metadata server of Google Cloud and of EC2.
+    Machine,
+    /// Those of ECS and of EKS Pod Identity.
+    Ecs,
+    Eks,
+}
+
+/// An answer: its status and its body.
+#[derive(Drop)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Seconds since 1970 by the real-time clock.
+pub fn now() -> u64
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+fn drop_socket(fd: u32)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    unsafe {
+        sys::close(fd);
+    }
+}
+
+/// A struct sockaddr_in goes to connect: AF_INET, the port big-endian, and the address. The ports, and the addresses of the
+/// metadata servers, are fixed here, and the trace claim proves that no other is ever used.
+fn connect_to(fd: u32, to: To, a: &[u8; 4]) -> isize
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    match to {
+        To::Dns => {
+            let place = [2u8, 0, 0x00, 0x35, a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::connect(fd, Some(&place), 16)
+        }
+        To::Web => {
+            let place = [2u8, 0, 0x01, 0xbb, a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::connect(fd, Some(&place), 16)
+        }
+        To::Bao => {
+            let place = [2u8, 0, 0x20, 0x08, a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::connect(fd, Some(&place), 16)
+        }
+        To::Machine => {
+            let place = [2u8, 0, 0x00, 0x50, 169, 254, 169, 254, 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::connect(fd, Some(&place), 16)
+        }
+        To::Ecs => {
+            let place = [2u8, 0, 0x00, 0x50, 169, 254, 170, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::connect(fd, Some(&place), 16)
+        }
+        To::Eks => {
+            let place = [2u8, 0, 0x00, 0x50, 169, 254, 170, 23, 0, 0, 0, 0, 0, 0, 0, 0];
+            sys::connect(fd, Some(&place), 16)
+        }
+    }
+}
+
+/// A connected socket with a time limit for each call: UDP for DNS with 3 seconds, else TCP with 10.
+fn connected(to: To, address: &[u8; 4]) -> Option<u32>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let is_dns = to == To::Dns;
+    let fd = if is_dns { sys::socket(2, 0x80002, 17) } else { sys::socket(2, 0x80001, 6) };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let timeout = [if is_dns { 3u8 } else { 10 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    if connect_to(fd, to, address) != 0 {
+        drop_socket(fd);
+        return None;
+    }
+    Some(fd)
+}
+
+/// "a.b.c.d", with spaces and tabs around it.
+fn ipv4(text: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut part: usize = 0;
+    for piece in text.trim_ascii().split(|c| *c == b'.') {
+        let mut value: usize = 0;
+        if piece.is_empty() || piece.len() > 3 {
+            return None;
+        }
+        for &c in piece {
+            if c < b'0' || c > b'9' || value > 255 {
+                return None;
+            }
+            value = value * 10 + (c - b'0') as usize;
+        }
+        if value > 255 {
+            return None;
+        }
+        *out.get_mut(part)? = value as u8;
+        part += 1;
+    }
+    if part == 4 { Some(out) } else { None }
+}
+
+/// The first nameserver with an IPv4 address in the text of /etc/resolv.conf.
+fn nameserver(text: &[u8]) -> Option<[u8; 4]> {
+    for line in text.split(|c| *c == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"nameserver") {
+            if let Some(address) = ipv4(rest) {
+                return Some(address);
+            }
+        }
+    }
+    None
+}
+
+/// Fills these bytes at random, and says whether it could.
+fn draw(random: &mut [u8]) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    !random.is_empty() && sys::getrandom(random, 0) == random.len() as isize
+}
+
+/// The addresses of a host, asked of the machine's DNS server up to three times.
+fn lookup(host: &[u8]) -> Option<dns::Addresses>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(text) = files::read(b"/etc/resolv.conf", 65536) else {
+        say(&[b"can't read /etc/resolv.conf"]);
+        return None;
+    };
+    let Some(server) = nameserver(&text) else {
+        say(&[b"there is no IPv4 nameserver in /etc/resolv.conf"]);
+        return None;
+    };
+    for _ in 0..3 {
+        let mut random = [0u8; 2];
+        if !draw(&mut random) {
+            break;
+        }
+        let id = u16::from_le_bytes(random);
+        let mut q = [0u8; 300];
+        let Some(n) = query(&mut q, id, host, A) else { break };
+        let Some(asked) = q.get(..n) else { break };
+        let Some(fd) = connected(To::Dns, &server) else { continue };
+        let mut found = None;
+        let mut is_final = false;
+        if sys::write(fd, asked) == n as isize {
+            // Messages that don't answer the query are passed over.
+            'answers: for _ in 0..8 {
+                let mut a = [0u8; 4096];
+                let got = sys::read(fd, &mut a);
+                if got <= 0 {
+                    break 'answers;
+                }
+                let Some(message) = a.get(..got as usize) else { break 'answers };
+                match answers(message, id, host, A) {
+                    Ok(addresses) => {
+                        found = Some(addresses);
+                        break 'answers;
+                    }
+                    Err(Refusal::NoAddress) => {
+                        is_final = true;
+                        break 'answers;
+                    }
+                    Err(Refusal::Malformed) => {}
+                    Err(_) => break 'answers,
+                }
+            }
+        }
+        drop_socket(fd);
+        if found.is_some() {
+            return found;
+        }
+        if is_final {
+            break;
+        }
+    }
+    say(&[b"DNS has no IPv4 address for ", host]);
+    None
+}
+
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(fd, &mut buf[got..]);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the server, header included.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST]) -> Option<usize>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, &mut record[..5]) {
+        return None;
+    }
+    let len = (record[3] as usize) * 256 + record[4] as usize;
+    if len > RECORD_MOST - 5 || !read_exact(fd, &mut record[5..5 + len]) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// Whether an answer goes on after some of its bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Fed {
+    More,
+    Whole,
+    Refused,
+}
+
+/// Reads the next bytes of an answer, and adds what they have of its body.
+fn feed(reader: &mut Reader, input: &[u8], body: &mut Vec<u8>) -> Fed {
+    let mut at: usize = 0;
+    loop {
+        match reader.read(input, at) {
+            Found::Head(n) => at = n,
+            Found::Body(from, to) => {
+                let Some(piece) = input.get(from..to) else { return Fed::Refused };
+                if piece.len() > BODY_MOST || body.len() > BODY_MOST - piece.len() || body.try_extend_from_copies(piece).is_err() {
+                    return Fed::Refused;
+                }
+                at = to;
+            }
+            Found::Done(_) => return Fed::Whole,
+            Found::Bad(_) => return Fed::Refused,
+            Found::More => return Fed::More,
+        }
+    }
+}
+
+/// Opens TLS over a socket, and says so if the server is refused.
+fn handshake(fd: u32, host: &[u8], roots: &[u8]) -> Option<Client>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; RANDOM_LEN];
+    if !draw(&mut random) {
+        return None;
+    }
+    let mut tls = Client::web(&random, now());
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let n = tls.start(host, &mut out)?;
+    if !write_all(fd, &out[..n]) {
+        return None;
+    }
+    while !tls.is_open() {
+        let Some(r) = read_record(fd, &mut record) else {
+            say(&[host, b" ended the connection during TLS's handshake"]);
+            return None;
+        };
+        match tls.receive_with(record.get(..r)?, roots, &mut out, &mut data) {
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w)?) {
+                    return None;
+                }
+            }
+            Step::Nothing => {}
+            Step::Fatal(w) => {
+                write_all(fd, out.get(..w)?);
+                let code = tls.alert;
+                // From bad_certificate to certificate_unknown, and unknown_ca.
+                if (code >= 42 && code <= 46) || code == 48 {
+                    say(&[b"the certificate of ", host, b" isn't trusted. Is its root in `roots`, and the clock right?"]);
+                } else {
+                    say(&[b"the TLS of ", host, b" was refused"]);
+                }
+                return None;
+            }
+            _ => {
+                say(&[host, b" refused TLS 1.3"]);
+                return None;
+            }
+        }
+    }
+    Some(tls)
+}
+
+/// Sends a request over TLS, and reads its answer.
+fn talk(fd: u32, host: &[u8], roots: &[u8], request: &[u8]) -> Option<Answer>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut tls = handshake(fd, host, roots)?;
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    for piece in request.chunks(PLAIN) {
+        let n = tls.send(piece, &mut out)?;
+        if !write_all(fd, &out[..n]) {
+            return None;
+        }
+    }
+    let mut reader = Reader::new(false);
+    let mut body = Vec::new();
+    loop {
+        let r = read_record(fd, &mut record)?;
+        match tls.receive(record.get(..r)?, &mut out, &mut data) {
+            Step::Data(n) => match feed(&mut reader, data.get(..n)?, &mut body) {
+                Fed::More => {}
+                Fed::Whole => return Some(Answer { status: reader.status(), body }),
+                Fed::Refused => return None,
+            },
+            Step::Write(w) => {
+                if !write_all(fd, out.get(..w)?) {
+                    return None;
+                }
+            }
+            Step::Nothing => {}
+            Step::Closed => return if reader.closed(true) { Some(Answer { status: reader.status(), body }) } else { None },
+            Step::Fatal(_) => return None,
+        }
+    }
+}
+
+/// Sends a request to a server by TLS, at port 443 or at 8200 (`To::Bao`), and gives its answer.
+pub fn ask(to: To, host: &[u8], roots: &[u8], request: &[u8]) -> Option<Answer>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let addresses = lookup(host)?;
+    for (i, b) in addresses.bytes.iter().enumerate() {
+        if i >= addresses.count || i >= ADDRESSES {
+            break;
+        }
+        if let Some(fd) = connected(to, &[b[0], b[1], b[2], b[3]]) {
+            let answer = talk(fd, host, roots, request);
+            drop_socket(fd);
+            if answer.is_none() {
+                say(&[b"no whole answer came from ", host]);
+            }
+            return answer;
+        }
+    }
+    say(&[b"can't connect to ", host]);
+    None
+}
+
+/// Sends a request to a metadata server, and gives its answer. These servers have no TLS: only the machine itself, or its
+/// cloud, can be there.
+pub fn ask_metadata(to: To, request: &[u8]) -> Option<Answer>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    // `connected` has these addresses itself.
+    let Some(fd) = connected(to, &aws::EC2) else {
+        say(&[b"there is no metadata server here. Outside of the cloud, name a file in `credentials`"]);
+        return None;
+    };
+    let mut answer = None;
+    if write_all(fd, request) {
+        let mut reader = Reader::new(false);
+        let mut body = Vec::new();
+        let mut data = [0u8; 16384];
+        'reading: loop {
+            let n = sys::read(fd, &mut data);
+            if n < 0 {
+                break 'reading;
+            }
+            if n == 0 {
+                if reader.closed(true) {
+                    answer = Some(Answer { status: reader.status(), body });
+                }
+                break 'reading;
+            }
+            let Some(input) = data.get(..n as usize) else { break 'reading };
+            match feed(&mut reader, input, &mut body) {
+                Fed::More => {}
+                Fed::Whole => {
+                    answer = Some(Answer { status: reader.status(), body });
+                    break 'reading;
+                }
+                Fed::Refused => break 'reading,
+            }
+        }
+    }
+    drop_socket(fd);
+    if answer.is_none() {
+        say(&[b"no whole answer came from the metadata server"]);
+    }
+    answer
+}

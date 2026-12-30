@@ -1,0 +1,338 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Signing in to each service, and asking it for the secrets.
+
+use super::{files, net, say};
+use super::config::{Config, From, Secret};
+use super::net::{Answer, To};
+use cloud_secrets::{aws, google, vault, Fault, REQUEST_MOST};
+
+/// The longest file with a token, with keys or with a credential.
+const CREDENTIAL_MOST: usize = 65536;
+/// Where Kubernetes puts the token of a pod's service account.
+const POD_TOKEN: &[u8] = b"/var/run/secrets/kubernetes.io/serviceaccount/token";
+/// The one server of EKS Pod Identity, as `AWS_CONTAINER_CREDENTIALS_FULL_URI` has it.
+const EKS_URL: &[u8] = b"http://169.254.170.23/v1/credentials";
+
+/// Why there is no secret. What happened is already said.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Failed {
+    /// It may work after some seconds.
+    ForNow,
+    /// It won't work until something is changed.
+    Final,
+}
+
+/// What proves to a service who asks.
+#[derive(Drop)]
+enum Session {
+    Google(Vec<u8>),
+    /// The keys, and the region of a secret whose name doesn't have one.
+    Aws(aws::Keys, Vec<u8>),
+    /// The token, and whether it was made by signing in here, so that it is to be revoked at the end.
+    Vault(Vec<u8>, bool),
+}
+
+/// Says what is wrong with something.
+fn fault(what: &[u8], why: Fault) -> Failed
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(&[what, b": ", why.text()]);
+    Failed::Final
+}
+
+/// The body of a good answer. Else it says the status and the service's own word for the reason, but nothing else of the answer.
+fn good(answer: Option<Answer>, what: &[u8]) -> Result<Vec<u8>, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(answer) = answer else { return Err(Failed::ForNow) };
+    let status = answer.status;
+    if status == 200 {
+        return Ok(answer.body);
+    }
+    let digits = [b'0' + (status / 100 % 10) as u8, b'0' + (status / 10 % 10) as u8, b'0' + (status % 10) as u8];
+    match cloud_secrets::reason(&answer.body) {
+        Some(word) => say(&[what, b": the answer is ", &digits, b", ", &word]),
+        None => say(&[what, b": the answer is ", &digits]),
+    }
+    if status == 429 || (status >= 500 && status < 600) { Err(Failed::ForNow) } else { Err(Failed::Final) }
+}
+
+/// A file with a token or a credential, without the line ending that an editor puts after it.
+fn credential(path: &[u8]) -> Result<Vec<u8>, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(text) = files::read(path, CREDENTIAL_MOST) else {
+        say(&[b"can't read ", path]);
+        return Err(Failed::Final);
+    };
+    let mut out = text;
+    let n = out.trim_ascii_end().len();
+    out.truncate(n);
+    if out.is_empty() {
+        say(&[path, b" is empty"]);
+        return Err(Failed::Final);
+    }
+    Ok(out)
+}
+
+fn to_google(config: &Config, roots: &[u8]) -> Result<Session, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; REQUEST_MOST];
+    let answer = if config.credentials.is_empty() {
+        let n = match google::metadata_request(&mut out) {
+            Ok(n) => n,
+            Err(why) => return Err(fault(b"the metadata server", why)),
+        };
+        good(net::ask_metadata(To::Machine, &out[..n]), b"the metadata server")?
+    } else {
+        let file = credential(&config.credentials)?;
+        let n = match google::sign_in_request(&file, net::now(), &mut out) {
+            Ok(n) => n,
+            Err(why) => return Err(fault(&config.credentials, why)),
+        };
+        good(net::ask(To::Web, google::SIGN_IN_HOST, roots, &out[..n]), b"signing in to Google")?
+    };
+    match google::token(&answer) {
+        Ok(token) => Ok(Session::Google(token)),
+        Err(why) => Err(fault(b"signing in to Google", why)),
+    }
+}
+
+/// Asks EC2's metadata server for one thing, in a session.
+fn of_machine(session: &[u8], ask: aws::Ask) -> Result<Vec<u8>, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; REQUEST_MOST];
+    let n = match aws::metadata_request(session, ask, &mut out) {
+        Ok(n) => n,
+        Err(why) => return Err(fault(b"the metadata server", why)),
+    };
+    good(net::ask_metadata(To::Machine, &out[..n]), b"the metadata server")
+}
+
+fn machine_session() -> Result<Vec<u8>, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; REQUEST_MOST];
+    let n = match aws::session_request(&mut out) {
+        Ok(n) => n,
+        Err(why) => return Err(fault(b"the metadata server", why)),
+    };
+    good(net::ask_metadata(To::Machine, &out[..n]), b"the metadata server")
+}
+
+/// The keys of the container, if it is one of ECS or EKS that is given some.
+fn of_container() -> Option<Result<Vec<u8>, Failed>>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; REQUEST_MOST];
+    let what = b"the container's credentials";
+    if let Some(path) = std::env::var_bytes(b"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
+        return match aws::container_request(path, b"", &mut out) {
+            Ok(n) => Some(good(net::ask_metadata(To::Ecs, &out[..n]), what)),
+            Err(why) => Some(Err(fault(what, why))),
+        };
+    }
+    let url = std::env::var_bytes(b"AWS_CONTAINER_CREDENTIALS_FULL_URI")?;
+    let file = std::env::var_bytes(b"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")?;
+    if url != EKS_URL {
+        say(&[b"AWS_CONTAINER_CREDENTIALS_FULL_URI is not that of EKS Pod Identity, ", EKS_URL]);
+        return Some(Err(Failed::Final));
+    }
+    let token = match credential(file) {
+        Ok(token) => token,
+        Err(why) => return Some(Err(why)),
+    };
+    match aws::container_request(b"/v1/credentials", &token, &mut out) {
+        Ok(n) => Some(good(net::ask_metadata(To::Eks, &out[..n]), what)),
+        Err(why) => Some(Err(fault(what, why))),
+    }
+}
+
+fn to_aws(config: &Config) -> Result<Session, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut region = Vec::new();
+    let known = if config.region.is_empty() { std::env::var_bytes(b"AWS_REGION").unwrap_or(b"") } else { &config.region };
+    if region.try_extend_from_copies(known).is_err() {
+        return Err(fault(b"the region", Fault::NoMemory));
+    }
+    let mut needs_region = false;
+    for one in &config.secrets {
+        if region.is_empty() && aws::region_of(&one.name).is_none() {
+            needs_region = true;
+        }
+    }
+    let found = if config.credentials.is_empty() { of_container() } else { Some(credential(&config.credentials)) };
+    let mut session = Vec::new();
+    if found.is_none() || needs_region {
+        session = machine_session()?;
+    }
+    if needs_region {
+        region = of_machine(&session, aws::Ask::Region)?;
+    }
+    let answer = match found {
+        Some(answer) => answer?,
+        None => {
+            let role = of_machine(&session, aws::Ask::Role)?;
+            // One role, on a line of its own.
+            let name = role.trim_ascii_end();
+            of_machine(&session, aws::Ask::Keys(name))?
+        }
+    };
+    match aws::keys(&answer) {
+        Ok(keys) => Ok(Session::Aws(keys, region)),
+        Err(why) => Err(fault(b"the access keys", why)),
+    }
+}
+
+/// The server of OpenBao or Vault, and its port.
+fn bao(config: &Config) -> (vault::Server, To) {
+    let to = if config.place.len() == config.host.len() { To::Web } else { To::Bao };
+    (vault::Server { host: &config.place, namespace: &config.namespace }, to)
+}
+
+/// The text, or another one if it is empty.
+fn or<'a>(text: &'a [u8], other: &'a [u8]) -> &'a [u8] {
+    if text.is_empty() { other } else { text }
+}
+
+fn to_vault(config: &Config, roots: &[u8]) -> Result<Session, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !config.token_file.is_empty() {
+        return Ok(Session::Vault(credential(&config.token_file)?, false));
+    }
+    let (server, to) = bao(config);
+    let mut out = [0u8; REQUEST_MOST];
+    let what = b"signing in";
+    let written = if config.role.is_empty() {
+        let secret = credential(&config.secret_id_file)?;
+        vault::role_request(&server, or(&config.mount, b"approle"), &config.role_id, &secret, &mut out)
+    } else {
+        let token = credential(or(&config.jwt_file, POD_TOKEN))?;
+        vault::login_request(&server, or(&config.mount, b"kubernetes"), &config.role, &token, &mut out)
+    };
+    let n = match written {
+        Ok(n) => n,
+        Err(why) => return Err(fault(what, why)),
+    };
+    let answer = good(net::ask(to, &config.host, roots, &out[..n]), what)?;
+    match vault::token(&answer) {
+        Ok(token) => Ok(Session::Vault(token, true)),
+        Err(why) => Err(fault(what, why)),
+    }
+}
+
+/// Asks for one secret, and takes from the answer what the configuration asks for.
+fn one(config: &Config, secret: &Secret, session: &Session, roots: &[u8]) -> Result<Vec<u8>, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let name = secret.name.as_slice();
+    let mut out = [0u8; REQUEST_MOST];
+    let read = match session {
+        Session::Google(token) => {
+            let host = match google::host(name) {
+                Ok(host) => host,
+                Err(why) => return Err(fault(name, why)),
+            };
+            let n = match google::secret_request(name, token, &mut out) {
+                Ok(n) => n,
+                Err(why) => return Err(fault(name, why)),
+            };
+            google::secret(&good(net::ask(To::Web, &host, roots, &out[..n]), name)?)
+        }
+        Session::Aws(keys, region) => {
+            let region = aws::region_of(name).unwrap_or(region);
+            let host = match aws::host(region) {
+                Ok(host) => host,
+                Err(why) => return Err(fault(b"the region", why)),
+            };
+            let n = match aws::secret_request(region, keys, name, net::now(), &mut out) {
+                Ok(n) => n,
+                Err(why) => return Err(fault(name, why)),
+            };
+            aws::secret(&good(net::ask(To::Web, &host, roots, &out[..n]), name)?)
+        }
+        Session::Vault(token, _) => {
+            let (server, to) = bao(config);
+            let n = match vault::secret_request(&server, name, token, &mut out) {
+                Ok(n) => n,
+                Err(why) => return Err(fault(name, why)),
+            };
+            vault::secret(&good(net::ask(to, &config.host, roots, &out[..n]), name)?, &secret.field)
+        }
+    };
+    let whole = match read {
+        Ok(whole) => whole,
+        Err(why) => return Err(fault(name, why)),
+    };
+    let part = if secret.field.is_empty() || config.from == From::Vault {
+        whole
+    } else {
+        match cloud_secrets::field_of(&whole, &secret.field) {
+            Ok(part) => part,
+            Err(why) => return Err(fault(name, why)),
+        }
+    };
+    if !secret.base64 {
+        return Ok(part);
+    }
+    match cloud_secrets::from_base64(&part) {
+        Ok(bytes) => Ok(bytes),
+        Err(why) => Err(fault(name, why)),
+    }
+}
+
+/// Fetches all secrets, in the order of the configuration, trusting `roots`: certificates in DER, one after another.
+pub fn all(config: &Config, roots: &[u8]) -> Result<Vec<Vec<u8>>, Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let session = match config.from {
+        From::Google => to_google(config, roots)?,
+        From::Aws => to_aws(config)?,
+        From::Vault => to_vault(config, roots)?,
+    };
+    let mut found = Vec::new();
+    let mut result = Ok(());
+    'fetching: for secret in &config.secrets {
+        match one(config, secret, &session, roots) {
+            Ok(value) => {
+                if found.try_push(value).is_err() {
+                    result = Err(fault(&secret.name, Fault::NoMemory));
+                    break 'fetching;
+                }
+            }
+            Err(why) => {
+                result = Err(why);
+                break 'fetching;
+            }
+        }
+    }
+    if let Session::Vault(token, true) = &session {
+        // It would end by itself, but there is no reason to let it live longer. Whether that works changes nothing here.
+        let (server, to) = bao(config);
+        let mut out = [0u8; REQUEST_MOST];
+        if let Ok(n) = vault::revoke_request(&server, token, &mut out) {
+            net::ask(to, &config.host, roots, &out[..n]);
+        }
+    }
+    match result {
+        Ok(()) => Ok(found),
+        Err(why) => Err(why),
+    }
+}

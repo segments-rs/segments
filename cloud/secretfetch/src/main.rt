@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Fetches secrets, such as a server's TLS key and certificates, from Google Secret Manager, AWS Secrets Manager, OpenBao or
+//! Vault, and writes them to files in its working directory. README.md describes the configuration.
+//!
+//! A file is replaced only once all secrets are there, and only by a whole new one. So if the service can't be reached, or if
+//! what it has is no use, the servers keep what they had.
+//!
+//! The verdict includes what the program may do to the machine. Every file that it creates, changes or renames has a plain name
+//! in its working directory. It connects only to port 53, 443 or 8200, or to port 80 of the clouds' three metadata servers.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod config;
+mod files;
+mod net;
+mod sources;
+
+use std::os::linux as sys;
+use config::Config;
+use sources::Failed;
+
+/// The longest secret that is compared with the file that is there. Google and AWS take no more than 64 KiB.
+const SECRET_MOST: usize = 1048576;
+/// The longest list of root certificates: a Linux system's own is about 220 KB.
+const ROOTS_MOST: usize = 4194304;
+/// Where Linux systems keep the roots that they trust.
+const BUNDLES: [&[u8]; 3] = [b"/etc/ssl/certs/ca-certificates.crt", b"/etc/pki/tls/certs/ca-bundle.crt", b"/etc/ssl/cert.pem"];
+/// The seconds before the second attempt and before the third.
+const PAUSES: [u64; 2] = [2, 5];
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(fd, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// Writes one line to standard error: the program's name and these parts.
+fn say(parts: &[&[u8]])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = Vec::new();
+    let mut ok = line.try_extend_from_copies(b"secretfetch: ").is_ok();
+    for part in parts {
+        ok = ok && line.try_extend_from_copies(part).is_ok();
+    }
+    ok = ok && line.try_push(b'\n').is_ok();
+    write_all(2, if ok { &line } else { b"secretfetch: there is no memory left\n" });
+}
+
+fn pause(seconds: u64)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let s = seconds.to_le_bytes();
+    let time = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::nanosleep(Some(&time), None);
+}
+
+/// The certificates in a PEM text, in DER one after another.
+fn certificates(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve(text.len()).ok()?;
+    let mut left = text;
+    'blocks: for _ in 0..text.len() {
+        match pem::next(left) {
+            pem::Next::Block(block) => {
+                if block.label == b"CERTIFICATE" {
+                    pem::decode(block.body, &mut out).ok()?;
+                }
+                left = block.rest;
+            }
+            pem::Next::Broken => return None,
+            pem::Next::Nothing => break 'blocks,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The roots to trust: those in the file that the configuration names, or else the system's.
+fn roots(config: &Config) -> Option<Vec<u8>>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if !config.roots.is_empty() {
+        let found = match files::read(&config.roots, ROOTS_MOST) {
+            Some(text) => certificates(&text),
+            None => None,
+        };
+        if found.is_none() {
+            say(&[b"there are no certificates in ", &config.roots]);
+        }
+        return found;
+    }
+    for path in &BUNDLES {
+        if let Some(text) = files::read(path, ROOTS_MOST) {
+            if let Some(found) = certificates(&text) {
+                return Some(found);
+            }
+        }
+    }
+    say(&[b"the system has no root certificates. Install ca-certificates, or name a file in `roots`"]);
+    None
+}
+
+/// Whether a server could start with this: one private key, and a chain whose first certificate is for that key.
+fn is_tls(text: &[u8]) -> bool {
+    let Ok(identity) = tls_identity::read(text) else { return false };
+    if identity.keys.len() != 1 || identity.chain.is_empty() {
+        return false;
+    }
+    // No password is given, so none is tried.
+    let mut left = 0u64;
+    let Ok(file) = keyfile::open(text, None, None, &mut left) else { return false };
+    match file.facts.first() {
+        Some(key) => key.refused.is_none() && key.certificate == Some(0),
+        None => false,
+    }
+}
+
+/// Puts the secrets into their files, those that aren't there already. No file changes before all new ones are on the disk.
+fn store(config: &Config, found: &[Vec<u8>]) -> Result<(), Failed>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for (secret, value) in config.secrets.iter().zip(found) {
+        if value.is_empty() {
+            say(&[&secret.name, b" is empty, so nothing changes here"]);
+            return Err(Failed::Final);
+        }
+        if secret.tls && !is_tls(value) {
+            say(&[&secret.name, b" is not one private key with its own certificate first, so nothing changes here"]);
+            return Err(Failed::Final);
+        }
+    }
+    let mut changed: Vec<&[u8]> = Vec::new();
+    for (secret, value) in config.secrets.iter().zip(found) {
+        if let Some(old) = files::read(&secret.file, SECRET_MOST) {
+            if old == *value {
+                continue;
+            }
+        }
+        if changed.try_push(&secret.file).is_err() || !files::prepare(&secret.file, value) {
+            say(&[b"can't write ", &secret.file, b".new, so nothing changes here"]);
+            return Err(Failed::ForNow);
+        }
+    }
+    for name in &changed {
+        if !files::put_in_place(name) {
+            say(&[b"can't rename ", name, b".new"]);
+            return Err(Failed::ForNow);
+        }
+        say(&[name, b" is new"]);
+    }
+    Ok(())
+}
+
+/// Fetches and stores everything once, with up to three attempts.
+fn once(config: &Config) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(roots) = roots(config) else { return false };
+    let mut done: usize = 0;
+    loop {
+        let why = match sources::all(config, &roots) {
+            Ok(found) => match store(config, &found) {
+                Ok(()) => return true,
+                Err(why) => why,
+            },
+            Err(why) => why,
+        };
+        if why == Failed::Final {
+            return false;
+        }
+        let Some(seconds) = PAUSES.get(done) else { return false };
+        pause(*seconds);
+        done += 1;
+    }
+}
+
+/// `secretfetch CONFIG.json`. The exit status is 0 once every file has its secret, and 1 if not.
+fn main() -> u8
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    let (Some(path), None) = (arguments.next_bytes(), arguments.next_bytes()) else {
+        write_all(2, b"usage: secretfetch CONFIG.json\n");
+        return 1;
+    };
+    let Some(text) = files::read(path, 65536) else {
+        say(&[b"can't read ", path]);
+        return 1;
+    };
+    let config = match config::read(&text) {
+        Ok(config) => config,
+        Err(why) => {
+            say(&[path, b": ", why]);
+            return 1;
+        }
+    };
+    loop {
+        let ok = once(&config);
+        if config.every_minutes == 0 {
+            return if ok { 0 } else { 1 };
+        }
+        // After a failure the secrets that are there stay in use, and it tries again soon.
+        pause(if ok { config.every_minutes.saturating_mul(60) } else { 60 });
+    }
+}
