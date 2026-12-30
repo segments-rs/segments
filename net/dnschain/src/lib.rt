@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The DNSSEC chain of trust (RFC 4035 section 5): from the anchors down to a zone, and what an answer of that zone is
+//! worth. It asks nobody: `Chain` says which DS or DNSKEY set it needs next, and takes the message that has it.
+//!
+//! A signature that can't be checked never makes a zone count as unsigned, since anybody can put such a one in. Only the zone
+//! above can say so, by signed records: that there is no DS, or that all are of algorithms that nobody here knows.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_messages;
+#[cfg(test)]
+mod tests_rfc4035;
+#[cfg(test)]
+mod tests_rfc6672;
+#[cfg(test)]
+mod tests_rfc6840;
+
+use dnssec::{
+    anchored_within, count, judge_within, no_closer_within, no_name_within, no_type_within, walk, Fault, Lack, Name, Part, Work, TYPE_CNAME, TYPE_DNAME, TYPE_DS, TYPE_RRSIG,
+};
+use dnswire::{Record, CLASS_IN, HEADER_LEN};
+
+/// Why something is bogus.
+#[derive(Clone, Copy, Drop)]
+pub enum Why {
+    /// The signatures over a set of records don't do.
+    Set(Fault),
+    /// The proof that something doesn't exist doesn't do.
+    Denial(Lack),
+    /// No DS record vouches for the zone's keys: what the signature by the one that has a DS lacks, if there is one.
+    Keys(Option<Fault>),
+    /// The name isn't in the zone.
+    Outside,
+    /// The message can't be read to the end of its answers, or doesn't have one question.
+    Broken,
+    /// A CNAME record leads elsewhere than the DNAME record that it was made of.
+    Alias,
+}
+
+/// What a zone's answer to a question for the DS records of a name below it says.
+#[derive(Clone, Copy, Drop)]
+pub enum Below {
+    /// The name is a zone with DS records.
+    Zone,
+    /// It has some, but none of an algorithm and a digest that we can check: resolvers take the zone as unsigned.
+    Unknown,
+    /// It is a zone without, by proof, or may be one that an opt-out left out.
+    Unsigned,
+    /// There is no zone cut: what the name has is this zone's.
+    Inside,
+    /// There is no such name, nor any below it.
+    Nothing,
+    Bogus(Why),
+}
+
+/// What an answer is worth.
+#[derive(Clone, Copy, Drop)]
+pub enum Verdict {
+    /// Signed by the zone, or denied by it: AD may be set.
+    Secure,
+    /// Denied by an opt-out span, which leaves unsigned delegations open.
+    Insecure,
+    Bogus(Why),
+}
+
+/// Whether some DS record of `zone` is of an algorithm and a digest that we can check, and that may still be used.
+pub fn usable(ds: &[u8], zone: &Name) -> bool {
+    let mut records = walk(ds, Part::Answer);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if !dnssec::is_of(ds, &r, zone, TYPE_DS) {
+            continue;
+        }
+        let Some(d) = dnswire::data(ds, &r) else { continue };
+        let (Some(algorithm), Some(digest)) = (d.get(2), d.get(3)) else { continue };
+        if dnssec::checks(*algorithm) && dnssec::digests(*digest) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first DNAME record in the answer section that is above `name` and in `zone`, and its owner.
+pub fn moved(msg: &[u8], name: &Name, zone: &Name, work: &mut Work) -> Option<(Record, Name)>
+    ensures { elim result [ Some m ↦ specs.Above m.0 m.1 msg.now name.now | None ↦ ⊤ ] }
+{
+    if work.pay(1 + (msg.len() / 128 % 65536) as u32).is_err() {
+        return None;
+    }
+    let mut records = walk(msg, Part::Answer);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if r.kind != TYPE_DNAME {
+            continue;
+        }
+        let Some((owner, _)) = Name::read(msg, r.owner) else { continue };
+        if dnssec::is_of(msg, &r, &owner, TYPE_DNAME) && name.within(&owner) && owner.labels() < name.labels() && owner.within(zone) {
+            return Some((r, owner));
+        }
+    }
+    None
+}
+
+/// What `msg`, the answer of `zone` to a question for the DS records of `child`, says of `child`. The zone's keys are in
+/// `keys`, and are trusted.
+pub fn below(msg: &[u8], child: &Name, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Below
+    ensures { specs.Says result msg.now child.now zone.now keys.now now }
+{
+    if !child.within(zone) || child.labels() <= zone.labels() {
+        return Below::Bogus(Why::Outside);
+    }
+    if count(msg, Part::Answer, child, TYPE_DS) > 0 {
+        let j = judge_within(msg, Part::Answer, child, TYPE_DS, keys, zone, None, now, work);
+        if j.good == 0 {
+            return Below::Bogus(Why::Set(j.fault.unwrap_or(Fault::Unsigned)));
+        }
+        // DS records that a wildcard made are nobody's.
+        if j.wildcard {
+            return Below::Bogus(Why::Set(Fault::Labels));
+        }
+        return if usable(msg, child) { Below::Zone } else { Below::Unknown };
+    }
+    // An alias is no zone, and below a DNAME there is nothing.
+    if let Some((_, owner)) = moved(msg, child, zone, work) {
+        let j = judge_within(msg, Part::Answer, &owner, TYPE_DNAME, keys, zone, None, now, work);
+        return if j.good > 0 { Below::Nothing } else { Below::Bogus(Why::Set(j.fault.unwrap_or(Fault::Unsigned))) };
+    }
+    if count(msg, Part::Answer, child, TYPE_CNAME) > 0 {
+        let j = judge_within(msg, Part::Answer, child, TYPE_CNAME, keys, zone, None, now, work);
+        return if j.good > 0 { Below::Inside } else { Below::Bogus(Why::Set(j.fault.unwrap_or(Fault::Unsigned))) };
+    }
+    if msg.len() > 3 && msg[3] % 16 == 3 {
+        return match no_name_within(msg, child, zone, keys, now, work) {
+            Ok(p) => if p.opt_out { Below::Unsigned } else { Below::Nothing },
+            Err(lack) => Below::Bogus(Why::Denial(lack)),
+        };
+    }
+    match no_type_within(msg, child, TYPE_DS, zone, keys, now, work) {
+        Ok(p) => if p.cut || p.opt_out { Below::Unsigned } else { Below::Inside },
+        Err(lack) => Below::Bogus(Why::Denial(lack)),
+    }
+}
+
+// ---- What an answer is worth
+
+/// The records of `owner` and `kind` in a section of `msg`, which the zone of `keys` should have signed.
+pub fn answer(msg: &[u8], part: Part, owner: &Name, kind: u16, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Verdict
+    ensures { result ≡ types.Secure → specs.Answered msg.now owner.now kind zone.now keys.now now }
+{
+    if !owner.within(zone) {
+        return Verdict::Bogus(Why::Outside);
+    }
+    let j = judge_within(msg, part, owner, kind, keys, zone, None, now, work);
+    if j.good == 0 {
+        return Verdict::Bogus(Why::Set(j.fault.unwrap_or(Fault::Unsigned)));
+    }
+    if !j.wildcard {
+        return Verdict::Secure;
+    }
+    match no_closer_within(msg, owner, j.labels, zone, keys, now, work) {
+        Ok(p) => if p.opt_out { Verdict::Insecure } else { Verdict::Secure },
+        Err(lack) => Verdict::Bogus(Why::Denial(lack)),
+    }
+}
+
+/// Where a DNAME record in the answer section leads `name`, and what that is worth (RFC 6672 section 5.3.1). The record is signed. The
+/// CNAME record that the server made of it isn't: it may be missing, but if it is there, it has to say the same. `None` if there is no
+/// such record in the zone, or if the new name is too long.
+pub fn redirected(msg: &[u8], name: &Name, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Option<(Verdict, Name)>
+    ensures { elim result [ Some r ↦ r.0 ≡ types.Secure → specs.Redirected msg.now name.now r.1 zone.now keys.now now | None ↦ ⊤ ] }
+{
+    let (r, from) = moved(msg, name, zone, work)?;
+    let (target, _) = Name::read(msg, r.data)?;
+    let to = name.moved(&from, &target)?;
+    let mut verdict = answer(msg, Part::Answer, &from, TYPE_DNAME, zone, keys, now, work);
+    if !agrees(msg, name, &to) {
+        verdict = Verdict::Bogus(Why::Alias);
+    }
+    Some((verdict, to))
+}
+
+/// Whether each CNAME record of `name` in the answer section leads to `to`.
+fn agrees(msg: &[u8], name: &Name, to: &Name) -> bool {
+    let mut records = walk(msg, Part::Answer);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if dnssec::is_of(msg, &r, name, TYPE_CNAME) {
+            let Some((other, _)) = Name::read(msg, r.data) else { return false };
+            if !other.same(to) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// That `name` doesn't exist.
+pub fn no_name(msg: &[u8], name: &Name, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Verdict
+    ensures { result ≡ types.Secure → specs.Absent msg.now name.now zone.now keys.now now }
+{
+    match no_name_within(msg, name, zone, keys, now, work) {
+        Ok(p) => if p.opt_out { Verdict::Insecure } else { Verdict::Secure },
+        Err(lack) => Verdict::Bogus(Why::Denial(lack)),
+    }
+}
+
+/// That `name` has no records of `kind`.
+pub fn no_type(msg: &[u8], name: &Name, kind: u16, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Verdict
+    ensures { result ≡ types.Secure → specs.Lacking msg.now name.now kind zone.now keys.now now }
+{
+    match no_type_within(msg, name, kind, zone, keys, now, work) {
+        Ok(p) => if p.opt_out { Verdict::Insecure } else { Verdict::Secure },
+        Err(lack) => Verdict::Bogus(Why::Denial(lack)),
+    }
+}
+
+/// Whether an answer to a question for all types of `owner` (QTYPE=*) is good (RFC 6840 section 4.2): each set of records that
+/// it has of the name has to be. It need not have them all, and nothing says that it doesn't. `None` if it has no record of the
+/// name: then `no_name` has to prove that there is no such name, or `no_type`, with `dnssec::TYPE_ANY`, that it has no records.
+pub fn every(msg: &[u8], owner: &Name, zone: &Name, keys: &[u8], now: u32, work: &mut Work) -> Option<Verdict>
+    ensures { result ≡ Some types.Secure → specs.AllAnswered msg.now owner.now zone.now keys.now now }
+{
+    if two(msg, 4) != Some(1) {
+        return Some(Verdict::Bogus(Why::Broken));
+    }
+    let (Some(count), Some((_, question))) = (two(msg, 6), Name::read(msg, HEADER_LEN)) else { return Some(Verdict::Bogus(Why::Broken)) };
+    let Some(mut at) = question.checked_add(4) else { return Some(Verdict::Bogus(Why::Broken)) };
+    // The type that was looked at last. The records of a set come one after another.
+    let mut last: Option<u16> = None;
+    let mut open = false;
+    for _k in 0..count {
+        let Some(r) = dnswire::record(msg, at) else { return Some(Verdict::Bogus(Why::Broken)) };
+        let Some((name, _)) = Name::read(msg, at) else { return Some(Verdict::Bogus(Why::Broken)) };
+        at = r.end;
+        let again = match last {
+            Some(kind) => kind == r.kind,
+            None => false,
+        };
+        if r.class != CLASS_IN || r.kind == TYPE_RRSIG || again || !name.same(owner) {
+            continue;
+        }
+        match answer(msg, Part::Answer, owner, r.kind, zone, keys, now, work) {
+            Verdict::Secure => {}
+            Verdict::Insecure => open = true,
+            Verdict::Bogus(why) => return Some(Verdict::Bogus(why)),
+        }
+        last = Some(r.kind);
+    }
+    if last.is_none() {
+        None
+    } else if open {
+        Some(Verdict::Insecure)
+    } else {
+        Some(Verdict::Secure)
+    }
+}
+
+/// Two bytes of the message, as a number.
+fn two(msg: &[u8], at: usize) -> Option<u16>
+    ensures { elim result [ Some v ↦ v ≡ specs.word msg.now at | None ↦ ⊤ ] }
+{
+    let (a, b) = (msg.get(at)?, msg.get(at.checked_add(1)?)?);
+    Some(*a as u16 * 256 + *b as u16)
+}
+
+// ---- The walk down
+
+/// What the walk needs next.
+#[derive(Clone, Copy, Drop)]
+pub enum Need {
+    /// The DNSKEY set of `Chain::child`, for `heard_keys`.
+    Keys,
+    /// The answer of `Chain::zone` for the DS set of `Chain::child`, for `heard_ds`.
+    Ds,
+    /// Nothing.
+    Done(End),
+}
+
+/// How it ended.
+#[derive(Clone, Copy, Drop)]
+pub enum End {
+    /// `Chain::zone` is the zone that the name is in, and its keys are trusted.
+    Secure,
+    /// The name is below an unsigned delegation, or below no anchor.
+    Insecure,
+    /// It is in or below a zone that is signed only by what we can't check, which counts as unsigned (RFC 4035 section 5.2).
+    Unknown,
+    Bogus(Why),
+}
+
+impl End {
+    /// What two walks for one name are worth together, each from an anchor of its own, by the policy "Accept Any Success"
+    /// (RFC 6840 section 5.10 and appendix C.2): one that ends well is enough, and only if both end at something unsigned, the
+    /// name counts as that. With more anchors, take them one after another, from `End::Insecure` on.
+    pub fn or(self, other: End) -> End
+        ensures { specs.outcome result ≡ specs.either (specs.outcome self) (specs.outcome other) }
+    {
+        match (self, other) {
+            (End::Secure, _) => self,
+            (_, End::Secure) => other,
+            (End::Bogus(_), _) => self,
+            (_, End::Bogus(_)) => other,
+            // That a zone can't be checked says more than that it isn't signed.
+            (End::Unknown, _) => self,
+            _ => other,
+        }
+    }
+}
+
+/// The walk from an anchor down to the zone that has a name. The caller keeps the messages: the keys of `zone`, and the DS set
+/// that let it into `child`.
+#[derive(Clone, Copy, Drop)]
+pub struct Chain {
+    pub target: Name,
+    /// The last zone whose keys were found good.
+    pub zone: Name,
+    /// The name below it that is looked at.
+    pub child: Name,
+    pub need: Need,
+}
+
+impl Chain {
+    /// Starts at the zone `anchor`, whose DS set the caller trusts. For the DS records of a name, `target` is the name above it:
+    /// they are in the parent's zone.
+    pub fn start(anchor: &Name, target: &Name) -> Chain
+        ensures { result.child ≡ anchor.now }
+    {
+        let need = if target.within(anchor) { Need::Keys } else { Need::Done(End::Insecure) };
+        Chain { target: *target, zone: *anchor, child: *anchor, need }
+    }
+
+    /// On to the name one label longer than `from`, or to the end.
+    fn down(&mut self, from: usize)
+        ensures same { self.new.zone ≡ self.old.zone }
+        ensures { (self.new.need ≡ types.Ds) ⊎ (self.new.need ≡ types.Done types.Secure) }
+    {
+        let all = self.target.labels();
+        if all <= from {
+            self.need = Need::Done(End::Secure);
+        } else {
+            self.child = self.target.parent(all - from - 1);
+            self.need = Need::Ds;
+        }
+    }
+
+    /// Takes the DNSKEY set of `child`, with the DS set that let the walk into it, which is the anchors' at the start.
+    pub fn heard_keys(&mut self, ds: &[u8], keys: &[u8], now: u32, work: &mut Work)
+        ensures {
+            (times anchors : List ℕ) → specs.In now times → self.old.need ≡ types.Keys
+              → specs.Entering times anchors self.old.child ds.now → specs.Standing times anchors self.new keys.now
+        }
+    {
+        let Need::Keys = self.need else { return };
+        let a = anchored_within(ds, Part::Answer, keys, &self.child, now, work);
+        if a.signed == 0 {
+            self.need = Need::Done(End::Bogus(Why::Keys(a.fault)));
+            return;
+        }
+        self.zone = self.child;
+        self.down(self.zone.labels());
+    }
+
+    /// Takes the answer of `zone` for the DS set of `child`. `keys` are the zone's.
+    pub fn heard_ds(&mut self, keys: &[u8], ds: &[u8], now: u32, work: &mut Work)
+        ensures {
+            (times anchors : List ℕ) → specs.In now times → self.old.need ≡ types.Ds
+              → specs.Trusted times anchors self.old.zone keys.now → specs.Led times anchors self.old.child self.new keys.now ds.now now
+        }
+        ensures same { self.new.zone ≡ self.old.zone }
+    {
+        let Need::Ds = self.need else { return };
+        match below(ds, &self.child, &self.zone, keys, now, work) {
+            Below::Zone => self.need = Need::Keys,
+            Below::Unknown => self.need = Need::Done(End::Unknown),
+            Below::Unsigned => self.need = Need::Done(End::Insecure),
+            Below::Inside => self.down(self.child.labels()),
+            Below::Nothing => self.need = Need::Done(End::Secure),
+            Below::Bogus(why) => self.need = Need::Done(End::Bogus(why)),
+        }
+    }
+}
