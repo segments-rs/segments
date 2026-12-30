@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A DHCP client (RFC 2131): it gets an address from a server, keeps it for as long as the server lets it, and gives it back.
+//!
+//! It does no IO and has no clock: it is told what came and what time it is, and says what to send and when to be called again.
+//!
+//! Proved: `lease` never gives an address whose time is over. Only a server's answer to this client's own question, with the same
+//! number and for the same card, changes anything. A lease is renewed before it ends, and what is sent reads back as the message
+//! that RFC 2131 wants for that moment.
+//!
+//! How to use it:
+//!
+//! 1. Call `wake` when `due` says so. If it says `Send`, send `message`, from port 68 to port 67.
+//! 2. Give each packet that comes to port 68 to `receive`. If it says `AskNow`, send `message` to everybody. If it says `Settled`,
+//!    `lease` has the address.
+//! 3. Before you use a new address, ask with [arp](/s/arp)'s `probe` whether somebody else has it. If so, send what `decline`
+//!    gives.
+//! 4. Take the address off the card when `wake` says `Lost`, or `receive` says `Refused`.
+//!
+//! The random numbers are the caller's, and have to be hard to guess: they are all that keeps out answers of a stranger who can't
+//! see the questions. One who can see them can answer, too, since DHCP has no signatures.
+//!
+//! [dhcp_wire](/s/dhcp_wire) has the messages, and [dhcp6_client](/s/dhcp6_client) does the same for IPv6. Not here: asking for the
+//! last address again after a restart (INIT-REBOOT), choosing among several offers (the first one is taken), and a host's name.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use dhcp_wire::{Dhcp, Given};
+
+ghost { from Rattle.dhcp_wire.specs use read as heard };
+ghost { from native.List use drop, get_or };
+ghost { from native.Bool use eqb, ltb };
+
+/// Times are in microseconds.
+const SECOND: u64 = 1_000_000;
+
+/// The size of each message.
+pub const SIZE: usize = 300;
+
+/// How often a server that made an offer is asked for it.
+const TRIES: u8 = 4;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum State {
+    /// Nothing is asked until `due`.
+    Waiting,
+    /// Asked whether there is a server.
+    Selecting,
+    /// Asked the server for the address that it offered.
+    Requesting,
+    /// There is a lease, and nothing to do until `due`.
+    Bound,
+    /// There is a lease, and its server was asked for more time.
+    Renewing,
+    /// There is a lease, and all servers were asked for more time.
+    Rebinding,
+}
+
+/// An address, and what a station needs to use it.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Lease {
+    pub address: [u8; 4],
+    pub server: [u8; 4],
+    pub mask: Option<[u8; 4]>,
+    pub router: Option<[u8; 4]>,
+    pub names: [Option<[u8; 4]>; 3],
+    pub mtu: Option<u16>,
+    /// When to ask its server for more time, when to ask all, and when it ends. All ones: never.
+    pub renew: u64,
+    pub rebind: u64,
+    pub end: u64,
+}
+
+const NO_LEASE: Lease = Lease {
+    address: [0; 4],
+    server: [0; 4],
+    mask: None,
+    router: None,
+    names: [None; 3],
+    mtu: None,
+    renew: 0,
+    rebind: 0,
+    end: 0,
+};
+
+/// What to do now.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Act {
+    Nothing,
+    /// Send `message` to this server, or to everybody.
+    Send(Option<[u8; 4]>),
+    /// The lease is over. Stop using the address, and call `wake` again.
+    Lost,
+}
+
+/// What a message meant.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum News {
+    /// It wasn't for this client, or said nothing new.
+    Unrelated,
+    /// A server made an offer. Send `message` to everybody.
+    AskNow,
+    /// There is a lease, or it has more time.
+    Settled,
+    /// The server doesn't let this client have the address. Stop using it.
+    Refused,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Client {
+    card: [u8; 6],
+    state: State,
+    transaction: u32,
+    /// When the client began to look for a server, and how many seconds ago that was when it last asked.
+    began: u64,
+    seconds: u16,
+    /// When the server was asked. A lease counts from here.
+    asked: u64,
+    until: u64,
+    tries: u8,
+    lease: Lease,
+}
+
+/// How long to wait for an answer: 4 seconds, then twice as long each time up to 64, and up to a second more or less.
+fn pause(tries: u8, random: u32) -> u64
+    ensures { (3000000 ≤ result) × (result ≤ 65000000) }
+{
+    let base = if tries <= 1 {
+        4
+    } else if tries == 2 {
+        8
+    } else if tries == 3 {
+        16
+    } else if tries == 4 {
+        32
+    } else {
+        64
+    };
+    base * SECOND - SECOND + random as u64 % 2_000_001
+}
+
+/// After how many seconds of a lease to ask its server, and all servers: as the server says if that makes sense, or after a half
+/// and seven eighths.
+fn times(given: &Given, seconds: u32) -> (u32, u32)
+    ensures { (result.0 ≤ result.1) × (result.1 ≤ seconds) }
+{
+    let rebind = match given.rebind {
+        Some(it) if it <= seconds => it,
+        _ => (seconds as u64 * 7 / 8) as u32,
+    };
+    let renew = match given.renew {
+        Some(it) if it <= rebind => it,
+        _ => if seconds / 2 <= rebind { seconds / 2 } else { rebind },
+    };
+    (renew, rebind)
+}
+
+impl Client {
+    /// A client that asks at once. If many stations start together, wait for up to 10 seconds before.
+    pub fn new(card: &[u8; 6], now: u64) -> Client
+        ensures { result.state ≡ types.Waiting }
+    {
+        Client {
+            card: *card,
+            state: State::Waiting,
+            transaction: 0,
+            began: now,
+            seconds: 0,
+            asked: now,
+            until: now,
+            tries: 0,
+            lease: NO_LEASE,
+        }
+    }
+
+    pub fn state(&self) -> State
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+
+    /// The lease, if there is one now.
+    pub fn lease(&self, now: u64) -> Option<Lease>
+        ensures ends { elim result [ Some it ↦ (it ≡ self.now.lease) × (now < it.end) | None ↦ ⊤ ] }
+        ensures held { elim result [ Some _ ↦ specs.Holds self.now.state | None ↦ ⊤ ] }
+    {
+        let held = match self.state {
+            State::Bound | State::Renewing | State::Rebinding => true,
+            _ => false,
+        };
+        if held && now < self.lease.end { Some(self.lease) } else { None }
+    }
+
+    /// When to call `wake`. `None` if never, for a lease without an end or after `release`.
+    pub fn due(&self) -> Option<u64>
+        ensures { result ≡ cond (eqb self.now.until 18446744073709551615) None (Some self.now.until) }
+    {
+        if self.until == 0xffff_ffff_ffff_ffff { None } else { Some(self.until) }
+    }
+
+    /// Looks at the clock. `random` is a fresh random number.
+    pub fn wake(&mut self, now: u64, random: u32) -> Act
+        ensures early { now < self.old.until → (self.new ≡ self.old) × (result ≡ types.Nothing) }
+        ensures over {
+            self.old.until ≤ now → specs.Holds self.old.state → self.old.lease.end ≤ now
+            → (result ≡ types.Lost) × (self.new.state ≡ types.Waiting)
+        }
+        ensures same { (self.new.lease ≡ self.old.lease) × (self.new.card ≡ self.old.card) }
+        ensures later { specs.Holds self.new.state → now < self.old.until ⊎ (self.new.until ≤ self.new.lease.end) }
+    {
+        if now < self.until {
+            return Act::Nothing;
+        }
+        match self.state {
+            State::Waiting => self.begin(now, random),
+            State::Selecting => {
+                self.tries = self.tries.saturating_add(1);
+                let seconds = now.saturating_sub(self.began) / SECOND;
+                self.seconds = if seconds > 65535 { 65535 } else { seconds as u16 };
+                self.until = now.saturating_add(pause(self.tries, random));
+                Act::Send(None)
+            }
+            State::Requesting => {
+                if self.tries >= TRIES {
+                    return self.begin(now, random);
+                }
+                self.tries += 1;
+                self.until = now.saturating_add(pause(self.tries, random));
+                Act::Send(None)
+            }
+            _ => self.refresh(now, random),
+        }
+    }
+
+    /// Looks for a server.
+    fn begin(&mut self, now: u64, random: u32) -> Act
+        ensures { (self.new.state ≡ types.Selecting) × (self.new.lease ≡ self.old.lease) × (self.new.card ≡ self.old.card) }
+    {
+        self.state = State::Selecting;
+        self.transaction = random;
+        self.began = now;
+        self.seconds = 0;
+        self.tries = 1;
+        self.until = now.saturating_add(pause(1, random));
+        Act::Send(None)
+    }
+
+    /// Asks for more time, or gives the lease up at its end.
+    fn refresh(&mut self, now: u64, random: u32) -> Act
+        ensures over { self.old.lease.end ≤ now → (result ≡ types.Lost) × (self.new.state ≡ types.Waiting) }
+        ensures same { (self.new.lease ≡ self.old.lease) × (self.new.card ≡ self.old.card) }
+        ensures later { specs.Holds self.new.state → self.new.until ≤ self.new.lease.end }
+    {
+        let end = self.lease.end;
+        if now >= end {
+            self.state = State::Waiting;
+            self.until = now;
+            return Act::Lost;
+        }
+        let all = now >= self.lease.rebind;
+        let next = if all || self.lease.rebind > end { end } else { self.lease.rebind };
+        // Half of the time that is left, but not more often than each minute.
+        let half = (next - now) / 2;
+        let wait = if half < 60 * SECOND { 60 * SECOND } else { half };
+        self.until = if next - now < wait { next } else { now + wait };
+        self.transaction = random;
+        self.asked = now;
+        self.seconds = 0;
+        if all {
+            self.state = State::Rebinding;
+            Act::Send(None)
+        } else {
+            self.state = State::Renewing;
+            Act::Send(Some(self.lease.server))
+        }
+    }
+
+    /// Reads what came to port 68. `random` is a fresh random number.
+    pub fn receive(&mut self, message: &[u8], now: u64, random: u32) -> News
+        ensures unrelated { result ≡ types.Unrelated → self.new ≡ self.old }
+        ensures mine { result ≢ types.Unrelated → specs.Answers self.old (heard message.now) }
+        ensures settled { result ≡ types.Settled → self.new.state ≡ types.Bound }
+        ensures surer { specs.Holds self.new.state → specs.Holds self.old.state ⊎ (result ≡ types.Settled) }
+        ensures card { self.new.card ≡ self.old.card }
+        ensures later { result ≡ types.Settled → self.new.until ≤ self.new.lease.end }
+    {
+        let Some(it) = Dhcp::read(message) else {
+            return News::Unrelated;
+        };
+        if !it.reply || it.transaction != self.transaction || it.card != self.card {
+            return News::Unrelated;
+        }
+        let given = dhcp_wire::given(message);
+        match self.state {
+            State::Waiting | State::Bound => News::Unrelated,
+            State::Selecting => {
+                let Some(server) = given.server else {
+                    return News::Unrelated;
+                };
+                if given.kind != dhcp_wire::OFFER || !usable(&it.yours) {
+                    return News::Unrelated;
+                }
+                self.lease = Lease { address: it.yours, server, ..NO_LEASE };
+                self.state = State::Requesting;
+                self.asked = now;
+                self.tries = 1;
+                self.until = now.saturating_add(pause(1, random));
+                News::AskNow
+            }
+            State::Requesting => {
+                // Only the server that was chosen may answer.
+                if let Some(server) = given.server {
+                    if server != self.lease.server {
+                        return News::Unrelated;
+                    }
+                }
+                self.answer(&it, &given, now)
+            }
+            _ => self.answer(&it, &given, now),
+        }
+    }
+
+    /// A server's yes or no.
+    fn answer(&mut self, it: &Dhcp, given: &Given, now: u64) -> News
+        ensures unrelated { result ≡ types.Unrelated → self.new ≡ self.old }
+        ensures settled { result ≡ types.Settled → (self.new.state ≡ types.Bound) × (self.new.until ≤ self.new.lease.end) }
+        ensures surer { specs.Holds self.new.state → specs.Holds self.old.state ⊎ (result ≡ types.Settled) }
+        ensures card { self.new.card ≡ self.old.card }
+    {
+        if given.kind == dhcp_wire::NAK {
+            self.state = State::Waiting;
+            self.until = now.saturating_add(SECOND);
+            return News::Refused;
+        }
+        let Some(seconds) = given.lease else {
+            return News::Unrelated;
+        };
+        if given.kind != dhcp_wire::ACK || seconds == 0 || !usable(&it.yours) {
+            return News::Unrelated;
+        }
+        let server = match given.server {
+            Some(server) => server,
+            None => self.lease.server,
+        };
+        let (renew, rebind) = times(given, seconds);
+        let for_ever = seconds == 0xffff_ffff;
+        let after = |s: u32| if for_ever { 0xffff_ffff_ffff_ffff } else { self.asked.saturating_add(s as u64 * SECOND) };
+        self.lease = Lease {
+            address: it.yours,
+            server,
+            mask: given.mask,
+            router: given.router,
+            names: given.names,
+            mtu: given.mtu,
+            renew: after(renew),
+            rebind: after(rebind),
+            end: after(seconds),
+        };
+        self.state = State::Bound;
+        self.until = self.lease.renew;
+        News::Settled
+    }
+
+    /// The message to send now: see `Act::Send` and `News::AskNow`.
+    pub fn message(&self) -> [u8; 300]
+        ensures reads { heard result ≡ Some (specs.question self.now) }
+        ensures kind {
+            get_or result 242 0 ≡ elim self.now.state [ types.Selecting ↦ 1 | types.Waiting ↦ 1 | _ ↦ 3 ]
+        }
+    {
+        let none = [0, 0, 0, 0];
+        match self.state {
+            State::Waiting | State::Selecting => self.whole(&none, &asking(dhcp_wire::DISCOVER, &self.card, None)),
+            State::Requesting => {
+                let wanted = Some((self.lease.server, self.lease.address));
+                self.whole(&none, &asking(dhcp_wire::REQUEST, &self.card, wanted))
+            }
+            _ => self.whole(&self.lease.address, &asking(dhcp_wire::REQUEST, &self.card, None)),
+        }
+    }
+
+    fn whole(&self, client: &[u8; 4], options: &[u8; 60]) -> [u8; 300]
+        ensures reads { heard result ≡ Some (specs.said self.now client.now) }
+        ensures options { drop 240 result ≡ options.now }
+    {
+        let mut out = [0; 300];
+        out[240..].copy_from_slice(options);
+        let zero = [0, 0, 0, 0];
+        let head = Dhcp {
+            reply: false,
+            transaction: self.transaction,
+            seconds: self.seconds,
+            broadcast: false,
+            client: *client,
+            yours: zero,
+            next: zero,
+            relay: zero,
+            card: self.card,
+        };
+        head.write(&mut out);
+        out
+    }
+
+    /// Somebody else has the address. The message goes to everybody, and the client looks for another address after 10 seconds.
+    pub fn decline(&mut self, now: u64, random: u32) -> [u8; 300]
+        ensures { (self.new.state ≡ types.Waiting) × (self.new.card ≡ self.old.card) }
+        ensures kind { get_or result 242 0 ≡ 4 }
+    {
+        self.transaction = random;
+        self.seconds = 0;
+        self.state = State::Waiting;
+        self.until = now.saturating_add(10 * SECOND);
+        let lease = self.lease;
+        self.whole(&[0, 0, 0, 0], &leaving(dhcp_wire::DECLINE, &self.card, &lease.server, Some(lease.address)))
+    }
+
+    /// Gives the address back. The message goes to the lease's server, and the client does nothing more.
+    pub fn release(&mut self, random: u32) -> [u8; 300]
+        ensures { (self.new.state ≡ types.Waiting) × (self.new.until ≡ 18446744073709551615) }
+        ensures kind { get_or result 242 0 ≡ 7 }
+    {
+        self.transaction = random;
+        self.seconds = 0;
+        self.state = State::Waiting;
+        self.until = 0xffff_ffff_ffff_ffff;
+        let lease = self.lease;
+        self.whole(&lease.address, &leaving(dhcp_wire::RELEASE, &self.card, &lease.server, None))
+    }
+}
+
+/// Whether a station can have this address: it isn't 0, a group, or everybody.
+fn usable(address: &[u8; 4]) -> bool
+    ensures { result ≡ (ltb 0 (get_or address.now 0 0) && ltb (get_or address.now 0 0) 224) }
+{
+    address[0] > 0 && address[0] < 224
+}
+
+/// The options of a question: what it is, the client's number, what it would like to know, how large an answer may be, and then the
+/// server and the address of an offer.
+fn asking(kind: u8, card: &[u8; 6], wanted: Option<([u8; 4], [u8; 4])>) -> [u8; 60]
+    ensures { get_or result 2 0 ≡ kind }
+{
+    let c = *card;
+    let more = match wanted {
+        Some((s, a)) => {
+            [dhcp_wire::SERVER, 4, s[0], s[1], s[2], s[3], dhcp_wire::WANTED, 4, a[0], a[1], a[2], a[3], 255]
+        }
+        None => [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    [
+        dhcp_wire::KIND, 1, kind, dhcp_wire::CLIENT, 7, 1, c[0], c[1], c[2], c[3], c[4], c[5], dhcp_wire::PARAMETERS, 7,
+        dhcp_wire::MASK, dhcp_wire::ROUTER, dhcp_wire::NAME_SERVERS, dhcp_wire::MTU, dhcp_wire::LEASE, dhcp_wire::RENEW,
+        dhcp_wire::REBIND, dhcp_wire::LARGEST, 2, 5, 220, more[0], more[1], more[2], more[3], more[4], more[5], more[6],
+        more[7], more[8], more[9], more[10], more[11], more[12], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0,
+    ]
+}
+
+/// The options of a message that gives an address back.
+fn leaving(kind: u8, card: &[u8; 6], server: &[u8; 4], address: Option<[u8; 4]>) -> [u8; 60]
+    ensures { get_or result 2 0 ≡ kind }
+{
+    let c = *card;
+    let s = *server;
+    let more = match address {
+        Some(a) => [dhcp_wire::WANTED, 4, a[0], a[1], a[2], a[3], 255],
+        None => [255, 0, 0, 0, 0, 0, 0],
+    };
+    [
+        dhcp_wire::KIND, 1, kind, dhcp_wire::CLIENT, 7, 1, c[0], c[1], c[2], c[3], c[4], c[5], dhcp_wire::SERVER, 4, s[0],
+        s[1], s[2], s[3], more[0], more[1], more[2], more[3], more[4], more[5], more[6], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
