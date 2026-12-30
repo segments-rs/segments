@@ -1,0 +1,1424 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The OpenPGP that rattle-script needs, and no more: a script's signature checked, and a signer's public key
+//! taken into a trust store after its own signatures are checked (RFC 9580, version 4 keys and signatures).
+//!
+//! A script's signature is accepted in one shape only: one version 4 signature packet of a binary document, by an
+//! ECDSA key on P-384, over SHA-512, whose hashed area holds exactly its creation time, its issuer's fingerprint and
+//! the notation `rattle-script@segments.rs=v1`, and at most a signature expiration time, and whose unhashed area
+//! holds at most the issuer's key ID. Anything else is refused: another packet before or after it, a marker, a
+//! subpacket more, a second notation, an MPI with needless leading zeros. What it signs is
+//! `"rattle-script/signature/v1\n"`, the length of the script's signed bytes as 8 big-endian bytes, and those
+//! bytes, so no signature made by the same key for another purpose is one of a script.
+//!
+//! A key is taken from its binary form (`gpg --export`): a P-384 ECDSA primary key, a self-signature on a user ID
+//! that checks, and each P-384 signing subkey whose binding signature and back-signature check. Its expiry, the
+//! primary key's expiry and a revocation that checks bound the subkey's lines. Third parties' certifications are
+//! skipped, since a trust store says by itself whom it trusts.
+//!
+//! The trust store is text: lines `rattle-script-signer v1 PRIMARY SUBKEY POINT FROM UNTIL`, with fingerprints and
+//! the point in lowercase hex, times in seconds since 1970 and `-` for no end; `#` lines and empty lines are
+//! skipped, and any other line refuses the whole store.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+#[cfg(test)]
+mod release_vectors;
+#[cfg(test)]
+mod keyfile_vectors;
+
+use sha1::Sha1;
+use sha512::Sha512;
+
+/// The longest signature this takes, decoded.
+pub const SIG_MOST: usize = 512;
+/// The most signing subkeys taken from one key.
+pub const SUBKEYS_MOST: usize = 8;
+/// How far in the future a signature's creation time may be, for clocks that differ.
+pub const SKEW: u64 = 300;
+
+const LABEL: &[u8] = b"rattle-script/signature/v1\n";
+const NOTATION_NAME: &[u8] = b"rattle-script@segments.rs";
+const NOTATION_VALUE: &[u8] = b"v1";
+const P384_OID: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+const ECDSA: usize = 19;
+const SHA384: usize = 9;
+const SHA512: usize = 10;
+const LINE_HEAD: &[u8] = b"rattle-script-signer v1 ";
+const HEX: [u8; 16] = *b"0123456789abcdef";
+
+/// Why a signature or a key is refused.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Refusal {
+    /// The text isn't canonical base64.
+    Encoding,
+    /// Not exactly one signature packet of a definite length.
+    Packet,
+    /// A field or subpacket out of the one accepted shape.
+    Shape,
+    /// No line of the trust store holds the issuer's subkey.
+    UnknownSigner,
+    /// Made before the subkey's line starts, at or after it ends, in the future, or expired.
+    Time,
+    /// The digest or the ECDSA signature doesn't check.
+    Invalid,
+    /// The trust store has a line out of its form.
+    Store,
+    /// The key isn't a P-384 ECDSA primary key with a user ID self-signature that checks.
+    Key,
+    /// The key is revoked or has expired.
+    Revoked,
+    /// The key has no signing subkey whose binding checks.
+    NoSigningSubkey,
+}
+
+/// What a refusal means, in a few words.
+pub fn explain(r: Refusal) -> &'static [u8] {
+    match r {
+        Refusal::Encoding => b"the signature block isn't canonical base64",
+        Refusal::Packet => b"the signature isn't exactly one OpenPGP signature packet",
+        Refusal::Shape => b"the signature isn't in the one shape rattle-script accepts (v4, binary, ECDSA P-384, SHA-512, its notation)",
+        Refusal::UnknownSigner => b"no signer in the trust store made this signature",
+        Refusal::Time => b"the signature was made outside its key's validity, or has expired",
+        Refusal::Invalid => b"the signature doesn't check: the script was changed after it was signed, or it is forged",
+        Refusal::Store => b"the trust store has a line out of its form",
+        Refusal::Key => b"not a P-384 ECDSA OpenPGP key with a self-signature that checks",
+        Refusal::Revoked => b"the key is revoked or has expired",
+        Refusal::NoSigningSubkey => b"the key has no P-384 signing subkey whose binding checks",
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+struct Span {
+    from: usize,
+    to: usize,
+}
+
+fn part(data: &[u8], s: Span) -> &[u8] {
+    match data.get(s.from..s.to) {
+        Some(p) => p,
+        None => b"",
+    }
+}
+
+fn byte(data: &[u8], at: usize) -> Option<usize> {
+    Some(*data.get(at)? as usize)
+}
+
+fn be16(data: &[u8], at: usize) -> Option<usize> {
+    byte(data, at)?.checked_mul(256)?.checked_add(byte(data, at.checked_add(1)?)?)
+}
+
+fn be32(data: &[u8], at: usize) -> Option<u64> {
+    let b0 = *data.get(at)? as u64;
+    let b1 = *data.get(at.checked_add(1)?)? as u64;
+    let b2 = *data.get(at.checked_add(2)?)? as u64;
+    let b3 = *data.get(at.checked_add(3)?)? as u64;
+    Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+/// The value of a base64 character of the standard alphabet.
+fn sextet(c: u8) -> Option<u32> {
+    if c >= b'A' && c <= b'Z' {
+        Some((c - b'A') as u32)
+    } else if c >= b'a' && c <= b'z' {
+        Some((c - b'a') as u32 + 26)
+    } else if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u32 + 52)
+    } else if c == b'+' {
+        Some(62)
+    } else if c == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// Canonical base64 into `out`: groups of four, `=` only to pad the last, and the padded group's unused bits zero,
+/// so each byte string has one text. Returns how many bytes.
+pub fn decode_base64(text: &[u8], out: &mut [u8; SIG_MOST]) -> Option<usize> {
+    if text.is_empty() || text.len() % 4 != 0 || text.len() / 4 * 3 > SIG_MOST {
+        return None;
+    }
+    let groups = text.len() / 4;
+    let mut n: usize = 0;
+    for g in 0..groups {
+        let at = g * 4;
+        let last = g + 1 == groups;
+        let c0 = sextet(*text.get(at)?)?;
+        let c1 = sextet(*text.get(at + 1)?)?;
+        let t2 = *text.get(at + 2)?;
+        let t3 = *text.get(at + 3)?;
+        if last && t2 == b'=' {
+            if t3 != b'=' || c1 & 15 != 0 {
+                return None;
+            }
+            *out.get_mut(n)? = (((c0 << 2) | (c1 >> 4)) & 255) as u8;
+            return Some(n + 1);
+        }
+        let c2 = sextet(t2)?;
+        if last && t3 == b'=' {
+            if c2 & 3 != 0 {
+                return None;
+            }
+            *out.get_mut(n)? = (((c0 << 2) | (c1 >> 4)) & 255) as u8;
+            *out.get_mut(n + 1)? = ((((c1 & 15) << 4) | (c2 >> 2)) & 255) as u8;
+            return Some(n + 2);
+        }
+        let c3 = sextet(t3)?;
+        let v = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        *out.get_mut(n)? = (v >> 16 & 255) as u8;
+        *out.get_mut(n + 1)? = (v >> 8 & 255) as u8;
+        *out.get_mut(n + 2)? = (v & 255) as u8;
+        n = n.checked_add(3)?;
+    }
+    Some(n)
+}
+
+/// An OpenPGP packet at `at`: its tag, its body and where it ends. Old and new formats, definite lengths only.
+#[derive(Clone, Copy, Drop)]
+struct Packet {
+    tag: usize,
+    body: Span,
+}
+
+fn packet(data: &[u8], at: usize) -> Option<Packet> {
+    let ctb = byte(data, at)?;
+    if ctb & 0x80 == 0 {
+        return None;
+    }
+    let (tag, start, len) = if ctb & 0x40 != 0 {
+        let tag = ctb & 0x3f;
+        let o1 = byte(data, at.checked_add(1)?)?;
+        if o1 < 192 {
+            (tag, at.checked_add(2)?, o1)
+        } else if o1 < 224 {
+            let o2 = byte(data, at.checked_add(2)?)?;
+            (tag, at.checked_add(3)?, (o1 - 192).checked_mul(256)?.checked_add(o2)?.checked_add(192)?)
+        } else if o1 == 255 {
+            let n = be32(data, at.checked_add(2)?)?;
+            if n > 1 << 24 {
+                return None;
+            }
+            (tag, at.checked_add(6)?, n as usize)
+        } else {
+            return None;
+        }
+    } else {
+        let tag = (ctb >> 2) & 15;
+        let kind = ctb & 3;
+        if kind == 0 {
+            (tag, at.checked_add(2)?, byte(data, at.checked_add(1)?)?)
+        } else if kind == 1 {
+            (tag, at.checked_add(3)?, be16(data, at.checked_add(1)?)?)
+        } else if kind == 2 {
+            let n = be32(data, at.checked_add(1)?)?;
+            if n > 1 << 24 {
+                return None;
+            }
+            (tag, at.checked_add(5)?, n as usize)
+        } else {
+            return None;
+        }
+    };
+    let end = start.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some(Packet { tag, body: Span { from: start, to: end } })
+}
+
+/// A subpacket at `at`, before `end`: its type without the critical bit, whether critical, and its body.
+#[derive(Clone, Copy, Drop)]
+struct Sub {
+    kind: usize,
+    critical: bool,
+    body: Span,
+}
+
+fn subpacket(data: &[u8], at: usize, end: usize) -> Option<Sub> {
+    let o1 = byte(data, at)?;
+    let (start, len) = if o1 < 192 {
+        (at.checked_add(1)?, o1)
+    } else if o1 < 255 {
+        let o2 = byte(data, at.checked_add(1)?)?;
+        (at.checked_add(2)?, (o1 - 192).checked_mul(256)?.checked_add(o2)?.checked_add(192)?)
+    } else {
+        let n = be32(data, at.checked_add(1)?)?;
+        if n > 1 << 20 {
+            return None;
+        }
+        (at.checked_add(5)?, n as usize)
+    };
+    if len == 0 {
+        return None;
+    }
+    let t = byte(data, start)?;
+    let stop = start.checked_add(len)?;
+    if stop > end {
+        return None;
+    }
+    Some(Sub { kind: t & 0x7f, critical: t & 0x80 != 0, body: Span { from: start.checked_add(1)?, to: stop } })
+}
+
+/// A version 4 signature's fields. `hashed` runs from the version byte to the end of the hashed subpackets: what
+/// the digest covers, before its trailer.
+#[derive(Clone, Copy, Drop)]
+struct Sig {
+    class: usize,
+    alg: usize,
+    hash: usize,
+    hashed: Span,
+    hashed_subs: Span,
+    unhashed_subs: Span,
+    left: [u8; 2],
+    r: [u8; 48],
+    s: [u8; 48],
+}
+
+/// An MPI of at most 384 bits at `at`, minimally encoded, as 48 big-endian bytes. Returns it and where it ends.
+fn mpi384(data: &[u8], at: usize) -> Option<([u8; 48], usize)> {
+    let bits = be16(data, at)?;
+    if bits == 0 || bits > 384 {
+        return None;
+    }
+    let len = (bits + 7) / 8;
+    let start = at.checked_add(2)?;
+    let top = byte(data, start)?;
+    // The top byte holds exactly the bits the count leaves for it, so the count is the number's own.
+    let top_bits = bits - (len - 1) * 8;
+    if top >> (top_bits - 1) != 1 {
+        return None;
+    }
+    let mut out = [0u8; 48];
+    for i in 0..len {
+        let b = *data.get(start.checked_add(i)?)?;
+        *out.get_mut(48 - len + i)? = b;
+    }
+    Some((out, start.checked_add(len)?))
+}
+
+/// A version 4 signature body, spanning exactly `body`.
+fn signature(data: &[u8], body: Span) -> Option<Sig> {
+    let at = body.from;
+    if byte(data, at)? != 4 {
+        return None;
+    }
+    let class = byte(data, at.checked_add(1)?)?;
+    let alg = byte(data, at.checked_add(2)?)?;
+    let hash = byte(data, at.checked_add(3)?)?;
+    let hlen = be16(data, at.checked_add(4)?)?;
+    let hs = at.checked_add(6)?;
+    let he = hs.checked_add(hlen)?;
+    let ulen = be16(data, he)?;
+    let us = he.checked_add(2)?;
+    let ue = us.checked_add(ulen)?;
+    let l0 = *data.get(ue)?;
+    let l1 = *data.get(ue.checked_add(1)?)?;
+    let (r, after_r) = mpi384(data, ue.checked_add(2)?)?;
+    let (s, after_s) = mpi384(data, after_r)?;
+    if alg != ECDSA || after_s != body.to || ue > body.to {
+        return None;
+    }
+    Some(Sig {
+        class,
+        alg,
+        hash,
+        hashed: Span { from: at, to: he },
+        hashed_subs: Span { from: hs, to: he },
+        unhashed_subs: Span { from: us, to: ue },
+        left: [l0, l1],
+        r,
+        s,
+    })
+}
+
+/// The digest of a version 4 signature over `pieces` (what it signs, in order), as ECDSA on P-384 takes it: its
+/// first 48 bytes. With the digest's first two bytes, to check against the signature's.
+fn digest(data: &[u8], sig: &Sig, pieces: &[&[u8]]) -> Option<([u8; 48], [u8; 2])> {
+    let hashed = part(data, sig.hashed);
+    let n = hashed.len() as u64;
+    let tail = [0x04u8, 0xff, (n >> 24 & 255) as u8, (n >> 16 & 255) as u8, (n >> 8 & 255) as u8, (n & 255) as u8];
+    let mut out = [0u8; 48];
+    if sig.hash == SHA512 {
+        let mut h = Sha512::new();
+        for &p in pieces {
+            h.update(p);
+        }
+        h.update(hashed);
+        h.update(&tail);
+        let d = h.finish();
+        for i in 0..48 {
+            out[i] = d[i];
+        }
+    } else if sig.hash == SHA384 {
+        let mut h = Sha512::new384();
+        for &p in pieces {
+            h.update(p);
+        }
+        h.update(hashed);
+        h.update(&tail);
+        out = h.finish384();
+    } else {
+        return None;
+    }
+    let left = [out[0], out[1]];
+    Some((out, left))
+}
+
+/// Whether `sig` checks over `pieces` under the P-384 point `point`.
+fn checks(data: &[u8], sig: &Sig, pieces: &[&[u8]], point: &[u8; 97]) -> bool {
+    match digest(data, sig, pieces) {
+        Some((d, left)) => left == sig.left && p384::verify_digest(point, &d, &sig.r, &sig.s),
+        None => false,
+    }
+}
+
+/// The 8 bytes of `n`, big-endian.
+fn be64(n: u64) -> [u8; 8] {
+    [
+        (n >> 56 & 255) as u8,
+        (n >> 48 & 255) as u8,
+        (n >> 40 & 255) as u8,
+        (n >> 32 & 255) as u8,
+        (n >> 24 & 255) as u8,
+        (n >> 16 & 255) as u8,
+        (n >> 8 & 255) as u8,
+        (n & 255) as u8,
+    ]
+}
+
+/// What a signed script's signature covers: the label, the length of the signed bytes, and the bytes.
+pub fn preimage_head(signed_len: usize) -> ([u8; 27], [u8; 8]) {
+    let mut label = [0u8; 27];
+    for i in 0..27 {
+        if let Some(&b) = LABEL.get(i) {
+            label[i] = b;
+        }
+    }
+    (label, be64(signed_len as u64))
+}
+
+/// One line of a trust store.
+#[derive(Clone, Copy, Drop)]
+pub struct Signer {
+    pub primary: [u8; 20],
+    pub subkey: [u8; 20],
+    pub point: [u8; 97],
+    pub from: u64,
+    pub until: Option<u64>,
+}
+
+fn hex_value(c: u8) -> Option<u8> {
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else {
+        None
+    }
+}
+
+/// Lowercase hex of exactly `out`'s length.
+fn unhex(text: &[u8], out: &mut [u8]) -> Option<()> {
+    if text.len() != out.len().checked_mul(2)? {
+        return None;
+    }
+    for i in 0..out.len() {
+        let hi = hex_value(*text.get(2 * i)?)?;
+        let lo = hex_value(*text.get(2 * i + 1)?)?;
+        *out.get_mut(i)? = hi.checked_mul(16)?.checked_add(lo)?;
+    }
+    Some(())
+}
+
+/// Seconds: decimal digits, no leading zero, at most 12.
+fn seconds(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 12 || (text.len() > 1 && text.first().copied() == Some(b'0')) {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in text {
+        if !(b >= b'0' && b <= b'9') || n >= 1_000_000_000_000 {
+            return None;
+        }
+        n = n * 10 + (b - b'0') as u64;
+    }
+    Some(n)
+}
+
+/// One trust store line, without its line feed.
+fn signer_line(line: &[u8]) -> Option<Signer> {
+    let head = line.get(..LINE_HEAD.len())?;
+    if head != LINE_HEAD {
+        return None;
+    }
+    let rest = line.get(LINE_HEAD.len()..)?;
+    // PRIMARY(40) SUBKEY(40) POINT(194) FROM UNTIL, with single spaces.
+    let mut fields: [Span; 5] = [Span { from: 0, to: 0 }; 5];
+    let mut count: usize = 0;
+    let mut from: usize = 0;
+    for i in 0..rest.len() + 1 {
+        let end = i == rest.len();
+        if end || rest.get(i).copied() == Some(b' ') {
+            if count >= 5 || i == from {
+                return None;
+            }
+            *fields.get_mut(count)? = Span { from, to: i };
+            count += 1;
+            from = i + 1;
+        }
+    }
+    if count != 5 {
+        return None;
+    }
+    let mut s = Signer { primary: [0; 20], subkey: [0; 20], point: [0; 97], from: 0, until: None };
+    unhex(part(rest, fields[0]), &mut s.primary)?;
+    unhex(part(rest, fields[1]), &mut s.subkey)?;
+    unhex(part(rest, fields[2]), &mut s.point)?;
+    if s.point[0] != 4 {
+        return None;
+    }
+    s.from = seconds(part(rest, fields[3]))?;
+    let until = part(rest, fields[4]);
+    if until != b"-" {
+        let u = seconds(until)?;
+        if u <= s.from {
+            return None;
+        }
+        s.until = Some(u);
+    }
+    Some(s)
+}
+
+/// The signer in `store` whose subkey has fingerprint `fpr`. `Err` if any line is out of form.
+pub fn find_signer(store: &[u8], fpr: &[u8; 20]) -> Result<Option<Signer>, Refusal> {
+    let mut found: Option<Signer> = None;
+    let mut start: usize = 0;
+    for i in 0..store.len() {
+        if store.get(i).copied() != Some(b'\n') {
+            continue;
+        }
+        let Some(line) = store.get(start..i) else { return Err(Refusal::Store) };
+        start = i + 1;
+        if line.is_empty() || line.first().copied() == Some(b'#') {
+            continue;
+        }
+        let Some(s) = signer_line(line) else { return Err(Refusal::Store) };
+        if &s.subkey == fpr && found.is_none() {
+            found = Some(s);
+        }
+    }
+    if start != store.len() {
+        return Err(Refusal::Store);
+    }
+    Ok(found)
+}
+
+/// Who signed a script, and when.
+#[derive(Clone, Copy, Drop)]
+pub struct Verified {
+    pub signer: Signer,
+    pub created: u64,
+    /// When the signature stops being valid, if it expires: its creation time plus its expiration time.
+    pub expires_at: Option<u64>,
+}
+
+/// A script's signature: `sig` decoded from its block, over `signed`, the script's signed bytes, checked against
+/// the trust stores `stores` at time `now`.
+pub fn verify_script(signed: &[u8], sig: &[u8], stores: &[&[u8]], now: u64) -> Result<Verified, Refusal> {
+    let Some(p) = packet(sig, 0) else { return Err(Refusal::Packet) };
+    if p.tag != 2 || p.body.to != sig.len() {
+        return Err(Refusal::Packet);
+    }
+    let Some(s) = signature(sig, p.body) else { return Err(Refusal::Shape) };
+    if s.class != 0 || s.alg != ECDSA || s.hash != SHA512 {
+        return Err(Refusal::Shape);
+    }
+    // The hashed area: exactly creation time, issuer fingerprint and the notation; at most one expiration time.
+    let mut created: Option<u64> = None;
+    let mut expires: Option<u64> = None;
+    let mut issuer: Option<[u8; 20]> = None;
+    let mut notation = false;
+    let mut at = s.hashed_subs.from;
+    for _ in 0..16 {
+        if at >= s.hashed_subs.to {
+            break;
+        }
+        let Some(sub) = subpacket(sig, at, s.hashed_subs.to) else { return Err(Refusal::Shape) };
+        let body = part(sig, sub.body);
+        if sub.kind == 2 && body.len() == 4 && created.is_none() {
+            created = be32(body, 0);
+        } else if sub.kind == 3 && body.len() == 4 && expires.is_none() {
+            expires = be32(body, 0);
+        } else if sub.kind == 33 && body.len() == 21 && body.first().copied() == Some(4) && issuer.is_none() {
+            let mut f = [0u8; 20];
+            for i in 0..20 {
+                if let Some(&b) = body.get(i + 1) {
+                    f[i] = b;
+                }
+            }
+            issuer = Some(f);
+        } else if sub.kind == 20 && !notation && is_our_notation(body) {
+            notation = true;
+        } else {
+            return Err(Refusal::Shape);
+        }
+        at = sub.body.to;
+    }
+    if at != s.hashed_subs.to || !notation {
+        return Err(Refusal::Shape);
+    }
+    let (Some(created), Some(issuer)) = (created, issuer) else { return Err(Refusal::Shape) };
+    // The unhashed area: at most the issuer's key ID, which must be its fingerprint's last 8 bytes.
+    let mut at = s.unhashed_subs.from;
+    let mut key_id = false;
+    for _ in 0..2 {
+        if at >= s.unhashed_subs.to {
+            break;
+        }
+        let Some(sub) = subpacket(sig, at, s.unhashed_subs.to) else { return Err(Refusal::Shape) };
+        let body = part(sig, sub.body);
+        let tail = match issuer.get(12..) {
+            Some(t) => t,
+            None => return Err(Refusal::Shape),
+        };
+        if sub.kind != 16 || key_id || body != tail {
+            return Err(Refusal::Shape);
+        }
+        key_id = true;
+        at = sub.body.to;
+    }
+    if at != s.unhashed_subs.to {
+        return Err(Refusal::Shape);
+    }
+    let mut signer: Option<Signer> = None;
+    for &store in stores {
+        if let Some(found) = find_signer(store, &issuer)? {
+            if signer.is_none() {
+                signer = Some(found);
+            }
+        }
+    }
+    let Some(signer) = signer else { return Err(Refusal::UnknownSigner) };
+    if created > now.saturating_add(SKEW) || created < signer.from {
+        return Err(Refusal::Time);
+    }
+    if let Some(until) = signer.until {
+        if created >= until {
+            return Err(Refusal::Time);
+        }
+    }
+    let mut expires_at: Option<u64> = None;
+    if let Some(e) = expires {
+        if e != 0 {
+            let end = created.saturating_add(e);
+            if now >= end {
+                return Err(Refusal::Time);
+            }
+            expires_at = Some(end);
+        }
+    }
+    let (label, length) = preimage_head(signed.len());
+    if !checks(sig, &s, &[&label, &length, signed], &signer.point) {
+        return Err(Refusal::Invalid);
+    }
+    Ok(Verified { signer, created, expires_at })
+}
+
+/// The notation `rattle-script@segments.rs=v1`, flagged human-readable.
+fn is_our_notation(body: &[u8]) -> bool {
+    let flags = body.get(..4);
+    let (Some(nlen), Some(vlen)) = (be16(body, 4), be16(body, 6)) else { return false };
+    if flags != Some(&[0x80u8, 0, 0, 0]) || nlen != NOTATION_NAME.len() || vlen != NOTATION_VALUE.len() {
+        return false;
+    }
+    let name = body.get(8..8 + NOTATION_NAME.len());
+    let value = body.get(8 + NOTATION_NAME.len()..);
+    name == Some(NOTATION_NAME) && value == Some(NOTATION_VALUE)
+}
+
+/// A version 4 P-384 ECDSA public key body: its creation time and point.
+fn p384_key(data: &[u8], body: Span) -> Option<(u64, [u8; 97])> {
+    let at = body.from;
+    if byte(data, at)? != 4 || byte(data, at.checked_add(5)?)? != ECDSA {
+        return None;
+    }
+    let created = be32(data, at.checked_add(1)?)?;
+    if byte(data, at.checked_add(6)?)? != 5 || data.get(at.checked_add(7)?..at.checked_add(12)?)? != P384_OID {
+        return None;
+    }
+    if be16(data, at.checked_add(12)?)? != 771 || body.to != at.checked_add(14 + 97)? {
+        return None;
+    }
+    let mut point = [0u8; 97];
+    for i in 0..97 {
+        point[i] = *data.get(at.checked_add(14 + i)?)?;
+    }
+    if point[0] != 4 {
+        return None;
+    }
+    Some((created, point))
+}
+
+/// A key packet as a signature hashes it: 0x99, its length as 2 bytes, its body.
+fn key_head(body: &[u8]) -> Option<[u8; 3]> {
+    if body.len() > 0xffff {
+        return None;
+    }
+    Some([0x99, (body.len() >> 8) as u8, (body.len() & 255) as u8])
+}
+
+/// The version 4 fingerprint of a key packet body.
+fn fingerprint(body: &[u8]) -> Option<[u8; 20]> {
+    let head = key_head(body)?;
+    let mut h = Sha1::new();
+    h.update(&head);
+    h.update(body);
+    Some(h.finish())
+}
+
+/// What a key's own signature says that matters here.
+#[derive(Clone, Copy, Drop)]
+struct Said {
+    created: u64,
+    issuer: Option<[u8; 20]>,
+    key_expires: Option<u64>,
+    flags: Option<usize>,
+    embedded: Option<Span>,
+    unknown_critical: bool,
+}
+
+/// The subpackets of a key signature, hashed and unhashed: only what is hashed counts, except the embedded
+/// back-signature, which checks itself.
+fn said(data: &[u8], s: &Sig) -> Option<Said> {
+    let mut out = Said { created: 0, issuer: None, key_expires: None, flags: None, embedded: None, unknown_critical: false };
+    let mut created = false;
+    for area in 0..2 {
+        let range = if area == 0 { s.hashed_subs } else { s.unhashed_subs };
+        let mut at = range.from;
+        for _ in 0..64 {
+            if at >= range.to {
+                break;
+            }
+            let sub = subpacket(data, at, range.to)?;
+            let body = part(data, sub.body);
+            if sub.kind == 32 {
+                out.embedded = Some(sub.body);
+            } else if area == 0 {
+                if sub.kind == 2 && body.len() == 4 {
+                    out.created = be32(body, 0)?;
+                    created = true;
+                } else if sub.kind == 33 && body.len() == 21 && body.first().copied() == Some(4) {
+                    let mut f = [0u8; 20];
+                    for i in 0..20 {
+                        f[i] = *body.get(i + 1)?;
+                    }
+                    out.issuer = Some(f);
+                } else if sub.kind == 9 && body.len() == 4 {
+                    out.key_expires = be32(body, 0);
+                } else if sub.kind == 27 && !body.is_empty() {
+                    out.flags = byte(body, 0);
+                } else if sub.critical && !known_kind(sub.kind) {
+                    out.unknown_critical = true;
+                }
+            }
+            at = sub.body.to;
+        }
+        if at != range.to {
+            return None;
+        }
+    }
+    if created { Some(out) } else { None }
+}
+
+/// Subpackets whose meaning a key's critical flag can't make this refuse, since none changes what this takes.
+fn known_kind(kind: usize) -> bool {
+    kind == 2 || kind == 3 || kind == 9 || kind == 11 || kind == 16 || kind == 21 || kind == 22 || kind == 23
+        || kind == 25 || kind == 27 || kind == 30 || kind == 33 || kind == 34
+}
+
+/// A signing subkey, with the lines it gives.
+#[derive(Clone, Copy, Drop)]
+pub struct Taken {
+    pub primary: [u8; 20],
+    pub signers: [Signer; SUBKEYS_MOST],
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Candidate {
+    body: Span,
+    created: u64,
+    point: [u8; 97],
+    fpr: [u8; 20],
+    bound: Option<u64>,
+    expires: Option<u64>,
+    revoked: Option<u64>,
+}
+
+/// Takes a key in its binary form: each P-384 signing subkey whose binding signature and back-signature check,
+/// bounded by its own expiry, the primary key's and any revocation that checks.
+pub fn take_key(data: &[u8], now: u64) -> Result<Taken, Refusal> {
+    let Some(first) = packet(data, 0) else { return Err(Refusal::Key) };
+    if first.tag != 6 {
+        return Err(Refusal::Key);
+    }
+    let Some((primary_created, primary_point)) = p384_key(data, first.body) else { return Err(Refusal::Key) };
+    let primary_body = part(data, first.body);
+    let (Some(primary_fpr), Some(primary_head)) = (fingerprint(primary_body), key_head(primary_body)) else {
+        return Err(Refusal::Key);
+    };
+    let mut self_signed = false;
+    let mut newest_self: u64 = 0;
+    let mut primary_expires: Option<u64> = None;
+    let mut revoked = false;
+    let mut cands: [Candidate; SUBKEYS_MOST] = [Candidate {
+        body: Span { from: 0, to: 0 },
+        created: 0,
+        point: [0; 97],
+        fpr: [0; 20],
+        bound: None,
+        expires: None,
+        revoked: None,
+    }; SUBKEYS_MOST];
+    let mut count: usize = 0;
+    // What the signatures that follow are about: 0 the key, 1 a user ID, 2 a user attribute, 3 a subkey we take,
+    // 4 a subkey we skip.
+    let mut about: usize = 0;
+    let mut uid = Span { from: 0, to: 0 };
+    let mut at = first.body.to;
+    for _ in 0..4096 {
+        if at >= data.len() {
+            break;
+        }
+        let Some(p) = packet(data, at) else { return Err(Refusal::Key) };
+        at = p.body.to;
+        if p.tag == 13 {
+            about = 1;
+            uid = p.body;
+        } else if p.tag == 17 {
+            about = 2;
+        } else if p.tag == 14 {
+            about = 4;
+            let body = part(data, p.body);
+            if let (Some((created, point)), Some(fpr)) = (p384_key(data, p.body), fingerprint(body)) {
+                if let Some(slot) = cands.get_mut(count) {
+                    *slot = Candidate { body: p.body, created, point, fpr, bound: None, expires: None, revoked: None };
+                    count = count.saturating_add(1);
+                    about = 3;
+                }
+            }
+        } else if p.tag == 12 {
+            continue;
+        } else if p.tag == 2 {
+            let Some(sig) = signature(data, p.body) else { continue };
+            let Some(info) = said(data, &sig) else { continue };
+            if info.issuer != Some(primary_fpr) || info.unknown_critical || info.created > now.saturating_add(SKEW) {
+                continue;
+            }
+            if about == 0 && sig.class == 0x20 {
+                if checks(data, &sig, &[&primary_head, primary_body], &primary_point) {
+                    revoked = true;
+                }
+            } else if about == 1 && sig.class >= 0x10 && sig.class <= 0x13 {
+                let u = part(data, uid);
+                let n = u.len();
+                let uid_head = [0xb4u8, (n >> 24 & 255) as u8, (n >> 16 & 255) as u8, (n >> 8 & 255) as u8, (n & 255) as u8];
+                if checks(data, &sig, &[&primary_head, primary_body, &uid_head, u], &primary_point) {
+                    self_signed = true;
+                    if info.created >= newest_self {
+                        newest_self = info.created;
+                        primary_expires = match info.key_expires {
+                            Some(e) if e > 0 => Some(primary_created.saturating_add(e)),
+                            _ => None,
+                        };
+                    }
+                }
+            } else if about == 3 && count > 0 {
+                let Some(c) = cands.get_mut(count - 1) else { continue };
+                let sub_body = part(data, c.body);
+                let Some(sub_head) = key_head(sub_body) else { continue };
+                let pieces: [&[u8]; 4] = [&primary_head, primary_body, &sub_head, sub_body];
+                if sig.class == 0x28 {
+                    if checks(data, &sig, &pieces, &primary_point) {
+                        c.revoked = Some(info.created);
+                    }
+                } else if sig.class == 0x18 {
+                    let signs = match info.flags {
+                        Some(f) => f & 2 != 0,
+                        None => false,
+                    };
+                    let Some(e) = info.embedded else { continue };
+                    let Some(back) = signature(data, e) else { continue };
+                    let back_ok = back.class == 0x19 && checks(data, &back, &pieces, &c.point);
+                    if signs && back_ok && checks(data, &sig, &pieces, &primary_point) {
+                        let newer = match c.bound {
+                            Some(b) => info.created >= b,
+                            None => true,
+                        };
+                        if newer {
+                            c.bound = Some(info.created);
+                            c.expires = match info.key_expires {
+                                Some(x) if x > 0 => Some(c.created.saturating_add(x)),
+                                _ => None,
+                            };
+                        }
+                    }
+                }
+            }
+        } else {
+            return Err(Refusal::Key);
+        }
+    }
+    if !self_signed {
+        return Err(Refusal::Key);
+    }
+    if revoked {
+        return Err(Refusal::Revoked);
+    }
+    if let Some(e) = primary_expires {
+        if now >= e {
+            return Err(Refusal::Revoked);
+        }
+    }
+    let mut taken = Taken {
+        primary: primary_fpr,
+        signers: [Signer { primary: [0; 20], subkey: [0; 20], point: [0; 97], from: 0, until: None }; SUBKEYS_MOST],
+        count: 0,
+    };
+    for i in 0..SUBKEYS_MOST {
+        if i >= count {
+            break;
+        }
+        let Some(c) = cands.get(i) else { break };
+        if c.bound.is_none() {
+            continue;
+        }
+        let until = earlier(earlier(c.expires, primary_expires), c.revoked);
+        if let Some(u) = until {
+            if u <= c.created || now >= u {
+                continue;
+            }
+        }
+        if let Some(slot) = taken.signers.get_mut(taken.count) {
+            *slot = Signer { primary: primary_fpr, subkey: c.fpr, point: c.point, from: c.created, until };
+            taken.count = taken.count.saturating_add(1);
+        }
+    }
+    if taken.count == 0 {
+        return Err(Refusal::NoSigningSubkey);
+    }
+    Ok(taken)
+}
+
+/// The earlier of two ends, where none is no end.
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, y) => y,
+    }
+}
+
+fn put_hex(bytes: &[u8], out: &mut [u8], at: usize) -> Option<usize> {
+    let mut n = at;
+    for &b in bytes {
+        *out.get_mut(n)? = HEX[(b >> 4) as usize];
+        *out.get_mut(n.checked_add(1)?)? = HEX[(b & 15) as usize];
+        n = n.checked_add(2)?;
+    }
+    Some(n)
+}
+
+fn put_number(n: u64, out: &mut [u8], at: usize) -> Option<usize> {
+    let mut digits = [0u8; 20];
+    let mut start: usize = 20;
+    let mut rest = n;
+    for k in 0..20 {
+        start = 19 - k;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut w = at;
+    for &d in digits.get(start..)? {
+        *out.get_mut(w)? = d;
+        w = w.checked_add(1)?;
+    }
+    Some(w)
+}
+
+/// A signer's trust store line, its line feed included, into `out`. Returns its length.
+pub fn signer_text(s: &Signer, out: &mut [u8; 512]) -> Option<usize> {
+    let mut n: usize = 0;
+    for &b in LINE_HEAD {
+        *out.get_mut(n)? = b;
+        n = n.checked_add(1)?;
+    }
+    n = put_hex(&s.primary, out, n)?;
+    *out.get_mut(n)? = b' ';
+    n = put_hex(&s.subkey, out, n.checked_add(1)?)?;
+    *out.get_mut(n)? = b' ';
+    n = put_hex(&s.point, out, n.checked_add(1)?)?;
+    *out.get_mut(n)? = b' ';
+    n = put_number(s.from, out, n.checked_add(1)?)?;
+    *out.get_mut(n)? = b' ';
+    n = n.checked_add(1)?;
+    match s.until {
+        Some(u) => n = put_number(u, out, n)?,
+        None => {
+            *out.get_mut(n)? = b'-';
+            n = n.checked_add(1)?;
+        }
+    }
+    *out.get_mut(n)? = b'\n';
+    n.checked_add(1)
+}
+
+/// A fingerprint in uppercase-free hex, into `out`.
+pub fn fingerprint_hex(f: &[u8; 20], out: &mut [u8; 40]) {
+    for i in 0..20 {
+        out[2 * i] = HEX[(f[i] >> 4) as usize];
+        out[2 * i + 1] = HEX[(f[i] & 15) as usize];
+    }
+}
+
+/// Standard base64 with padding, as a signature block holds it, into `out`. Returns its length.
+pub fn encode_base64(data: &[u8], out: &mut [u8; 1024]) -> Option<usize> {
+    let table: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut n: usize = 0;
+    let groups = (data.len() + 2) / 3;
+    for g in 0..groups {
+        let i = g * 3;
+        let b0 = *data.get(i)? as usize;
+        let b1 = match data.get(i + 1) {
+            Some(&b) => b as usize,
+            None => 0,
+        };
+        let b2 = match data.get(i + 2) {
+            Some(&b) => b as usize,
+            None => 0,
+        };
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        let chars = if i + 2 < data.len() { 4 } else if i + 1 < data.len() { 3 } else { 2 };
+        for k in 0..4 {
+            let c = if k < chars { *table.get((v >> (18 - 6 * k)) & 63)? } else { b'=' };
+            *out.get_mut(n)? = c;
+            n = n.checked_add(1)?;
+        }
+    }
+    Some(n)
+}
+
+// Key files: what `rattle-script trust import` reads before `take_key`. Keys come armored or binary, one or many in a
+// file, and are picked by their primary key's fingerprint or by an address in a user ID.
+
+const ARMOR_BEGIN: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const ARMOR_END: &[u8] = b"-----END PGP PUBLIC KEY BLOCK-----";
+/// The most bytes that the keys of one file may decode to.
+pub const KEY_FILE_MOST: usize = 1 << 20;
+
+/// Where `needle` first starts in `hay`, at or after `from`.
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut at = from;
+    for _ in 0..hay.len() {
+        let end = at.checked_add(needle.len())?;
+        if end > hay.len() {
+            return None;
+        }
+        if hay.get(at..end)? == needle {
+            return Some(at);
+        }
+        at = at.checked_add(1)?;
+    }
+    None
+}
+
+/// Where the line that starts at `at` ends: its `\n`, or the end of `text`.
+fn line_end(text: &[u8], at: usize) -> usize {
+    let mut i = at;
+    for _ in 0..text.len() {
+        match text.get(i) {
+            Some(&c) => {
+                if c == b'\n' {
+                    return i;
+                }
+            }
+            None => return text.len(),
+        }
+        i = match i.checked_add(1) {
+            Some(n) => n,
+            None => return text.len(),
+        };
+    }
+    text.len()
+}
+
+/// The line from `from` to `to`, without a `\r` at its end.
+fn line(text: &[u8], from: usize, to: usize) -> &[u8] {
+    let l = match text.get(from..to) {
+        Some(l) => l,
+        None => b"",
+    };
+    match l.split_last() {
+        Some((&last, rest)) => {
+            if last == b'\r' { rest } else { l }
+        }
+        None => l,
+    }
+}
+
+/// OpenPGP's CRC-24 of `data` (RFC 9580, section 6.1).
+pub fn crc24(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xB704CE;
+    for k in 0..data.len() {
+        let b = match data.get(k) {
+            Some(&b) => b as u32,
+            None => 0,
+        };
+        crc = (crc ^ (b << 16)) & 0xFFFFFF;
+        for _ in 0..8 {
+            crc = (crc << 1) & 0x1FFFFFF;
+            if crc & 0x1000000 != 0 {
+                crc = (crc ^ 0x1864CFB) & 0xFFFFFF;
+            }
+        }
+    }
+    crc & 0xFFFFFF
+}
+
+/// Base64 being read a character at a time: the sextets of the group so far and how many, and how many `=`.
+#[derive(Clone, Copy, Drop)]
+struct Quad {
+    value: u32,
+    count: usize,
+    pads: usize,
+}
+
+/// One more base64 character into `q`, and a group's bytes into `out` once it has four. None for a character that
+/// isn't base64, or one after the padding.
+fn quad_push(q: &mut Quad, c: u8, out: &mut Vec<u8>) -> Option<()> {
+    if c == b'=' {
+        if q.count < 2 {
+            return None;
+        }
+        q.pads = q.pads.checked_add(1)?;
+        q.value = (q.value << 6) & 0xFFFFFF;
+    } else {
+        if q.pads > 0 {
+            return None;
+        }
+        let s = sextet(c)?;
+        q.value = ((q.value << 6) | s) & 0xFFFFFF;
+    }
+    q.count = q.count.checked_add(1)?;
+    if q.count == 4 {
+        let keep = 3 - (if q.pads > 2 { 2 } else { q.pads });
+        if q.pads > 2 {
+            return None;
+        }
+        let bytes = [(q.value >> 16 & 255) as u8, (q.value >> 8 & 255) as u8, (q.value & 255) as u8];
+        for k in 0..3 {
+            if k < keep {
+                if out.len() >= KEY_FILE_MOST {
+                    return None;
+                }
+                out.try_reserve(1).ok()?;
+                out.push_within_capacity(*bytes.get(k)?).ok()?;
+            }
+        }
+        q.value = 0;
+        q.count = 0;
+    }
+    Some(())
+}
+
+/// The armored block whose header line starts at `begin`, decoded and appended to `out`. Returns where the block ends.
+/// Headers such as `Comment:` before the empty line are skipped; a checksum line, if there is one, has to match.
+fn one_block(text: &[u8], begin: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let start = out.len();
+    let mut at = line_end(text, begin).checked_add(1)?;
+    // The armor's headers, up to the empty line. Without one, the data starts at once.
+    for _ in 0..64 {
+        if at >= text.len() {
+            return None;
+        }
+        let e = line_end(text, at);
+        let l = line(text, at, e);
+        if l.is_empty() {
+            at = e.checked_add(1)?;
+            break;
+        }
+        if find(l, b": ", 0).is_none() {
+            break;
+        }
+        at = e.checked_add(1)?;
+    }
+    let mut q = Quad { value: 0, count: 0, pads: 0 };
+    let mut crc: Option<u32> = None;
+    for _ in 0..text.len() {
+        if at >= text.len() {
+            return None;
+        }
+        let e = line_end(text, at);
+        let l = line(text, at, e);
+        let next = e.checked_add(1)?;
+        if l.first() == Some(&b'-') {
+            if l != ARMOR_END || q.count != 0 {
+                return None;
+            }
+            if let Some(want) = crc {
+                if crc24(out.get(start..)?) != want {
+                    return None;
+                }
+            }
+            return Some(next);
+        }
+        if crc.is_some() {
+            return None;
+        }
+        if l.first() == Some(&b'=') && l.len() == 5 && q.count == 0 {
+            let mut v: u32 = 0;
+            for k in 1..5 {
+                v = (v << 6) | sextet(*l.get(k)?)?;
+            }
+            crc = Some(v & 0xFFFFFF);
+        } else {
+            for k in 0..l.len() {
+                let c = *l.get(k)?;
+                if c != b' ' && c != b'\t' {
+                    quad_push(&mut q, c, out)?;
+                }
+            }
+        }
+        at = next;
+    }
+    None
+}
+
+/// The keys in a key file, in their binary form, appended to `out`: every ASCII-armored public key block in `text`,
+/// wherever it starts, or `text` itself when it has none. Returns how many armored blocks there were.
+pub fn key_bytes(text: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let mut blocks: usize = 0;
+    let mut at: usize = 0;
+    for _ in 0..text.len() {
+        let Some(begin) = find(text, ARMOR_BEGIN, at) else { break };
+        at = one_block(text, begin, out)?;
+        blocks = blocks.checked_add(1)?;
+    }
+    if blocks == 0 {
+        if text.len() > KEY_FILE_MOST {
+            return None;
+        }
+        out.try_reserve(text.len()).ok()?;
+        for k in 0..text.len() {
+            out.push_within_capacity(*text.get(k)?).ok()?;
+        }
+    }
+    Some(blocks)
+}
+
+/// Where the key that starts at `at` ends: before the next primary key packet, or at the end of `data`. None if no
+/// primary key packet starts at `at`, or a packet can't be read.
+pub fn key_end(data: &[u8], at: usize) -> Option<usize> {
+    let first = packet(data, at)?;
+    if first.tag != 6 {
+        return None;
+    }
+    let mut end = first.body.to;
+    for _ in 0..data.len() {
+        if end >= data.len() {
+            return Some(end);
+        }
+        let p = packet(data, end)?;
+        if p.tag == 6 {
+            return Some(end);
+        }
+        end = p.body.to;
+    }
+    Some(end)
+}
+
+/// The version 4 fingerprint of the primary key that `key` starts with.
+pub fn primary_fingerprint(key: &[u8]) -> Option<[u8; 20]> {
+    let first = packet(key, 0)?;
+    if first.tag != 6 {
+        return None;
+    }
+    fingerprint(part(key, first.body))
+}
+
+/// `c` in lower case, for ASCII letters.
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// Whether `a` and `b` are the same text, ASCII letters' case aside.
+fn same_text(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        match (a.get(k), b.get(k)) {
+            (Some(&x), Some(&y)) => {
+                if lower(x) != lower(y) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a user ID is the address, or has it in angle brackets, as `Name <address>`.
+fn names_in(uid: &[u8], address: &[u8]) -> bool {
+    if same_text(uid, address) {
+        return true;
+    }
+    for i in 0..uid.len() {
+        if uid.get(i) == Some(&b'<') {
+            let Some(from) = i.checked_add(1) else { return false };
+            let Some(to) = from.checked_add(address.len()) else { return false };
+            if let Some(middle) = uid.get(from..to) {
+                if uid.get(to) == Some(&b'>') && same_text(middle, address) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether one of `key`'s user IDs is `address`, or has it as `<address>`.
+pub fn names_address(key: &[u8], address: &[u8]) -> bool {
+    if address.is_empty() {
+        return false;
+    }
+    let mut at: usize = 0;
+    for _ in 0..key.len() {
+        if at >= key.len() {
+            return false;
+        }
+        let Some(p) = packet(key, at) else { return false };
+        if p.tag == 13 && names_in(part(key, p.body), address) {
+            return true;
+        }
+        at = p.body.to;
+    }
+    false
+}
+
+/// The Web Key Directory's name for a local part: SHA-1 of it in lower case, in z-base-32 (the WKD draft, section 3.1).
+pub fn wkd_hash(local: &[u8]) -> [u8; 32] {
+    let alphabet: &[u8] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
+    let mut h = Sha1::new();
+    for k in 0..local.len() {
+        let c = match local.get(k) {
+            Some(&c) => lower(c),
+            None => 0,
+        };
+        h.update(&[c]);
+    }
+    let d = h.finish();
+    let mut out = [b'y'; 32];
+    for i in 0..32 {
+        let bit = i * 5;
+        let at = bit / 8;
+        let hi = match d.get(at) {
+            Some(&b) => b as u32,
+            None => 0,
+        };
+        let lo = match d.get(at + 1) {
+            Some(&b) => b as u32,
+            None => 0,
+        };
+        let window = (hi << 8) | lo;
+        let v = (window >> (11 - bit % 8)) & 31;
+        if let Some(c) = alphabet.get(v as usize) {
+            out[i] = *c;
+        }
+    }
+    out
+}
+
+/// The first label of a local part's OPENPGPKEY record: SHA-256 of it, its first 28 bytes in hex (RFC 7929, section 3).
+pub fn openpgpkey_label(local: &[u8]) -> [u8; 56] {
+    let mut h = sha256::Sha256::new();
+    h.update(local);
+    let d = h.finish();
+    let mut out = [b'0'; 56];
+    for i in 0..28 {
+        let b = match d.get(i) {
+            Some(&b) => b,
+            None => 0,
+        };
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 15) as usize];
+    }
+    out
+}
+
+/// A record's data in RFC 3597's generic form, `\# LENGTH HEX`, with spaces anywhere in the hex, as DNS-over-HTTPS
+/// resolvers give an OPENPGPKEY record in JSON: its bytes are added to `out`. Returns how many, or None if the text isn't
+/// in that form, the length isn't the hex's, or memory runs out.
+pub fn generic_rdata(text: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let rest = text.strip_prefix(b"\\# ")?;
+    let mut length: usize = 0;
+    let mut at: usize = 0;
+    for &b in rest {
+        if b == b' ' {
+            break;
+        }
+        if b < b'0' || b > b'9' || length > KEY_FILE_MOST {
+            return None;
+        }
+        length = length * 10 + (b - b'0') as usize;
+        at = at.saturating_add(1);
+    }
+    if at == 0 || length > KEY_FILE_MOST {
+        return None;
+    }
+    let hex = rest.get(at..)?;
+    out.try_reserve(length).ok()?;
+    let mut got: usize = 0;
+    let mut high: Option<u8> = None;
+    for &b in hex {
+        if b == b' ' {
+            continue;
+        }
+        let v = if b >= b'0' && b <= b'9' {
+            b - b'0'
+        } else if b >= b'a' && b <= b'f' {
+            b - b'a' + 10
+        } else if b >= b'A' && b <= b'F' {
+            b - b'A' + 10
+        } else {
+            return None;
+        };
+        match high {
+            None => high = Some(v),
+            Some(h) => {
+                if got >= length {
+                    return None;
+                }
+                out.push_within_capacity((h << 4) | v).ok()?;
+                got += 1;
+                high = None;
+            }
+        }
+    }
+    if high.is_some() || got != length { None } else { Some(got) }
+}
