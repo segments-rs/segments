@@ -1,0 +1,670 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A DTLS 1.3 echo server: one long-running process on one UDP socket, with DTLS 1.3 (`//dtls/server`) written in
+//! Rattle and no foreign code.
+//!
+//! systemd binds the socket (`ListenDatagram=`, `Accept=no`) and passes it as fd 0 (`StandardInput=socket`), and
+//! the private key and certificate chain as open files from fd 3 on (`OpenFile=`). A datagram from an address
+//! with no connection goes to `dtls_server::screen`, which keeps nothing: a ClientHello without a valid cookie
+//! gets a HelloRetryRequest with one, sent only if it is at most three times the datagram that asked for it (the
+//! anti-amplification limit of RFC 9147 section 5.1); one with a valid cookie gets a connection. Application data
+//! comes back as it came, one record for each. Connections live in a table of 64 made once on the heap, found by
+//! their connection ID (8 random bytes each, when the client offers CIDs) or else by the client's address; an idle
+//! one goes after two minutes. A client with CIDs that moves is followed once a probe (a KeyUpdate sent only to its
+//! new address) is acknowledged; until then only the probe goes there, within three times what came from there. Receives time out every 100 ms, so retransmissions
+//! go out on time when nothing arrives.
+//!
+//! On coaps' port, 5684, it serves CoAP over DTLS instead (RFC 7252 section 9, `//coap`): each application record a
+//! CoAP message, answered by `coap::respond`.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): `recvfrom`, `sendto`, `write` to fd 2 only, the
+//! receive timeout, `pread64` and `fstat` for the credentials, `clock_gettime`, `getrandom`, and the heap's own
+//! work. It may not panic, spawn, or make any other call. And it receives, sends and sets the timeout only on fd 0,
+//! its socket (`specs.OnSocket`, after each of its calls).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use dtls_server::{screen, Admission, Gather, Screen, Server, Step, DATAGRAM, WHOLE_MOST};
+use p256::public_key;
+
+/// coaps' port (RFC 7252 section 12.8): a socket bound to it serves CoAP rather than echoes.
+const COAPS: u16 = 5684;
+
+const SOCKET: u32 = 0;
+const LOG: u32 = 2;
+const SLOTS: usize = 64;
+const IDLE_MS: u64 = 120_000;
+const RECEIVE_MOST: usize = 2048;
+/// The longest socket address kept: sockaddr_in6.
+const PEER_MOST: usize = 28;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const CREDENTIAL_FIRST: u32 = 3;
+const CREDENTIAL_END: u32 = 9;
+const KEY_MOST: usize = 256;
+const CHAIN_MOST: usize = 12288;
+
+mod heap_slots {
+    /// A connection: the client's address, when it was last heard from, its DTLS state, its connection ID, and
+    /// an address it may have moved to, on probation.
+    #[derive(Drop)]
+    pub struct Slot {
+        pub live: bool,
+        pub peer: [u8; 28],
+        pub peer_len: usize,
+        pub last_ms: u64,
+        pub server: dtls_server::Server,
+        pub cid: [u8; 8],
+        /// A newer record came from here: the client may have moved (RFC 9146 section 6). Until the probe's
+        /// acknowledgment shows that it receives here, only the probe goes here, within three times what came.
+        pub candidate: [u8; 28],
+        pub candidate_len: usize,
+        pub budget: usize,
+        pub probing: bool,
+        pub probe_epoch: u64,
+        /// The next CoAP message ID for a non-confirmable answer.
+        pub coap_id: u16,
+    }
+}
+
+use heap_slots::Slot;
+
+fn word(bytes: &[u8], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Milliseconds on the monotonic clock, or zero if Linux refuses.
+fn monotonic_ms() -> u64
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = word(&time, 0, 8);
+    let nanos = word(&time, 8, 8);
+    if seconds > 0xffff_ffff_ffff || nanos >= 1_000_000_000 {
+        return 0;
+    }
+    seconds * 1000 + nanos / 1_000_000
+}
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// Reads a whole regular file of at most `buf.len()` bytes by `pread64`.
+fn slurp(fd: u32, buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return None;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > buf.len() as u64 {
+        return None;
+    }
+    let size = size as usize;
+    let mut got = 0;
+    while got < size {
+        let n = sys::pread64(fd, &mut buf[got..size], got);
+        if n <= 0 || n as usize > size - got {
+            return None;
+        }
+        got += n as usize;
+    }
+    Some(size)
+}
+
+/// Where `needle` first occurs in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i + length needle.now ≤ length hay.now | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let mut same = true;
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false;
+            }
+        }
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1.
+fn private_key(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    find(der, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])?;
+    let at = find(der, &[0x02, 0x01, 0x01, 0x04, 0x20])?;
+    if at + 5 + 32 > der.len() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = der[at + 5 + i];
+    }
+    Some(key)
+}
+
+#[derive(Drop)]
+struct Credentials {
+    key: [u8; 32],
+    chain: [u8; CHAIN_MOST],
+    chain_len: usize,
+}
+
+/// Finds the key and the chain among the open files; refuses unless the key's public key is in the chain.
+fn credentials(c: &mut Credentials) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut have_key = false;
+    let mut have_chain = false;
+    let mut file = [0u8; CHAIN_MOST];
+    for fd in CREDENTIAL_FIRST..CREDENTIAL_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n <= CHAIN_MOST && n > 0 {
+                match private_key(&file[..n]) {
+                    Some(k) => {
+                        c.key = k;
+                        have_key = true;
+                    }
+                    None => {
+                        if file[0] == 0x30 {
+                            for i in 0..n {
+                                c.chain[i] = file[i];
+                            }
+                            c.chain_len = n;
+                            have_chain = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !have_key || !have_chain || c.chain_len > CHAIN_MOST {
+        return false;
+    }
+    match public_key(&c.key) {
+        Some(public) => find(&c.chain[..c.chain_len], &public).is_some(),
+        None => false,
+    }
+}
+
+/// Sends one datagram to `peer`; a failure (the socket's buffer full, say) is a datagram lost, which DTLS mends.
+fn send_to(bytes: &[u8], peer: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.is_empty() || peer.len() > PEER_MOST {
+        return;
+    }
+    sys::sendto(SOCKET, bytes, 0, Some(peer), peer.len() as u32);
+}
+
+/// Sends a datagram of the connection's: on the probe's path, to the candidate address within its budget; else to
+/// the address the connection has.
+fn send_slot(slot: &mut Slot, bytes: &[u8], probe_path: bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if probe_path && slot.probing && slot.candidate_len > 0 && slot.candidate_len <= PEER_MOST {
+        if bytes.len() <= slot.budget {
+            slot.budget -= bytes.len();
+            send_to(bytes, &slot.candidate[..slot.candidate_len]);
+        }
+        return;
+    }
+    let len = if slot.peer_len > PEER_MOST { PEER_MOST } else { slot.peer_len };
+    send_to(bytes, &slot.peer[..len]);
+}
+
+/// Sends what the connection has to send: while a probe is under way, that is the probe, to the candidate.
+fn flush(slot: &mut Slot)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; DATAGRAM];
+    for _ in 0..64 {
+        match slot.server.datagram(&mut out) {
+            Some(n) => {
+                if n <= out.len() {
+                    let probing = slot.probing;
+                    send_slot(slot, &out[..n], probing);
+                }
+            }
+            None => return,
+        }
+    }
+}
+
+fn same_address(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The client's address moving (RFC 9146 section 6, RFC 9147 section 11): a record that deprotected and is newer
+/// than all before came from `from`. From the address the connection has, a probe under way stops; from another,
+/// that address becomes the candidate, with three times this datagram as its budget.
+fn heard_from(slot: &mut Slot, from: &[u8], size: usize)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if from.is_empty() || from.len() > PEER_MOST || slot.peer_len > PEER_MOST || slot.candidate_len > PEER_MOST {
+        return;
+    }
+    if same_address(from, &slot.peer[..slot.peer_len]) {
+        slot.candidate_len = 0;
+        slot.probing = false;
+        return;
+    }
+    let grant = if size > RECEIVE_MOST { 3 * RECEIVE_MOST } else { 3 * size };
+    if slot.candidate_len > 0 && same_address(from, &slot.candidate[..slot.candidate_len]) {
+        slot.budget = if slot.budget > 1 << 20 { slot.budget } else { slot.budget + grant };
+        return;
+    }
+    for i in 0..PEER_MOST {
+        slot.candidate[i] = if i < from.len() { from[i] } else { 0 };
+    }
+    slot.candidate_len = from.len();
+    slot.budget = grant;
+    slot.probing = false;
+}
+
+/// Starts the probe of a candidate address, and moves to it once the probe is acknowledged.
+fn follow(slot: &mut Slot, now: u64)
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if slot.candidate_len == 0 || slot.candidate_len > PEER_MOST {
+        return;
+    }
+    if !slot.probing {
+        let epoch = slot.server.write_epoch();
+        if slot.server.probe(now) {
+            slot.probing = true;
+            slot.probe_epoch = epoch;
+        }
+        return;
+    }
+    if slot.server.write_epoch() > slot.probe_epoch {
+        for i in 0..PEER_MOST {
+            slot.peer[i] = slot.candidate[i];
+        }
+        slot.peer_len = slot.candidate_len;
+        slot.candidate_len = 0;
+        slot.probing = false;
+    }
+}
+
+/// Gives a connection a datagram from `from`, record by record: echoes application data, follows the client if
+/// it moved, and sends what is due.
+fn feed(slot: &mut Slot, dg: &mut [u8], from: &[u8], now: u64, c: &Credentials, coap: bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if c.chain_len > CHAIN_MOST {
+        return;
+    }
+    slot.last_ms = now;
+    let size = dg.len();
+    let mut at: usize = 0;
+    let mut out = [0u8; DATAGRAM + 64];
+    let mut newest = false;
+    for _ in 0..32 {
+        if at >= dg.len() {
+            break;
+        }
+        let (step, next) = slot.server.receive(dg, at, now, &c.chain[..c.chain_len], &c.key);
+        if slot.server.newest() {
+            newest = true;
+        }
+        match step {
+            Step::Data(x, y) => {
+                if x <= y && y <= dg.len() && coap {
+                    // CoAP (RFC 7252): each record one message, each answer one record.
+                    let mut answer = [0u8; 1024];
+                    if let Some(a) = coap::respond(&dg[x..y], slot.coap_id, &mut answer) {
+                        slot.coap_id = slot.coap_id.wrapping_add(1);
+                        if a <= answer.len() {
+                            if let Some(n) = slot.server.send(&answer[..a], &mut out) {
+                                if n <= out.len() {
+                                    send_slot(slot, &out[..n], false);
+                                }
+                            }
+                        }
+                    }
+                } else if x <= y && y <= dg.len() {
+                    if let Some(n) = slot.server.send(&dg[x..y], &mut out) {
+                        if n <= out.len() {
+                            // Echoes go to the address the connection has, never to one on probation.
+                            send_slot(slot, &out[..n], false);
+                        }
+                    }
+                }
+            }
+            Step::Closed => {
+                slot.live = false;
+                log(b"dtls: closed\n");
+                return;
+            }
+            _ => {}
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    if newest {
+        heard_from(slot, from, size);
+    }
+    let was_probing = slot.probing;
+    follow(slot, now);
+    if was_probing && slot.candidate_len == 0 {
+        log(b"dtls: moved\n");
+    }
+    flush(slot);
+}
+
+fn same_peer(slot: &Slot, peer: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if !slot.live || slot.peer_len != peer.len() || peer.len() > PEER_MOST {
+        return false;
+    }
+    for i in 0..peer.len() {
+        if slot.peer[i] != peer[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The connection a protected record names by its CID (RFC 9147 section 4: the C bit, then the CID, 8 bytes for
+/// this server), wherever it came from.
+fn by_cid(slots: &[Slot], dg: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if dg.len() < 9 || dg[0] & 0xf0 != 0x30 {
+        return None;
+    }
+    for i in 0..slots.len() {
+        if slots[i].live && slots[i].server.uses_cid() {
+            let mut same = true;
+            for k in 0..8 {
+                if slots[i].cid[k] != dg[1 + k] {
+                    same = false;
+                }
+            }
+            if same {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// A datagram from `peer`.
+fn arrived(slots: &mut [Slot], gather: &mut Gather, dg: &mut [u8], peer: &[u8], now: u64, secret: &[u8; 32], c: &Credentials, coap: bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.is_empty() || peer.len() > PEER_MOST {
+        return;
+    }
+    if dg.len() >= 1 && dg[0] & 0xf0 == 0x30 {
+        // A record with a CID: its connection, or nothing.
+        if let Some(i) = by_cid(slots, dg) {
+            if i < slots.len() {
+                feed(&mut slots[i], dg, peer, now, c, coap);
+            }
+        }
+        return;
+    }
+    for i in 0..slots.len() {
+        if same_peer(&slots[i], peer) {
+            feed(&mut slots[i], dg, peer, now, c, coap);
+            return;
+        }
+    }
+    // The last piece of a ClientHello: all of it, in place of the datagram.
+    let mut whole = [0u8; WHOLE_MOST];
+    match gather.take(dg, peer, now, &mut whole) {
+        Some(n) => meet(slots, &mut whole[..n], peer, now, secret, c, coap),
+        None => meet(slots, dg, peer, now, secret, c, coap),
+    }
+}
+
+/// A datagram from an address with no connection.
+fn meet(slots: &mut [Slot], dg: &mut [u8], peer: &[u8], now: u64, secret: &[u8; 32], c: &Credentials, coap: bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; DATAGRAM];
+    match screen(dg, peer, secret, now / 1000, true, &mut out) {
+        Screen::Reply(n) => {
+            // Anti-amplification (RFC 9147 section 5.1): to an address not yet proved, at most three times what came.
+            if n <= out.len() && dg.len() <= WHOLE_MOST && n <= 3 * dg.len() {
+                send_to(&out[..n], peer);
+            }
+        }
+        Screen::Admit(a) => admit(slots, dg, peer, now, &a, c, coap),
+        Screen::Drop => {}
+    }
+}
+
+/// A client that proved its address: a free slot, or the one idle longest, becomes its connection, with a CID of
+/// 8 random bytes.
+fn admit(slots: &mut [Slot], dg: &mut [u8], peer: &[u8], now: u64, a: &Admission, c: &Credentials, coap: bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.len() > PEER_MOST || slots.is_empty() {
+        return;
+    }
+    let mut chosen = 0;
+    let mut oldest = u64::MAX;
+    for i in 0..slots.len() {
+        let age = if slots[i].live { slots[i].last_ms } else { 0 };
+        if age < oldest {
+            oldest = age;
+            chosen = i;
+        }
+    }
+    if chosen >= slots.len() {
+        return;
+    }
+    if slots[chosen].live && (now < oldest || now - oldest < IDLE_MS / 4) {
+        log(b"dtls: table full\n");
+        return;
+    }
+    let mut random = [0u8; 72];
+    if sys::getrandom(&mut random, 0) != 72 {
+        return;
+    }
+    let mut keys = [0u8; 64];
+    for i in 0..64 {
+        keys[i] = random[i];
+    }
+    let slot = &mut slots[chosen];
+    slot.server = Server::new(&keys, a);
+    for i in 0..8 {
+        slot.cid[i] = random[64 + i];
+    }
+    let cid = slot.cid;
+    slot.server.set_cid(&cid);
+    slot.coap_id = ((random[0] as u16) << 8) | (random[1] as u16);
+    slot.live = true;
+    for i in 0..PEER_MOST {
+        slot.peer[i] = if i < peer.len() { peer[i] } else { 0 };
+    }
+    slot.peer_len = peer.len();
+    slot.candidate_len = 0;
+    slot.probing = false;
+    log(b"dtls: open\n");
+    feed(slot, dg, peer, now, c, coap);
+}
+
+/// Retransmissions that are due, probes to start, and connections that have gone quiet.
+fn tick(slots: &mut [Slot], now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for i in 0..slots.len() {
+        if slots[i].live {
+            let mut send = false;
+            match slots[i].server.poll(now) {
+                Step::Send => send = true,
+                Step::Closed => {
+                    slots[i].live = false;
+                    log(b"dtls: gave up\n");
+                }
+                _ => {}
+            }
+            if slots[i].live && slots[i].candidate_len > 0 && !slots[i].probing {
+                follow(&mut slots[i], now);
+                send = true;
+            }
+            if send {
+                flush(&mut slots[i]);
+            }
+            if slots[i].live && now > slots[i].last_ms && now - slots[i].last_ms > IDLE_MS {
+                slots[i].live = false;
+                log(b"dtls: idle\n");
+            }
+        }
+    }
+}
+
+/// The table of connections, made once.
+fn table() -> Option<Vec<Slot>>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    if v.try_reserve(SLOTS).is_err() {
+        return None;
+    }
+    let none = Admission {
+        retried: false,
+        first_hash: [0u8; 32],
+        asked_share: false,
+        psk_identity: [0u8; dtls_server::PSK_IDENTITY_MOST],
+        psk_identity_len: 0,
+    };
+    for _ in 0..SLOTS {
+        let slot = Slot {
+            live: false,
+            peer: [0u8; PEER_MOST],
+            peer_len: 0,
+            last_ms: 0,
+            server: Server::new(&[0u8; 64], &none),
+            cid: [0u8; 8],
+            candidate: [0u8; PEER_MOST],
+            candidate_len: 0,
+            budget: 0,
+            probing: false,
+            probe_epoch: 0,
+            coap_id: 0,
+        };
+        if v.push_within_capacity(slot).is_err() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+fn serve(slots: &mut [Slot], secret: &[u8; 32], c: &Credentials, coap: bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut dg = [0u8; RECEIVE_MOST];
+    let mut gather = Gather::new();
+    loop {
+        let mut address = [0u8; 128];
+        let mut address_len = [128u8, 0, 0, 0];
+        let n = sys::recvfrom(SOCKET, &mut dg, 0, &mut address, &mut address_len);
+        let now = monotonic_ms();
+        if n > 0 && n as usize <= RECEIVE_MOST {
+            let len = address_len[0] as usize;
+            if len > 0 && len <= PEER_MOST {
+                arrived(slots, &mut gather, &mut dg[..n as usize], &address[..len], now, secret, c, coap);
+            }
+        }
+        tick(slots, now);
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own specs.OnSocket io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let mut c = Credentials { key: [0u8; 32], chain: [0u8; CHAIN_MOST], chain_len: 0 };
+    if !credentials(&mut c) {
+        log(b"dtls: no credentials\n");
+        return 1;
+    }
+    let mut secret = [0u8; 32];
+    if sys::getrandom(&mut secret, 0) != 32 {
+        log(b"dtls: getrandom\n");
+        return 1;
+    }
+    // 100 ms, so timers run when nothing arrives.
+    let timeout = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x86, 0x01, 0, 0, 0, 0, 0];
+    if sys::setsockopt_rcvtimeo(SOCKET, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16) != 0 {
+        log(b"dtls: not a socket on fd 0\n");
+        return 1;
+    }
+    let Some(mut slots) = table() else {
+        log(b"dtls: no memory\n");
+        return 1;
+    };
+    // The port systemd bound: coaps' serves CoAP, any other echoes.
+    let mut name = [0u8; 128];
+    let mut name_len = [128u8, 0, 0, 0];
+    let coap = sys::getsockname(SOCKET, &mut name, &mut name_len) == 0
+        && (((name[2] as u16) << 8) | (name[3] as u16)) == COAPS;
+    log(if coap { b"dtls: ready, coaps\n".as_slice() } else { b"dtls: ready\n".as_slice() });
+    serve(slots.as_mut_slice(), &secret, &c, coap);
+    0
+}
