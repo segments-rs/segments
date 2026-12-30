@@ -1,0 +1,1334 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! GW-BASIC sound, without the speaker: what 1.0 checks, and when each note starts.
+//!
+//! `SOUND`'s frequency and duration are validated with 1.0's ranges and errors, `BEEP` is its fixed
+//! quarter-second at 800 Hz, and `PLAY`'s music-macro language — notes with sharps and flats, octaves, tempo,
+//! length, pauses, dots, `MF`/`MB` foreground and background, `MN`/`ML`/`MS` articulation, and `X`
+//! sub-strings with `=` variables — evaluates to a schedule: each event's start, sounding length and step in
+//! whole microseconds, so timing proofs stay exact. The only voice is the terminal bell, rung by the caller.
+//!
+//! Everything follows 1.0's own sources, including the quirks: note lengths wrap
+//! through the low byte (`C260` is `C4`), `C0` silently keeps the length, `P0` is a silent no-op, `N` takes a
+//! length after a semicolon (`N37;16`), octave shifts are refused (1.0 has none), SOUND saturates at 2979
+//! ticks and wraps negative frequencies and durations, and dotted notes fail past 43690 units. Where 1.0's
+//! sixteen bits wrap or drop a carry past a minute of sound, this crate does the exact arithmetic instead.
+//!
+//! The caller owns the variables and the clock. It passes the string and numeric variables a macro may name,
+//! voices each event's bell at its start, sleeps the steps, and refuses VARPTR$ payloads (machine addresses
+//! the crate never dereferences). Time is in 2.5 ms units times 2500: PLAY's 96000 over tempo times length,
+//! SOUND's 22 units to the tick, BEEP's 100 units. Dots multiply by three halves each; articulation sounds
+//! the full, seven eighths (never silent), or three quarters of a note, and the step is what 1.0 queues.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+ghost { from Rattle.gwbasic_sound.types use Bad, Len };
+
+/// Whole microseconds in one of 1.0's 2.5 ms duration units.
+pub const UNIT_US: u64 = 2500;
+/// Duration units in one SOUND clock tick: 1.0 multiplies the ticks by 22.
+pub const UNITS_PER_TICK: u32 = 22;
+/// The most duration units one note or sound holds: sixteen bits.
+pub const UNITS_MOST: u16 = 65535;
+/// 1.0's note-length constant: units are 96000 over tempo times length.
+pub const PLAY_UNITS_BASE: u32 = 96000;
+/// Dots fail at this many units and past it, as 1.0's sixteen bits give out.
+pub const DOT_OV_AT: u16 = 43691;
+/// The slowest tempo 1.0 takes; the fastest is 255.
+pub const TEMPO_LO: u8 = 32;
+/// The shortest and longest note or pause 1.0 takes.
+pub const LEN_LO: u8 = 1;
+pub const LEN_HI: u8 = 64;
+/// The highest octave 1.0 takes; octaves run 0 to 6.
+pub const OCT_HI: u8 = 6;
+/// The highest numbered note 1.0 takes; notes run 0 (a rest) to 84.
+pub const NOTE_HI: u8 = 84;
+/// The most a PLAY number holds before 1.0 calls it too big: sixteen bits.
+pub const PLAY_ARG_HI: u32 = 65535;
+/// The lowest SOUND frequency in hertz; 0 to 36 fail.
+pub const SOUND_FREQ_LO: u16 = 37;
+/// The frequency that recipes silence: a sound-length hush.
+pub const SOUND_SILENCE: u16 = 32767;
+/// The highest SOUND duration in ticks the manual allows; 1.0 saturates past 2978.
+pub const SOUND_DUR_HI: u16 = 65535;
+/// SOUND durations at and past this many ticks all play the longest sound: 65535 units.
+pub const SOUND_SAT_AT: i16 = 2979;
+/// SOUND durations below this (negative) overflow instead of wrapping.
+pub const SOUND_OV_BELOW: i16 = -1490;
+/// `BEEP`'s voice: 800 Hz for 100 units, a quarter of a second.
+pub const BEEP_FREQ: u16 = 800;
+pub const BEEP_UNITS: u16 = 100;
+/// How many notes and rests 1.0's background queue holds at once; the caller paces it.
+pub const BACKGROUND_MOST: usize = 32;
+/// The most bytes in an `X` or `=` variable name, not counting blanks: 1.0 reads 40 with the semicolon.
+pub const VARNAME_MOST: usize = 39;
+/// How deep `X` sub-strings nest before the crate is out of memory, as 1.0's stack gives out.
+pub const X_PASSES: usize = 64;
+
+/// How sound can fail, in GW-BASIC's own words (see `message`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SoundError {
+    IllegalFunctionCall,
+    TypeMismatch,
+    OutOfMemory,
+    Overflow,
+}
+
+/// How GW-BASIC says it: the manual's own words.
+pub fn message(kind: SoundError) -> &'static [u8]
+    ensures { result.now ≡ specs.message kind }
+{
+    match kind {
+        SoundError::IllegalFunctionCall => b"Illegal function call",
+        SoundError::TypeMismatch => b"Type mismatch",
+        SoundError::OutOfMemory => b"Out of memory",
+        SoundError::Overflow => b"Overflow",
+    }
+}
+
+/// Whether notes run one after another (`MF`) or queue up behind the program (`MB`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Mode {
+    Foreground,
+    Background,
+}
+
+/// How much of each note sounds: seven eighths (`MN`), all of it (`ML`), three quarters (`MS`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Artic {
+    Normal,
+    Legato,
+    Staccato,
+}
+
+/// What a `PLAY` statement remembers for the next: octave, length, tempo, articulation and mode.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct State {
+    pub octave: u8,
+    pub length: u8,
+    pub tempo: u8,
+    pub artic: Artic,
+    pub mode: Mode,
+}
+
+impl State {
+    /// 1.0's opening: octave 4, length 4, tempo 120, normal, foreground.
+    pub fn initial() -> State
+        ensures valid { specs.valid_state result.octave result.length result.tempo ≡ true }
+        ensures fields {
+            (result.octave ≡ 4) × (result.length ≡ 4) × (result.tempo ≡ 120)
+                × (result.artic ≡ types.Artic.Normal) × (result.mode ≡ types.Mode.Foreground)
+        }
+    {
+        State { octave: 4, length: 4, tempo: 120, artic: Artic::Normal, mode: Mode::Foreground }
+    }
+}
+
+/// What an event voices: a hush, a PLAY note numbered 1 to 84, or a tone in hertz.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Voice {
+    Rest,
+    Note(u8),
+    Tone(u16),
+}
+
+/// One sounded note, hush or tone: when it starts, how long it sounds, and the step to the next start,
+/// all in whole microseconds, with what it voices and whether it runs ahead of the program.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Event {
+    pub start: u64,
+    pub sound: u64,
+    pub step: u64,
+    pub voice: Voice,
+    pub mode: Mode,
+}
+
+/// A statement's events in order, and how long they run altogether, in whole microseconds.
+#[derive(Drop)]
+pub struct Schedule {
+    pub events: Vec<Event>,
+    pub len: u64,
+}
+
+/// A string variable a macro may name: its name and its bytes.
+#[derive(Clone, Copy, Drop)]
+pub struct StrVar<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// A numeric variable a macro may name: its name and its integer, or nothing when 1.0's conversion fails
+/// (the caller converts floats, and only a used failure fails).
+#[derive(Clone, Copy, Drop)]
+pub struct NumVar<'a> {
+    pub name: &'a [u8],
+    pub value: Option<i16>,
+}
+
+/// What follows a note letter: nothing, a sharp (`#` or `+`), or a flat (`-`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Acc {
+    Natural,
+    Sharp,
+    Flat,
+}
+
+/// A note's length in 2.5 ms units: 96000 over tempo times length, as 1.0 divides it.
+pub fn play_units(tempo: u8, len: u8) -> u16
+    requires tempo { 32 ≤ tempo }
+    requires len { (1 ≤ len) × (len ≤ 64) }
+    ensures { result ≡ specs.play_units tempo len }
+{
+    let beats = tempo as u32 * len as u32;
+    (PLAY_UNITS_BASE / beats) as u16
+}
+
+/// One dot: three halves of the units. None past 43690 units, as 1.0's sixteen bits give out.
+pub fn apply_dot(units: u16) -> Option<u16>
+    ensures { result ≡ specs.apply_dot units }
+{
+    if units >= DOT_OV_AT {
+        return None;
+    }
+    Some((units as u32 * 3 / 2) as u16)
+}
+
+/// How much of the units sounds, by articulation: full, seven eighths (never silent), three quarters.
+pub fn artic_sound(units: u16, artic: Artic) -> u16
+    ensures { result ≡ specs.artic_sound units artic }
+{
+    match artic {
+        Artic::Legato => units,
+        Artic::Normal => {
+            let scaled = (units as u32 * 7 / 8) as u16;
+            if scaled == 0 {
+                1
+            } else {
+                scaled
+            }
+        }
+        Artic::Staccato => {
+            let scaled = (units as u32 * 3 / 4) as u16;
+            if scaled == 0 {
+                1
+            } else {
+                scaled
+            }
+        }
+    }
+}
+
+/// The hush after the sound: none legato, an eighth normal, a quarter staccato.
+pub fn artic_pause(units: u16, artic: Artic) -> u16
+    ensures { result ≡ specs.artic_pause units artic }
+{
+    match artic {
+        Artic::Legato => 0,
+        Artic::Normal => units / 8,
+        Artic::Staccato => units / 4,
+    }
+}
+
+/// The note's number, 1 to 84, or nothing for a bad letter, octave or accidental. The letter reads
+/// through 1.0's fold, so lowercase works; sharps fail on `E` and `B`, flats on `C` and `F`.
+pub fn note_number(letter: u8, acc: Acc, octave: u8) -> Option<u8>
+    ensures { result ≡ specs.note_number letter acc octave }
+{
+    if octave > OCT_HI {
+        return None;
+    }
+    let folded = fold_byte(letter);
+    let base = match folded {
+        b'A' => 9,
+        b'B' => 11,
+        b'C' => 0,
+        b'D' => 2,
+        b'E' => 4,
+        b'F' => 5,
+        b'G' => 7,
+        _ => return None,
+    };
+    let semi = match acc {
+        Acc::Natural => base,
+        Acc::Sharp => match folded {
+            b'C' | b'D' | b'F' | b'G' | b'A' => base + 1,
+            _ => return None,
+        },
+        Acc::Flat => match folded {
+            b'D' | b'E' | b'G' | b'A' | b'B' => base - 1,
+            _ => return None,
+        },
+    };
+    Some(octave * 12 + semi + 1)
+}
+
+/// SOUND durations in 2.5 ms units: 22 to the tick, saturating at 65535; negatives wrap down to -1489,
+/// and past that the conversion overflows.
+pub fn sound_units(dur: i16) -> Result<u16, SoundError>
+    ensures { result ≡ specs.sound_units dur }
+{
+    if dur >= SOUND_SAT_AT {
+        Ok(UNITS_MOST)
+    } else if dur >= 0 {
+        Ok((dur as u16) * (UNITS_PER_TICK as u16))
+    } else if dur >= SOUND_OV_BELOW + 1 {
+        Ok((dur as i32 * UNITS_PER_TICK as i32 + 65536) as u16)
+    } else {
+        Err(SoundError::Overflow)
+    }
+}
+
+/// SOUND frequencies: 37 and up play, 0 to 36 fail, and negatives play wrapped.
+pub fn check_freq(freq: i16) -> Result<u16, SoundError>
+    ensures { result ≡ specs.check_freq freq }
+{
+    if freq >= SOUND_FREQ_LO as i16 {
+        Ok(freq as u16)
+    } else if freq >= 0 {
+        Err(SoundError::IllegalFunctionCall)
+    } else {
+        Ok((freq as i32 + 65536) as u16)
+    }
+}
+
+/// SOUND's pair: the frequency first, as 1.0 checks it before the duration.
+pub fn check_sound(freq: i16, dur: i16) -> Result<(u16, u16), SoundError>
+    ensures { result ≡ specs.check_sound freq dur }
+{
+    let f = check_freq(freq)?;
+    let u = sound_units(dur)?;
+    Ok((f, u))
+}
+
+/// A SOUND in the schedule: no units stop it, 32767 is silence, anything else a tone.
+pub fn sound_event(freq: u16, units: u16, mode: Mode) -> Option<Event>
+    ensures { result ≡ specs.sound_event freq units mode }
+{
+    if units == 0 {
+        return None;
+    }
+    let step = units as u64 * UNIT_US;
+    if freq == SOUND_SILENCE {
+        Some(Event { start: 0, sound: 0, step, voice: Voice::Rest, mode })
+    } else {
+        Some(Event { start: 0, sound: step, step, voice: Voice::Tone(freq), mode })
+    }
+}
+
+/// `BEEP`: 800 Hz for a quarter of a second, always in the foreground.
+pub fn beep_event() -> Event
+    ensures { result ≡ specs.beep_event }
+{
+    Event { start: 0, sound: 250000, step: 250000, voice: Voice::Tone(BEEP_FREQ), mode: Mode::Foreground }
+}
+
+/// 1.0's byte fold: bytes at 96 and past drop by 32, so `a` reads as `A`.
+fn fold_byte(b: u8) -> u8
+    ensures { result ≡ specs.fold_byte b }
+{
+    if b >= 96 {
+        b - 32
+    } else {
+        b
+    }
+}
+
+/// Whether this folded byte is the execute command: `X`, or `X` with the high bit set.
+fn is_x_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_x b }
+{
+    let folded = fold_byte(b);
+    folded == b'X' || folded == 216
+}
+
+/// Whether this folded byte is a command letter: `A` to `Z`.
+fn is_upper(b: u8) -> bool {
+    b >= b'A' && b <= b'Z'
+}
+
+/// Whether this byte is a decimal digit.
+fn is_digit(b: u8) -> bool
+    ensures { result ≡ specs.is_digit b }
+{
+    b >= b'0' && b <= b'9'
+}
+
+/// Whether this folded byte goes on in a variable name: a letter, a digit, or a dot.
+fn is_name_byte(b: u8) -> bool {
+    is_upper(b) || is_digit(b) || b == b'.'
+}
+
+/// Whether this byte is a type suffix: `%`, `$`, `!` or `#`.
+fn is_type_char(b: u8) -> bool {
+    b == b'%' || b == b'$' || b == b'!' || b == b'#'
+}
+
+/// Whether two names are the same: ASCII letters match either case.
+fn eq_fold(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        let (Some(x), Some(y)) = (a.get(k), b.get(k)) else { return false };
+        let x = if *x >= b'a' && *x <= b'z' { *x - 32 } else { *x };
+        let y = if *y >= b'a' && *y <= b'z' { *y - 32 } else { *y };
+        if x != y {
+            return false;
+        }
+    }
+    true
+}
+
+/// Which string variable this name is, if any (either case goes).
+fn find_str(strvars: &[StrVar], name: &[u8]) -> Option<usize> {
+    for k in 0..strvars.len() {
+        let Some(var) = strvars.get(k) else { return None };
+        if eq_fold(var.name, name) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Which numeric variable this name is, if any (either case goes).
+fn find_num(numvars: &[NumVar], name: &[u8]) -> Option<usize> {
+    for k in 0..numvars.len() {
+        let Some(var) = numvars.get(k) else { return None };
+        if eq_fold(var.name, name) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Whether these PLAY state fields count: octave 0 to 6, length 1 to 64, tempo 32 or more.
+fn valid_state(octave: u8, length: u8, tempo: u8) -> bool
+    ensures { result ≡ specs.valid_state octave length tempo }
+{
+    octave <= OCT_HI && length >= LEN_LO && length <= LEN_HI && tempo >= TEMPO_LO
+}
+
+/// Whether any byte of the string is the execute command.
+fn has_x(buf: &[u8]) -> bool
+    ensures { result ≡ specs.has_x buf.now }
+{
+    'scan: for k in 0..buf.len() {
+        let Some(b) = buf.get(k) else { return false };
+        if is_x_byte(*b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Adds a byte, or false if memory runs out (and `out` is as it was).
+fn push(out: &mut Vec<u8>, byte: u8) -> bool
+    ensures grows { result ≡ true → length out.new ≤ length out.old + 1 }
+    ensures same { result ≡ false → out.new ≡ out.old }
+    ensures pushed { result ≡ true → out.new ≡ out.old ++ [ byte ] }
+{
+    if out.try_reserve(1).is_err() {
+        return false;
+    }
+    out.push_within_capacity(byte).is_ok()
+}
+
+/// Adds these bytes, or false if memory runs out (when some may already be there).
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ bytes.now }
+{
+    if out.try_reserve(bytes.len()).is_err() {
+        return false;
+    }
+    'bytes: for i in 0..bytes.len() {
+        if !push(out, bytes[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Adds an event, or false if memory runs out (and `out` is as it was).
+fn push_event(out: &mut Vec<Event>, event: Event) -> bool
+    ensures grows { result ≡ true → length out.new ≤ length out.old + 1 }
+    ensures same { result ≡ false → out.new ≡ out.old }
+    ensures pushed { result ≡ true → out.new ≡ out.old ++ [ event ] }
+{
+    if out.try_reserve(1).is_err() {
+        return false;
+    }
+    out.push_within_capacity(event).is_ok()
+}
+
+/// Skips the blanks (spaces only, as 1.0 does) from `pos` on.
+fn skip_spaces(buf: &[u8], pos: usize) -> usize
+    requires pos_ok { pos ≤ length buf.now }
+    ensures grown { pos ≤ result }
+    ensures within { result ≤ length buf.now }
+{
+    let mut p = pos;
+    'gaps: for _ in 0..buf.len() {
+        if p >= buf.len() {
+            break;
+        }
+        let Some(b) = buf.get(p) else { break };
+        if *b != b' ' {
+            break;
+        }
+        p += 1;
+    }
+    p
+}
+
+/// The low byte of a PLAY number: 1.0 checks and queues through it, so 260 reads as 4.
+fn low8_u32(v: u32) -> u8 {
+    (v % 256) as u8
+}
+
+/// The low byte of a `=` variable's value, through 1.0's sixteen bits.
+fn low8_i16(v: i16) -> u8 {
+    low8_u32((v as i32 + 32768) as u32)
+}
+
+/// The low byte negated through sixteen bits, as 1.0 negates arguments.
+fn neg_low8(lo: u8) -> u8 {
+    ((256u16 - lo as u16) % 256) as u8
+}
+
+/// What a variable name means for typing: `$`-suffixed, otherwise suffixed, or bare.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum NameForm {
+    Str,
+    Num,
+    Bare,
+}
+
+/// A scanned variable name: its valid prefix, its form, and where past the semicolon it ends.
+#[derive(Drop)]
+struct NameHit {
+    name: Vec<u8>,
+    form: NameForm,
+    after: usize,
+}
+
+/// VALSC2 digits at `pos`: the value up to 65535, or nothing past it. Blanks hide inside numbers;
+/// `,` ends and stays, `;` ends and goes, anything else ends and stays.
+#[derive(Clone, Copy, Drop)]
+struct Digits {
+    value: Option<u32>,
+    pos: usize,
+}
+
+fn scan_digits(buf: &[u8], pos: usize) -> Digits
+    requires pos_ok { pos ≤ length buf.now }
+    ensures grown { pos ≤ result.pos }
+    ensures within { result.pos ≤ length buf.now }
+    ensures small { elim result.value [ Some v ↦ v ≤ 65535 | None ↦ ⊤ ] }
+{
+    let mut v: u32 = 0;
+    let mut p = skip_spaces(buf, pos);
+    'digits: for _ in 0..buf.len() {
+        if p >= buf.len() {
+            break;
+        }
+        let Some(b) = buf.get(p) else { break };
+        if *b == b' ' {
+            p += 1;
+            continue;
+        }
+        if *b == b',' {
+            break;
+        }
+        if *b == b';' {
+            p += 1;
+            break;
+        }
+        if !is_digit(*b) {
+            break;
+        }
+        match v.checked_mul(10) {
+            Some(t) => match t.checked_add((*b - b'0') as u32) {
+                Some(n) => {
+                    if n > PLAY_ARG_HI {
+                        return Digits { value: None, pos: p };
+                    }
+                    v = n;
+                }
+                None => return Digits { value: None, pos: p },
+            },
+            None => return Digits { value: None, pos: p },
+        }
+        p += 1;
+    }
+    Digits { value: Some(v), pos: p }
+}
+
+/// Scans the variable name after `X` or `=`: blanks skipped and uncounted, bytes folded, to the
+/// semicolon. The name is its longest valid prefix; the rest is ignored, as 1.0 looks the prefix up.
+/// Fails past 39 bytes, at end of string, on a first byte that is no letter, and on parentheses.
+fn scan_name(buf: &[u8], pos: usize) -> Result<NameHit, SoundError>
+    requires pos_ok { pos ≤ length buf.now }
+    ensures grown { elim result [ Ok hit ↦ pos ≤ hit.after | Err _ ↦ ⊤ ] }
+    ensures within { elim result [ Ok hit ↦ hit.after ≤ length buf.now | Err _ ↦ ⊤ ] }
+{
+    let mut p = skip_spaces(buf, pos);
+    let Some(b0) = buf.get(p) else { return Err(SoundError::IllegalFunctionCall) };
+    if *b0 <= 8 {
+        return Err(SoundError::IllegalFunctionCall);
+    }
+    if !is_upper(fold_byte(*b0)) {
+        return Err(SoundError::IllegalFunctionCall);
+    }
+    let mut name: Vec<u8> = Vec::new();
+    if name.try_reserve(VARNAME_MOST).is_err() {
+        return Err(SoundError::OutOfMemory);
+    }
+    if !push(&mut name, *b0) {
+        return Err(SoundError::OutOfMemory);
+    }
+    p += 1;
+    let mut count = 1;
+    let mut plen = 1;
+    let mut form = NameForm::Bare;
+    let mut ended = false;
+    let mut found = false;
+    'name: for _ in 0..buf.len() {
+        if p >= buf.len() {
+            return Err(SoundError::IllegalFunctionCall);
+        }
+        let Some(b) = buf.get(p) else { return Err(SoundError::IllegalFunctionCall) };
+        if *b == b' ' {
+            p += 1;
+            continue;
+        }
+        if *b == b';' {
+            p += 1;
+            found = true;
+            break;
+        }
+        count += 1;
+        if count > VARNAME_MOST {
+            return Err(SoundError::IllegalFunctionCall);
+        }
+        let folded = fold_byte(*b);
+        if folded == b'(' || folded == b'[' {
+            return Err(SoundError::IllegalFunctionCall);
+        }
+        if !push(&mut name, *b) {
+            return Err(SoundError::OutOfMemory);
+        }
+        if !ended {
+            if is_name_byte(folded) {
+                plen += 1;
+            } else if is_type_char(folded) {
+                ended = true;
+                plen += 1;
+                if folded == b'$' {
+                    form = NameForm::Str;
+                } else {
+                    form = NameForm::Num;
+                }
+            } else {
+                ended = true;
+            }
+        }
+        p += 1;
+    }
+    if !found {
+        return Err(SoundError::IllegalFunctionCall);
+    }
+    name.truncate(plen);
+    Ok(NameHit { name, form, after: p })
+}
+
+/// What follows `N`, `O`, `P`, `T` or `L`: nothing there (end or a letter), a low byte, or a failure.
+#[derive(Clone, Copy, Drop)]
+enum ArgOutcome {
+    Missing,
+    Value(u8),
+    Err(SoundError),
+}
+
+/// A scanned argument and where past it scanning goes on.
+#[derive(Clone, Copy, Drop)]
+struct ArgHit {
+    outcome: ArgOutcome,
+    pos: usize,
+}
+
+/// Scans the argument after `N`, `O`, `P`, `T` or `L`: end of string or a letter gives nothing, `=`
+/// reads a variable, signs negate, and digits read through the low byte.
+fn scan_arg(
+    buf: &[u8],
+    pos: usize,
+    numvars: &[NumVar],
+    strvars: &[StrVar],
+    deftbl: &[bool; 26],
+) -> ArgHit
+    requires pos_ok { pos ≤ length buf.now }
+    ensures grown { pos ≤ result.pos }
+    ensures within { result.pos ≤ length buf.now }
+{
+    let p = skip_spaces(buf, pos);
+    let Some(b) = buf.get(p) else { return ArgHit { outcome: ArgOutcome::Missing, pos: p } };
+    let folded = fold_byte(*b);
+    if is_upper(folded) {
+        return ArgHit { outcome: ArgOutcome::Missing, pos: p };
+    }
+    if folded == b'=' {
+        return var_arg(buf, p + 1, numvars, strvars, deftbl, false);
+    }
+    let mut neg = false;
+    let mut q = p;
+    'signs: for _ in 0..buf.len() {
+        if q >= buf.len() {
+            break;
+        }
+        let Some(s) = buf.get(q) else { break };
+        let fs = fold_byte(*s);
+        if fs == b'+' {
+            q += 1;
+        } else if fs == b'-' {
+            neg = !neg;
+            q += 1;
+        } else {
+            break;
+        }
+        q = skip_spaces(buf, q);
+        if q >= buf.len() {
+            return ArgHit { outcome: ArgOutcome::Err(SoundError::IllegalFunctionCall), pos: q };
+        }
+    }
+    let Some(c) = buf.get(q) else {
+        return ArgHit { outcome: ArgOutcome::Err(SoundError::IllegalFunctionCall), pos: q };
+    };
+    if fold_byte(*c) == b'=' {
+        return var_arg(buf, q + 1, numvars, strvars, deftbl, neg);
+    }
+    let dig = scan_digits(buf, q);
+    match dig.value {
+        None => ArgHit { outcome: ArgOutcome::Err(SoundError::IllegalFunctionCall), pos: dig.pos },
+        Some(v) => {
+            let lo = low8_u32(v);
+            let lo = if neg { neg_low8(lo) } else { lo };
+            ArgHit { outcome: ArgOutcome::Value(lo), pos: dig.pos }
+        }
+    }
+}
+
+/// Reads a `=` variable's low byte: strings mismatch, failed conversions overflow, missing numerics
+/// read zero, and signs negate through sixteen bits.
+fn var_arg(
+    buf: &[u8],
+    pos: usize,
+    numvars: &[NumVar],
+    strvars: &[StrVar],
+    deftbl: &[bool; 26],
+    neg: bool,
+) -> ArgHit
+    requires pos_ok { pos ≤ length buf.now }
+    ensures grown { pos ≤ result.pos }
+    ensures within { result.pos ≤ length buf.now }
+{
+    let hit = match scan_name(buf, pos) {
+        Err(e) => return ArgHit { outcome: ArgOutcome::Err(e), pos },
+        Ok(hit) => hit,
+    };
+    let name = hit.name.as_slice();
+    if find_str(strvars, name).is_some() {
+        return ArgHit { outcome: ArgOutcome::Err(SoundError::TypeMismatch), pos: hit.after };
+    }
+    match find_num(numvars, name) {
+        Some(k) => {
+            let Some(var) = numvars.get(k) else {
+                return ArgHit { outcome: ArgOutcome::Err(SoundError::IllegalFunctionCall), pos: hit.after };
+            };
+            match var.value {
+                None => ArgHit { outcome: ArgOutcome::Err(SoundError::Overflow), pos: hit.after },
+                Some(v) => {
+                    let lo = low8_i16(v);
+                    let lo = if neg { neg_low8(lo) } else { lo };
+                    ArgHit { outcome: ArgOutcome::Value(lo), pos: hit.after }
+                }
+            }
+        }
+        None => match hit.form {
+            NameForm::Str => {
+                ArgHit { outcome: ArgOutcome::Err(SoundError::TypeMismatch), pos: hit.after }
+            }
+            NameForm::Num => ArgHit { outcome: ArgOutcome::Value(0), pos: hit.after },
+            NameForm::Bare => match miss_type(name, hit.form, deftbl) {
+                MissType::Str => {
+                    ArgHit { outcome: ArgOutcome::Err(SoundError::TypeMismatch), pos: hit.after }
+                }
+                MissType::Num => ArgHit { outcome: ArgOutcome::Value(0), pos: hit.after },
+            },
+        },
+    }
+}
+
+/// What follows a note letter or number: a length for this note, or a failure.
+#[derive(Clone, Copy, Drop)]
+enum LenOutcome {
+    Len(u8),
+    Bad(SoundError),
+}
+
+/// A scanned note length and where past it scanning goes on.
+#[derive(Clone, Copy, Drop)]
+struct LenHit {
+    outcome: LenOutcome,
+    pos: usize,
+}
+
+/// Scans the length after a note: digits through the low byte, where 0 keeps the current length and
+/// past 64 fails; `,` stays, `;` goes, anything else stays and keeps the current length.
+fn scan_note_len(buf: &[u8], pos: usize, cur: u8) -> LenHit
+    requires pos_ok { pos ≤ length buf.now }
+    requires cur_ok { (1 ≤ cur) × (cur ≤ 64) }
+    ensures grown { pos ≤ result.pos }
+    ensures within { result.pos ≤ length buf.now }
+    ensures len_ok { elim result.outcome [ Len l ↦ (1 ≤ l) × (l ≤ 64) | Bad _ ↦ ⊤ ] }
+{
+    let p = skip_spaces(buf, pos);
+    let Some(b) = buf.get(p) else { return LenHit { outcome: LenOutcome::Len(cur), pos: p } };
+    if *b == b',' {
+        return LenHit { outcome: LenOutcome::Len(cur), pos: p };
+    }
+    if *b == b';' {
+        return LenHit { outcome: LenOutcome::Len(cur), pos: p + 1 };
+    }
+    if !is_digit(*b) {
+        return LenHit { outcome: LenOutcome::Len(cur), pos: p };
+    }
+    let dig = scan_digits(buf, p);
+    match dig.value {
+        None => LenHit { outcome: LenOutcome::Bad(SoundError::IllegalFunctionCall), pos: dig.pos },
+        Some(v) => {
+            let lo = low8_u32(v);
+            if lo == 0 {
+                LenHit { outcome: LenOutcome::Len(cur), pos: dig.pos }
+            } else if lo > LEN_HI {
+                LenHit { outcome: LenOutcome::Bad(SoundError::IllegalFunctionCall), pos: dig.pos }
+            } else {
+                LenHit { outcome: LenOutcome::Len(lo), pos: dig.pos }
+            }
+        }
+    }
+}
+
+/// What dots leave: the extended units, or a failure past 43690 units.
+#[derive(Clone, Copy, Drop)]
+enum DotOutcome {
+    Units(u16),
+    Err(SoundError),
+}
+
+/// Scanned dots and where past them scanning goes on.
+#[derive(Clone, Copy, Drop)]
+struct DotHit {
+    outcome: DotOutcome,
+    pos: usize,
+}
+
+/// Scans the dots after a note or pause: each multiplies the units by three halves, failing past
+/// 43690 units. Blanks hide between the dots, as 1.0 skips them everywhere.
+fn scan_dots(buf: &[u8], pos: usize, units: u16) -> DotHit
+    requires pos_ok { pos ≤ length buf.now }
+    ensures grown { pos ≤ result.pos }
+    ensures within { result.pos ≤ length buf.now }
+{
+    let mut u = units;
+    let mut p = skip_spaces(buf, pos);
+    'dots: for _ in 0..buf.len() {
+        if p >= buf.len() {
+            break;
+        }
+        let Some(b) = buf.get(p) else { break };
+        if *b == b' ' {
+            p += 1;
+            continue;
+        }
+        if *b != b'.' {
+            break;
+        }
+        p += 1;
+        match apply_dot(u) {
+            None => return DotHit { outcome: DotOutcome::Err(SoundError::IllegalFunctionCall), pos: p },
+            Some(n) => u = n,
+        }
+    }
+    DotHit { outcome: DotOutcome::Units(u), pos: p }
+}
+
+/// What a missing variable name means: a string (hush or mismatch by statement) or a number.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum MissType {
+    Str,
+    Num,
+}
+
+/// Types a missing name: `$` is a string, another suffix a number, and a bare name asks the
+/// caller's default table by its first letter. Unreachable arms read numeric: the scan guarantees a
+/// letter first.
+fn miss_type(name: &[u8], form: NameForm, deftbl: &[bool; 26]) -> MissType {
+    match form {
+        NameForm::Str => MissType::Str,
+        NameForm::Num => MissType::Num,
+        NameForm::Bare => {
+            let Some(fb) = name.get(0) else { return MissType::Num };
+            let first = fold_byte(*fb);
+            if first < b'A' || first > b'Z' {
+                return MissType::Num;
+            }
+            match deftbl.get((first - b'A') as usize) {
+                Some(is_str) => {
+                    if *is_str {
+                        MissType::Str
+                    } else {
+                        MissType::Num
+                    }
+                }
+                None => MissType::Num,
+            }
+        }
+    }
+}
+
+/// Expands one level of `X`: each name reads its string, numbers mismatch, and missing strings are
+/// nothing while missing numerics mismatch.
+fn expand_once(
+    mac: &[u8],
+    strvars: &[StrVar],
+    numvars: &[NumVar],
+    deftbl: &[bool; 26],
+) -> Result<Vec<u8>, SoundError> {
+    let mut out: Vec<u8> = Vec::new();
+    if out.try_reserve(mac.len()).is_err() {
+        return Err(SoundError::OutOfMemory);
+    }
+    let mut pos = 0;
+    'copy: for _ in 0..mac.len() {
+        if pos >= mac.len() {
+            break;
+        }
+        let Some(b) = mac.get(pos) else { break };
+        if !is_x_byte(*b) {
+            if !push(&mut out, *b) {
+                return Err(SoundError::OutOfMemory);
+            }
+            pos += 1;
+            continue;
+        }
+        let hit = match scan_name(mac, pos + 1) {
+            Err(e) => return Err(e),
+            Ok(hit) => hit,
+        };
+        pos = hit.after;
+        let name = hit.name.as_slice();
+        match find_str(strvars, name) {
+            Some(k) => {
+                let Some(var) = strvars.get(k) else {
+                    return Err(SoundError::IllegalFunctionCall);
+                };
+                if !append(&mut out, var.value) {
+                    return Err(SoundError::OutOfMemory);
+                }
+            }
+            None => {
+                if find_num(numvars, name).is_some() {
+                    return Err(SoundError::TypeMismatch);
+                }
+                match miss_type(name, hit.form, deftbl) {
+                    MissType::Str => {}
+                    MissType::Num => return Err(SoundError::TypeMismatch),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Expands a macro's `X` sub-strings, sixty-four levels deep: past that, or past memory, it fails.
+pub fn expand_play(
+    mac: &[u8],
+    strvars: &[StrVar],
+    numvars: &[NumVar],
+    deftbl: &[bool; 26],
+) -> Result<Vec<u8>, SoundError>
+    ensures done { elim result [ Ok v ↦ specs.has_x v ≡ false | Err _ ↦ ⊤ ] }
+{
+    let mut cur: Vec<u8> = Vec::new();
+    if !append(&mut cur, mac) {
+        return Err(SoundError::OutOfMemory);
+    }
+    'pass: for _ in 0..X_PASSES {
+        if !has_x(cur.as_slice()) {
+            return Ok(cur);
+        }
+        match expand_once(cur.as_slice(), strvars, numvars, deftbl) {
+            Err(e) => return Err(e),
+            Ok(next) => cur = next,
+        }
+    }
+    if has_x(cur.as_slice()) {
+        return Err(SoundError::OutOfMemory);
+    }
+    Ok(cur)
+}
+
+/// What a macro leaves: the state for the next statement, the events so far, and how it ended
+/// (`None` played it whole; a failure still returns what played before it).
+#[derive(Drop)]
+pub struct Outcome {
+    pub state: State,
+    pub schedule: Schedule,
+    pub err: Option<SoundError>,
+}
+
+/// A queued note or hush and where past it scanning goes on.
+#[derive(Clone, Copy, Drop)]
+struct NoteHit {
+    pos: usize,
+    err: Option<SoundError>,
+}
+
+/// Queues one note or hush: its dots, articulation and step, in whole microseconds. Rests hush
+/// the whole note; notes sound their articulation and step the full note with its hush.
+fn queue_note(
+    buf: &[u8],
+    pos: usize,
+    note_len: u8,
+    tempo: u8,
+    artic: Artic,
+    mode: Mode,
+    voice: Voice,
+    events: &mut Vec<Event>,
+    total: &mut u64,
+) -> NoteHit
+    requires tempo { 32 ≤ tempo }
+    requires len { (1 ≤ note_len) × (note_len ≤ 64) }
+    requires pos_ok { pos ≤ length buf.now }
+    requires total_ok { total.old ≤ length events.old * 327675000 }
+    ensures grown { pos ≤ result.pos }
+    ensures within { result.pos ≤ length buf.now }
+    ensures events { length events.new ≤ length events.old + 1 }
+    ensures total { total.new ≤ total.old + 327675000 }
+    ensures total_ok { total.new ≤ length events.new * 327675000 }
+{
+    let base = play_units(tempo, note_len);
+    let dh = scan_dots(buf, pos, base);
+    let mut p = dh.pos;
+    p = dh.pos;
+    let units = match dh.outcome {
+        DotOutcome::Units(u) => u,
+        DotOutcome::Err(e) => return NoteHit { pos: p, err: Some(e) },
+    };
+    let sound_us: u64;
+    let step_us: u64;
+    match voice {
+        Voice::Rest => {
+            sound_us = 0;
+            step_us = units as u64 * UNIT_US;
+        }
+        Voice::Note(_) => {
+            let sounding = artic_sound(units, artic) as u64;
+            let hush = artic_pause(units, artic) as u64;
+            sound_us = sounding * UNIT_US;
+            step_us = (sounding + hush) * UNIT_US;
+        }
+        Voice::Tone(_) => return NoteHit { pos: p, err: Some(SoundError::IllegalFunctionCall) },
+    }
+    let start = *total;
+    if !push_event(events, Event { start, sound: sound_us, step: step_us, voice, mode }) {
+        return NoteHit { pos: p, err: Some(SoundError::OutOfMemory) };
+    }
+    match total.checked_add(step_us) {
+        Some(n) => *total = n,
+        None => return NoteHit { pos: p, err: Some(SoundError::OutOfMemory) },
+    }
+    NoteHit { pos: p, err: None }
+}
+
+/// Which note letter this folded command byte is, with its high-bit twin, or zero for none.
+fn note_letter(cmd: u8) -> u8 {
+    match cmd {
+        b'A' | 193 => b'A',
+        b'B' | 194 => b'B',
+        b'C' | 195 => b'C',
+        b'D' | 196 => b'D',
+        b'E' | 197 => b'E',
+        b'F' | 198 => b'F',
+        b'G' | 199 => b'G',
+        _ => 0,
+    }
+}
+
+/// Evaluates an expanded macro to its schedule, from the caller's state on. Each command runs in
+/// turn, as 1.0 voices notes while it parses; a failure returns what played before it, with the
+/// state it left. `X` fails here: expand first, with `expand_play`.
+pub fn eval_flat(
+    buf: &[u8],
+    numvars: &[NumVar],
+    strvars: &[StrVar],
+    deftbl: &[bool; 26],
+    state: &State,
+) -> Outcome
+    ensures valid { specs.valid_state result.state.octave result.state.length result.state.tempo ≡ true }
+    ensures events_within { length result.schedule.events ≤ length buf.now }
+    ensures len_bound { result.schedule.len ≤ length result.schedule.events * 327675000 }
+{
+    if !valid_state(state.octave, state.length, state.tempo) {
+        return Outcome {
+            state: State::initial(),
+            schedule: Schedule { events: Vec::new(), len: 0 },
+            err: Some(SoundError::IllegalFunctionCall),
+        };
+    }
+    let mut octave = state.octave;
+    let mut length = state.length;
+    let mut tempo = state.tempo;
+    let mut artic = state.artic;
+    let mut mode = state.mode;
+    let mut events: Vec<Event> = Vec::new();
+    let mut total: u64 = 0;
+    let mut err: Option<SoundError> = None;
+    let mut pos = skip_spaces(buf, 0);
+    'run: while pos < buf.len() {
+        pos = skip_spaces(buf, pos);
+        let Some(b) = buf.get(pos) else { break };
+        pos += 1;
+        let cmd = fold_byte(*b);
+        let letter = note_letter(cmd);
+        if letter != 0 {
+            let mut acc = Acc::Natural;
+            let pa = skip_spaces(buf, pos);
+            match buf.get(pa) {
+                Some(a) => {
+                    let fa = fold_byte(*a);
+                    if fa == b'#' || fa == b'+' {
+                        acc = Acc::Sharp;
+                        pos = pa + 1;
+                    } else if fa == b'-' {
+                        acc = Acc::Flat;
+                        pos = pa + 1;
+                    } else {
+                        pos = pa;
+                    }
+                }
+                None => pos = pa,
+            }
+            let n = match note_number(letter, acc, octave) {
+                Some(n) => n,
+                None => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+            };
+            let lh = scan_note_len(buf, pos, length);
+            pos = lh.pos;
+            let note_len = match lh.outcome {
+                LenOutcome::Len(l) => l,
+                LenOutcome::Bad(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            let nh =
+                queue_note(buf, pos, note_len, tempo, artic, mode, Voice::Note(n), &mut events, &mut total);
+            pos = nh.pos;
+            match nh.err {
+                Some(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+                None => {}
+            }
+        } else if cmd == b'M' || cmd == 205 {
+            let q = skip_spaces(buf, pos);
+            let Some(m) = buf.get(q) else {
+                err = Some(SoundError::IllegalFunctionCall);
+                break 'run;
+            };
+            pos = q + 1;
+            match fold_byte(*m) {
+                b'F' => mode = Mode::Foreground,
+                b'B' => mode = Mode::Background,
+                b'N' => artic = Artic::Normal,
+                b'L' => artic = Artic::Legato,
+                b'S' => artic = Artic::Staccato,
+                _ => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+            }
+        } else if cmd == b'N' || cmd == 206 {
+            let arg = scan_arg(buf, pos, numvars, strvars, deftbl);
+            pos = arg.pos;
+            let v = match arg.outcome {
+                ArgOutcome::Missing => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+                ArgOutcome::Value(v) => v,
+                ArgOutcome::Err(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            if v > NOTE_HI {
+                err = Some(SoundError::IllegalFunctionCall);
+                break 'run;
+            }
+            let voice = if v == 0 { Voice::Rest } else { Voice::Note(v) };
+            let lh = scan_note_len(buf, pos, length);
+            pos = lh.pos;
+            let note_len = match lh.outcome {
+                LenOutcome::Len(l) => l,
+                LenOutcome::Bad(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            let nh =
+                queue_note(buf, pos, note_len, tempo, artic, mode, voice, &mut events, &mut total);
+            pos = nh.pos;
+            match nh.err {
+                Some(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+                None => {}
+            }
+        } else if cmd == b'O' || cmd == 207 {
+            let arg = scan_arg(buf, pos, numvars, strvars, deftbl);
+            pos = arg.pos;
+            let v = match arg.outcome {
+                ArgOutcome::Missing => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+                ArgOutcome::Value(v) => v,
+                ArgOutcome::Err(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            if v > OCT_HI {
+                err = Some(SoundError::IllegalFunctionCall);
+                break 'run;
+            }
+            octave = v;
+        } else if cmd == b'P' || cmd == 208 {
+            let arg = scan_arg(buf, pos, numvars, strvars, deftbl);
+            pos = arg.pos;
+            let v = match arg.outcome {
+                ArgOutcome::Missing => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+                ArgOutcome::Value(v) => v,
+                ArgOutcome::Err(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            if v > LEN_HI {
+                err = Some(SoundError::IllegalFunctionCall);
+                break 'run;
+            }
+            if v == 0 {
+                // A hush of nothing: 1.0 returns before the dots, so they fail after it.
+            } else {
+                let nh = queue_note(buf, pos, v, tempo, artic, mode, Voice::Rest, &mut events, &mut total);
+                pos = nh.pos;
+                match nh.err {
+                    Some(e) => {
+                        err = Some(e);
+                        break 'run;
+                    }
+                    None => {}
+                }
+            }
+        } else if cmd == b'T' || cmd == 212 {
+            let arg = scan_arg(buf, pos, numvars, strvars, deftbl);
+            pos = arg.pos;
+            let v = match arg.outcome {
+                ArgOutcome::Missing => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+                ArgOutcome::Value(v) => v,
+                ArgOutcome::Err(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            if v < TEMPO_LO {
+                err = Some(SoundError::IllegalFunctionCall);
+                break 'run;
+            }
+            tempo = v;
+        } else if cmd == b'L' || cmd == 204 {
+            let arg = scan_arg(buf, pos, numvars, strvars, deftbl);
+            pos = arg.pos;
+            let v = match arg.outcome {
+                ArgOutcome::Missing => {
+                    err = Some(SoundError::IllegalFunctionCall);
+                    break 'run;
+                }
+                ArgOutcome::Value(v) => v,
+                ArgOutcome::Err(e) => {
+                    err = Some(e);
+                    break 'run;
+                }
+            };
+            if v < LEN_LO || v > LEN_HI {
+                err = Some(SoundError::IllegalFunctionCall);
+                break 'run;
+            }
+            length = v;
+        } else if cmd == b'X' || cmd == 216 {
+            err = Some(SoundError::IllegalFunctionCall);
+            break 'run;
+        } else {
+            err = Some(SoundError::IllegalFunctionCall);
+            break 'run;
+        }
+    }
+    Outcome {
+        state: State { octave, length, tempo, artic, mode },
+        schedule: Schedule { events, len: total },
+        err,
+    }
+}
+
+/// Expands and evaluates a macro to its schedule, from the caller's state on. Expansion failures
+/// return the opening state with nothing played; command failures return what played before them.
+pub fn eval_play(
+    mac: &[u8],
+    strvars: &[StrVar],
+    numvars: &[NumVar],
+    deftbl: &[bool; 26],
+    state: &State,
+) -> Outcome
+    ensures valid { specs.valid_state result.state.octave result.state.length result.state.tempo ≡ true }
+    ensures len_bound { result.schedule.len ≤ length result.schedule.events * 327675000 }
+{
+    let expanded = match expand_play(mac, strvars, numvars, deftbl) {
+        Err(e) => {
+            return Outcome {
+                state: State::initial(),
+                schedule: Schedule { events: Vec::new(), len: 0 },
+                err: Some(e),
+            };
+        }
+        Ok(expanded) => expanded,
+    };
+    eval_flat(expanded.as_slice(), numvars, strvars, deftbl, state)
+}
