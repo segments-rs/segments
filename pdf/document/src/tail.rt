@@ -1,0 +1,576 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Whether every program reads what was added to a file in the same way.
+//!
+//! This crate refuses what is damaged, but others mend it, and each in its own way. If a table has rows of 19 bytes, one program counts
+//! them as they are, another looks through the whole file for anything that seems an object, and takes the last one of each number. So
+//! somebody can add an object that this crate knows nothing of, and others show.
+//!
+//! Two things make that impossible. Everything after the signed part has to be written to the letter, without the few things that
+//! programs are known to read differently. And **whoever mends the file has to find the same**: every byte belongs to something that a
+//! table names, and nothing else in there looks like an object, not even inside of a string or of data.
+
+use crate::stream;
+use crate::table::{self, Entry, Table, TABLES_MOST};
+use crate::token::{is_plain_name, is_space, signed, Token};
+use crate::{push, Dict, Document, Span, Reader, Trouble, Value, What, UNPACKED_MOST};
+
+/// How many blanks may stand before something that a table names.
+const BLANKS_MOST: usize = 16;
+
+/// How many blanks may stand after the end. Programs look for the end only in the last kilobyte of a file, and mend one where they
+/// don't find it there.
+const REST_MOST: usize = 512;
+
+/// What the dictionary of a table may have, by the format.
+const IN_TEXT: &[&[u8]] = &[b"Size", b"Prev", b"Root", b"Info", b"ID", b"Encrypt", b"XRefStm"];
+const IN_STREAM: &[&[u8]] = &[b"Type", b"Size", b"Prev", b"Root", b"Info", b"ID", b"Encrypt", b"Index", b"W", b"Length", b"Filter", b"DecodeParms"];
+
+/// Where a linearized file says that it is one.
+const FRONT: usize = 1024;
+
+/// Where a program begins to read, if the file says at its front that it can be read from there on, and is right about its length. The
+/// first table comes right after that then. `None` if it says nothing or is wrong.
+fn front(bytes: &[u8]) -> Option<usize> {
+    for n in 0..FRONT {
+        let from = n.saturating_add(3);
+        if bytes.get(n..from) != Some(b"obj") {
+            continue;
+        }
+        let mut rest = Reader::new(bytes, from);
+        let Ok(Some(Value::Dict(dict))) = rest.next() else { continue };
+        if let Ok(None) = dict.get(b"Linearized") {
+            continue;
+        }
+        let is_wrong = match dict.get(b"L") {
+            Ok(Some(Value::Int(length))) => length < 0 || length as u64 != bytes.len() as u64,
+            // Who knows what others make of that.
+            _ => false,
+        };
+        if is_wrong {
+            return None;
+        }
+        let _ = rest.take(b"endobj");
+        rest.skip();
+        return Some(rest.at);
+    }
+    None
+}
+
+/// Whether a comment has nothing in it that a program could take for a part of the file.
+fn is_quiet(comment: &[u8]) -> bool {
+    for n in 0..comment.len() {
+        let rest = comment.get(n..).unwrap_or(b"");
+        for word in [b"obj".as_slice(), b"xref", b"trailer", b"EOF", b"stream"] {
+            if rest.starts_with(word) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether every program reads a word outside of strings alike. Numbers that don't fit into 32 bits become others in some.
+fn is_plain_word(word: &[u8]) -> bool {
+    let mut has_point = false;
+    let mut is_number = true;
+    for c in word {
+        match *c {
+            b'0'..=b'9' | b'+' | b'-' => {}
+            b'.' => has_point = true,
+            b'!'..=b'~' => is_number = false,
+            _ => return false,
+        }
+    }
+    if !is_number || has_point {
+        return true;
+    }
+    match signed(word) {
+        Some(n) => n.unsigned_abs() <= i32::MAX as u64,
+        None => false,
+    }
+}
+
+/// The first place in a part of a source that programs may read differently: a comment, a blank that isn't one for all, an odd name or
+/// number. `length` is how long the data is, if it is a stream.
+fn odd(source: &[u8], from: usize, to: usize, length: Option<usize>) -> Option<usize> {
+    let mut rest = Reader::new(source, from);
+    for _ in from..to {
+        for n in rest.at..to {
+            match source.get(n) {
+                Some(9 | 10 | 13 | 32) => rest.at = n.saturating_add(1),
+                _ => break,
+            }
+        }
+        let place = rest.at;
+        if place >= to {
+            return None;
+        }
+        if let Some(0 | 12 | b'%') = source.get(place) {
+            return Some(place);
+        }
+        let is_right = match rest.token() {
+            Ok(Token::Name(a, b)) => is_plain_name(source.get(a..b).unwrap_or(b"#")),
+            Ok(Token::Word(a, b)) => match (source.get(a..b).unwrap_or(b""), length) {
+                (b"stream", Some(length)) => {
+                    // The line break after it was looked at when the stream was read. Before the end there may be one more.
+                    let start = rest.at.saturating_add(if source.get(rest.at) == Some(&13) { 2 } else { 1 });
+                    rest.at = start.saturating_add(length);
+                    let after = source.get(rest.at..).unwrap_or(b"");
+                    after.starts_with(b"endstream") || after.starts_with(b"\nendstream") || after.starts_with(b"\rendstream") || after.starts_with(b"\r\nendstream")
+                }
+                (word, _) => is_plain_word(word),
+            },
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if !is_right {
+            return Some(place);
+        }
+    }
+    None
+}
+
+/// Whether a byte is a blank for any program that mends files.
+fn is_blank(c: u8) -> bool {
+    match c {
+        0 | 9..=13 | 32 | 0x80 | 0x85 | 0xa0 | 0xff => true,
+        _ => false,
+    }
+}
+
+/// How far back an object's two numbers are looked for from its `obj`.
+const HEAD_MOST: usize = 64;
+
+/// Whether two numbers stand before this place, as they do before the `obj` of an object.
+fn is_numbered(bytes: &[u8], at: usize) -> bool {
+    // First the blanks, if there are any, then the digits of the generation, blanks, and a digit.
+    let mut step = 0usize;
+    for back in 1..HEAD_MOST {
+        let Some(place) = at.checked_sub(back) else { return false };
+        let Some(c) = bytes.get(place) else { return false };
+        let is_digit = *c >= b'0' && *c <= b'9';
+        match step {
+            0 if is_blank(*c) => {}
+            0 if is_digit => step = 1,
+            1 if is_digit => {}
+            1 if is_blank(*c) => step = 2,
+            2 if is_blank(*c) => {}
+            2 if is_digit => return true,
+            _ => return false,
+        }
+    }
+    // Nobody writes so many.
+    true
+}
+
+/// What a program finds that looks through a part of a file for the words that hold it together.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+struct Words {
+    objects: usize,
+    ends: usize,
+    streams: usize,
+    trailers: usize,
+    starts: usize,
+    lasts: usize,
+}
+
+fn words(bytes: &[u8]) -> Words {
+    let mut out = Words { objects: 0, ends: 0, streams: 0, trailers: 0, starts: 0, lasts: 0 };
+    for n in 0..bytes.len() {
+        // Most bytes begin none of them.
+        match bytes.get(n) {
+            Some(b'o' | b'e' | b't' | b's' | b'%') => {}
+            _ => continue,
+        }
+        let rest = bytes.get(n..).unwrap_or(b"");
+        if rest.starts_with(b"obj") {
+            if is_numbered(bytes, n) {
+                out.objects = out.objects.saturating_add(1);
+            }
+        } else if rest.starts_with(b"endobj") {
+            out.ends = out.ends.saturating_add(1);
+        } else if rest.starts_with(b"endstream") {
+            out.streams = out.streams.saturating_add(1);
+        } else if rest.starts_with(b"startxref") {
+            out.starts = out.starts.saturating_add(1);
+        } else if rest.starts_with(b"%%EOF") {
+            out.lasts = out.lasts.saturating_add(1);
+        } else if rest.starts_with(b"trailer") {
+            // It is a word of English too, so what follows counts.
+            for k in 7..HEAD_MOST {
+                match rest.get(k) {
+                    Some(c) if is_blank(*c) => {}
+                    Some(b'<') if rest.get(k.saturating_add(1)) == Some(&b'<') => {
+                        out.trailers = out.trailers.saturating_add(1);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the value is written with a reference somewhere in it.
+fn has_reference(span: &Span) -> bool {
+    let mut rest = Reader::new(span.source, span.from);
+    for _ in span.from..span.to {
+        if rest.at >= span.to {
+            return false;
+        }
+        match rest.token() {
+            Ok(Token::Word(a, b)) => if span.source.get(a..b) == Some(b"R") {
+                return true;
+            },
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Whether the dictionary of a table has only what the format has for one, and names that the table before it had too.
+///
+/// LibreOffice puts a document in its own format into a file, names it in `AdditionalStreams`, and opens that instead, if there is a
+/// checksum beside it. Programs that sign such a file write the name again and leave the checksum out. So where one is, all has to be
+/// the same.
+fn is_usual(own: &Table, before: &Table) -> Result<bool, Trouble> {
+    let names = if own.number.is_some() { IN_STREAM } else { IN_TEXT };
+    let has_checksum = own.dict.place(b"DocChecksum")?.is_some();
+    let mut rest = own.dict.entries();
+    for _ in own.dict.span.from..own.dict.span.to {
+        let Some((name, _, from, to)) = rest.entry()? else { break };
+        let mut is_known = false;
+        for usual in names {
+            is_known = is_known || name.is(*usual);
+        }
+        if is_known {
+            continue;
+        }
+        let new = Span { from, to, ..own.dict.span };
+        let mut others = before.dict.entries();
+        for _ in before.dict.span.from..before.dict.span.to {
+            let Some((other, _, from, to)) = others.entry()? else { break };
+            if other.is_same(&name) {
+                let old = Span { from, to, ..before.dict.span };
+                is_known = !has_checksum || old.bytes() == new.bytes() && !has_reference(&new);
+                break;
+            }
+        }
+        if !is_known {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What an addition brings.
+#[derive(Drop)]
+struct News {
+    /// How many objects are new and stand by themselves.
+    fresh: usize,
+    /// Those that hold others, which are new too.
+    holders: Vec<u32>,
+}
+
+impl<'a> Document<'a> {
+    /// Whether some programs begin with another table than this crate: a file can say at its front that it can be read from there on, and
+    /// how long it is. If that is right, they don't look at its end. So whatever comes after it can bring that about, or put an end to it.
+    pub fn has_two_starts(&self) -> bool {
+        match front(self.bytes) {
+            Some(place) => self.blanks(self.table) != place,
+            None => false,
+        }
+    }
+
+    /// Goes past a few blanks. Some programs write where the blank before an object is, and not where the object is.
+    fn blanks(&self, from: usize) -> usize {
+        for n in from..from.saturating_add(BLANKS_MOST) {
+            match self.bytes.get(n) {
+                Some(c) if is_space(*c) => {}
+                _ => return n,
+            }
+        }
+        from
+    }
+
+    /// Looks at all that comes after the first `end` bytes, which are a file by themselves. The answer is the place of the first thing
+    /// that some programs may read in another way than this crate, or `None` if there is none.
+    pub fn unclear(&self, end: usize) -> Result<Option<usize>, Trouble> {
+        let bytes = self.bytes;
+        let old = bytes.get(..end).unwrap_or(b"");
+        let start = table::start(old)?;
+        let (mut state, _, _) = table::read(old, start)?;
+        let mut before = table::one(old, start)?;
+        // The tables since then, the newest first.
+        let mut tables = Vec::new();
+        let mut at = self.table;
+        for _ in 0..TABLES_MOST {
+            if at == start {
+                break;
+            }
+            if at < end {
+                return Ok(Some(self.table));
+            }
+            push(&mut tables, at)?;
+            match table::one(bytes, at)?.dict.get(b"Prev")? {
+                Some(Value::Int(before)) if before >= 0 => at = before as usize,
+                _ => return Ok(Some(at)),
+            }
+        }
+        let mut from = end;
+        for _ in 0..tables.len() {
+            let Some(at) = tables.pop() else { break };
+            let own = table::one(bytes, at)?;
+            from = match self.addition(&mut state, from, at, &own, &before)? {
+                Ok(to) => to,
+                Err(place) => return Ok(Some(place)),
+            };
+            before = own;
+        }
+        if bytes.len().saturating_sub(from) > REST_MOST {
+            return Ok(Some(from));
+        }
+        for n in from..bytes.len() {
+            match bytes.get(n) {
+                Some(c) if is_space(*c) => {}
+                _ => return Ok(Some(n)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// One addition: from this byte to its table at `at`, and on to its end. `state` is where everything was before, and is after.
+    /// The answer is where the next one begins, or the first place that isn't as it should be.
+    fn addition(&self, state: &mut Vec<Entry>, from: usize, at: usize, own: &Table, before: &Table) -> Result<Result<usize, usize>, Trouble> {
+        let bytes = self.bytes;
+        // Some programs mend a file that has a table of the one kind after one of the other.
+        if at < from || own.number.is_some() != before.number.is_some() {
+            return Ok(Err(at));
+        }
+        if !is_usual(own, before)? {
+            return Ok(Err(own.dict.span.from));
+        }
+        let start = self.blanks(at);
+        let strange = match own.number {
+            Some(_) => odd(bytes, start, own.to, own.length),
+            None => odd(bytes, own.dict.span.from, own.dict.span.to, None),
+        };
+        if let Some(place) = strange {
+            return Ok(Err(place));
+        }
+        let size = match own.dict.get(b"Size")? {
+            Some(Value::Int(size)) if size >= 0 => size as u64,
+            _ => return Ok(Err(at)),
+        };
+        // Some programs forget everything from `Size` on.
+        if !own.is_exact || size < state.len() as u64 {
+            return Ok(Err(at));
+        }
+        if let Some(number) = own.number {
+            // A table that takes the number of something else.
+            match state.get(number as usize) {
+                None | Some(Entry::Missing | Entry::Free) => {}
+                _ => return Ok(Err(at)),
+            }
+        }
+        // A second table beside this one, for programs that know streams of objects. All since 2003 do. Which of the two counts first
+        // differs, so they may not contradict each other.
+        let beside = match own.dict.get(b"XRefStm")? {
+            None => None,
+            Some(Value::Int(place)) if place >= 0 && place as usize >= from && (place as usize) < at => {
+                let beside = table::one(bytes, place as usize)?;
+                let is_right = match (beside.dict.get(b"Prev")?, own.dict.get(b"Prev")?) {
+                    (None, _) => true,
+                    (Some(Value::Int(a)), Some(Value::Int(b))) => a == b,
+                    _ => false,
+                };
+                let is_long = match beside.dict.get(b"Size")? {
+                    Some(Value::Int(size)) => size >= 0 && size as u64 >= state.len() as u64,
+                    _ => false,
+                };
+                if !beside.is_exact || beside.number.is_none() || !is_right || !is_long || !is_usual(&beside, before)? {
+                    return Ok(Err(at));
+                }
+                Some(beside)
+            }
+            _ => return Ok(Err(at)),
+        };
+        let mut news = News { fresh: 0, holders: Vec::new() };
+        let second = match &beside {
+            Some(beside) => beside.rows.as_slice(),
+            None => &[],
+        };
+        for rows in [second, own.rows.as_slice()] {
+            for (number, entry) in rows {
+                let is_table = own.number == Some(*number);
+                if !self.note(state, &mut news, *number, *entry, from, at, is_table)? {
+                    return Ok(Err(at));
+                }
+            }
+        }
+        // If a number is there twice, both have to say the same.
+        for rows in [second, own.rows.as_slice()] {
+            for (number, entry) in rows {
+                if state.get(*number as usize) != Some(entry) {
+                    return Ok(Err(at));
+                }
+            }
+        }
+        let mut room = UNPACKED_MOST;
+        for holder in &news.holders {
+            let place = match state.get(*holder as usize) {
+                Some(Entry::At(place, _)) if *place >= from => *place,
+                _ => return Ok(Err(at)),
+            };
+            if !self.holds_only(state, *holder, place, &mut room)? {
+                return Ok(Err(place));
+            }
+        }
+        let mut streams = if own.number.is_some() { 1usize } else { 0 };
+        let mut place = from;
+        let mut left = news.fresh;
+        for _ in 0..=news.fresh {
+            place = match self.quiet(place) {
+                Ok(place) => place,
+                Err(place) => return Ok(Err(place)),
+            };
+            if place >= start {
+                break;
+            }
+            let mut rest = Reader::new(bytes, place);
+            let (Some(number), Some(generation)) = (rest.number(), rest.number()) else { return Ok(Err(place)) };
+            let Ok(short) = u32::try_from(number) else { return Ok(Err(place)) };
+            let is_named = match state.get(number as usize) {
+                Some(Entry::At(named, own)) => *own as u64 == generation && *named >= from && self.blanks(*named) == place,
+                _ => false,
+            };
+            if !is_named || left == 0 {
+                return Ok(Err(place));
+            }
+            left = left.saturating_sub(1);
+            let (object, to) = match self.written(short, Some(generation as u32), place) {
+                Ok(own) => own,
+                Err(why) if why.what == What::NoMemory => return Err(why),
+                Err(_) => return Ok(Err(place)),
+            };
+            let mut length = None;
+            if let (Some(data), Value::Dict(dict)) = (object.data, object.value) {
+                length = Some(data.len());
+                streams = streams.saturating_add(1);
+                if stream::has_other_data(&dict)? {
+                    return Ok(Err(place));
+                }
+            }
+            if let Some(place) = odd(bytes, place, to, length) {
+                return Ok(Err(place));
+            }
+            place = to;
+        }
+        if place != start || left > 0 {
+            return Ok(Err(place));
+        }
+        // The table, and the last three lines.
+        let place = match self.quiet(own.to) {
+            Ok(place) => place,
+            Err(place) => return Ok(Err(place)),
+        };
+        let mut rest = Reader::new(bytes, place);
+        if !rest.take(b"startxref") || !table::gap(&mut rest, true) || rest.number() != Some(at as u64) {
+            return Ok(Err(place));
+        }
+        // The next word is a comment for a reader.
+        let mut end = rest.at;
+        for n in rest.at..bytes.len() {
+            match bytes.get(n) {
+                Some(c) if is_space(*c) => end = n.saturating_add(1),
+                _ => break,
+            }
+        }
+        let after = end.saturating_add(5);
+        if end <= rest.at || bytes.get(end..after) != Some(b"%%EOF") {
+            return Ok(Err(place));
+        }
+        let (tables, trailers) = if own.number.is_some() { (1usize, 0usize) } else { (0, 1) };
+        let objects = news.fresh.saturating_add(tables);
+        let expected = Words { objects, ends: objects, streams, trailers, starts: 1, lasts: 1 };
+        Ok(if words(bytes.get(from..after).unwrap_or(b"")) == expected { Ok(after) } else { Err(from) })
+    }
+
+    /// Whether a new stream of objects is written to the letter, and has nothing that the table doesn't name.
+    fn holds_only(&self, state: &[Entry], holder: u32, place: usize, room: &mut usize) -> Result<bool, Trouble> {
+        let (object, _) = self.written(holder, None, place)?;
+        let Value::Dict(dict) = object.value else { return Ok(false) };
+        let is_one = match dict.get(b"Type")? {
+            Some(Value::Name(kind)) => kind.is(b"ObjStm"),
+            _ => false,
+        };
+        if !is_one {
+            return Ok(false);
+        }
+        let own = self.unpacked_at(holder, place, *room)?;
+        *room = room.saturating_sub(own.data.len());
+        if odd(own.data.as_slice(), 0, own.data.len(), None).is_some() {
+            return Ok(false);
+        }
+        for n in 0..own.objects.len() {
+            let Some((number, _)) = own.objects.get(n) else { break };
+            match state.get(*number as usize) {
+                Some(Entry::In(a, b)) if *a == holder && *b as usize == n => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Notes where an object is after an addition. False if it is somewhere else than in the addition, and was not there before: programs
+    /// that mend a file take the last one of each number, and not that one.
+    fn note(&self, state: &mut Vec<Entry>, news: &mut News, number: u32, entry: Entry, from: usize, at: usize, is_table: bool) -> Result<bool, Trouble> {
+        if state.get(number as usize) == Some(&entry) {
+            return Ok(true);
+        }
+        match entry {
+            Entry::At(place, _) if place >= from && place < at => {
+                if !(is_table && self.blanks(place) == self.blanks(at)) {
+                    news.fresh = news.fresh.saturating_add(1);
+                }
+            }
+            Entry::At(place, _) if place == at && is_table => {}
+            Entry::At(_, _) => return Ok(false),
+            Entry::In(holder, _) => if news.holders.last() != Some(&holder) {
+                push(&mut news.holders, holder)?;
+            },
+            Entry::Free | Entry::Missing => {}
+        }
+        table::set(state, number as usize, entry, at)?;
+        Ok(true)
+    }
+
+    /// Goes past blanks and comments. An error is the place of a comment that a program could take for something else.
+    fn quiet(&self, from: usize) -> Result<usize, usize> {
+        let mut place = from;
+        for _ in from..self.bytes.len() {
+            match self.bytes.get(place) {
+                Some(b'%') => {
+                    let mut to = place;
+                    for n in place..self.bytes.len() {
+                        to = n;
+                        if let Some(10 | 13) = self.bytes.get(n) {
+                            break;
+                        }
+                    }
+                    if !is_quiet(self.bytes.get(place..to).unwrap_or(b"")) {
+                        return Err(place);
+                    }
+                    place = to;
+                }
+                Some(c) if is_space(*c) => place = place.saturating_add(1),
+                _ => break,
+            }
+        }
+        Ok(place)
+    }
+}
