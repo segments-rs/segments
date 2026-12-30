@@ -1,0 +1,895 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! BBR version 3 (draft-ietf-ccwg-bbr-07), sans IO: how much a connection may have in flight (`cwnd`) and how fast it
+//! may send, from a model of the path: its rate and its round trip. `//quic/recovery` calls it (docs/QUIC_SPEED.md, F3).
+//! The functions are the draft's, named as there. Times are microseconds, rates bytes a second.
+//!
+//! What the draft leaves open, or this crate does otherwise:
+//! - Integer arithmetic, each division rounding down; gains and thresholds are percentages.
+//! - A loss found to be spurious isn't undone (section 5.5.11): the records of lost packets aren't kept.
+//! - The filter for `extra_acked` keeps one maximum per round trip, for ten.
+//! - "In fast recovery" is RFC 9002's recovery period: from a loss until a packet sent after it is acknowledged.
+//!   Persistent congestion is taken as the draft takes a retransmission timeout.
+//! - Pacing: packets leave in groups of `send_quantum` (1 ms of data, at most 64 KB). A connection that sent less than
+//!   it might have may make up for at most ten packets or 2 ms, whichever is more: the program's timer is that
+//!   coarse, and a short response needn't wait.
+//! - A probe for more bandwidth (ProbeBW_UP) also ends once 1.25 times what the path holds is in flight, as in version
+//!   2. The draft goes on for three round trips or until something is lost, which at 1 Gbit/s leaves a CUBIC flow on the
+//!   same path almost nothing.
+//! - The window is at most CWND_MOST, whatever the model says.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// The most bytes in flight: 1 Gbit/s over 200 ms is 25 MB.
+pub const CWND_MOST: u64 = 32 << 20;
+const INFINITY: u64 = u64::MAX;
+const MIN_RTT_FILTER_LEN: u64 = 10_000_000;
+const PROBE_RTT_DURATION: u64 = 200_000;
+const STARTUP_FULL_LOSS_CNT: u32 = 6;
+const EXTRA_ACKED_FILTER_LEN: usize = 10;
+const QUANTUM_MOST: u64 = 65_536;
+/// The slowest pacing, bytes a second.
+const RATE_LEAST: u64 = 2400;
+const LIMITED: u32 = 1 << 31;
+
+pub const STARTUP: u8 = 0;
+pub const DRAIN: u8 = 1;
+pub const DOWN: u8 = 2;
+pub const CRUISE: u8 = 3;
+pub const REFILL: u8 = 4;
+pub const UP: u8 = 5;
+pub const PROBE_RTT: u8 = 6;
+
+/// What a packet's record keeps of the moment it was sent (section 4.1.2.2): times since, and the low 32 bits of counts.
+#[derive(Clone, Copy, Drop)]
+pub struct Snap {
+    /// From the connection's `first_send_time`, and from its `delivered_time`, to the sending.
+    pub send_elapsed: u32,
+    pub since_ack: u32,
+    pub delivered: u32,
+    pub lost: u32,
+    /// Bytes in flight, this packet's included; the top bit: application limited.
+    pub flight: u32,
+}
+
+pub const NO_SNAP: Snap = Snap { send_elapsed: 0, since_ack: 0, delivered: 0, lost: 0, flight: 0 };
+
+/// What one ACK tells (RS in the draft).
+#[derive(Clone, Copy, Drop)]
+pub struct Sample {
+    any: bool,
+    limited: bool,
+    prior_delivered: u64,
+    prior_time: u64,
+    prior_lost: u32,
+    send_elapsed: u64,
+    send_time: u64,
+    tx_in_flight: u64,
+    newly_acked: u64,
+    delivered: u64,
+    rate: u64,
+    lost: u64,
+}
+
+pub const NO_SAMPLE: Sample = Sample {
+    any: false, limited: false, prior_delivered: 0, prior_time: 0, prior_lost: 0, send_elapsed: 0, send_time: 0,
+    tx_in_flight: 0, newly_acked: 0, delivered: 0, rate: 0, lost: 0,
+};
+
+/// One connection's congestion control.
+#[derive(Clone, Copy, Drop)]
+pub struct Bbr {
+    pub cwnd: u64,
+    pub pacing_rate: u64,
+    pub state: u8,
+    smss: u64,
+    initial_cwnd: u64,
+    started: bool,
+    /// Packets sent before this tell nothing about the path (the client has moved).
+    since: u64,
+    // Delivery rate sampling.
+    pub delivered: u64,
+    pub lost: u64,
+    delivered_time: u64,
+    first_send_time: u64,
+    app_limited: u64,
+    // The path's model.
+    pub max_bw: u64,
+    bw_filter: [u64; 2],
+    pub bw: u64,
+    bw_shortterm: u64,
+    pub min_rtt: u64,
+    min_rtt_stamp: u64,
+    min_rtt_expired: bool,
+    pub inflight_longterm: u64,
+    pub inflight_shortterm: u64,
+    extra_acked: [u32; EXTRA_ACKED_FILTER_LEN],
+    extra_acked_start: u64,
+    extra_acked_delivered: u64,
+    // Round trips.
+    next_round_delivered: u64,
+    pub round_count: u64,
+    round_start: bool,
+    // The window was used in full in this round trip, and in the one before.
+    full_now: bool,
+    full_before: bool,
+    // Losses.
+    loss_round_delivered: u64,
+    loss_round_start: bool,
+    loss_in_round: bool,
+    loss_events: u32,
+    bw_latest: u64,
+    inflight_latest: u64,
+    recovering: bool,
+    prior_cwnd: u64,
+    // Startup and the search for a plateau.
+    full_bw: u64,
+    full_bw_count: u32,
+    full_bw_now: bool,
+    pub full_bw_reached: bool,
+    drain_start_round: u64,
+    // ProbeBW.
+    probe_stopping: bool,
+    check_probe_loss: bool,
+    probe_too_high: bool,
+    probe_precautionary: bool,
+    probe_up_rounds: u32,
+    probe_up_acked: u64,
+    probe_up_per_inc: u64,
+    rounds_since_probe_up: u64,
+    probe_wait: u64,
+    cycle_stamp: u64,
+    // ProbeRTT.
+    probe_rtt_cwnd: u64,
+    probe_rtt_done: u64,
+    probe_rtt_round_done: bool,
+    idle_restart: bool,
+    // Pacing, in nanoseconds: when what was sent so far should have left, and whether the current group goes on.
+    next_send: u64,
+    group: bool,
+    quantum_ns: u64,
+    credit_ns: u64,
+    random: u64,
+}
+
+fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// `v` as a u32, the most one if it is larger.
+fn short(v: u64) -> u32 {
+    if v < 0xffff_ffff { v as u32 } else { 0xffff_ffff }
+}
+
+/// The low 32 bits of `v`.
+fn low(v: u64) -> u32 {
+    (v % 0x1_0000_0000) as u32
+}
+
+/// The count whose low 32 bits were `was`, not after `now`.
+fn long(now: u64, was: u32) -> u64 {
+    now.wrapping_sub(low(now).wrapping_sub(was) as u64)
+}
+
+impl Bbr {
+    /// Packets are now of at most `smss` bytes.
+    pub fn set_smss(&mut self, smss: u64) {
+        self.smss = if smss > 0 { smss } else { 1 };
+    }
+
+    /// For packets of at most `smss` bytes.
+    pub fn new(smss: u64, initial_cwnd: u64, seed: u64) -> Bbr {
+        let mut b = Bbr {
+            cwnd: initial_cwnd,
+            pacing_rate: 0,
+            state: STARTUP,
+            smss: if smss > 0 { smss } else { 1 },
+            initial_cwnd,
+            started: false,
+            since: 0,
+            delivered: 0,
+            lost: 0,
+            delivered_time: 0,
+            first_send_time: 0,
+            app_limited: 0,
+            max_bw: 0,
+            bw_filter: [0, 0],
+            bw: 0,
+            bw_shortterm: INFINITY,
+            min_rtt: INFINITY,
+            min_rtt_stamp: 0,
+            min_rtt_expired: false,
+            inflight_longterm: INFINITY,
+            inflight_shortterm: INFINITY,
+            extra_acked: [0; EXTRA_ACKED_FILTER_LEN],
+            extra_acked_start: 0,
+            extra_acked_delivered: 0,
+            next_round_delivered: 0,
+            round_count: 0,
+            round_start: false,
+            full_now: false,
+            full_before: false,
+            loss_round_delivered: 0,
+            loss_round_start: false,
+            loss_in_round: false,
+            loss_events: 0,
+            bw_latest: 0,
+            inflight_latest: 0,
+            recovering: false,
+            prior_cwnd: 0,
+            full_bw: 0,
+            full_bw_count: 0,
+            full_bw_now: false,
+            full_bw_reached: false,
+            drain_start_round: 0,
+            probe_stopping: false,
+            check_probe_loss: false,
+            probe_too_high: false,
+            probe_precautionary: false,
+            probe_up_rounds: 0,
+            probe_up_acked: 0,
+            probe_up_per_inc: INFINITY,
+            rounds_since_probe_up: 0,
+            probe_wait: 0,
+            cycle_stamp: 0,
+            probe_rtt_cwnd: INFINITY,
+            probe_rtt_done: 0,
+            probe_rtt_round_done: false,
+            idle_restart: false,
+            next_send: 0,
+            group: false,
+            quantum_ns: 0,
+            credit_ns: 0,
+            random: seed,
+        };
+        b.init_pacing_rate(1000);
+        b
+    }
+
+    /// The client is at another address: a new path, of which nothing is known. The counts go on, as packets in flight
+    /// refer to them.
+    pub fn reset(&mut self, now: u64) {
+        let old = *self;
+        *self = Bbr::new(old.smss, old.initial_cwnd, old.random);
+        self.since = now;
+        self.delivered = old.delivered;
+        self.lost = old.lost;
+        self.delivered_time = old.delivered_time;
+        self.first_send_time = old.first_send_time;
+        self.next_round_delivered = old.delivered;
+        self.loss_round_delivered = old.delivered;
+    }
+
+    /// The first round trip measured, `rtt`: the initial window goes out over about a third of it, not of 1 ms.
+    pub fn init_pacing_rate(&mut self, rtt: u64) {
+        let rtt = if rtt > 0 { rtt } else { 1 };
+        self.set_rate((self.initial_cwnd.saturating_mul(1_000_000) / rtt).saturating_mul(277) / 100);
+    }
+
+    /// A number below `n`, for the times between probes: not secret, only different from other connections'.
+    fn draw(&mut self, n: u64) -> u64 {
+        self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        if n > 0 { (self.random >> 33) % n } else { 0 }
+    }
+
+    // ---- Sending.
+
+    /// A packet of `size` bytes goes, with `in_flight` bytes out before it (OnTransmit, OnPacketSent).
+    pub fn on_sent(&mut self, now: u64, size: u64, in_flight: u64) -> Snap {
+        if !self.started {
+            self.started = true;
+            self.min_rtt_stamp = now;
+            self.extra_acked_start = now;
+        }
+        if in_flight == 0 {
+            // HandleRestartFromIdle.
+            if self.app_limited > 0 {
+                self.idle_restart = true;
+                self.extra_acked_start = now;
+                if self.probing_state() {
+                    self.set_pacing_rate(100);
+                } else if self.state == PROBE_RTT {
+                    self.check_probe_rtt_done(now);
+                }
+            }
+            self.first_send_time = now;
+            self.delivered_time = now;
+        }
+        let flight = in_flight.saturating_add(size);
+        if flight.saturating_add(self.smss) > self.cwnd {
+            self.full_now = true;
+        }
+        // Pacing.
+        let now_ns = now.saturating_mul(1000);
+        let from = max(self.next_send, now_ns.saturating_sub(self.credit_ns));
+        self.next_send = from.saturating_add(self.ns_for(size));
+        self.group = self.next_send <= now_ns;
+        Snap {
+            send_elapsed: short(now.saturating_sub(self.first_send_time)),
+            since_ack: short(now.saturating_sub(self.delivered_time)),
+            delivered: low(self.delivered),
+            lost: low(self.lost),
+            flight: (if flight < 0x7fff_ffff { flight as u32 } else { 0x7fff_ffff }) | if self.app_limited != 0 { LIMITED } else { 0 },
+        }
+    }
+
+    /// The time `bytes` take at the pacing rate.
+    fn ns_for(&self, bytes: u64) -> u64 {
+        if self.pacing_rate > 0 { bytes.saturating_mul(1_000_000_000) / self.pacing_rate } else { 0 }
+    }
+
+    /// Whether pacing lets a packet go now.
+    pub fn may_send(&self, now: u64) -> bool {
+        let now_ns = now.saturating_mul(1000);
+        if self.group { self.next_send <= now_ns } else { self.next_send.saturating_add(self.quantum_ns) <= now_ns }
+    }
+
+    /// When pacing lets the next packet go.
+    pub fn send_at(&self) -> u64 {
+        let t = if self.group { self.next_send } else { self.next_send.saturating_add(self.quantum_ns) };
+        t.saturating_add(999) / 1000
+    }
+
+    /// How many bytes pacing lets go now, counting the last packet whole.
+    pub fn allowance(&self, now: u64) -> u64 {
+        if !self.may_send(now) {
+            return 0;
+        }
+        let now_ns = now.saturating_mul(1000);
+        let from = max(self.next_send, now_ns.saturating_sub(self.credit_ns));
+        // At most 2 ms or ten packets' worth of time, so the product fits for any rate below 9 TB a second.
+        (now_ns.saturating_sub(from).saturating_mul(self.pacing_rate / 1000) / 1_000_000).saturating_add(self.smss)
+    }
+
+    /// MarkConnectionAppLimited: there was nothing to send, though a packet could have gone.
+    pub fn on_app_limited(&mut self, in_flight: u64) {
+        self.app_limited = max(self.delivered.saturating_add(in_flight), 1);
+    }
+
+    // ---- Acknowledgments and losses.
+
+    /// UpdateRateSample, for each packet an ACK newly acknowledges, in the order they were sent.
+    pub fn on_acked(&mut self, rs: &mut Sample, now: u64, time: u64, size: u64, snap: &Snap) {
+        self.delivered = self.delivered.saturating_add(size);
+        self.delivered_time = now;
+        rs.newly_acked = rs.newly_acked.saturating_add(size);
+        if time < self.since {
+            return;
+        }
+        rs.any = true;
+        rs.prior_delivered = long(self.delivered, snap.delivered);
+        rs.prior_time = time.saturating_sub(snap.since_ack as u64);
+        rs.prior_lost = snap.lost;
+        rs.limited = snap.flight & LIMITED != 0;
+        rs.send_elapsed = snap.send_elapsed as u64;
+        rs.send_time = time;
+        rs.tx_in_flight = (snap.flight & (LIMITED - 1)) as u64;
+        self.first_send_time = time;
+    }
+
+    /// HandleLostPacket.
+    pub fn on_lost(&mut self, now: u64, time: u64, size: u64, snap: &Snap) {
+        self.lost = self.lost.saturating_add(size);
+        if time < self.since {
+            return;
+        }
+        // NoteLoss.
+        if !self.loss_in_round {
+            self.loss_round_delivered = self.delivered;
+            self.save_cwnd();
+        }
+        self.loss_in_round = true;
+        self.loss_events = self.loss_events.saturating_add(1);
+        if !self.check_probe_loss {
+            return;
+        }
+        let flight = (snap.flight & (LIMITED - 1)) as u64;
+        let lost = self.lost.saturating_sub(long(self.lost, snap.lost));
+        if too_high(lost, flight) {
+            // InflightAtLoss: how much was in flight when the loss passed 2%.
+            let before = flight.saturating_sub(size);
+            let lost_before = lost.saturating_sub(size);
+            let prefix = before.saturating_mul(2).saturating_sub(lost_before.saturating_mul(100)) / 98;
+            self.handle_inflight_too_high(now, before.saturating_add(prefix), snap.flight & LIMITED != 0);
+        }
+    }
+
+    /// A recovery period begins.
+    pub fn enter_recovery(&mut self) {
+        self.save_cwnd();
+        self.recovering = true;
+    }
+
+    /// Persistent congestion: the window starts again from what is still in flight.
+    pub fn collapse(&mut self, in_flight: u64) {
+        self.save_cwnd();
+        self.cwnd = max(in_flight, self.smss).saturating_add(self.smss);
+    }
+
+    /// UpdateOnACK, once an ACK's packets and the losses it shows are counted. `leaving`: the recovery period is over.
+    pub fn on_ack(&mut self, rs: &mut Sample, now: u64, in_flight: u64, leaving: bool) {
+        self.generate_rate_sample(rs, now);
+        if rs.any {
+            self.update_latest_delivery_signals(rs);
+            self.update_congestion_signals(rs);
+            self.update_ack_aggregation(rs, now);
+            self.check_full_bw_reached(rs);
+            self.check_startup_done(rs);
+            self.check_drain_done(now, in_flight);
+            self.update_probe_bw_cycle_phase(rs, now, in_flight);
+            self.update_min_rtt(rs, now);
+            self.check_probe_rtt(rs, now, in_flight);
+            // AdvanceLatestDeliverySignals.
+            if self.loss_round_start {
+                self.bw_latest = rs.rate;
+                self.inflight_latest = rs.delivered;
+                self.loss_events = 0;
+            }
+            // BoundBWForModel.
+            self.bw = min(self.max_bw, self.bw_shortterm);
+        }
+        if leaving && self.recovering {
+            self.recovering = false;
+            self.restore_cwnd();
+        }
+        if rs.any {
+            self.set_pacing_rate(self.pacing_gain());
+            self.set_cwnd(rs.newly_acked);
+        }
+    }
+
+    fn generate_rate_sample(&mut self, rs: &mut Sample, now: u64) {
+        if self.app_limited != 0 && self.delivered > self.app_limited {
+            self.app_limited = 0;
+        }
+        if !rs.any {
+            return;
+        }
+        rs.lost = self.lost.saturating_sub(long(self.lost, rs.prior_lost));
+        rs.delivered = self.delivered.saturating_sub(rs.prior_delivered);
+        let interval = max(rs.send_elapsed, now.saturating_sub(rs.prior_time));
+        if interval == 0 || (self.min_rtt != INFINITY && interval < self.min_rtt) {
+            return;
+        }
+        rs.rate = rs.delivered.saturating_mul(1_000_000) / interval;
+    }
+
+    // ---- The model.
+
+    fn update_latest_delivery_signals(&mut self, rs: &Sample) {
+        self.loss_round_start = false;
+        self.bw_latest = max(self.bw_latest, rs.rate);
+        self.inflight_latest = max(self.inflight_latest, rs.delivered);
+        if rs.prior_delivered >= self.loss_round_delivered {
+            self.loss_round_delivered = self.delivered;
+            self.loss_round_start = true;
+        }
+    }
+
+    fn update_congestion_signals(&mut self, rs: &Sample) {
+        // UpdateMaxBw, and in it UpdateRound.
+        if rs.prior_delivered >= self.next_round_delivered {
+            self.start_round();
+            self.round_count = self.round_count.wrapping_add(1);
+            self.rounds_since_probe_up = self.rounds_since_probe_up.saturating_add(1);
+            self.round_start = true;
+            self.full_before = self.full_now;
+            self.full_now = false;
+            self.extra_acked[(self.round_count % 10) as usize] = 0;
+        } else {
+            self.round_start = false;
+        }
+        if rs.rate > 0 && (rs.rate >= self.max_bw || !rs.limited) {
+            self.bw_filter[1] = max(self.bw_filter[1], rs.rate);
+            self.max_bw = max(self.bw_filter[0], self.bw_filter[1]);
+        }
+        if !self.loss_round_start {
+            return;
+        }
+        // AdaptLowerBoundsFromCongestion.
+        if self.state != STARTUP && self.state != REFILL && self.state != UP && self.loss_in_round {
+            if self.bw_shortterm == INFINITY {
+                self.bw_shortterm = self.max_bw;
+            }
+            if self.inflight_shortterm == INFINITY {
+                self.inflight_shortterm = self.cwnd;
+            }
+            self.bw_shortterm = max(self.bw_latest, self.bw_shortterm.saturating_mul(7) / 10);
+            self.inflight_shortterm = max(self.inflight_latest, self.inflight_shortterm.saturating_mul(7) / 10);
+        }
+        self.loss_in_round = false;
+    }
+
+    fn start_round(&mut self) {
+        self.next_round_delivered = self.delivered;
+    }
+
+    fn reset_congestion_signals(&mut self) {
+        self.loss_in_round = false;
+        self.loss_events = 0;
+        self.bw_latest = 0;
+        self.inflight_latest = 0;
+    }
+
+    fn reset_short_term_model(&mut self) {
+        self.bw_shortterm = INFINITY;
+        self.inflight_shortterm = INFINITY;
+    }
+
+    fn update_ack_aggregation(&mut self, rs: &Sample, now: u64) {
+        let mut expected = self.bw.saturating_mul(now.saturating_sub(self.extra_acked_start)) / 1_000_000;
+        if self.extra_acked_delivered <= expected {
+            self.extra_acked_delivered = 0;
+            self.extra_acked_start = now;
+            expected = 0;
+        }
+        self.extra_acked_delivered = self.extra_acked_delivered.saturating_add(rs.newly_acked);
+        let extra = short(min(self.extra_acked_delivered.saturating_sub(expected), self.cwnd));
+        let k = (self.round_count % 10) as usize;
+        if extra > self.extra_acked[k] {
+            self.extra_acked[k] = extra;
+        }
+    }
+
+    /// The most of the last ten round trips; in Startup, of this one.
+    fn extra_acked(&self) -> u64 {
+        if !self.full_bw_reached {
+            return self.extra_acked[(self.round_count % 10) as usize] as u64;
+        }
+        let mut most: u32 = 0;
+        for k in 0..EXTRA_ACKED_FILTER_LEN {
+            if self.extra_acked[k] > most {
+                most = self.extra_acked[k];
+            }
+        }
+        most as u64
+    }
+
+    fn update_min_rtt(&mut self, rs: &Sample, now: u64) {
+        self.min_rtt_expired = now > self.min_rtt_stamp.saturating_add(MIN_RTT_FILTER_LEN);
+        if self.min_rtt_expired {
+            self.probe_rtt_cwnd = self.bdp_multiple(50);
+        }
+        let rtt = now.saturating_sub(rs.send_time);
+        if rtt < self.min_rtt || self.min_rtt_expired {
+            self.min_rtt = rtt;
+            self.min_rtt_stamp = now;
+        }
+    }
+
+    fn bdp(&self) -> u64 {
+        self.bw.saturating_mul(self.min_rtt) / 1_000_000
+    }
+
+    fn bdp_multiple(&self, gain: u64) -> u64 {
+        if self.min_rtt == INFINITY { self.initial_cwnd } else { self.bdp().saturating_mul(gain) / 100 }
+    }
+
+    fn min_pipe_cwnd(&self) -> u64 {
+        self.smss.saturating_mul(4)
+    }
+
+    fn quantization_budget(&self, cap: u64) -> u64 {
+        let cap = max(max(cap, self.send_quantum()), self.min_pipe_cwnd());
+        if self.state == UP { cap.saturating_add(self.smss.saturating_mul(2)) } else { cap }
+    }
+
+    fn target_inflight(&self) -> u64 {
+        min(self.bdp(), self.cwnd)
+    }
+
+    fn inflight_with_headroom(&self) -> u64 {
+        if self.inflight_longterm == INFINITY {
+            return INFINITY;
+        }
+        let headroom = max(self.smss, self.inflight_longterm.saturating_mul(15) / 100);
+        max(self.inflight_longterm.saturating_sub(headroom), self.min_pipe_cwnd())
+    }
+
+    // ---- Startup and Drain.
+
+    fn reset_full_bw(&mut self) {
+        self.full_bw = 0;
+        self.full_bw_count = 0;
+        self.full_bw_now = false;
+    }
+
+    fn check_full_bw_reached(&mut self, rs: &Sample) {
+        if self.full_bw_now || !self.round_start || rs.limited {
+            return;
+        }
+        if rs.rate.saturating_mul(100) >= self.full_bw.saturating_mul(125) {
+            self.reset_full_bw();
+            self.full_bw = rs.rate;
+            return;
+        }
+        self.full_bw_count = self.full_bw_count.saturating_add(1);
+        self.full_bw_now = self.full_bw_count >= 3;
+        if self.full_bw_now {
+            self.full_bw_reached = true;
+        }
+    }
+
+    fn check_startup_done(&mut self, rs: &Sample) {
+        // CheckStartupHighLoss.
+        if !self.full_bw_reached && self.loss_round_start && self.recovering && self.loss_events >= STARTUP_FULL_LOSS_CNT && too_high(rs.lost, rs.tx_in_flight) {
+            self.full_bw_reached = true;
+            self.inflight_longterm = max(if self.min_rtt == INFINITY { 0 } else { self.bdp() }, self.inflight_latest);
+        }
+        if self.state == STARTUP && self.full_bw_reached {
+            self.state = DRAIN;
+            self.drain_start_round = self.round_count;
+        }
+    }
+
+    fn check_drain_done(&mut self, now: u64, in_flight: u64) {
+        if self.state == DRAIN && (in_flight <= self.quantization_budget(self.bdp_multiple(100)) || self.round_count > self.drain_start_round.saturating_add(3)) {
+            self.start_probe_bw_down(now);
+        }
+    }
+
+    // ---- ProbeBW.
+
+    fn probing_state(&self) -> bool {
+        self.state == DOWN || self.state == CRUISE || self.state == REFILL || self.state == UP
+    }
+
+    fn start_probe_bw_down(&mut self, now: u64) {
+        self.reset_congestion_signals();
+        self.probe_up_per_inc = INFINITY;
+        // PickProbeWait.
+        self.rounds_since_probe_up = self.draw(2);
+        self.probe_wait = self.draw(1_000_000).saturating_add(2_000_000);
+        self.cycle_stamp = now;
+        self.probe_stopping = true;
+        self.start_round();
+        self.state = DOWN;
+    }
+
+    fn start_probe_bw_refill(&mut self) {
+        self.reset_short_term_model();
+        self.probe_up_rounds = 0;
+        self.probe_up_acked = 0;
+        self.probe_precautionary = false;
+        self.probe_stopping = false;
+        self.start_round();
+        self.state = REFILL;
+    }
+
+    fn start_probe_bw_up(&mut self, rs: &Sample) {
+        self.start_round();
+        self.reset_full_bw();
+        self.full_bw = rs.rate;
+        self.state = UP;
+        self.raise_inflight_longterm_slope();
+    }
+
+    fn raise_inflight_longterm_slope(&mut self) {
+        let k = if self.probe_up_rounds < 30 { self.probe_up_rounds } else { 30 };
+        self.probe_up_rounds = if k < 30 { k + 1 } else { 30 };
+        self.probe_up_per_inc = max(self.cwnd >> (k as u64), self.smss);
+    }
+
+    fn cwnd_limited(&self) -> bool {
+        self.full_now || self.full_before
+    }
+
+    fn update_probe_bw_cycle_phase(&mut self, rs: &Sample, now: u64, in_flight: u64) {
+        if !self.full_bw_reached || self.adapt_long_term_model(rs) || !self.probing_state() {
+            return;
+        }
+        if self.state == DOWN || self.state == CRUISE {
+            // IsTimeToProbeBW; the Reno-like bound is in packets.
+            let reno = min(if self.smss > 0 { self.target_inflight() / self.smss } else { 63 }, 63);
+            if now > self.cycle_stamp.saturating_add(self.probe_wait) || self.rounds_since_probe_up >= reno {
+                self.start_probe_bw_refill();
+            } else if self.state == DOWN && in_flight <= self.inflight_with_headroom() && in_flight <= self.quantization_budget(self.max_bw.saturating_mul(self.min_rtt) / 1_000_000) {
+                self.state = CRUISE;
+            }
+        } else if self.state == REFILL {
+            if self.round_start {
+                self.check_probe_loss = true;
+                self.start_probe_bw_up(rs);
+            }
+        } else if self.is_time_to_go_down(rs, in_flight) {
+            self.probe_too_high = false;
+            self.start_probe_bw_down(now);
+        }
+    }
+
+    fn is_time_to_go_down(&mut self, rs: &Sample, in_flight: u64) -> bool {
+        if self.probe_too_high && in_flight >= self.inflight_longterm {
+            self.probe_precautionary = true;
+            return true;
+        }
+        if self.cwnd_limited() && self.cwnd >= self.inflight_longterm {
+            self.reset_full_bw();
+            self.full_bw = rs.rate;
+        } else if self.full_bw_now {
+            return true;
+        }
+        // Not in the draft: a quarter more than the path holds is on its way, which is enough.
+        in_flight >= (self.max_bw.saturating_mul(self.min_rtt) / 1_000_000).saturating_mul(125) / 100
+    }
+
+    /// Whether it decided on another state.
+    fn adapt_long_term_model(&mut self, rs: &Sample) -> bool {
+        if self.probe_stopping && self.round_start {
+            self.check_probe_loss = false;
+            self.probe_stopping = false;
+            if self.probing_state() && !rs.limited && self.bw_filter[1] != 0 {
+                // AdvanceMaxBwFilter; a cycle without a sample doesn't count.
+                self.bw_filter[0] = self.bw_filter[1];
+                self.bw_filter[1] = 0;
+                self.max_bw = self.bw_filter[0];
+            }
+            if self.probing_state() && self.probe_precautionary && !self.probe_too_high {
+                self.start_probe_bw_refill();
+                return true;
+            }
+        }
+        if !too_high(rs.lost, rs.tx_in_flight) && self.inflight_longterm != INFINITY {
+            if rs.tx_in_flight > self.inflight_longterm {
+                self.inflight_longterm = rs.tx_in_flight;
+            }
+            if self.state == UP {
+                self.probe_inflight_longterm_upward(rs);
+            }
+        }
+        false
+    }
+
+    fn probe_inflight_longterm_upward(&mut self, rs: &Sample) {
+        if !self.cwnd_limited() || self.cwnd < self.inflight_longterm {
+            return;
+        }
+        self.probe_up_acked = self.probe_up_acked.saturating_add(rs.newly_acked);
+        let per = self.probe_up_per_inc;
+        if per > 0 && self.probe_up_acked >= per {
+            let delta = self.probe_up_acked / per;
+            self.probe_up_acked = self.probe_up_acked % per;
+            self.inflight_longterm = self.inflight_longterm.saturating_add(delta.saturating_mul(self.smss));
+        }
+        if self.round_start {
+            self.raise_inflight_longterm_slope();
+        }
+    }
+
+    fn handle_inflight_too_high(&mut self, now: u64, flight: u64, limited: bool) {
+        self.probe_too_high = true;
+        self.check_probe_loss = false;
+        if !limited {
+            self.inflight_longterm = max(flight, self.target_inflight().saturating_mul(7) / 10);
+        }
+        if self.state == UP {
+            self.start_probe_bw_down(now);
+        }
+    }
+
+    // ---- ProbeRTT.
+
+    fn check_probe_rtt(&mut self, rs: &Sample, now: u64, in_flight: u64) {
+        if self.state != PROBE_RTT && self.min_rtt_expired && !self.idle_restart {
+            self.save_cwnd();
+            self.state = PROBE_RTT;
+            self.probe_rtt_done = 0;
+            self.probe_stopping = true;
+            self.start_round();
+        }
+        if self.state == PROBE_RTT {
+            self.on_app_limited(in_flight);
+            if self.probe_rtt_done == 0 && in_flight <= self.probe_rtt_window() {
+                self.probe_rtt_done = now.saturating_add(PROBE_RTT_DURATION);
+                self.probe_rtt_round_done = false;
+                self.start_round();
+            } else if self.probe_rtt_done != 0 {
+                if self.round_start {
+                    self.probe_rtt_round_done = true;
+                }
+                if self.probe_rtt_round_done {
+                    self.check_probe_rtt_done(now);
+                }
+            }
+        }
+        if rs.delivered > 0 {
+            self.idle_restart = false;
+        }
+    }
+
+    fn check_probe_rtt_done(&mut self, now: u64) {
+        if self.probe_rtt_done == 0 || now <= self.probe_rtt_done {
+            return;
+        }
+        self.min_rtt_stamp = now;
+        self.restore_cwnd();
+        // ExitProbeRTT.
+        self.reset_short_term_model();
+        if self.full_bw_reached {
+            self.start_probe_bw_down(now);
+            self.state = CRUISE;
+        } else {
+            self.state = STARTUP;
+        }
+    }
+
+    fn probe_rtt_window(&self) -> u64 {
+        max(min(self.bdp_multiple(50), self.probe_rtt_cwnd), self.min_pipe_cwnd())
+    }
+
+    // ---- What it decides.
+
+    fn pacing_gain(&self) -> u64 {
+        if self.state == STARTUP {
+            277
+        } else if self.state == DRAIN {
+            50
+        } else if self.state == DOWN {
+            90
+        } else if self.state == UP {
+            125
+        } else {
+            100
+        }
+    }
+
+    fn set_pacing_rate(&mut self, gain: u64) {
+        let rate = self.bw.saturating_mul(gain).saturating_mul(99) / 10_000;
+        if self.full_bw_reached || rate > self.pacing_rate {
+            self.set_rate(rate);
+        }
+    }
+
+    fn set_rate(&mut self, rate: u64) {
+        self.pacing_rate = max(rate, RATE_LEAST);
+        self.quantum_ns = self.ns_for(self.send_quantum());
+        self.credit_ns = self.ns_for(max(self.pacing_rate / 500, self.smss.saturating_mul(10)));
+    }
+
+    fn send_quantum(&self) -> u64 {
+        max(min(self.pacing_rate / 1000, QUANTUM_MOST), self.smss.saturating_mul(2))
+    }
+
+    fn set_cwnd(&mut self, newly_acked: u64) {
+        // UpdateMaxInflight.
+        let gain = if self.state == PROBE_RTT { 50 } else if self.state == UP { 225 } else { 200 };
+        let most = self.quantization_budget(self.bdp_multiple(gain).saturating_add(self.extra_acked()));
+        if self.full_bw_reached {
+            self.cwnd = min(self.cwnd.saturating_add(newly_acked), most);
+        } else if self.cwnd < most || self.delivered < self.initial_cwnd {
+            self.cwnd = self.cwnd.saturating_add(newly_acked);
+        }
+        self.cwnd = max(self.cwnd, self.min_pipe_cwnd());
+        if self.state == PROBE_RTT {
+            self.cwnd = min(self.cwnd, self.probe_rtt_window());
+        }
+        // BoundCwndForModel.
+        let cap = if self.state == DOWN || self.state == REFILL || self.state == UP {
+            self.inflight_longterm
+        } else if self.state == PROBE_RTT || self.state == CRUISE {
+            self.inflight_with_headroom()
+        } else {
+            INFINITY
+        };
+        let cap = max(min(cap, self.inflight_shortterm), self.min_pipe_cwnd());
+        self.cwnd = min(min(self.cwnd, cap), CWND_MOST);
+    }
+
+    fn save_cwnd(&mut self) {
+        self.prior_cwnd = if !self.recovering && self.state != PROBE_RTT { self.cwnd } else { max(self.prior_cwnd, self.cwnd) };
+    }
+
+    fn restore_cwnd(&mut self) {
+        self.cwnd = max(self.cwnd, self.prior_cwnd);
+    }
+}
+
+/// IsInflightTooHigh: more than 2% lost.
+fn too_high(lost: u64, tx_in_flight: u64) -> bool {
+    lost.saturating_mul(50) > tx_in_flight
+}
