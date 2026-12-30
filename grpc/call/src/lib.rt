@@ -1,0 +1,855 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! gRPC calls for a client (https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md), sans IO: one message or a
+//! stream of them in each direction, over an HTTP/2 connection that takes one call after another.
+//!
+//! The four kinds of method differ only in how often `send` is called before `finish`, and how many messages `next`
+//! gives:
+//!
+//! ```rattle
+//! let mut channel = Channel::new(1 << 22);
+//! channel.start(&mut out);
+//! channel.call(&Call { scheme: b"https", authority: b"example.com", path: b"/shop.Till/Open", timeout_ms: Some(5000), agent: b"till/1", metadata: &[] }, &mut out)?;
+//! channel.send(&message);
+//! channel.finish();
+//! ```
+//!
+//! After each step, `pump` writes what the server takes now, and the bytes in `out` have to be sent. What is read goes to
+//! `receive`, and then `next` says what it was, until there is no more of it.
+//!
+//! A call always ends with a `Status`. If the server gave none, it is one that gRPC's documents lay down: for an error of
+//! HTTP, for a stream that was reset, or for a connection that broke.
+//!
+//! Messages go uncompressed, and the server is told to send them so. One that is compressed all the same ends the call
+//! with INTERNAL, as gRPC's document on compression wants.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use hpack::{encode, Fields, LIST_FIELDS};
+use http2_client::{Connection, Step, FRAME_MOST, OPEN_MOST, OUT_MOST, REQUEST_MOST, SEND_MOST};
+use protobuf::{Next, Reader, VARINT};
+
+// The status codes that `grpc` has no name for.
+pub const ALREADY_EXISTS: u32 = 6;
+pub const PERMISSION_DENIED: u32 = 7;
+pub const FAILED_PRECONDITION: u32 = 9;
+pub const ABORTED: u32 = 10;
+pub const OUT_OF_RANGE: u32 = 11;
+pub const DATA_LOSS: u32 = 15;
+pub const UNAUTHENTICATED: u32 = 16;
+
+/// The longest name that metadata may have.
+pub const NAME_MOST: usize = 256;
+/// How much of a request's body one `pump` writes at most, in frames.
+const FRAMES_MOST: usize = 4;
+/// Messages that were read are dropped once they take this much.
+const READ_MOST: usize = 65536;
+
+/// One piece of metadata: a header field of a call.
+#[derive(Clone, Copy, Drop)]
+pub struct Metadata<'a> {
+    /// In any case: it is sent in lower case.
+    pub name: &'a [u8],
+    /// For a name that ends with `-bin`, the value in base64.
+    pub value: &'a [u8],
+    /// No proxy may keep it to compress headers with (RFC 7541 section 7.1.3).
+    pub is_secret: bool,
+}
+
+/// Why metadata can't be sent.
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    /// The name is empty or too long, or has something else than letters, digits, `_`, `-` and `.`.
+    Name,
+    /// The name is one of gRPC's or HTTP's own.
+    Reserved,
+    /// The value has something else than spaces and visible characters of ASCII.
+    Value,
+    /// The name ends with `-bin`, but the value isn't base64.
+    Base64,
+}
+
+/// What to call.
+#[derive(Clone, Copy, Drop)]
+pub struct Call<'a> {
+    /// `https`, or `http` without TLS.
+    pub scheme: &'a [u8],
+    /// The server's name, and its port if that isn't the scheme's own.
+    pub authority: &'a [u8],
+    /// `/package.Service/Method`
+    pub path: &'a [u8],
+    /// How long the server may take. It is told so, and the caller has to `cancel` then.
+    pub timeout_ms: Option<u64>,
+    /// The user-agent.
+    pub agent: &'a [u8],
+    pub metadata: &'a [Metadata<'a>],
+}
+
+/// How a call ended.
+#[derive(Drop)]
+pub struct Status {
+    /// 0 is OK. A server may send a number that gRPC has no name for.
+    pub code: u32,
+    /// The server's words, or this side's if `is_given` is false.
+    pub message: Vec<u8>,
+    /// Whether the server gave this status itself.
+    pub is_given: bool,
+    /// The bytes of a `google.rpc.Status` with more about it, if the server sent one with the same code.
+    pub details: Option<Vec<u8>>,
+}
+
+/// What comes next of a call.
+#[derive(Clone, Copy, Drop)]
+pub enum Event {
+    /// Nothing, until more is read.
+    More,
+    /// The response's headers are in `fields`. This comes once at most, and before any message.
+    Headers,
+    /// A message: `message` gives it until the next call of `next`.
+    Message,
+    /// The call has ended, and `status` says how. `fields` has the trailers if `has_trailers`.
+    Ended,
+}
+
+/// An HTTP/2 connection to a server, and the call that is under way on it.
+#[derive(Drop)]
+pub struct Channel {
+    http: Connection,
+    /// The longest message that is taken.
+    most: usize,
+    /// What was read and isn't handled yet, from `at` on.
+    input: Vec<u8>,
+    at: usize,
+    /// What is still to be sent of the request's body, from `sent` on, and whether the body ends with it.
+    body: Vec<u8>,
+    sent: usize,
+    ends: bool,
+    is_closed: bool,
+    /// The response's body from the first message on that `next` hasn't given, which starts at `taken`.
+    data: Vec<u8>,
+    taken: usize,
+    /// Where the latest message is in it.
+    from: usize,
+    to: usize,
+    has_headers: bool,
+    told_headers: bool,
+    has_trailers: bool,
+    is_ended: bool,
+    status: Status,
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+fn is_name_byte(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-' || c == b'.'
+}
+
+/// Whether `name` in lower case is `want`.
+fn is_named(name: &[u8], want: &[u8]) -> bool {
+    if name.len() != want.len() {
+        return false;
+    }
+    for i in 0..name.len() {
+        if lower(name[i]) != want[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a name says that its value is bytes, in base64.
+pub fn is_binary(name: &[u8]) -> bool {
+    name.len() > 4 && is_named(&name[name.len() - 4..], b"-bin")
+}
+
+/// How much of base64 is left without the `=` at its end.
+fn unpadded(text: &[u8]) -> &[u8] {
+    let n = text.len();
+    if n % 4 == 0 && n >= 4 && text[n - 1] == b'=' {
+        return if text[n - 2] == b'=' { &text[..n - 2] } else { &text[..n - 1] };
+    }
+    text
+}
+
+fn is_base64(text: &[u8]) -> bool {
+    let text = unpadded(text);
+    for i in 0..text.len() {
+        let c = text[i];
+        if !((c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'+' || c == b'/') {
+            return false;
+        }
+    }
+    text.len() % 4 != 1
+}
+
+/// Whether metadata may be sent with a call, by gRPC's rules.
+pub fn check(name: &[u8], value: &[u8]) -> Result<(), Fault>
+    ensures { elim result [ Ok _ ↦ specs.all_text value.now ≡ true | Err _ ↦ ⊤ ] }
+{
+    if name.is_empty() || name.len() > NAME_MOST {
+        return Err(Fault::Name);
+    }
+    for i in 0..name.len() {
+        if !is_name_byte(lower(name[i])) {
+            return Err(Fault::Name);
+        }
+    }
+    let own: [&[u8]; 10] = [b"te", b"content-type", b"content-length", b"user-agent", b"host", b"connection", b"keep-alive",
+        b"proxy-connection", b"transfer-encoding", b"upgrade"];
+    for word in own {
+        if is_named(name, word) {
+            return Err(Fault::Reserved);
+        }
+    }
+    if name.len() >= 5 && is_named(&name[..5], b"grpc-") {
+        return Err(Fault::Reserved);
+    }
+    if !is_text(value) {
+        return Err(Fault::Value);
+    }
+    if is_binary(name) && !is_base64(value) { Err(Fault::Base64) } else { Ok(()) }
+}
+
+fn is_text(value: &[u8]) -> bool
+    ensures { result ≡ specs.all_text value.now }
+{
+    for &c in value {
+        if c < 32 || c > 126 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The name of a status, such as `NOT_FOUND`, if it has one.
+pub fn status_name(code: u32) -> Option<&'static [u8]> {
+    match code {
+        0 => Some(b"OK"),
+        1 => Some(b"CANCELLED"),
+        2 => Some(b"UNKNOWN"),
+        3 => Some(b"INVALID_ARGUMENT"),
+        4 => Some(b"DEADLINE_EXCEEDED"),
+        5 => Some(b"NOT_FOUND"),
+        6 => Some(b"ALREADY_EXISTS"),
+        7 => Some(b"PERMISSION_DENIED"),
+        8 => Some(b"RESOURCE_EXHAUSTED"),
+        9 => Some(b"FAILED_PRECONDITION"),
+        10 => Some(b"ABORTED"),
+        11 => Some(b"OUT_OF_RANGE"),
+        12 => Some(b"UNIMPLEMENTED"),
+        13 => Some(b"INTERNAL"),
+        14 => Some(b"UNAVAILABLE"),
+        15 => Some(b"DATA_LOSS"),
+        16 => Some(b"UNAUTHENTICATED"),
+        _ => None,
+    }
+}
+
+/// The status for a response of HTTP that has none, by its HTTP status
+/// (https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md).
+pub fn of_http(status: u16) -> u32 {
+    match status {
+        400 => grpc::INTERNAL,
+        401 => UNAUTHENTICATED,
+        403 => PERMISSION_DENIED,
+        404 => grpc::UNIMPLEMENTED,
+        429 | 502 | 503 | 504 => grpc::UNAVAILABLE,
+        _ => grpc::UNKNOWN,
+    }
+}
+
+/// The status for a stream that the server reset with this error code of HTTP/2.
+pub fn of_reset(code: u32) -> u32 {
+    match code {
+        http2_client::REFUSED_STREAM => grpc::UNAVAILABLE,
+        http2_client::CANCEL => grpc::CANCELLED,
+        http2_client::ENHANCE_YOUR_CALM => grpc::RESOURCE_EXHAUSTED,
+        http2_client::INADEQUATE_SECURITY => PERMISSION_DENIED,
+        _ => grpc::INTERNAL,
+    }
+}
+
+/// A number in decimal, at the start of `out`, and how long it is.
+fn decimal(n: u64, out: &mut [u8; 20]) -> usize
+    ensures { result ≤ 20 }
+{
+    let mut digits = [0u8; 20];
+    let mut rest = n;
+    let mut from: usize = 20;
+    for i in 0..20usize {
+        from = 19 - i;
+        digits[from] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if from > 20 {
+        return 0;
+    }
+    for i in 0..20 - from {
+        out[i] = digits[from + i];
+    }
+    20 - from
+}
+
+/// A grpc-timeout that isn't shorter than so many milliseconds, unless it is the longest that there is: at most 8 digits
+/// and a unit.
+fn put_timeout(ms: u64, out: &mut [u8; 21]) -> usize
+    ensures { result ≤ 21 }
+{
+    let (n, unit) = if ms <= 99_999_999 {
+        (if ms == 0 { 1 } else { ms }, b'm')
+    } else if ms <= 99_999_999_000 {
+        ((ms + 999) / 1000, b'S')
+    } else if ms / 3_600_000 < 99_999_999 {
+        (ms / 3_600_000 + 1, b'H')
+    } else {
+        (99_999_999, b'H')
+    };
+    let mut digits = [0u8; 20];
+    let len = decimal(n, &mut digits);
+    for i in 0..len {
+        out[i] = digits[i];
+    }
+    out[len] = unit;
+    len + 1
+}
+
+/// The number in `text`, which is a grpc-status: digits alone.
+fn code_of(text: &[u8]) -> Option<u32> {
+    if text.is_empty() || text.len() > 9 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for i in 0..text.len() {
+        let c = text[i];
+        if c < b'0' || c > b'9' || n > 99_999_999 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u32;
+    }
+    Some(n)
+}
+
+fn hex(c: u8) -> Option<u8>
+    ensures { elim result [ Some v ↦ v < 16 | None ↦ ⊤ ] }
+{
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// A grpc-message as the server meant it. An escape that is broken stays as it is, since no message may be lost over that.
+/// It is cut short only if memory runs out.
+pub fn percent_decode(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut skip = 0;
+    for i in 0..text.len() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let mut c = text[i];
+        if c == b'%' && text.len() - i > 2 {
+            if let (Some(high), Some(low)) = (hex(text[i + 1]), hex(text[i + 2])) {
+                c = high * 16 + low;
+                skip = 2;
+            }
+        }
+        if out.try_push(c).is_err() {
+            return out;
+        }
+    }
+    out
+}
+
+/// The bytes that a value in base64 stands for, padded or not. `None` if it isn't base64, or memory runs out.
+pub fn binary(value: &[u8]) -> Option<Vec<u8>> {
+    let text = unpadded(value);
+    let mut turned = Vec::new();
+    let mut out = Vec::new();
+    for i in 0..text.len() {
+        // The crate for base64 reads the letters of base64url.
+        let c = match text[i] {
+            b'+' => b'-',
+            b'/' => b'_',
+            b'-' | b'_' => return None,
+            c => c,
+        };
+        if turned.try_push(c).is_err() || out.try_push(0).is_err() {
+            return None;
+        }
+    }
+    let n = base64::decode_url(&turned, &mut out)?;
+    out.truncate(n);
+    Some(out)
+}
+
+/// The value of the first field with this name.
+fn value_of<'a>(fields: &'a Fields, name: &[u8]) -> Option<&'a [u8]> {
+    for i in 0..LIST_FIELDS {
+        if let Some((n, v)) = fields.field(i) {
+            if n == name {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// The code in a `google.rpc.Status`, which is its field 1.
+fn detailed_code(message: &[u8]) -> Option<u32> {
+    let mut reader = Reader::new(message, 0, message.len())?;
+    let mut code = 0;
+    for _ in 0..message.len() + 1 {
+        match reader.next(message) {
+            Next::Field(f) => {
+                if f.number == 1 && f.wire == VARINT {
+                    code = protobuf::to_u32(f.value);
+                }
+            }
+            Next::End => return Some(code),
+            Next::Malformed => return None,
+        }
+    }
+    None
+}
+
+fn copied(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = out.try_extend_from_copies(bytes);
+    out
+}
+
+fn no_status() -> Status {
+    Status { code: grpc::UNKNOWN, message: Vec::new(), is_given: false, details: None }
+}
+
+/// Writes a call's header block. `None` if it is too long, or has metadata that `check` refuses.
+fn put_block(call: &Call, block: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length block.new | None ↦ ⊤ ] }
+{
+    let mut at = encode(block, 0, b":method", b"POST")?;
+    at = encode(block, at, b":scheme", call.scheme)?;
+    at = encode(block, at, b":path", call.path)?;
+    at = encode(block, at, b":authority", call.authority)?;
+    if let Some(ms) = call.timeout_ms {
+        let mut timeout = [0u8; 21];
+        let n = put_timeout(ms, &mut timeout);
+        at = encode(block, at, b"grpc-timeout", &timeout[..n])?;
+    }
+    at = encode(block, at, b"te", b"trailers")?;
+    at = encode(block, at, b"content-type", b"application/grpc")?;
+    at = encode(block, at, b"grpc-accept-encoding", b"identity")?;
+    at = encode(block, at, b"user-agent", call.agent)?;
+    for &it in call.metadata {
+        if check(it.name, it.value).is_err() || it.name.len() > NAME_MOST {
+            return None;
+        }
+        let mut name = [0u8; NAME_MOST];
+        for i in 0..it.name.len() {
+            name[i] = lower(it.name[i]);
+        }
+        let value = if is_binary(it.name) { unpadded(it.value) } else { it.value };
+        let from = at;
+        at = encode(block, at, &name[..it.name.len()], value)?;
+        // A literal without indexing starts with four zeros, and one that must never be indexed with 0001.
+        if it.is_secret && from < block.len() && block[from] < 16 {
+            block[from] += 16;
+        }
+    }
+    if at > block.len() { None } else { Some(at) }
+}
+
+impl Channel {
+    /// A connection that takes messages of at most `most` bytes. A longer one ends its call with RESOURCE_EXHAUSTED.
+    pub fn new(most: usize) -> Channel {
+        Channel {
+            http: Connection::new(),
+            most,
+            input: Vec::new(),
+            at: 0,
+            body: Vec::new(),
+            sent: 0,
+            ends: false,
+            is_closed: true,
+            data: Vec::new(),
+            taken: 0,
+            from: 0,
+            to: 0,
+            has_headers: false,
+            told_headers: false,
+            has_trailers: false,
+            is_ended: true,
+            status: no_status(),
+        }
+    }
+
+    /// Writes what the connection begins with. False if it did so before, or memory runs out.
+    pub fn start(&mut self, out: &mut Vec<u8>) -> bool {
+        let mut room = [0u8; OUT_MOST];
+        match self.http.start(&mut room) {
+            Some(n) => out.try_extend_from_copies(&room[..n]).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Whether a call can begin: the last one has ended, and the server takes more.
+    pub fn is_free(&self) -> bool {
+        self.is_ended && self.http.is_free()
+    }
+
+    /// Begins a call. False if `is_free` is, the headers are too long, `check` refuses some metadata, or memory runs out.
+    pub fn call(&mut self, call: &Call, out: &mut Vec<u8>) -> bool {
+        if !self.is_free() {
+            return false;
+        }
+        let mut block = [0u8; REQUEST_MOST];
+        let mut room = [0u8; OPEN_MOST];
+        let Some(n) = put_block(call, &mut block) else {
+            return false;
+        };
+        let Some(n) = self.http.open(&block[..n], false, &mut room) else {
+            return false;
+        };
+        if out.try_extend_from_copies(&room[..n]).is_err() {
+            return false;
+        }
+        self.body.clear();
+        self.sent = 0;
+        self.ends = false;
+        self.is_closed = false;
+        self.data.clear();
+        self.taken = 0;
+        self.from = 0;
+        self.to = 0;
+        self.has_headers = false;
+        self.told_headers = false;
+        self.has_trailers = false;
+        self.is_ended = false;
+        self.status = no_status();
+        true
+    }
+
+    /// Whether all that `send` and `finish` were given went to `pump`'s output, or the call has ended, so that nobody
+    /// wants the rest.
+    pub fn is_sent(&self) -> bool {
+        self.is_ended || (self.sent >= self.body.len() && (self.is_closed || !self.ends))
+    }
+
+    /// Gives a message to send, without gRPC's five bytes in front. False if the last one isn't sent yet (`is_sent`),
+    /// the request is finished, or memory runs out.
+    pub fn send(&mut self, message: &[u8]) -> bool {
+        if self.is_ended || self.ends || !self.is_sent() || message.len() > 0xffff_ffff {
+            return false;
+        }
+        self.body.clear();
+        self.sent = 0;
+        if self.body.try_extend_from_copies(&grpc::prefix(message.len())).is_err() {
+            return false;
+        }
+        if self.body.try_extend_from_copies(message).is_err() {
+            self.body.clear();
+            return false;
+        }
+        true
+    }
+
+    /// Says that no more messages will be sent. The server's still come.
+    pub fn finish(&mut self) {
+        self.ends = true;
+    }
+
+    /// Writes what the server takes now of what is to be sent. False if memory runs out.
+    pub fn pump(&mut self, out: &mut Vec<u8>) -> bool {
+        for _ in 0..FRAMES_MOST {
+            if self.is_sent() || self.sent > self.body.len() {
+                return true;
+            }
+            let mut room = [0u8; SEND_MOST];
+            let Some((took, n)) = self.http.send(&self.body[self.sent..], self.ends, &mut room) else {
+                return true;
+            };
+            if n == 0 {
+                return true;
+            }
+            self.sent += took;
+            if self.ends && self.sent == self.body.len() {
+                self.is_closed = true;
+            }
+            if out.try_extend_from_copies(&room[..n]).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Takes bytes that were read from the server. False if memory runs out.
+    pub fn receive(&mut self, bytes: &[u8]) -> bool {
+        if self.at >= self.input.len() {
+            self.input.clear();
+            self.at = 0;
+        } else if self.at > 0 {
+            // What is left is less than a frame, or a call ended before all of it was looked at.
+            let len = self.input.len();
+            self.input.copy_within(self.at..len, 0);
+            self.input.truncate(len - self.at);
+            self.at = 0;
+        }
+        self.input.try_extend_from_copies(bytes).is_ok()
+    }
+
+    /// The latest message.
+    pub fn message(&self) -> &[u8] {
+        protobuf::bytes_at(&self.data, self.from, self.to)
+    }
+
+    /// The response's headers after `Event::Headers`, and its trailers after `Event::Ended` if `has_trailers`.
+    pub fn fields(&self) -> &Fields {
+        &self.http.fields
+    }
+
+    pub fn has_trailers(&self) -> bool {
+        self.has_trailers
+    }
+
+    /// How the call ended, after `Event::Ended`.
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// Whether the call has ended, though `next` may still have messages of it.
+    pub fn is_ended(&self) -> bool {
+        self.is_ended
+    }
+
+    /// Ends the call from this side, with a status of its own: DEADLINE_EXCEEDED if its time is over, or CANCELLED.
+    /// The messages that `next` hasn't given yet are dropped.
+    pub fn cancel(&mut self, code: u32, why: &[u8], out: &mut Vec<u8>) {
+        if self.is_ended {
+            return;
+        }
+        self.data.clear();
+        self.taken = 0;
+        self.end(code, why, out);
+    }
+
+    /// Says that the connection ended, which ends the call with UNAVAILABLE.
+    pub fn lost(&mut self, why: &[u8]) {
+        if !self.is_ended {
+            let mut nowhere = Vec::new();
+            self.end(grpc::UNAVAILABLE, why, &mut nowhere);
+        }
+    }
+
+    /// Ends the call with a status that this side chose, and tells the server unless it knows.
+    fn end(&mut self, code: u32, why: &[u8], out: &mut Vec<u8>) {
+        self.is_ended = true;
+        self.status = Status { code, message: copied(why), is_given: false, details: None };
+        self.give_up(out);
+    }
+
+    fn give_up(&mut self, out: &mut Vec<u8>) {
+        let mut room = [0u8; OUT_MOST];
+        if let Some(n) = self.http.reset(http2_client::CANCEL, &mut room) {
+            let _ = out.try_extend_from_copies(&room[..n]);
+        }
+    }
+
+    /// Ends the call with a status that this side chose, and a number in its words.
+    fn end_with(&mut self, code: u32, why: &[u8], number: u64, out: &mut Vec<u8>) {
+        let mut text = copied(why);
+        let mut digits = [0u8; 20];
+        let n = decimal(number, &mut digits);
+        let _ = text.try_extend_from_copies(&digits[..n]);
+        self.end(code, &text, out);
+    }
+
+    /// What comes next. `out` gets what has to be sent to the server for it.
+    pub fn next(&mut self, out: &mut Vec<u8>) -> Event {
+        for _ in 0..self.input.len() + 2 {
+            if self.has_headers && !self.told_headers {
+                self.told_headers = true;
+                return Event::Headers;
+            }
+            if self.take_message(out) {
+                return Event::Message;
+            }
+            if self.is_ended {
+                if self.status.code == grpc::OK && self.taken < self.data.len() {
+                    self.drop_data();
+                    self.end(grpc::INTERNAL, b"the server ended the call in the middle of a message", out);
+                }
+                return Event::Ended;
+            }
+            if !self.frame(out) {
+                return Event::More;
+            }
+        }
+        Event::More
+    }
+
+    /// Finds the next whole message in the data. A broken one ends the call.
+    fn take_message(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.taken >= self.data.len() {
+            self.data.clear();
+            self.taken = 0;
+            return false;
+        }
+        if self.taken > READ_MOST {
+            let len = self.data.len();
+            self.data.copy_within(self.taken..len, 0);
+            self.data.truncate(len - self.taken);
+            self.taken = 0;
+        }
+        if self.taken > self.data.len() || self.data.len() - self.taken < 5 {
+            return false;
+        }
+        let at = self.taken;
+        let flag = self.data[at];
+        let len = ((self.data[at + 1] as usize) << 24) | ((self.data[at + 2] as usize) << 16) | ((self.data[at + 3] as usize) << 8)
+            | (self.data[at + 4] as usize);
+        if flag != 0 {
+            self.drop_data();
+            self.end(grpc::INTERNAL, if flag == 1 {
+                b"the server sent a compressed message, though it was told that only identity is accepted"
+            } else {
+                b"the server sent a message whose compressed flag is neither 0 nor 1"
+            }, out);
+            return false;
+        }
+        if len > self.most {
+            self.drop_data();
+            self.end_with(grpc::RESOURCE_EXHAUSTED, b"the server sent a longer message than is taken here, of this many bytes: ", len as u64, out);
+            return false;
+        }
+        if self.data.len() - at - 5 < len {
+            return false;
+        }
+        self.from = at + 5;
+        self.to = at + 5 + len;
+        self.taken = at + 5 + len;
+        true
+    }
+
+    fn drop_data(&mut self) {
+        self.data.clear();
+        self.taken = 0;
+    }
+
+    /// Handles one frame of what was read. False if there isn't a whole one.
+    fn frame(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.at > self.input.len() {
+            return false;
+        }
+        let mut room = [0u8; OUT_MOST];
+        let step = self.http.receive(&self.input[self.at..], &mut room);
+        match step {
+            Step::More => false,
+            Step::Fatal(n, code) => {
+                let _ = out.try_extend_from_copies(protobuf::bytes_at(&room, 0, n));
+                self.end_with(grpc::UNAVAILABLE, b"the server doesn't keep to HTTP/2, error ", code as u64, out);
+                true
+            }
+            Step::Frame(used, n, event) => {
+                let from = self.at;
+                self.at = self.at.saturating_add(used);
+                if out.try_extend_from_copies(protobuf::bytes_at(&room, 0, n)).is_err() {
+                    self.end(grpc::RESOURCE_EXHAUSTED, b"memory ran out", out);
+                    return true;
+                }
+                self.on(event, from, out);
+                true
+            }
+        }
+    }
+
+    fn on(&mut self, event: http2_client::Event, from: usize, out: &mut Vec<u8>) {
+        match event {
+            http2_client::Event::Nothing | http2_client::Event::Window => {}
+            http2_client::Event::Headers(ends) => self.on_headers(ends, out),
+            http2_client::Event::Data(at, len, ends) => {
+                let start = from.saturating_add(at);
+                let data = protobuf::bytes_at(&self.input, start, start.saturating_add(len));
+                if self.data.try_extend_from_copies(data).is_err() {
+                    self.drop_data();
+                    self.end(grpc::RESOURCE_EXHAUSTED, b"memory ran out", out);
+                } else if ends {
+                    self.end(grpc::INTERNAL, b"the server ended the call without a status", out);
+                }
+            }
+            http2_client::Event::Trailers => {
+                self.has_trailers = true;
+                self.on_status(grpc::UNKNOWN, b"the server's trailers have no grpc-status", out);
+            }
+            http2_client::Event::Reset(code) => self.end_with(of_reset(code), b"the server reset the stream, HTTP/2 error ", code as u64, out),
+            http2_client::Event::Malformed => self.end(grpc::INTERNAL, b"the server's response isn't well-formed HTTP/2", out),
+            http2_client::Event::Away(code, true) => {
+                self.end_with(grpc::UNAVAILABLE, b"the server is closing the connection and didn't take the call, HTTP/2 error ", code as u64, out)
+            }
+            http2_client::Event::Away(_, false) => {}
+        }
+    }
+
+    fn on_headers(&mut self, ends: bool, out: &mut Vec<u8>) {
+        self.has_headers = true;
+        let is_grpc = match value_of(&self.http.fields, b"content-type") {
+            Some(kind) => grpc::is_grpc_type(kind),
+            None => false,
+        };
+        let http = self.http.status;
+        if ends {
+            // Trailers alone. A grpc-status counts whatever HTTP's is.
+            self.has_trailers = true;
+            if value_of(&self.http.fields, b"grpc-status").is_some() || (http == 200 && is_grpc) {
+                self.on_status(grpc::UNKNOWN, b"the server's trailers have no grpc-status", out);
+                return;
+            }
+        }
+        if http != 200 {
+            self.end_with(of_http(http), b"the server isn't answering with gRPC, but with the HTTP status ", http as u64, out);
+        } else if !is_grpc {
+            self.end(grpc::UNKNOWN, b"the server isn't answering with gRPC: the content-type is another one", out);
+        }
+    }
+
+    /// Ends the call with the status in the trailers, or with this one if they have none.
+    fn on_status(&mut self, code: u32, why: &[u8], out: &mut Vec<u8>) {
+        let Some(given) = value_of(&self.http.fields, b"grpc-status") else {
+            self.end(code, why, out);
+            return;
+        };
+        let Some(code) = code_of(given) else {
+            self.end(grpc::UNKNOWN, b"the server's grpc-status is no number", out);
+            return;
+        };
+        let message = match value_of(&self.http.fields, b"grpc-message") {
+            Some(text) => percent_decode(text),
+            None => Vec::new(),
+        };
+        let mut details = match value_of(&self.http.fields, b"grpc-status-details-bin") {
+            Some(value) => binary(value),
+            None => None,
+        };
+        // Details with another code are wrong, and mustn't be believed.
+        if let Some(bytes) = &details {
+            if detailed_code(bytes) != Some(code) || code == 0 {
+                details = None;
+            }
+        }
+        self.is_ended = true;
+        self.status = Status { code, message, is_given: true, details };
+        self.give_up(out);
+    }
+}
