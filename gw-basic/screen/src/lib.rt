@@ -1,0 +1,1072 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The terminal-cell canvas behind GW-BASIC's graphics: `SCREEN` modes mapped onto cells, and the `PSET`,
+//! `LINE`, `CIRCLE`, `PAINT`, `DRAW`, `GET`/`PUT` and `POINT` rasterizers.
+//!
+//! A [`Screen`] holds up to 80 columns by 25 rows of cells; each cell is one rune byte plus one ANSI color 0
+//! to 7. The `SCREEN` modes map onto canvases: 0 is 80 by 25, 1 is 40 by 25 (each cell stands for an 8 by 8
+//! block of the 320 by 200 display), 2 is 80 by 25 (each cell an 8 by 8 block of 640 by 200).
+//!
+//! This is emulation, never CGA-exact: strokes land on whole cells, arcs are counted in eighths of a turn
+//! rather than radians, `DRAW` runs the documented moves without `X` substrings, `PAINT` fills to a bounded
+//! worklist, and there are no pages, palettes, or graphics-page text. Coordinates past ±999, radii past 100,
+//! and colors past 7 are refused at the boundary, except that `DRAW` clamps its starting pen instead of
+//! refusing it; what is drawn inside those limits clips to the canvas instead of failing.
+//!
+//! Nothing here touches the terminal: the caller reads cells with [`cell`] and renders them itself.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The widest canvas: 80 columns.
+pub const COLS_MAX: usize = 80;
+/// The tallest canvas: 25 rows.
+pub const ROWS_MAX: usize = 25;
+/// The most cells a canvas holds: 80 times 25.
+pub const CELLS_MAX: usize = 2000;
+/// Colors run 0 to 7, the eight ANSI colors.
+pub const COLORS: u8 = 8;
+/// The farthest a coordinate may stand from the origin, either way.
+pub const COORD_MAX: i32 = 999;
+/// The widest circle: radii run 0 to 100.
+pub const RADIUS_MAX: u32 = 100;
+/// The longest snapshot: two header bytes plus two bytes per cell.
+pub const SNAP_MAX: usize = 4002;
+/// What a plotted cell shows.
+pub const PLOT: u8 = b'#';
+/// What an empty cell shows.
+pub const BLANK: u8 = b' ';
+
+/// A terminal-cell canvas: `cols` by `rows` cells of one rune byte plus one ANSI color each. Cells past the
+/// used corner exist but read as absent.
+#[derive(Clone, Copy, Drop)]
+pub struct Screen {
+    cols: usize,
+    rows: usize,
+    runes: [u8; CELLS_MAX],
+    colors: [u8; CELLS_MAX],
+}
+
+/// A canvas of `cols` by `rows` blank cells in color 0. Refused unless both are at least 1 and fit.
+pub fn screen_new(cols: usize, rows: usize) -> Option<Screen> {
+    if cols == 0 || cols > COLS_MAX || rows == 0 || rows > ROWS_MAX {
+        return None;
+    }
+    Some(Screen { cols, rows, runes: [BLANK; CELLS_MAX], colors: [0u8; CELLS_MAX] })
+}
+
+/// The canvas behind a `SCREEN` mode: 0 is 80 by 25, 1 is 40 by 25, 2 is 80 by 25. Anything else is refused.
+pub fn mode_size(mode: u8) -> Option<(usize, usize)>
+    ensures exact { result ≡ specs.mode_size mode }
+{
+    if mode == 0 {
+        Some((80, 25))
+    } else if mode == 1 {
+        Some((40, 25))
+    } else if mode == 2 {
+        Some((80, 25))
+    } else {
+        None
+    }
+}
+
+/// A blank canvas for a `SCREEN` mode, or `None` for a mode with no canvas.
+pub fn screen_mode(mode: u8) -> Option<Screen> {
+    if mode == 0 {
+        screen_new(80, 25)
+    } else if mode == 1 {
+        screen_new(40, 25)
+    } else if mode == 2 {
+        screen_new(80, 25)
+    } else {
+        None
+    }
+}
+
+/// The canvas size: its columns and rows.
+pub fn dims(s: &Screen) -> (usize, usize) {
+    (s.cols, s.rows)
+}
+
+/// Blanks every cell to `color`. Refused, changing nothing, unless `color` is 0 to 7.
+pub fn clear(s: &mut Screen, color: u8) -> bool {
+    if color >= COLORS {
+        return false;
+    }
+    for i in 0..CELLS_MAX {
+        s.runes[i] = BLANK;
+        s.colors[i] = color;
+    }
+    true
+}
+
+/// The rune and color at `(x, y)`, or `None` past the canvas edge.
+pub fn cell(s: &Screen, x: i32, y: i32) -> Option<(u8, u8)> {
+    let r = rune_at(s, x, y)?;
+    let c = color_at(s, x, y)?;
+    Some((r, c))
+}
+
+/// The color at `(x, y)`, or -1 past the canvas edge.
+pub fn point(s: &Screen, x: i32, y: i32) -> i32 {
+    let got = color_at(s, x, y);
+    if got.is_none() {
+        -1
+    } else {
+        got.unwrap_or(0) as i32
+    }
+}
+
+/// Plots `(x, y)` in `color`. Refused, changing nothing, for a color past 7 or a cell past the edge.
+pub fn pset(s: &mut Screen, x: i32, y: i32, color: u8) -> bool {
+    if color >= COLORS {
+        return false;
+    }
+    if !valid_pos(s, x, y) {
+        return false;
+    }
+    store(s, x, y, PLOT, color);
+    true
+}
+
+/// Blanks `(x, y)` back to color 0. Refused, changing nothing, past the canvas edge.
+pub fn preset(s: &mut Screen, x: i32, y: i32) -> bool {
+    if !valid_pos(s, x, y) {
+        return false;
+    }
+    store(s, x, y, BLANK, 0);
+    true
+}
+
+/// Whether `(x, y)` names a cell of the canvas.
+fn valid_pos(s: &Screen, x: i32, y: i32) -> bool {
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return false;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    xu < cols && yu < rows
+}
+
+/// Writes `(rune, color)` at `(x, y)`, or nothing past the canvas edge. The caller keeps `color` to 0 to 7.
+fn store(s: &mut Screen, x: i32, y: i32, rune: u8, color: u8) {
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    if xu >= cols || yu >= rows {
+        return;
+    }
+    if xu >= COLS_MAX || yu >= ROWS_MAX {
+        return;
+    }
+    let idx = yu * COLS_MAX + xu;
+    if idx >= CELLS_MAX {
+        return;
+    }
+    s.runes[idx] = rune;
+    s.colors[idx] = color;
+}
+
+/// The rune at `(x, y)`, or `None` past the canvas edge.
+fn rune_at(s: &Screen, x: i32, y: i32) -> Option<u8> {
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return None;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    if xu >= cols || yu >= rows {
+        return None;
+    }
+    if xu >= COLS_MAX || yu >= ROWS_MAX {
+        return None;
+    }
+    let idx = yu * COLS_MAX + xu;
+    if idx >= CELLS_MAX {
+        return None;
+    }
+    Some(s.runes[idx])
+}
+
+/// The color at `(x, y)`, or `None` past the canvas edge.
+fn color_at(s: &Screen, x: i32, y: i32) -> Option<u8> {
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return None;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    if xu >= cols || yu >= rows {
+        return None;
+    }
+    if xu >= COLS_MAX || yu >= ROWS_MAX {
+        return None;
+    }
+    let idx = yu * COLS_MAX + xu;
+    if idx >= CELLS_MAX {
+        return None;
+    }
+    Some(s.colors[idx])
+}
+
+/// Draws the segment from `(x0, y0)` to `(x1, y1)` in `color`, endpoints included, clipped to the canvas.
+/// Coordinates are clamped to ±999 first.
+fn plot_line(s: &mut Screen, x0: i32, y0: i32, x1: i32, y1: i32, color: u8) {
+    let xa = if x0 < -COORD_MAX { -COORD_MAX } else if x0 > COORD_MAX { COORD_MAX } else { x0 };
+    let ya = if y0 < -COORD_MAX { -COORD_MAX } else if y0 > COORD_MAX { COORD_MAX } else { y0 };
+    let xb = if x1 < -COORD_MAX { -COORD_MAX } else if x1 > COORD_MAX { COORD_MAX } else { x1 };
+    let yb = if y1 < -COORD_MAX { -COORD_MAX } else if y1 > COORD_MAX { COORD_MAX } else { y1 };
+    let cc = if color >= COLORS { 0 } else { color };
+    let dx = xb - xa;
+    let dy = yb - ya;
+    let ax = if dx < 0 { 0 - dx } else { dx };
+    let ay = if dy < 0 { 0 - dy } else { dy };
+    let steps = if ax > ay { ax } else { ay };
+    if steps == 0 {
+        store(s, xa, ya, PLOT, cc);
+        return;
+    }
+    let n = steps as usize;
+    let st6 = steps as i64;
+    let st = if st6 < 1 { 1 } else { st6 };
+    let dx6 = dx as i64;
+    let dy6 = dy as i64;
+    let xa6 = xa as i64;
+    let ya6 = ya as i64;
+    for i in 0..n + 1 {
+        let t = i as i32;
+        let t6 = t as i64;
+        let nx = t6.checked_mul(dx6).unwrap_or(0) / st;
+        let ny = t6.checked_mul(dy6).unwrap_or(0) / st;
+        let fx = nx.checked_add(xa6).unwrap_or(0);
+        let fy = ny.checked_add(ya6).unwrap_or(0);
+        let low = 0 - COORD_MAX as i64;
+        let high = COORD_MAX as i64;
+        let px = if fx < low { -COORD_MAX } else if fx > high { COORD_MAX } else { fx as i32 };
+        let py = if fy < low { -COORD_MAX } else if fy > high { COORD_MAX } else { fy as i32 };
+        store(s, px, py, PLOT, cc);
+    }
+}
+
+/// Draws in `color`: `style` 0 is the segment from `(x0, y0)` to `(x1, y1)`, 1 is that rectangle's outline,
+/// 2 is the filled rectangle. Corners may come in either order; drawing clips to the canvas. Refused,
+/// changing nothing, for a color past 7, a style past 2, or coordinates past ±999.
+pub fn line(s: &mut Screen, x0: i32, y0: i32, x1: i32, y1: i32, color: u8, style: u8) -> bool {
+    if color >= COLORS {
+        return false;
+    }
+    if style > 2 {
+        return false;
+    }
+    if x0 < -COORD_MAX || x0 > COORD_MAX || y0 < -COORD_MAX || y0 > COORD_MAX || x1 < -COORD_MAX
+        || x1 > COORD_MAX || y1 < -COORD_MAX || y1 > COORD_MAX
+    {
+        return false;
+    }
+    if style == 0 {
+        plot_line(s, x0, y0, x1, y1, color);
+        return true;
+    }
+    let xa = if x0 < x1 { x0 } else { x1 };
+    let xb = if x0 < x1 { x1 } else { x0 };
+    let ya = if y0 < y1 { y0 } else { y1 };
+    let yb = if y0 < y1 { y1 } else { y0 };
+    if style == 2 {
+        let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+        let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+        for y in 0..ROWS_MAX {
+            for x in 0..COLS_MAX {
+                if x < cols && y < rows {
+                    let xi = x as i32;
+                    let yi = y as i32;
+                    if xi >= xa && xi <= xb && yi >= ya && yi <= yb {
+                        store(s, xi, yi, PLOT, color);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    plot_line(s, xa, ya, xb, ya, color);
+    plot_line(s, xa, yb, xb, yb, color);
+    plot_line(s, xa, ya, xa, yb, color);
+    plot_line(s, xb, ya, xb, yb, color);
+    true
+}
+
+/// The octant of `(dx, dy)`: 0 to 7 counterclockwise from east in Cartesian terms (on screen, where rows
+/// grow downward, they run clockwise as seen). The center itself is octant 0. Inputs clamp to ±2000 first;
+/// circles never pass more than ±1079, where the clamp changes nothing.
+fn octant(dx: i32, dy: i32) -> u8 {
+    let ex = if dx < -2000 { -2000 } else if dx > 2000 { 2000 } else { dx };
+    let ey = if dy < -2000 { -2000 } else if dy > 2000 { 2000 } else { dy };
+    let ax = if ex < 0 { 0 - ex } else { ex };
+    let ay = if ey < 0 { 0 - ey } else { ey };
+    let steep = ay > ax;
+    if ex >= 0 && ey <= 0 && !steep {
+        0
+    } else if ex >= 0 && ey <= 0 {
+        1
+    } else if ex <= 0 && ey <= 0 && steep {
+        2
+    } else if ex <= 0 && ey <= 0 {
+        3
+    } else if ex <= 0 && ey >= 0 && !steep {
+        4
+    } else if ex <= 0 && ey >= 0 {
+        5
+    } else if ex >= 0 && ey >= 0 && steep {
+        6
+    } else {
+        7
+    }
+}
+
+/// Whether octant `oct` falls in the arc from `start` to `end`. Equal bounds mean the whole circle;
+/// otherwise the arc wraps past 7 when `start` is past `end`.
+fn in_arc(oct: u8, start: u8, end: u8) -> bool {
+    if start == end {
+        return true;
+    }
+    if start > 8 || end > 8 || oct > 7 {
+        return false;
+    }
+    if start < end {
+        oct >= start && oct < end
+    } else {
+        oct >= start || oct < end
+    }
+}
+
+/// Draws the circle of `radius` around `(cx, cy)` in `color`: cells whose scaled distance squared falls
+/// within `radius` of `radius` squared. `start` and `end` are arc bounds in eighths of a turn (equal means
+/// the whole circle, wrapping past 7); `aspect_num` to `aspect_den` scales rows before the distance test, so
+/// 2 to 1 draws wide and 1 to 2 draws tall. Radius 0 plots the center, arcs ignored. Drawing clips to the
+/// canvas. Refused, changing nothing, for a color past 7, a radius past 100, arc bounds past 8, an aspect
+/// outside 1 to 4 over 1 to 4, or a center past ±999.
+pub fn circle(
+    s: &mut Screen,
+    cx: i32,
+    cy: i32,
+    radius: u32,
+    color: u8,
+    start: u8,
+    end: u8,
+    aspect_num: u8,
+    aspect_den: u8,
+) -> bool {
+    if color >= COLORS {
+        return false;
+    }
+    if radius > RADIUS_MAX {
+        return false;
+    }
+    if start > 8 || end > 8 {
+        return false;
+    }
+    if aspect_num == 0 || aspect_num > 4 || aspect_den == 0 || aspect_den > 4 {
+        return false;
+    }
+    if cx < -COORD_MAX || cx > COORD_MAX || cy < -COORD_MAX || cy > COORD_MAX {
+        return false;
+    }
+    if radius == 0 {
+        store(s, cx, cy, PLOT, color);
+        return true;
+    }
+    let Some(r2) = radius.checked_mul(radius) else { return false };
+    let lo = if r2 < radius { 0 } else { r2 - radius };
+    let Some(hi) = r2.checked_add(radius) else { return false };
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    let lo6 = lo as i64;
+    let hi6 = hi as i64;
+    let an6 = aspect_num as i64;
+    let ad6 = aspect_den as i64;
+    let adz = if ad6 < 1 { 1 } else { ad6 };
+    for y in 0..ROWS_MAX {
+        for x in 0..COLS_MAX {
+            if x < cols && y < rows {
+                let dx = (x as i32) - cx;
+                let dy = (y as i32) - cy;
+                let scaled = (dy as i64).checked_mul(an6).unwrap_or(0) / adz;
+                let dx6 = dx as i64;
+                let dx2 = dx6.checked_mul(dx6).unwrap_or(-1);
+                let dy2 = scaled.checked_mul(scaled).unwrap_or(-1);
+                let d2 = dx2.checked_add(dy2).unwrap_or(-1);
+                if d2 >= lo6 && d2 <= hi6 {
+                    let oct = octant(dx, dy);
+                    if in_arc(oct, start, end) {
+                        store(s, x as i32, y as i32, PLOT, color);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// How many cells the fill worklist holds: more than any canvas.
+const PAINT_STACK: usize = 2048;
+
+/// How many cells one fill visits at most: twice the worklist.
+const PAINT_STEPS: usize = 4096;
+
+/// Whether `(x, y)` is a cell the fill takes: on the canvas, and neither border nor already filled.
+fn fillable(s: &Screen, x: i32, y: i32, fill: u8, border: u8) -> bool {
+    let got = color_at(s, x, y);
+    if got.is_none() {
+        return false;
+    }
+    let c = got.unwrap_or(border);
+    c != border && c != fill
+}
+
+/// Fills from `(x, y)` in `fill`, blanking runes, stopping at `border` cells and the canvas edge. Returns
+/// how many cells filled. A start on the border, a start already filled, equal colors, or colors past 7
+/// fill nothing. The worklist bounds the fill: past 2048 waiting cells or 4096 visits it stops early.
+pub fn paint(s: &mut Screen, x: i32, y: i32, fill: u8, border: u8) -> usize {
+    if fill >= COLORS || border >= COLORS || fill == border {
+        return 0;
+    }
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return 0;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    if xu >= cols || yu >= rows {
+        return 0;
+    }
+    if !fillable(s, x, y, fill, border) {
+        return 0;
+    }
+    let mut xs = [0u8; PAINT_STACK];
+    let mut ys = [0u8; PAINT_STACK];
+    xs[0] = xu as u8;
+    ys[0] = yu as u8;
+    store(s, x, y, BLANK, fill);
+    let mut top: usize = 1;
+    let mut filled: usize = 1;
+    for _ in 0..PAINT_STEPS {
+        if top == 0 {
+            break;
+        }
+        if top >= PAINT_STACK {
+            break;
+        }
+        if filled >= PAINT_STEPS {
+            break;
+        }
+        top -= 1;
+        let cx = xs[top] as usize;
+        let cy = ys[top] as usize;
+        if cx > 0 {
+            let nx = cx - 1;
+            if nx < cols && cy < rows {
+                if fillable(s, nx as i32, cy as i32, fill, border) {
+                    store(s, nx as i32, cy as i32, BLANK, fill);
+                    if top < PAINT_STACK {
+                        xs[top] = nx as u8;
+                        ys[top] = cy as u8;
+                        top += 1;
+                        filled += 1;
+                    }
+                }
+            }
+        }
+        if cx < cols && cx < COLS_MAX {
+            let nx = cx + 1;
+            if nx < cols && cy < rows {
+                if fillable(s, nx as i32, cy as i32, fill, border) {
+                    store(s, nx as i32, cy as i32, BLANK, fill);
+                    if top < PAINT_STACK {
+                        xs[top] = nx as u8;
+                        ys[top] = cy as u8;
+                        top += 1;
+                        filled += 1;
+                    }
+                }
+            }
+        }
+        if cy > 0 {
+            let ny = cy - 1;
+            if cx < cols && ny < rows {
+                if fillable(s, cx as i32, ny as i32, fill, border) {
+                    store(s, cx as i32, ny as i32, BLANK, fill);
+                    if top < PAINT_STACK {
+                        xs[top] = cx as u8;
+                        ys[top] = ny as u8;
+                        top += 1;
+                        filled += 1;
+                    }
+                }
+            }
+        }
+        if cy < rows && cy < ROWS_MAX {
+            let ny = cy + 1;
+            if cx < cols && ny < rows {
+                if fillable(s, cx as i32, ny as i32, fill, border) {
+                    store(s, cx as i32, ny as i32, BLANK, fill);
+                    if top < PAINT_STACK {
+                        xs[top] = cx as u8;
+                        ys[top] = ny as u8;
+                        top += 1;
+                        filled += 1;
+                    }
+                }
+            }
+        }
+    }
+    filled
+}
+
+/// Where a `DRAW` string leaves the pen: its position, color, and whether the whole string parsed.
+#[derive(Clone, Copy, Drop)]
+pub struct Pen {
+    /// The pen column, -999 to 999.
+    pub x: i32,
+    /// The pen row, -999 to 999.
+    pub y: i32,
+    /// The pen color, 0 to 7.
+    pub color: u8,
+    /// False if a command refused; the pen stands where parsing stopped.
+    pub ok: bool,
+}
+
+/// The farthest one `DRAW` move reaches: 999 cells times scale 4.
+const DIST_MAX: u32 = 3996;
+
+/// Reads up to four digits at `*at` into `*out`, clamped to 999. True unless no digits stood there.
+fn take_number(cmds: &[u8], at: &mut usize, out: &mut u32) -> bool {
+    let mut val: u32 = 0;
+    let mut any = false;
+    for _ in 0..4 {
+        if *at >= cmds.len() {
+            break;
+        }
+        let c = cmds[*at];
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        any = true;
+        let d = (c - b'0') as u32;
+        if val > 99 {
+            val = 999;
+        } else {
+            val = val * 10 + d;
+        }
+        *at += 1;
+    }
+    *out = val;
+    any
+}
+
+/// Reads a `+` or `-` at `*at`: 1, -1, or 0 for none, moving past the sign.
+fn take_sign(cmds: &[u8], at: &mut usize) -> i32 {
+    if *at >= cmds.len() {
+        return 0;
+    }
+    let c = cmds[*at];
+    if c == b'+' {
+        *at += 1;
+        1
+    } else if c == b'-' {
+        *at += 1;
+        -1
+    } else {
+        0
+    }
+}
+
+/// Moves `*at` past blanks and tabs.
+fn skip_blanks(cmds: &[u8], at: &mut usize) {
+    for _ in 0..cmds.len() {
+        if *at >= cmds.len() {
+            break;
+        }
+        let c = cmds[*at];
+        if c != b' ' && c != b'\t' {
+            break;
+        }
+        *at += 1;
+    }
+}
+
+/// The column step of move `mv` under `angle`: each quarter turn moves it one place clockwise as seen.
+fn directed_x(mv: u8, angle: u8) -> i32 {
+    let a = if angle > 3 { 0 } else { angle };
+    let k = if mv == b'U' {
+        0
+    } else if mv == b'R' {
+        1
+    } else if mv == b'D' {
+        2
+    } else if mv == b'L' {
+        3
+    } else if mv == b'E' {
+        4
+    } else if mv == b'F' {
+        5
+    } else if mv == b'G' {
+        6
+    } else if mv == b'H' {
+        7
+    } else {
+        8
+    };
+    if k > 7 {
+        return 0;
+    }
+    if k < 4 {
+        let kk = (k + a) % 4;
+        if kk == 0 {
+            0
+        } else if kk == 1 {
+            1
+        } else if kk == 2 {
+            0
+        } else {
+            -1
+        }
+    } else {
+        let kd = k - 4;
+        let kk = (kd + a) % 4;
+        if kk == 0 {
+            1
+        } else if kk == 1 {
+            1
+        } else if kk == 2 {
+            -1
+        } else {
+            -1
+        }
+    }
+}
+
+/// The row step of move `mv` under `angle`: each quarter turn moves it one place clockwise as seen.
+fn directed_y(mv: u8, angle: u8) -> i32 {
+    let a = if angle > 3 { 0 } else { angle };
+    let k = if mv == b'U' {
+        0
+    } else if mv == b'R' {
+        1
+    } else if mv == b'D' {
+        2
+    } else if mv == b'L' {
+        3
+    } else if mv == b'E' {
+        4
+    } else if mv == b'F' {
+        5
+    } else if mv == b'G' {
+        6
+    } else if mv == b'H' {
+        7
+    } else {
+        8
+    };
+    if k > 7 {
+        return 0;
+    }
+    if k < 4 {
+        let kk = (k + a) % 4;
+        if kk == 0 {
+            -1
+        } else if kk == 1 {
+            0
+        } else if kk == 2 {
+            1
+        } else {
+            0
+        }
+    } else {
+        let kd = k - 4;
+        let kk = (kd + a) % 4;
+        if kk == 0 {
+            -1
+        } else if kk == 1 {
+            1
+        } else if kk == 2 {
+            1
+        } else {
+            -1
+        }
+    }
+}
+
+/// How many cells `n` moves under `scale`: the count times the scale, each clamped to its range.
+fn scaled_dist(n: u32, scale: u8) -> u32 {
+    let nn = if n > 999 { 999 } else { n };
+    let sc = if scale == 0 || scale > 4 { 1 } else { scale };
+    let mut d = nn;
+    if sc >= 2 {
+        d += nn;
+    }
+    if sc >= 3 {
+        d += nn;
+    }
+    if sc >= 4 {
+        d += nn;
+    }
+    d
+}
+
+/// Steps `dist` cells from `p` along `dir`, clamped to ±999. Arguments past their ranges clamp first.
+fn step_coord(p: i32, dir: i32, dist: u32) -> i32 {
+    let pc = if p < -COORD_MAX { -COORD_MAX } else if p > COORD_MAX { COORD_MAX } else { p };
+    let dc = if dir < -1 { -1 } else if dir > 1 { 1 } else { dir };
+    let q = if dist > DIST_MAX { DIST_MAX } else { dist };
+    let delta = (dc as i64).checked_mul(q as i64).unwrap_or(0);
+    let t = (pc as i64).checked_add(delta).unwrap_or(COORD_MAX as i64);
+    if t < 0 - COORD_MAX as i64 {
+        -COORD_MAX
+    } else if t > COORD_MAX as i64 {
+        COORD_MAX
+    } else {
+        t as i32
+    }
+}
+
+/// Clamps a coordinate to ±999.
+fn clamp_coord(v: i32) -> i32 {
+    if v < -COORD_MAX {
+        -COORD_MAX
+    } else if v > COORD_MAX {
+        COORD_MAX
+    } else {
+        v
+    }
+}
+
+/// Runs the `DRAW` string from `(x, y)` in `color`, and reports where the pen stands. Moves plot their
+/// whole segment, endpoints included; blanks and semicolons separate commands and are ignored, and letters
+/// match in either case:
+///
+/// - `U`, `D`, `L`, `R`, `E`, `F`, `G` and `H` step one cell, or `n` cells with digits behind (default 1,
+///   clamped to 999), times the scale. `E` is up-right, `F` down-right, `G` down-left, `H` up-left.
+/// - `M x, y` draws to the point: plain numbers are absolute, `+` and `-` count from the pen.
+/// - `B` moves without drawing and `N` leaves the pen where it stood; each holds for one move.
+/// - `C n` sets the color (0 to 7), `S n` the scale (1 to 4), `A n` the angle (0 to 3, quarter turns
+///   clockwise as seen).
+///
+/// `X` substrings, unknown letters, stray digits, missing numbers, and numbers past their ranges refuse:
+/// the pen keeps what it drew so far and reports `ok` false. The pen clamps to ±999 and drawing clips to
+/// the canvas.
+pub fn draw(s: &mut Screen, x: i32, y: i32, color: u8, cmds: &[u8]) -> Pen {
+    let mut px = clamp_coord(x);
+    let mut py = clamp_coord(y);
+    let mut pc = if color >= COLORS { 0 } else { color };
+    let mut scale: u8 = 1;
+    let mut angle: u8 = 0;
+    let mut blank = false;
+    let mut stay = false;
+    let mut ok = true;
+    let mut at: usize = 0;
+    for _ in 0..cmds.len() {
+        if at >= cmds.len() {
+            break;
+        }
+        let c = cmds[at];
+        if c == b' ' || c == b'\t' || c == b';' {
+            at += 1;
+            continue;
+        }
+        let cu = if c >= b'a' && c <= b'z' { c - (b'a' - b'A') } else { c };
+        if cu == b'U' || cu == b'D' || cu == b'L' || cu == b'R' || cu == b'E' || cu == b'F' || cu == b'G'
+            || cu == b'H'
+        {
+            at += 1;
+            let mut n: u32 = 1;
+            let _found = take_number(cmds, &mut at, &mut n);
+            let dist = scaled_dist(n, scale);
+            let dx = directed_x(cu, angle);
+            let dy = directed_y(cu, angle);
+            let tx = step_coord(px, dx, dist);
+            let ty = step_coord(py, dy, dist);
+            let cc = if pc >= COLORS { 0 } else { pc };
+            if !blank {
+                plot_line(s, px, py, tx, ty, cc);
+            }
+            if !stay {
+                px = tx;
+                py = ty;
+            }
+            blank = false;
+            stay = false;
+        } else if cu == b'B' {
+            blank = true;
+            at += 1;
+        } else if cu == b'N' {
+            stay = true;
+            at += 1;
+        } else if cu == b'C' {
+            at += 1;
+            let mut n: u32 = 0;
+            if !take_number(cmds, &mut at, &mut n) {
+                ok = false;
+                break;
+            }
+            if n >= COLORS as u32 {
+                ok = false;
+                break;
+            }
+            pc = n as u8;
+        } else if cu == b'S' {
+            at += 1;
+            let mut n: u32 = 0;
+            if !take_number(cmds, &mut at, &mut n) {
+                ok = false;
+                break;
+            }
+            if n == 0 || n > 4 {
+                ok = false;
+                break;
+            }
+            scale = n as u8;
+        } else if cu == b'A' {
+            at += 1;
+            let mut n: u32 = 0;
+            if !take_number(cmds, &mut at, &mut n) {
+                ok = false;
+                break;
+            }
+            if n > 3 {
+                ok = false;
+                break;
+            }
+            angle = n as u8;
+        } else if cu == b'M' {
+            at += 1;
+            skip_blanks(cmds, &mut at);
+            let s1 = take_sign(cmds, &mut at);
+            skip_blanks(cmds, &mut at);
+            let mut nx: u32 = 0;
+            if !take_number(cmds, &mut at, &mut nx) {
+                ok = false;
+                break;
+            }
+            skip_blanks(cmds, &mut at);
+            if at >= cmds.len() {
+                ok = false;
+                break;
+            }
+            if cmds[at] != b',' {
+                ok = false;
+                break;
+            }
+            at += 1;
+            skip_blanks(cmds, &mut at);
+            let s2 = take_sign(cmds, &mut at);
+            skip_blanks(cmds, &mut at);
+            let mut ny: u32 = 0;
+            if !take_number(cmds, &mut at, &mut ny) {
+                ok = false;
+                break;
+            }
+            let d1 = if s1 == 1 { 1 } else if s1 == -1 { -1 } else { 0 };
+            let d2 = if s2 == 1 { 1 } else if s2 == -1 { -1 } else { 0 };
+            let mx = if nx > 999 { 999 } else { nx };
+            let my = if ny > 999 { 999 } else { ny };
+            let tx = if d1 == 0 { mx as i32 } else { step_coord(px, d1, mx) };
+            let ty = if d2 == 0 { my as i32 } else { step_coord(py, d2, my) };
+            let cc = if pc >= COLORS { 0 } else { pc };
+            if !blank {
+                plot_line(s, px, py, tx, ty, cc);
+            }
+            if !stay {
+                px = tx;
+                py = ty;
+            }
+            blank = false;
+            stay = false;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    Pen { x: clamp_coord(px), y: clamp_coord(py), color: if pc >= COLORS { 0 } else { pc }, ok }
+}
+
+/// How many bytes a `w` by `h` snapshot takes, if the product fits.
+fn snap_need(w: usize, h: usize) -> Option<usize> {
+    w.checked_mul(h)?.checked_mul(2)?.checked_add(2)
+}
+
+/// How many bytes a `w` by `h` snapshot takes: 2 header bytes plus 2 per cell. Refused for empty or
+/// over-canvas sizes.
+pub fn snapshot_need(w: usize, h: usize) -> Option<usize> {
+    if w == 0 || w > COLS_MAX || h == 0 || h > ROWS_MAX {
+        return None;
+    }
+    snap_need(w, h)
+}
+
+/// The rune at `(x, y)`, or a blank past the canvas edge.
+fn dest_rune(s: &Screen, x: i32, y: i32) -> u8 {
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return BLANK;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    if xu >= cols || yu >= rows {
+        return BLANK;
+    }
+    if xu >= COLS_MAX || yu >= ROWS_MAX {
+        return BLANK;
+    }
+    let idx = yu * COLS_MAX + xu;
+    if idx >= CELLS_MAX {
+        return BLANK;
+    }
+    s.runes[idx]
+}
+
+/// The color at `(x, y)`, or 0 past the canvas edge.
+fn dest_color(s: &Screen, x: i32, y: i32) -> u8 {
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    if x < 0 || y < 0 {
+        return 0;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    if xu >= cols || yu >= rows {
+        return 0;
+    }
+    if xu >= COLS_MAX || yu >= ROWS_MAX {
+        return 0;
+    }
+    let idx = yu * COLS_MAX + xu;
+    if idx >= CELLS_MAX {
+        return 0;
+    }
+    s.colors[idx]
+}
+
+/// Snapshots the rectangle into `out`: the width, the height, then rune/color pairs row by row. Corners may
+/// come in either order. Returns the bytes used. Refused unless the rectangle fits the canvas and `out` fits
+/// the snapshot.
+pub fn get(s: &Screen, x0: i32, y0: i32, x1: i32, y1: i32, out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let xa = if x0 < x1 { x0 } else { x1 };
+    let xb = if x0 < x1 { x1 } else { x0 };
+    let ya = if y0 < y1 { y0 } else { y1 };
+    let yb = if y0 < y1 { y1 } else { y0 };
+    let cols = if s.cols > COLS_MAX { COLS_MAX } else { s.cols };
+    let rows = if s.rows > ROWS_MAX { ROWS_MAX } else { s.rows };
+    let ci = cols as i32;
+    let ri = rows as i32;
+    if xa < 0 || ya < 0 || xb >= ci || yb >= ri {
+        return None;
+    }
+    let w = xb - xa + 1;
+    let h = yb - ya + 1;
+    let wu = w as usize;
+    let hu = h as usize;
+    let need = snap_need(wu, hu)?;
+    if out.len() < need {
+        return None;
+    }
+    if out.len() < 2 {
+        return None;
+    }
+    out[0] = wu as u8;
+    out[1] = hu as u8;
+    for j in 0..hu {
+        for i in 0..wu {
+            let k = j.checked_mul(wu)?.checked_add(i)?.checked_mul(2)?.checked_add(2)?;
+            if k >= out.len() {
+                return None;
+            }
+            if k + 1 >= out.len() {
+                return None;
+            }
+            let xx = xa + (i as i32);
+            let yy = ya + (j as i32);
+            let r = rune_at(s, xx, yy).unwrap_or(BLANK);
+            let c = color_at(s, xx, yy).unwrap_or(0);
+            out[k] = r;
+            out[k + 1] = c;
+        }
+    }
+    Some(need)
+}
+
+/// Writes the snapshot at `(x, y)`, clipped to the canvas. `action` 0 copies cells, 1 copies runes with
+/// inverted colors, and 2, 3, 4 combine destination and snapshot bytes with AND, OR, XOR. Snapshot colors
+/// past 7 read as 0. Refused for an action past 4, a start past ±999, a short or over-canvas snapshot.
+pub fn put(s: &mut Screen, x: i32, y: i32, snap: &[u8], action: u8) -> bool {
+    if action > 4 {
+        return false;
+    }
+    if x < -COORD_MAX || x > COORD_MAX || y < -COORD_MAX || y > COORD_MAX {
+        return false;
+    }
+    if snap.len() < 2 {
+        return false;
+    }
+    let w = snap[0] as usize;
+    let h = snap[1] as usize;
+    if w == 0 || w > COLS_MAX || h == 0 || h > ROWS_MAX {
+        return false;
+    }
+    let owned = snap_need(w, h);
+    let need = match owned {
+        Some(v) => v,
+        None => return false,
+    };
+    if snap.len() < need {
+        return false;
+    }
+    let mut k: usize = 2;
+    for j in 0..h {
+        for i in 0..w {
+            if k >= snap.len() {
+                return false;
+            }
+            let rune = snap[k];
+            k += 1;
+            if k >= snap.len() {
+                return false;
+            }
+            let sc = snap[k];
+            k += 1;
+            let sv = if sc >= COLORS { 0 } else { sc };
+            let xx = x + (i as i32);
+            let yy = y + (j as i32);
+            if action == 0 {
+                store(s, xx, yy, rune, sv);
+            } else if action == 1 {
+                store(s, xx, yy, rune, 7 - sv);
+            } else {
+                let dr = dest_rune(s, xx, yy);
+                let dc = dest_color(s, xx, yy);
+                if action == 2 {
+                    store(s, xx, yy, dr & rune, dc & sv);
+                } else if action == 3 {
+                    store(s, xx, yy, dr | rune, dc | sv);
+                } else {
+                    store(s, xx, yy, dr ^ rune, dc ^ sv);
+                }
+            }
+        }
+    }
+    true
+}
