@@ -1,0 +1,325 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! DTLS 1.3's record layer (RFC 9147 section 4), sans IO, for TLS_CHACHA20_POLY1305_SHA256.
+//!
+//! A datagram holds records one after another. An unprotected record (epoch 0: ClientHello, ServerHello,
+//! HelloRetryRequest, and their alerts and ACKs) is a DTLSPlaintext, with a 13-byte header. A protected one has
+//! the unified header: a first byte `001CSLEE` (connection ID present, 16-bit sequence number, length present, the
+//! epoch's low two bits), the connection ID, the sequence number's low 8 or 16 bits, encrypted, and the length.
+//! Protection is TLS 1.3's AEAD over the inner plaintext (content, type, zero padding), with two DTLS rules
+//! (section 4): the nonce takes the 64-bit sequence number, the epoch left out, and the additional data is the
+//! header before its sequence number is encrypted. The sequence number is encrypted (section 4.2.3) with a mask,
+//! ChaCha20 under the epoch's `sn` key with the ciphertext's first 4 bytes as the counter and the next 12 as the
+//! nonce, so the ciphertext is at least 16 bytes. A receiver rebuilds the full number as the one closest to one
+//! more than the highest it has deprotected (section 4.2.2), and keeps a window of 64 against replays, which a
+//! record moves only once it is deprotected (section 4.5.1).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use chacha20poly1305::{block, open, seal, TAG};
+use sha256::LEN;
+use tls_schedule::{expand_label_in, keys_in, nonce, DTLS};
+
+pub const CHANGE_CIPHER_SPEC: u8 = 20;
+pub const ALERT: u8 = 21;
+pub const HANDSHAKE: u8 = 22;
+pub const APPLICATION_DATA: u8 = 23;
+pub const ACK: u8 = 26;
+
+/// The most plaintext in one record (RFC 9147 section 4: 2^14 bytes).
+pub const PLAIN: usize = 16384;
+/// The longest connection ID this crate takes (RFC 9146 allows 255; QUIC 20).
+pub const CID_MOST: usize = 32;
+/// The most a record's header takes: the first byte, a connection ID, a 16-bit sequence number and a length.
+pub const HEADER_MOST: usize = 1 + CID_MOST + 2 + 2;
+/// Sequence numbers stay below 2^48 (RFC 9147 section 4: DTLSPlaintext carries 48 bits).
+pub const SEQ_LIMIT: u64 = 1 << 48;
+
+/// One direction's keys for one epoch: the AEAD key and IV, and the key that encrypts sequence numbers.
+#[derive(Clone, Copy, Drop)]
+pub struct Epoch {
+    pub epoch: u64,
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+    pub sn_key: [u8; 32],
+}
+
+impl Epoch {
+    /// The keys of an epoch from its traffic secret, with DTLS's labels ("dtls13" before "key", "iv" and "sn").
+    pub fn from_secret(epoch: u64, secret: &[u8; LEN]) -> Epoch {
+        let k = keys_in(&DTLS, secret);
+        let mut sn_key = [0u8; 32];
+        expand_label_in(&DTLS, secret, b"sn", &[], &mut sn_key);
+        Epoch { epoch, key: k.key, iv: k.iv, sn_key }
+    }
+
+    /// The mask that encrypts a sequence number, from the first 16 bytes of the record's ciphertext.
+    fn mask(&self, ciphertext: &[u8]) -> Option<[u8; 2]> {
+        if ciphertext.len() < 16 {
+            return None;
+        }
+        let counter = (ciphertext[0] as u32) | ((ciphertext[1] as u32) << 8) | ((ciphertext[2] as u32) << 16)
+            | ((ciphertext[3] as u32) << 24);
+        let mut n = [0u8; 12];
+        for i in 0..12 {
+            n[i] = ciphertext[4 + i];
+        }
+        let b = block(&self.sn_key, counter, &n);
+        Some([b[0], b[1]])
+    }
+}
+
+/// A receiving epoch's replay window: the highest sequence number deprotected, and which of the 63 before it were. It is
+/// the one of `replay_window`, whose contracts say that no number is fresh twice.
+pub use replay_window::ReplayWindow as Window;
+
+/// The sequence number a receiver expects next: one more than the highest deprotected.
+fn expected(window: &Window) -> u64 {
+    match window.highest() {
+        Some(highest) => if highest < SEQ_LIMIT { highest + 1 } else { 0 },
+        None => 0,
+    }
+}
+
+/// The full sequence number whose low `bits` bits (8 or 16) are `low`, closest to `expected` (RFC 9147 section
+/// 4.2.2), within 48 bits.
+pub fn reconstruct(expected: u64, low: u64, bits: u32) -> u64 {
+    let width: u64 = if bits == 8 { 256 } else { 65536 };
+    let half = width / 2;
+    let e = if expected >= SEQ_LIMIT { SEQ_LIMIT - 1 } else { expected };
+    let candidate = (e - e % width) + (low % width);
+    if candidate + half <= e && candidate + width < SEQ_LIMIT {
+        candidate + width
+    } else if candidate > e + half && candidate >= width {
+        candidate - width
+    } else {
+        candidate
+    }
+}
+
+/// A record read from a datagram: its content type, epoch and sequence number, where its content is (decrypted
+/// in place if it was protected), and where the next record starts.
+#[derive(Clone, Copy, Drop)]
+pub struct Record {
+    pub kind: u8,
+    pub epoch: u64,
+    pub seq: u64,
+    pub start: usize,
+    pub end: usize,
+    pub next: usize,
+    pub protected: bool,
+}
+
+/// What a datagram holds at a point.
+#[derive(Clone, Copy, Drop)]
+pub enum Next {
+    Record(Record),
+    /// A record to drop (it doesn't deprotect, is a replay, or isn't this epoch's): the next one starts here.
+    Dropped(usize),
+    /// The rest of the datagram can't be read: drop it.
+    Malformed,
+    /// No more records.
+    End,
+}
+
+fn byte(b: &[u8], at: usize) -> Option<u64> {
+    match b.get(at) {
+        Some(v) => Some(*v as u64),
+        None => None,
+    }
+}
+
+/// Whether the record at `at` is a DTLSPlaintext: its first byte is an alert, a handshake or an ACK (section 4.1).
+pub fn is_plain(dg: &[u8], at: usize) -> bool {
+    match byte(dg, at) {
+        Some(t) => t == ALERT as u64 || t == HANDSHAKE as u64 || t == ACK as u64,
+        None => false,
+    }
+}
+
+/// The DTLSPlaintext record at `at`: type, legacy version (ignored), epoch, 48-bit sequence number, length.
+pub fn read_plain(dg: &[u8], at: usize) -> Next {
+    if at >= dg.len() {
+        return Next::End;
+    }
+    if !is_plain(dg, at) || dg.len() - at < 13 {
+        return Next::Malformed;
+    }
+    let kind = dg[at];
+    let epoch = ((dg[at + 3] as u64) << 8) | (dg[at + 4] as u64);
+    let mut seq: u64 = 0;
+    for i in 0..6 {
+        seq = (seq << 8) | (dg[at + 5 + i] as u64);
+    }
+    let len = ((dg[at + 11] as usize) << 8) | (dg[at + 12] as usize);
+    let start = at + 13;
+    if len > PLAIN || len > dg.len() - start {
+        return Next::Malformed;
+    }
+    Next::Record(Record { kind, epoch, seq, start, end: start + len, next: start + len, protected: false })
+}
+
+/// Writes a DTLSPlaintext record at `at`: legacy_record_version {254, 253}, epoch 0.
+pub fn write_plain(out: &mut [u8], at: usize, kind: u8, seq: u64, body: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if body.len() > PLAIN || seq >= SEQ_LIMIT {
+        return None;
+    }
+    let end = at.checked_add(13)?.checked_add(body.len())?;
+    if end > out.len() {
+        return None;
+    }
+    let s = seq.to_be_bytes();
+    let l = (body.len() as u16).to_be_bytes();
+    let header = [kind, 254, 253, 0, 0, s[2], s[3], s[4], s[5], s[6], s[7], l[0], l[1]];
+    for i in 0..13 {
+        out[at + i] = header[i];
+    }
+    for i in 0..body.len() {
+        out[at + 13 + i] = body[i];
+    }
+    Some(end)
+}
+
+/// Writes a protected record at `at` under the epoch's keys: the unified header (with the connection ID if
+/// `cid` isn't empty, a 16-bit sequence number and the length), then the content, its type and the tag.
+pub fn seal_record(out: &mut [u8], at: usize, k: &Epoch, seq: u64, cid: &[u8], kind: u8, body: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if body.len() > PLAIN || cid.len() > CID_MOST || seq >= SEQ_LIMIT {
+        return None;
+    }
+    let inner = body.len() + 1;
+    let ct_len = inner + TAG;
+    let mut header = [0u8; HEADER_MOST];
+    let c = if cid.is_empty() { 0 } else { 0x10 };
+    header[0] = 0x20 | c | 0x08 | 0x04 | (k.epoch & 3) as u8;
+    for i in 0..cid.len() {
+        header[1 + i] = cid[i];
+    }
+    let h = 1 + cid.len();
+    let s = seq.to_be_bytes();
+    header[h] = s[6];
+    header[h + 1] = s[7];
+    let l = (ct_len as u16).to_be_bytes();
+    header[h + 2] = l[0];
+    header[h + 3] = l[1];
+    let header_len = h + 4;
+    let ct_start = at.checked_add(header_len)?;
+    let end = ct_start.checked_add(ct_len)?;
+    if end > out.len() {
+        return None;
+    }
+    for i in 0..body.len() {
+        out[ct_start + i] = body[i];
+    }
+    out[ct_start + body.len()] = kind;
+    let tag = seal(&k.key, &nonce(&k.iv, seq), &header[..header_len], &mut out[ct_start..ct_start + inner]);
+    for i in 0..TAG {
+        out[ct_start + inner + i] = tag[i];
+    }
+    let mask = k.mask(&out[ct_start..end])?;
+    header[h] ^= mask[0];
+    header[h + 1] ^= mask[1];
+    for i in 0..header_len {
+        out[at + i] = header[i];
+    }
+    Some(end)
+}
+
+/// Reads and deprotects, in place, the protected record at `at` under the epoch's keys, given the connection ID
+/// this endpoint expects (empty for none). A record not of this epoch, not deprotected, or replayed is dropped,
+/// and the window moves only for a record that deprotects.
+pub fn open_record(dg: &mut [u8], at: usize, k: &Epoch, window: &mut Window, cid: &[u8]) -> Next {
+    if at >= dg.len() {
+        return Next::End;
+    }
+    let first = dg[at];
+    if first & 0xe0 != 0x20 || cid.len() > CID_MOST {
+        return Next::Malformed;
+    }
+    let has_cid = first & 0x10 != 0;
+    let long_seq = first & 0x08 != 0;
+    let has_len = first & 0x04 != 0;
+    // A connection ID's length isn't on the wire: it is the one this endpoint chose.
+    let cid_len = if has_cid { cid.len() } else { 0 };
+    if has_cid != !cid.is_empty() {
+        return Next::Malformed;
+    }
+    let seq_len = if long_seq { 2 } else { 1 };
+    let len_len = if has_len { 2 } else { 0 };
+    let header_len = 1 + cid_len + seq_len + len_len;
+    if dg.len() - at < header_len {
+        return Next::Malformed;
+    }
+    for i in 0..cid_len {
+        if dg[at + 1 + i] != cid[i] {
+            return Next::Malformed;
+        }
+    }
+    let ct_start = at + header_len;
+    let ct_end = if has_len {
+        let l = ((dg[ct_start - 2] as usize) << 8) | (dg[ct_start - 1] as usize);
+        if l > dg.len() - ct_start {
+            return Next::Malformed;
+        }
+        ct_start + l
+    } else {
+        dg.len()
+    };
+    if (first & 3) as u64 != k.epoch & 3 {
+        return Next::Dropped(ct_end);
+    }
+    if ct_end - ct_start < 16 || ct_end - ct_start > PLAIN + 256 + TAG {
+        return Next::Dropped(ct_end);
+    }
+    let mask = match k.mask(&dg[ct_start..ct_end]) {
+        Some(m) => m,
+        None => return Next::Dropped(ct_end),
+    };
+    let mut header = [0u8; HEADER_MOST];
+    for i in 0..header_len {
+        header[i] = dg[at + i];
+    }
+    header[1 + cid_len] ^= mask[0];
+    let low = if long_seq {
+        header[2 + cid_len] ^= mask[1];
+        ((header[1 + cid_len] as u64) << 8) | (header[2 + cid_len] as u64)
+    } else {
+        header[1 + cid_len] as u64
+    };
+    let seq = reconstruct(expected(window), low, if long_seq { 16 } else { 8 });
+    let tag_at = ct_end - TAG;
+    let mut tag = [0u8; TAG];
+    for i in 0..TAG {
+        tag[i] = dg[tag_at + i];
+    }
+    if !open(&k.key, &nonce(&k.iv, seq), &header[..header_len], &mut dg[ct_start..tag_at], &tag) {
+        return Next::Dropped(ct_end);
+    }
+    // The inner plaintext ends with its type and any zero padding.
+    let mut type_at = tag_at;
+    for _ in 0..tag_at - ct_start {
+        if type_at > ct_start && dg.get(type_at - 1) == Some(&0) {
+            type_at -= 1;
+        }
+    }
+    if type_at <= ct_start {
+        return Next::Dropped(ct_end);
+    }
+    let kind = match dg.get(type_at - 1) {
+        Some(v) => *v,
+        None => return Next::Dropped(ct_end),
+    };
+    if !window.fresh(seq) {
+        return Next::Dropped(ct_end);
+    }
+    window.mark(seq);
+    Next::Record(Record { kind, epoch: k.epoch, seq, start: ct_start, end: type_at - 1, next: ct_end, protected: true })
+}
