@@ -1,0 +1,1035 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! rexec-node: what the other machines of a cluster talk to (rexec/README.md). rexecd runs one for each connection. It takes only
+//! clients whose certificates lead to a pinned root and whose names its settings allow, speaks gRPC with them, and passes each message on to its
+//! rexecd, which decides. It holds no rights of its own: it can read its connection and that one channel, and open nothing.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use protobuf::{Next, Reader, LENGTH, VARINT};
+use settings::{Settings, Value};
+use mldsa::{keygen87, PK87, SK87};
+use tls_clients::{is_lists, is_rules};
+use tls_server::{Rules, Server, Step, OUT_MOST, PLAIN, PROTOCOL_H2, RANDOM_LEN, RECORD_MOST};
+use http2_server::{Connection, Event};
+use hpack::encode;
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+ghost { from RattleDescriptions.Mode use no_effects };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const LOG: u32 = 2;
+/// The socket to rexecd, which it always gives as this descriptor.
+const REXECD: u32 = 3;
+/// The handshake has this long, in seconds.
+const DEADLINE: u64 = 10;
+/// An idle connection waits this long for its next call. A leader asks every second or two while an upgrade goes on.
+const IDLE: u64 = 60;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+
+/// The longest message of a call: a piece of a program is shorter, so that it fits one window of HTTP/2.
+const MESSAGE_MOST: usize = 65536;
+const BODY_MOST: usize = 5 + MESSAGE_MOST;
+/// The longest answer of rexecd.
+const ANSWER_MOST: usize = 65536;
+/// What goes around a message to rexecd: 5 bytes of frame, a tag and a length.
+const AROUND: usize = 16;
+
+/// An ML-DSA-87 key in PKCS#8 is at most about 5 KB; its chain, a leaf and an intermediate, about 15 KB.
+const KEY87_MOST: usize = 6144;
+const CHAIN_MOST: usize = 24576;
+const ANCHOR_MOST: usize = 8192;
+const CLIENTS_MOST: usize = 4096;
+const LISTS_MOST: usize = 24576;
+/// The descriptors that may hold a credential: the files after the channel.
+const FILES_FIRST: u32 = 4;
+const FILES_END: u32 = 10;
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Writes `n` in decimal to `out` at `at`.
+fn put_number(out: &mut [u8], at: usize, n: u64) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[19 - count] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        count += 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    put(out, at, &digits[20 - count..])
+}
+
+/// Writes all of `bytes` to the client, unless the connection fails.
+fn write_all(bytes: &[u8]) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(OUTPUT, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// A little-endian word of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Seconds of a clock, or zero if Linux refuses or the clock is before 1970.
+fn seconds_of(time: &[u8]) -> u64
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let value = word(time, 0, 8);
+    if value >= 0x8000_0000_0000_0000 { 0 } else { value }
+}
+
+fn realtime() -> u64
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    seconds_of(&time)
+}
+
+fn monotonic() -> u64
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    seconds_of(&time)
+}
+
+/// `by` seconds after `time`, or `time` if that would overflow.
+fn later(time: u64, by: u64) -> u64
+    requires { by ≤ 0xffff }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if time > 0xffff_ffff_ffff_0000 { time } else { time + by }
+}
+
+/// Waits at most until `deadline` for the next bytes. Each read gets only the time that is left.
+fn read_until(buf: &mut [u8], deadline: u64) -> isize
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = monotonic();
+    if now >= deadline {
+        return -110;
+    }
+    let left = deadline - now;
+    let left = if left > 255 { 255 } else { left };
+    let timeout = [left as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(INPUT, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    sys::read(INPUT, buf)
+}
+
+/// Reads exactly `buf.len()` bytes from the connection by `deadline`.
+fn read_exact(buf: &mut [u8], deadline: u64) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = read_until(&mut buf[got..], deadline);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the client, its header included. Returns its length, or `None` if the connection
+/// ends, times out, or sends a record longer than TLS allows.
+fn read_record(record: &mut [u8], deadline: u64) -> Option<usize>
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST || !read_exact(&mut record[..5], deadline) {
+        return None;
+    }
+    // Not a TLS record header (a content type of 20 to 23, version 3.x): hand the header alone to the TLS server,
+    // which answers with a decode_error alert, rather than waiting for a length that means nothing.
+    if record[0] < 20 || record[0] > 23 || record[1] != 3 {
+        return Some(5);
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 {
+        return None;
+    }
+    if !read_exact(&mut record[5..5 + len], deadline) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// Reads a whole regular file of at most `buf.len()` bytes by `pread64`, so `read` stays on the connection. None if
+/// `fd` isn't a regular file; Some(0) if it is one that is empty, too long or unreadable.
+fn slurp(fd: u32, buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return None;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > buf.len() as u64 {
+        return Some(0);
+    }
+    let size = size as usize;
+    let mut got = 0;
+    while got < size {
+        let n = sys::pread64(fd, &mut buf[got..size], got);
+        if n <= 0 || n as usize > size - got {
+            return Some(0);
+        }
+        got += n as usize;
+    }
+    Some(size)
+}
+
+/// Where `needle` first occurs in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i + length needle.now ≤ length hay.now | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let mut same = true;
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false;
+            }
+        }
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The seed ξ of an ML-DSA-87 key in PKCS#8 (draft-ietf-lamps-dilithium-certificates), as OpenSSL 3.5 writes it:
+/// the seed alone (`[0]`, 32 bytes) or the seed and the expanded key. The algorithm's OID must be present; a key
+/// with only the expanded form is refused, since the key is made from its seed.
+fn mldsa87_seed(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() > KEY87_MOST {
+        return None;
+    }
+    find(der, &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13])?;
+    let at = match find(der, &[0x04, 0x22, 0x80, 0x20]) {
+        Some(a) => a + 4,
+        None => find(der, &[0x30, 0x82, 0x13, 0x46, 0x04, 0x20])? + 6,
+    };
+    if at + 32 > der.len() {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    for i in 0..32 {
+        seed[i] = der[at + i];
+    }
+    Some(seed)
+}
+
+/// Whether `der` is exactly one DER element, as a single certificate is.
+fn one_element(der: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() < 2 || der[0] != 0x30 {
+        return false;
+    }
+    let first = der[1] as usize;
+    let (header, len) = if first < 0x80 {
+        (2, first)
+    } else if first == 0x81 && der.len() >= 3 {
+        (3, der[2] as usize)
+    } else if first == 0x82 && der.len() >= 4 {
+        (4, ((der[2] as usize) << 8) | (der[3] as usize))
+    } else if first == 0x83 && der.len() >= 5 {
+        (5, ((der[2] as usize) << 16) | ((der[3] as usize) << 8) | (der[4] as usize))
+    } else {
+        return false;
+    };
+    match len.checked_add(header) {
+        Some(total) => total == der.len(),
+        None => false,
+    }
+}
+
+/// Seals `bytes` into records of at most 16 KiB and writes them.
+fn send(tls: &mut Server, bytes: &[u8], out: &mut [u8]) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut at = 0;
+    while at < bytes.len() {
+        let end = if bytes.len() - at > PLAIN { at + PLAIN } else { bytes.len() };
+        let Some(n) = tls.send(&bytes[at..end], out) else {
+            return false;
+        };
+        if !write_all(&out[..n]) {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+/// Writes what the TLS server asked to send. False if the connection is over.
+fn carry_out(step: Step, out: &[u8]) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    match step {
+        Step::Write(n) => n <= out.len() && write_all(&out[..n]),
+        Step::Nothing => true,
+        Step::Data(_) => true,
+        Step::Fatal(n) => {
+            if n <= out.len() {
+                write_all(&out[..n]);
+            }
+            false
+        }
+        Step::Closed => false,
+    }
+}
+
+/// Sends a response's headers; `end` ends the stream (no body). False if the connection is over.
+fn h2_headers(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, block: &[u8], end: bool) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut frame = [0u8; 2200];
+    match h2.send_headers(id, block, end, &mut frame) {
+        Some(n) => send(tls, &frame[..n], out),
+        // The stream can't take it (the client reset it): nothing to send.
+        None => true,
+    }
+}
+
+/// Reads and drops what the client still sends, for at most a second and 16 records, before the connection
+/// closes: closing with bytes unread makes the kernel reset it, and a reset can overtake the GOAWAY just sent.
+fn linger(record: &mut [u8])
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let deadline = later(monotonic(), 1);
+    for _ in 0..16 {
+        let n = read_until(record, deadline);
+        if n <= 0 {
+            return;
+        }
+    }
+}
+
+
+/// Writes all of `bytes` to rexecd, unless it is gone.
+fn tell(bytes: &[u8]) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(REXECD, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// Fills `buf` from rexecd, unless it is gone. It answers each question, so this waits as long as that takes.
+fn hear(buf: &mut [u8]) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(REXECD, &mut buf[got..]);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One line of the log on fd 2: the gRPC status, the method, and the sizes of the question and the answer.
+fn log(status: u32, method: &[u8], asked: usize, answered: usize)
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; 200];
+    let Some(at) = put_number(&mut line, 0, status as u64) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, method) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put_number(&mut line, at, asked as u64) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put_number(&mut line, at, answered as u64) else { return; };
+    let Some(end) = put(&mut line, at, b"\n") else { return; };
+    sys::write(LOG, &line[..end]);
+}
+
+// ---- Credentials.
+
+#[derive(Drop)]
+struct Credentials {
+    key: [u8; SK87],
+    chain: [u8; CHAIN_MOST],
+    chain_len: usize,
+    /// The pinned root of client certificates.
+    anchor: [u8; ANCHOR_MOST],
+    anchor_len: usize,
+    /// The clients to let in, as rules of tls_clients, and revocation lists in DER, or nothing.
+    clients: [u8; CLIENTS_MOST],
+    clients_len: usize,
+    lists: [u8; LISTS_MOST],
+    lists_len: usize,
+}
+
+/// Copies `from` to the start of `to`, if it fits and is the first: `had` is the length of what came before.
+fn keep(to: &mut [u8], had: usize, from: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length to.new | None ↦ ⊤ ] }
+    ensures same { length to.new ≡ length to.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if had != 0 || from.is_empty() {
+        return None;
+    }
+    put(to, 0, from)
+}
+
+/// Writes the names of an re.qed.rexec.v1.NodeSettings to `out` as the rules that tls_clients knows: a line `allow=NAME` for each.
+/// None if the text has anything else, or no name.
+fn rules(text: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let mut settings = Settings::new(text, b"re.qed.rexec.v1.NodeSettings")?;
+    let mut end: usize = 0;
+    // Each name is on a line of its own.
+    for _ in 0..text.len() {
+        match settings.next() {
+            settings::Next::Field(field, Value::Text(name)) => {
+                if field != b"allow".as_slice() {
+                    return None;
+                }
+                // A name with an escape in it is none that is_rules takes.
+                end = put(out, end, b"allow=")?;
+                end = put(out, end, name)?;
+                end = put(out, end, b"\n")?;
+            }
+            settings::Next::End => {
+                return if end <= out.len() && is_rules(&out[..end]) { Some(end) } else { None };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Finds the settings, an ML-DSA-87 key, the chain that holds its public key, the root of the clients' certificates, and revocation
+/// lists if there are any, among the open files. Anything else, or a missing one, and nothing is served.
+fn credentials(c: &mut Credentials) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut file = [0u8; CHAIN_MOST];
+    let mut public = [0u8; PK87];
+    let mut have_key = false;
+    // The key first, since the chain is known by it.
+    for fd in FILES_FIRST..FILES_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n == 0 || n > CHAIN_MOST {
+                return false;
+            }
+            if let Some(seed) = mldsa87_seed(&file[..n]) {
+                if have_key {
+                    return false;
+                }
+                keygen87(&seed, &mut public, &mut c.key);
+                have_key = true;
+            }
+        }
+    }
+    if !have_key {
+        return false;
+    }
+    for fd in FILES_FIRST..FILES_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n == 0 || n > CHAIN_MOST {
+                return false;
+            }
+            let part = &file[..n];
+            let kept = if mldsa87_seed(part).is_some() {
+                Some(0)
+            } else if part[0] == b'[' {
+                if c.clients_len != 0 {
+                    return false;
+                }
+                let Some(n) = rules(part, &mut c.clients) else {
+                    return false;
+                };
+                c.clients_len = n;
+                Some(0)
+            } else if is_lists(part) {
+                let kept = keep(&mut c.lists, c.lists_len, part);
+                c.lists_len = n;
+                kept
+            } else if find(part, &public).is_some() {
+                let kept = keep(&mut c.chain, c.chain_len, part);
+                c.chain_len = n;
+                kept
+            } else if one_element(part) {
+                let kept = keep(&mut c.anchor, c.anchor_len, part);
+                c.anchor_len = n;
+                kept
+            } else {
+                None
+            };
+            if kept.is_none() {
+                return false;
+            }
+        }
+    }
+    c.chain_len != 0 && c.anchor_len != 0 && c.clients_len != 0
+}
+
+// ---- Calls.
+
+const STATUS: u8 = 1;
+const PUT: u8 = 2;
+const UPGRADE: u8 = 3;
+
+/// Which of rexecd's questions a path is: the number of its field in `Ask`. 0 for none.
+fn method_of(path: &[u8]) -> u8
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if path == b"/re.qed.rexec.v1.Node/Status".as_slice() {
+        STATUS
+    } else if path == b"/re.qed.rexec.v1.Node/Put".as_slice() {
+        PUT
+    } else if path == b"/re.qed.rexec.v1.Node/Upgrade".as_slice() {
+        UPGRADE
+    } else {
+        0
+    }
+}
+
+fn name_of(method: u8) -> &'static [u8]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if method == STATUS {
+        b"Status"
+    } else if method == PUT {
+        b"Put"
+    } else if method == UPGRADE {
+        b"Upgrade"
+    } else {
+        b"-"
+    }
+}
+
+/// The one call of a connection that is under way: its request arrives in `body`, or its answer leaves from there.
+#[derive(Drop)]
+struct Calling {
+    /// 0 if there is none.
+    id: u32,
+    method: u8,
+    answering: bool,
+    body: [u8; BODY_MOST],
+    filled: usize,
+    /// How much of the answer is sent.
+    done: usize,
+}
+
+/// What rexecd said.
+#[derive(Clone, Copy, Drop)]
+enum Said {
+    /// The reply's message, in the answer's bytes.
+    Reply(usize, usize),
+    /// A status code, and where its words are.
+    Refused(u32, usize, usize),
+}
+
+/// Reads an `Answer` of proto/re/qed/rexec/v1/node.proto.
+fn answer_of(b: &[u8]) -> Option<Said>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut outer = Reader::new(b, 0, b.len())?;
+    let field = match outer.next(b) {
+        Next::Field(f) => f,
+        // rexecd always says which of the two it is.
+        _ => return None,
+    };
+    if field.wire != LENGTH {
+        return None;
+    }
+    if field.number == 1 {
+        return Some(Said::Reply(field.start, field.end));
+    }
+    if field.number != 2 {
+        return None;
+    }
+    let mut inner = Reader::nested(b, &field)?;
+    let mut code = grpc::UNKNOWN;
+    let mut start = 0;
+    let mut end = 0;
+    // It has two fields.
+    for _ in 0..4 {
+        match inner.next(b) {
+            Next::Field(f) => {
+                if f.number == 1 && f.wire == VARINT && f.value > 0 && f.value <= 16 {
+                    code = f.value as u32;
+                } else if f.number == 2 && f.wire == LENGTH {
+                    start = f.start;
+                    end = f.end;
+                }
+            }
+            Next::End => break,
+            Next::Malformed => return None,
+        }
+    }
+    Some(Said::Refused(code, start, end))
+}
+
+/// Passes a message on to rexecd as `Ask`, and reads its answer into `answer`: its length. None if rexecd is gone, or says more than fits.
+fn ask(method: u8, message: &[u8], answer: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length answer.new | None ↦ ⊤ ] }
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if message.len() > MESSAGE_MOST || method > 15 {
+        return None;
+    }
+    // The field's tag, and the message's length as a varint, 7 bits a byte from the lowest.
+    let mut field = [0u8; 4];
+    field[0] = (method << 3) | LENGTH as u8;
+    let mut rest = message.len();
+    let mut size = 1;
+    for k in 1..4 {
+        let low = (rest & 0x7f) as u8;
+        rest >>= 7;
+        size = k + 1;
+        if rest == 0 {
+            field[k] = low;
+            break;
+        }
+        field[k] = low | 0x80;
+    }
+    if size > 4 {
+        return None;
+    }
+    let mut head = [0u8; AROUND];
+    let at = put(&mut head, 0, &grpc::prefix(size + message.len()))?;
+    let at = put(&mut head, at, &field[..size])?;
+    if !tell(&head[..at]) || !tell(message) {
+        return None;
+    }
+    let mut frame = [0u8; 5];
+    if !hear(&mut frame) || frame[0] != 0 {
+        return None;
+    }
+    let len = ((frame[1] as usize) << 24) | ((frame[2] as usize) << 16) | ((frame[3] as usize) << 8) | (frame[4] as usize);
+    if len > answer.len() || !hear(&mut answer[..len]) {
+        return None;
+    }
+    Some(len)
+}
+
+/// Ends a call with a status and no message.
+fn refuse(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, status: u32, why: &[u8]) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut block = [0u8; 2048];
+    match grpc::trailers_only(&mut block, status, why) {
+        Some(n) => h2_headers(tls, out, h2, id, &block[..n], true),
+        None => false,
+    }
+}
+
+/// A call whose request is all here: asks rexecd, and begins the answer. False if the connection is over.
+fn finish(tls: &mut Server, out: &mut [u8], h2: &mut Connection, call: &mut Calling) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let id = call.id;
+    call.id = 0;
+    if call.filled > BODY_MOST {
+        return false;
+    }
+    let (start, end) = match grpc::next_message(&call.body[..call.filled], 0) {
+        grpc::Next::Message(s, e, false) => (s, e),
+        _ => {
+            // No message is the wrong number of them. One that is cut short or compressed is a broken request.
+            let status = if call.filled == 0 { grpc::UNIMPLEMENTED } else { grpc::INTERNAL };
+            return refuse(tls, out, h2, id, status, b"a call has one message, not compressed");
+        }
+    };
+    // More than one is the wrong number too.
+    if end != call.filled || start > end {
+        return refuse(tls, out, h2, id, grpc::UNIMPLEMENTED, b"a call has one message, not compressed");
+    }
+    let mut answer = [0u8; ANSWER_MOST];
+    let Some(n) = ask(call.method, &call.body[start..end], &mut answer) else {
+        // Whoever asked can't know what became of it. rexecd closes this when a new one takes over: then the next connection finds that.
+        log(grpc::UNAVAILABLE, name_of(call.method), end - start, 0);
+        refuse(tls, out, h2, id, grpc::UNAVAILABLE, b"rexecd closed the channel");
+        return false;
+    };
+    let answer = &answer[..n];
+    match answer_of(answer) {
+        Some(Said::Reply(from, to)) => {
+            let reply = protobuf::bytes_at(answer, from, to);
+            log(grpc::OK, name_of(call.method), end - start, reply.len());
+            let Some(at) = put(&mut call.body, 0, &grpc::prefix(reply.len())) else { return false; };
+            let Some(filled) = put(&mut call.body, at, reply) else { return false; };
+            let mut head = [0u8; 256];
+            let Some(h) = grpc::response_headers(&mut head) else { return false; };
+            call.id = id;
+            call.answering = true;
+            call.filled = filled;
+            call.done = 0;
+            h2_headers(tls, out, h2, id, &head[..h], false)
+        }
+        Some(Said::Refused(code, from, to)) => {
+            log(code, name_of(call.method), end - start, 0);
+            refuse(tls, out, h2, id, code, protobuf::bytes_at(answer, from, to))
+        }
+        None => {
+            log(grpc::INTERNAL, name_of(call.method), end - start, n);
+            refuse(tls, out, h2, id, grpc::INTERNAL, b"rexecd's answer can't be read")
+        }
+    }
+}
+
+/// A request's headers.
+fn begin(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, ends: bool, call: &mut Calling) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let method = match grpc::check(&h2.fields) {
+        grpc::Checked::Call(checked) => method_of(checked.path()),
+        grpc::Checked::Status(status) => {
+            // A wrong encoding, a path that no method has, or a malformed timeout.
+            let why = grpc::refusal(&h2.fields, status);
+            return refuse(tls, out, h2, id, status, why);
+        }
+        _ => {
+            let mut block = [0u8; 64];
+            return match encode(&mut block, 0, b":status", b"415") {
+                Some(n) => h2_headers(tls, out, h2, id, &block[..n], true),
+                None => false,
+            };
+        }
+    };
+    if method == 0 {
+        return refuse(tls, out, h2, id, grpc::UNIMPLEMENTED, b"unknown method");
+    }
+    if ends {
+        // No message is the wrong number of them, which gRPC's status codes answer with UNIMPLEMENTED.
+        return refuse(tls, out, h2, id, grpc::UNIMPLEMENTED, b"a call has one message, not compressed");
+    }
+    if call.id != 0 {
+        return refuse(tls, out, h2, id, grpc::UNAVAILABLE, b"one call at a time");
+    }
+    call.id = id;
+    call.method = method;
+    call.answering = false;
+    call.filled = 0;
+    call.done = 0;
+    true
+}
+
+/// More of a request's body.
+fn arrive(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, bytes: &[u8], ends: bool, call: &mut Calling) -> bool
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // A call that was refused already, whose client hasn't heard yet.
+    if call.id != id || id == 0 || call.answering {
+        return true;
+    }
+    match put(&mut call.body, call.filled, bytes) {
+        Some(end) => call.filled = end,
+        None => {
+            call.id = 0;
+            return refuse(tls, out, h2, id, grpc::RESOURCE_EXHAUSTED, b"a message has at most 64 KiB");
+        }
+    }
+    if ends { finish(tls, out, h2, call) } else { true }
+}
+
+/// Sends what the client's windows allow of the answer. None if the connection is over, or whether something went out.
+fn pump(tls: &mut Server, out: &mut [u8], h2: &mut Connection, call: &mut Calling) -> Option<bool>
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if call.id == 0 || !call.answering || call.filled > BODY_MOST || call.done > call.filled {
+        return Some(false);
+    }
+    let mut frame = [0u8; PLAIN];
+    let left = call.filled - call.done;
+    let end = if left > PLAIN - 9 { call.done + (PLAIN - 9) } else { call.filled };
+    let Some((took, wrote)) = h2.send_data(call.id, &call.body[call.done..end], false, &mut frame) else {
+        // The client reset it.
+        call.id = 0;
+        return Some(true);
+    };
+    if took == 0 {
+        return Some(false);
+    }
+    if !send(tls, &frame[..wrote], out) {
+        return None;
+    }
+    call.done += took;
+    if call.done == call.filled {
+        let id = call.id;
+        call.id = 0;
+        let mut block = [0u8; 256];
+        let n = grpc::trailers(&mut block, grpc::OK, b"")?;
+        if !h2_headers(tls, out, h2, id, &block[..n], true) {
+            return None;
+        }
+    }
+    Some(true)
+}
+
+/// Input waiting to become frames: a whole frame, and a record more.
+const H2_IN: usize = 2 * PLAIN + 64;
+
+/// Serves calls until the client goes, or is quiet for too long.
+fn serve_h2(tls: &mut Server, out: &mut [u8], c: &Credentials)
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut h2 = Connection::new();
+    let mut frame = [0u8; 512];
+    let mut record = [0u8; RECORD_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut input = [0u8; H2_IN];
+    let mut filled: usize = 0;
+    let mut call = Calling { id: 0, method: 0, answering: false, body: [0u8; BODY_MOST], filled: 0, done: 0 };
+    let Some(n) = h2.start(&mut frame) else { return; };
+    if !send(tls, &frame[..n], out) {
+        return;
+    }
+    'connection: loop {
+        // Every whole frame received.
+        'frames: loop {
+            if filled > input.len() {
+                return;
+            }
+            match h2.receive(&input[..filled], &mut frame) {
+                http2_server::Step::More => break 'frames,
+                http2_server::Step::Fatal(w) => {
+                    if w <= frame.len() {
+                        send(tls, &frame[..w], out);
+                    }
+                    break 'connection;
+                }
+                http2_server::Step::Frame(used, w, event) => {
+                    if w > frame.len() || (w > 0 && !send(tls, &frame[..w], out)) {
+                        return;
+                    }
+                    let goes_on = match event {
+                        Event::Request(id, ends) => begin(tls, out, &mut h2, id, ends, &mut call),
+                        Event::Data(id, at, len, ends) => {
+                            if at > filled || len > filled - at {
+                                return;
+                            }
+                            arrive(tls, out, &mut h2, id, &input[at..at + len], ends, &mut call)
+                        }
+                        Event::Trailers(id) => arrive(tls, out, &mut h2, id, b"", true, &mut call),
+                        Event::Reset(id) => {
+                            if call.id == id {
+                                call.id = 0;
+                            }
+                            true
+                        }
+                        _ => true,
+                    };
+                    if !goes_on {
+                        break 'connection;
+                    }
+                    if used > filled || used == 0 {
+                        return;
+                    }
+                    let left = filled - used;
+                    for k in 0..left {
+                        let from = used + k;
+                        if from < input.len() {
+                            input[k] = input[from];
+                        }
+                    }
+                    filled = left;
+                }
+            }
+        }
+        'answer: loop {
+            match pump(tls, out, &mut h2, &mut call) {
+                None => return,
+                Some(false) => break 'answer,
+                Some(true) => {}
+            }
+        }
+        let Some(n) = read_record(&mut record, later(monotonic(), IDLE)) else {
+            break 'connection;
+        };
+        if n > record.len() {
+            return;
+        }
+        let step = tls.receive_with(&record[..n], &[], &[0u8; 32], &[], &c.key, out, &mut data);
+        if !carry_out(step, out) {
+            return;
+        }
+        if let Step::Data(got) = step {
+            if got > data.len() || filled > input.len() || got > input.len() - filled {
+                break 'connection;
+            }
+            for i in 0..got {
+                input[filled + i] = data[i];
+            }
+            filled += got;
+        }
+    }
+    if let Some(w) = h2.send_goaway(&mut frame) {
+        send(tls, &frame[..w], out);
+    }
+    if let Some(n) = tls.close(out) {
+        write_all(&out[..n]);
+    }
+    linger(&mut record);
+}
+
+/// The handshake, then calls. Nothing is asked of rexecd before the client has shown that it may.
+fn serve(c: &Credentials, random: &[u8; RANDOM_LEN])
+    always io { specs.Own specs.OnTwo io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    // Each write may wait 10 seconds.
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(INPUT, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    if c.chain_len > CHAIN_MOST || c.anchor_len > ANCHOR_MOST || c.clients_len > CLIENTS_MOST || c.lists_len > LISTS_MOST {
+        return;
+    }
+    let mut tls = Server::with_h2(random);
+    if !tls.require_client(&c.anchor[..c.anchor_len], realtime()) {
+        return;
+    }
+    let clients = Rules { names: &c.clients[..c.clients_len], lists: &c.lists[..c.lists_len] };
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let deadline = later(monotonic(), DEADLINE);
+    'handshake: while !tls.is_open() {
+        let Some(n) = read_record(&mut record, deadline) else {
+            log(0, b"TLS-handshake", 0, 0);
+            return;
+        };
+        if n > record.len() {
+            return;
+        }
+        // There is no P-256 credential: whoever requires certificates takes CNSA 2.0's profile alone, which has no use for one.
+        let step = tls.receive_from(&record[..n], &[], &[0u8; 32], &c.chain[..c.chain_len], &c.key, &clients, &mut out, &mut data);
+        if !carry_out(step, &out) {
+            log(0, b"TLS-refused", 0, 0);
+            return;
+        }
+    }
+    if !tls.client_verified() || tls.protocol() != PROTOCOL_H2 {
+        log(0, b"TLS-refused", 0, 0);
+        return;
+    }
+    serve_h2(&mut tls, &mut out, c);
+}
+
+/// The whole program keeps to `specs.allowed`: it doesn't panic, spawn, use the heap or open anything, and it reads only from the
+/// connection and from rexecd, and writes only to those and, for its log, to fd 2.
+fn main() -> u8
+    always io { specs.Own specs.OnTwo io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let mut c = Credentials {
+        key: [0u8; SK87],
+        chain: [0u8; CHAIN_MOST],
+        chain_len: 0,
+        anchor: [0u8; ANCHOR_MOST],
+        anchor_len: 0,
+        clients: [0u8; CLIENTS_MOST],
+        clients_len: 0,
+        lists: [0u8; LISTS_MOST],
+        lists_len: 0,
+    };
+    if !credentials(&mut c) {
+        log(0, b"credentials", 0, 0);
+        return 1;
+    }
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 160 {
+        log(0, b"getrandom", 0, 0);
+        return 1;
+    }
+    serve(&c, &random);
+    0
+}
