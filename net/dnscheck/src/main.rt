@@ -1,0 +1,721 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `dnscheck ZONE` says whether a zone is healthy as the world sees it: its delegation, each of its name servers over UDP
+//! and TCP, and its DNSSEC chain from the root, verified by `//net/dnssec`.
+//!
+//! It asks the servers themselves, from the root down. The system's resolver, or the one given with `-s`, only tells it
+//! the addresses of name servers that have no glue. One line is written for each finding, with the RFC that it goes by.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it may not panic, spawn, map pages for itself, or
+//! make a call the list leaves out.
+//!
+//! Exit codes: 0 healthy, 1 warnings, 2 errors, 3 the arguments or the policy file won't do.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod ask;
+mod chain;
+mod policy;
+mod say;
+
+use std::os::linux as sys;
+use args::{Check, Command, Matches, NoCustom, Opt, Positional, Problem, Takes};
+use dnsclient::{address_of, now_seconds, resolver, write_all, Address, Ask, Failure, STDOUT};
+use dnssec::{judge, no_closer, no_name, no_type, Fault, Name, Part, Proof, TYPE_DNSKEY, TYPE_NSEC, TYPE_NSEC3, TYPE_RRSIG, TYPE_SOA};
+use ask::{ask, ask_any, Addresses, Answer, How, ADDRESSES_MOST};
+use chain::{ends_soon, look_up, root, step, Cut, Hosts, Trust, World, Zone, HOSTS_MOST, TYPE_NS};
+use say::{Findings, Level, Piece};
+
+const HELP: usize = 0;
+const RESOLVER: usize = 1;
+const JSON: usize = 2;
+const QUIET: usize = 3;
+const POLICY: usize = 4;
+const TIMEOUT: usize = 5;
+const ROOT: usize = 6;
+const PORT: usize = 7;
+const ANCHOR: usize = 8;
+const EXPIRE: usize = 9;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-s", b"--server"], takes: Takes::Value(b"ADDRESS"), check: Check::Address, required: false, repeats: false, stops: false, help: b"the resolver that name servers' addresses are looked up with (default: /etc/resolv.conf)" },
+    Opt { names: &[b"-j", b"--json"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"write one JSON object" },
+    Opt { names: &[b"-q", b"--quiet"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"write only warnings and errors, and nothing for a healthy zone" },
+    Opt { names: &[b"-p", b"--policy"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"records that the zone must have, one on a line: NAME TYPE DATA, where @ is the zone. A name and type in the file must have those records and no others" },
+    Opt { names: &[b"-t", b"--timeout"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 1, most: 60 }, required: false, repeats: false, stops: false, help: b"how long to wait for each answer (default 3); each question is asked twice" },
+    Opt { names: &[b"--root"], takes: Takes::Value(b"ADDRESS"), check: Check::Address, required: false, repeats: true, stops: false, help: b"start from this server and not from the root servers, for a private root or a test" },
+    Opt { names: &[b"--port"], takes: Takes::Value(b"PORT"), check: Check::Number { least: 1, most: 65535 }, required: false, repeats: false, stops: false, help: b"the port of every server (default 53), for a test" },
+    Opt { names: &[b"--anchor"], takes: Takes::Value(b"DS"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the DS record that --root's keys are trusted by, as '20326 8 2 E06D...'; without it that root is taken as unsigned" },
+    Opt { names: &[b"--expire"], takes: Takes::Value(b"DAYS"), check: Check::Number { least: 1, most: 3650 }, required: false, repeats: false, stops: false, help: b"warn of the zone's signatures that end within so many days (default: within 2 days and the last quarter of their time)" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"ZONE", check: Check::HostName, required: true, repeats: false, help: b"the zone to check, such as example.com" },
+];
+
+const COMMAND: Command = Command {
+    program: b"dnscheck",
+    summary: b"Checks a zone as the world sees it: its delegation, its name servers and its DNSSEC chain. Exits 0 if it is healthy, 1 with warnings, 2 with errors.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"dnscheck --help",
+};
+
+/// Some of the root servers: a, d, f, k and l, then a, f and k over IPv6 (https://www.iana.org/domains/root/servers).
+const ROOTS: [Address; 8] = [
+    Address { bytes: [198, 41, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false },
+    Address { bytes: [199, 7, 91, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false },
+    Address { bytes: [192, 5, 5, 241, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false },
+    Address { bytes: [193, 0, 14, 129, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false },
+    Address { bytes: [199, 7, 83, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], v6: false },
+    Address { bytes: [0x20, 0x01, 0x05, 0x03, 0xba, 0x3e, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0x30], v6: true },
+    Address { bytes: [0x20, 0x01, 0x05, 0, 0, 0x2f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f], v6: true },
+    Address { bytes: [0x20, 0x01, 0x07, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], v6: true },
+];
+
+/// The root's trust anchors (https://data.iana.org/root-anchors/root-anchors.xml): KSK-2017 and KSK-2024.
+const ANCHORS: [&[u8]; 2] = [
+    b"20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D",
+    b"38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16",
+];
+
+/// The types that are looked for at the zone's own name.
+const KINDS: [u16; 10] = [TYPE_SOA, TYPE_NS, TYPE_DNSKEY, 1, 28, 15, 16, 257, 65, 51];
+
+fn number_of(m: &Matches<'_>, option: usize, default: u64, most: u64) -> u64 {
+    match m.value(option) {
+        Some(v) => match args::number(v) {
+            Some(n) => {
+                if n == 0 || n > most { default } else { n }
+            }
+            None => default,
+        },
+        None => default,
+    }
+}
+
+/// DS records of the root from text, as an answer.
+fn anchors_of(texts: &[&[u8]]) -> Option<Answer> {
+    let mut msg = [0u8; 1024];
+    let mut n: usize = 12;
+    msg[2] = 0x84;
+    for text in texts {
+        let mut data = [0u8; 64];
+        let Ok(len) = dnswire::rdata_from_text(43, text, &[0], &mut data) else { return None };
+        // The root's name, DS, IN, a TTL of 0, and the length.
+        let head = [0u8, 0, 43, 0, 1, 0, 0, 0, 0, 0, (len % 256) as u8];
+        if n > 512 || len > 64 {
+            return None;
+        }
+        for k in 0..11 {
+            msg[n + k] = head[k];
+        }
+        for k in 0..len {
+            msg[n + 11 + k] = data[k];
+        }
+        n += 11 + len;
+        msg[7] = msg[7].wrapping_add(1);
+    }
+    Answer::of(msg.get(..n)?)
+}
+
+fn reason(failure: Failure) -> &'static [u8] {
+    dnsclient::reason_text(failure)
+}
+
+/// The serial in the first SOA record of the zone in the answer section.
+fn serial_of(answer: &Answer, zone: &Name) -> Option<u32> {
+    let msg = answer.view();
+    let r = answer.first(Part::Answer, zone, TYPE_SOA)?;
+    let (_, p) = Name::read(msg, r.data)?;
+    let (_, p) = Name::read(msg, p)?;
+    let s = msg.get(p..p.checked_add(4)?)?;
+    Some(u32::from_be_bytes([*s.get(0)?, *s.get(1)?, *s.get(2)?, *s.get(3)?]))
+}
+
+/// The delegation: enough name servers, their glue, and that their names are no aliases. The addresses to ask are added to
+/// each server's own.
+fn check_delegation(world: &World, cut: &Cut, zone: &Zone, out: &mut Findings) -> [Addresses; HOSTS_MOST]
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut all = [Addresses::new(); HOSTS_MOST];
+    out.add(Level::Note, b"RFC 1034 section 4.2.2", &[Piece::Domain(&cut.parent), Piece::Text(b", by "), Piece::At(&cut.asked), Piece::Text(b", delegates the zone to "), Piece::Number(cut.hosts.count as u64), Piece::Text(b" name servers")]);
+    if cut.hosts.count < 2 {
+        out.add(Level::Warn, b"RFC 1034 section 4.1", &[Piece::Text(b"The zone has one name server: with it goes the zone")]);
+    }
+    for k in 0..HOSTS_MOST {
+        if k >= cut.hosts.count {
+            break;
+        }
+        let host = cut.hosts.list[k];
+        all[k].add_all(&host.glue);
+        if !host.name.within(&zone.name) {
+            let looked = look_up(world, &host.name);
+            if looked.alias {
+                out.add(Level::Error, b"RFC 2181 section 10.3", &[Piece::Text(b"The name server "), Piece::Domain(&host.name), Piece::Text(b" is an alias (CNAME), which it mustn't be")]);
+            }
+            all[k].add_all(&looked.addresses);
+            if all[k].count == 0 {
+                if looked.heard {
+                    out.add(Level::Error, b"RFC 1034 section 4.2.2", &[Piece::Text(b"The name server "), Piece::Domain(&host.name), Piece::Text(b" has no address")]);
+                } else {
+                    out.add(Level::Error, b"", &[Piece::Text(b"The resolver doesn't say what address the name server "), Piece::Domain(&host.name), Piece::Text(b" has")]);
+                }
+            }
+            continue;
+        }
+        // Its own servers say what its addresses are.
+        let mut own = Addresses::new();
+        let mut heard = false;
+        for kind in [dnswire::TYPE_A, dnswire::TYPE_AAAA] {
+            let mut answer = Answer::new();
+            if ask_any(&zone.servers, &world.ask, &host.name, kind, &mut answer).is_some() && answer.authoritative() {
+                heard = true;
+                own.add_from(&answer, Part::Answer, Some(&host.name));
+                if answer.count(Part::Answer, &host.name, dnssec::TYPE_CNAME) > 0 {
+                    out.add(Level::Error, b"RFC 2181 section 10.3", &[Piece::Text(b"The name server "), Piece::Domain(&host.name), Piece::Text(b" is an alias (CNAME), which it mustn't be")]);
+                }
+            }
+        }
+        if host.glue.count == 0 && !cut.same_server {
+            out.add(Level::Error, b"RFC 1034 section 4.2.1", &[Piece::Text(b"The parent has no glue for "), Piece::Domain(&host.name), Piece::Text(b", which is inside the zone: nobody can find it")]);
+        }
+        all[k].add_all(&own);
+        if !heard || cut.same_server {
+            continue;
+        }
+        if own.count == 0 {
+            out.add(Level::Error, b"RFC 1034 section 4.2.2", &[Piece::Text(b"The zone has no address for its name server "), Piece::Domain(&host.name)]);
+            continue;
+        }
+        for i in 0..ADDRESSES_MOST {
+            if i < host.glue.count && !own.has(&host.glue.list[i]) {
+                out.add(Level::Error, b"RFC 1034 section 4.2.2", &[Piece::Text(b"The parent's glue for "), Piece::Domain(&host.name), Piece::Text(b" has "), Piece::At(&host.glue.list[i]), Piece::Text(b", which the zone doesn't")]);
+            }
+            if i < own.count && host.glue.count > 0 && !host.glue.has(&own.list[i]) {
+                out.add(Level::Warn, b"RFC 1034 section 4.2.2", &[Piece::Text(b"The parent's glue for "), Piece::Domain(&host.name), Piece::Text(b" lacks "), Piece::At(&own.list[i]), Piece::Text(b", which the zone has")]);
+            }
+        }
+    }
+    all
+}
+
+/// Warns if every IPv4 address is in one /24.
+fn check_spread(all: &[Addresses; HOSTS_MOST], out: &mut Findings)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut first: Option<Address> = None;
+    let mut several = false;
+    for k in 0..HOSTS_MOST {
+        for i in 0..ADDRESSES_MOST {
+            if i >= all[k].count {
+                break;
+            }
+            let a = all[k].list[i];
+            if a.v6 {
+                // An address of the other family is another way in.
+                return;
+            }
+            match first {
+                None => first = Some(a),
+                Some(b) => {
+                    if a.bytes[0] != b.bytes[0] || a.bytes[1] != b.bytes[1] || a.bytes[2] != b.bytes[2] {
+                        return;
+                    }
+                    if a.bytes[3] != b.bytes[3] {
+                        several = true;
+                    }
+                }
+            }
+        }
+    }
+    if several {
+        out.add(Level::Warn, b"RFC 2182 section 3.1", &[Piece::Text(b"Every name server is in one /24 network: one outage there takes the zone down")]);
+    }
+}
+
+/// Asks each server, at each of its addresses, for the SOA over UDP and TCP and for the name servers. The servers that
+/// answer as they should.
+fn check_servers(world: &World, cut: &Cut, zone: &Zone, all: &[Addresses; HOSTS_MOST], out: &mut Findings) -> Addresses
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut good = Addresses::new();
+    let mut serial: Option<u32> = None;
+    let mut differ = false;
+    let mut asked: u64 = 0;
+    let mut answered: u64 = 0;
+    let mut unreached: u64 = 0;
+    let mut told = false;
+    for k in 0..HOSTS_MOST {
+        if k >= cut.hosts.count {
+            break;
+        }
+        let host = cut.hosts.list[k].name;
+        for i in 0..ADDRESSES_MOST {
+            if i >= all[k].count {
+                break;
+            }
+            let a = all[k].list[i];
+            let mut soa = Answer::new();
+            asked = asked.saturating_add(1);
+            let who = [Piece::Domain(&host), Piece::Text(b" ("), Piece::At(&a), Piece::Text(b") ")];
+            match ask(&a, How::Udp, &world.ask, &zone.name, TYPE_SOA, &mut soa) {
+                Err(Failure::NetworkUnreachable) => {
+                    if a.v6 {
+                        unreached = unreached.saturating_add(1);
+                    } else {
+                        out.add(Level::Error, b"", &[who[0], who[1], who[2], who[3], Piece::Text(b"can't be reached from here")]);
+                    }
+                    continue;
+                }
+                Err(failure) => {
+                    out.add(Level::Error, b"RFC 1034 section 4.2.2", &[who[0], who[1], who[2], who[3], Piece::Text(b"doesn't answer over UDP: "), Piece::Text(reason(failure))]);
+                    continue;
+                }
+                Ok(()) => {}
+            }
+            answered = answered.saturating_add(1);
+            let mine = serial_of(&soa, &zone.name);
+            let (true, 0, Some(own)) = (soa.authoritative(), soa.rcode(), mine) else {
+                out.add(Level::Error, b"RFC 9499 section 7", &[who[0], who[1], who[2], who[3], Piece::Text(b"is lame: it doesn't answer for the zone with authority (code "), Piece::Number(soa.rcode() as u64), Piece::Text(b")")]);
+                continue;
+            };
+            if !soa.has_edns() {
+                out.add(Level::Warn, b"RFC 6891", &[who[0], who[1], who[2], who[3], Piece::Text(b"doesn't do EDNS")]);
+            }
+            match serial {
+                None => serial = Some(own),
+                Some(s) => {
+                    if s != own {
+                        differ = true;
+                        out.add(Level::Warn, b"RFC 1034 section 4.3.5", &[who[0], who[1], who[2], who[3], Piece::Text(b"serves serial "), Piece::Number(own as u64), Piece::Text(b", and the first server "), Piece::Number(s as u64)]);
+                    }
+                }
+            }
+            if let Trust::Secure = zone.trust {
+                let j = judge(soa.view(), Part::Answer, &zone.name, TYPE_SOA, zone.keys.view(), &zone.name, None, world.now);
+                if j.good == 0 {
+                    out.add(Level::Error, b"RFC 4035 section 5.3", &[who[0], who[1], who[2], who[3], Piece::Text(b"gives an SOA record that doesn't verify: "), Piece::Because(j.fault.unwrap_or(Fault::Unsigned))]);
+                    continue;
+                }
+            }
+            let mut tcp = Answer::new();
+            match ask(&a, How::Tcp, &world.ask, &zone.name, TYPE_SOA, &mut tcp) {
+                Err(failure) => {
+                    out.add(Level::Error, b"RFC 7766", &[who[0], who[1], who[2], who[3], Piece::Text(b"doesn't answer over TCP: "), Piece::Text(reason(failure))]);
+                }
+                Ok(()) => {
+                    if serial_of(&tcp, &zone.name).is_none() {
+                        out.add(Level::Error, b"RFC 7766", &[who[0], who[1], who[2], who[3], Piece::Text(b"answers otherwise over TCP than over UDP")]);
+                    }
+                }
+            }
+            // The zone's own name servers against the parent's.
+            let mut ns = Answer::new();
+            if ask(&a, How::Udp, &world.ask, &zone.name, TYPE_NS, &mut ns).is_ok() && ns.count(Part::Answer, &zone.name, TYPE_NS) > 0 {
+                let own = Hosts::of(&ns, &zone.name);
+                if !told {
+                    told = compare_hosts(&cut.hosts, &own, &who, out);
+                }
+            }
+            good.add(a);
+        }
+    }
+    if unreached > 0 {
+        out.add(Level::Note, b"", &[Piece::Text(b"There is no IPv6 from here: "), Piece::Number(unreached), Piece::Text(b" addresses weren't asked")]);
+    }
+    if asked == 0 || (answered == 0 && asked > unreached) {
+        out.add(Level::Error, b"RFC 1034 section 4.2.2", &[Piece::Text(b"No server of the zone answers")]);
+    } else if good.count as u64 == asked.saturating_sub(unreached) {
+        out.add(Level::Pass, b"RFC 9499 section 7", &[Piece::Text(b"Every server address asked ("), Piece::Number(good.count as u64), Piece::Text(b") answers with authority, over UDP and TCP")]);
+    }
+    if let (Some(s), false) = (serial, differ) {
+        out.add(Level::Pass, b"RFC 1034 section 4.3.5", &[Piece::Text(b"Every server serves serial "), Piece::Number(s as u64)]);
+    }
+    if good.count > 0 && !told {
+        out.add(Level::Pass, b"RFC 1034 section 4.2.2", &[Piece::Text(b"The parent and the zone list the same name servers")]);
+    }
+    good
+}
+
+/// Says where the parent's name servers and the zone's own differ, and whether they do.
+fn compare_hosts(parent: &Hosts, own: &Hosts, who: &[Piece<'_>; 4], out: &mut Findings) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut differ = false;
+    for k in 0..HOSTS_MOST {
+        if k < parent.count && !own.has(&parent.list[k].name) {
+            differ = true;
+            out.add(Level::Warn, b"RFC 1034 section 4.2.2", &[who[0], who[1], who[2], who[3], Piece::Text(b"doesn't list the name server "), Piece::Domain(&parent.list[k].name), Piece::Text(b", which the parent does")]);
+        }
+        if k < own.count && !parent.has(&own.list[k].name) {
+            differ = true;
+            out.add(Level::Warn, b"RFC 1034 section 4.2.2", &[who[0], who[1], who[2], who[3], Piece::Text(b"lists the name server "), Piece::Domain(&own.list[k].name), Piece::Text(b", which the parent doesn't")]);
+        }
+    }
+    differ
+}
+
+/// What the zone's keys have that a resolver may not take: a key for SHA-1 digests, one of a retired algorithm, and one of a
+/// private algorithm.
+fn check_algorithms(zone: &Zone, out: &mut Findings)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let msg = zone.keys.view();
+    let mut sha1 = false;
+    let mut retired: Option<u8> = None;
+    let mut private: Option<(u8, Option<dnssec::Private>)> = None;
+    let mut records = dnssec::walk(msg, Part::Answer);
+    for _ in 0..65536 {
+        let Some(r) = records.next() else { break };
+        if !dnssec::is_of(msg, &r, &zone.name, TYPE_DNSKEY) {
+            continue;
+        }
+        let Some(key) = dnswire::data(msg, &r) else { continue };
+        let (Some(algorithm), Some(public)) = (key.get(3), key.get(4..)) else { continue };
+        if dnssec::is_sha1(*algorithm) {
+            sha1 = true;
+        }
+        if dnssec::is_retired(*algorithm) {
+            retired = Some(*algorithm);
+        }
+        if *algorithm == 253 || *algorithm == 254 {
+            private = Some((*algorithm, dnssec::private(*algorithm, public)));
+        }
+    }
+    if sha1 {
+        out.add(Level::Warn, b"RFC 9905 section 2", &[Piece::Text(b"The zone has a key for signatures of SHA-1 digests (algorithm 5 or 7), which aren't to be made any more: many resolvers take such a zone as unsigned")]);
+    }
+    if let Some(algorithm) = retired {
+        let rfc: &[u8] = if algorithm == 12 { b"RFC 9906 section 2" } else { b"RFC 9904 section 3" };
+        out.add(Level::Warn, rfc, &[Piece::Text(b"The zone has a key of algorithm "), Piece::Number(algorithm as u64), Piece::Text(b", which nobody may use any more: its signatures count for nothing")]);
+    }
+    match private {
+        Some((_, Some(dnssec::Private::Named(name)))) => {
+            out.add(Level::Warn, b"RFC 4034 appendix A.1.1", &[Piece::Text(b"The zone has a key of the private algorithm "), Piece::Domain(&name), Piece::Text(b": only resolvers that know it can check its signatures")]);
+        }
+        Some((_, Some(dnssec::Private::Object(text, len)))) => {
+            out.add(Level::Warn, b"RFC 4034 appendix A.1.1", &[Piece::Text(b"The zone has a key of the private algorithm "), Piece::Text(text.get(..len).unwrap_or(b"")), Piece::Text(b": only resolvers that know it can check its signatures")]);
+        }
+        Some((algorithm, None)) => {
+            out.add(Level::Error, b"RFC 4034 appendix A.1.1", &[Piece::Text(b"The zone has a key of algorithm "), Piece::Number(algorithm as u64), Piece::Text(b", a private one, and the key doesn't start with the algorithm's name")]);
+        }
+        None => {}
+    }
+}
+
+/// The DS records against the zone's keys. Whether the zone is signed and its keys can be used to check the rest.
+fn check_keys(cut: &Cut, zone: &Zone, out: &mut Findings) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let a = cut.anchored;
+    let keys = zone.keys.count(Part::Answer, &zone.name, TYPE_DNSKEY);
+    if cut.count == 0 {
+        if keys == 0 {
+            out.add(Level::Note, b"RFC 4035 section 5.2", &[Piece::Text(b"The zone isn't signed")]);
+        } else {
+            out.add(Level::Warn, b"RFC 4035 section 5.2", &[Piece::Text(b"The zone has DNSKEY records and the parent has no DS: resolvers take it as unsigned")]);
+        }
+        return keys > 0;
+    }
+    if keys == 0 {
+        out.add(Level::Error, b"RFC 4035 section 5.2", &[Piece::Text(b"The parent has a DS record and no server gives DNSKEY records: resolvers that validate refuse the zone")]);
+        return false;
+    }
+    if a.differ > 0 {
+        let level = if a.signed > 0 { Level::Warn } else { Level::Error };
+        out.add(level, b"RFC 4034 section 5", &[Piece::Text(b"A DS record has a key's tag and algorithm and another key's digest (the first at fault has tag "), Piece::Number(a.tag as u64), Piece::Text(b")")]);
+    }
+    if a.alone > 0 {
+        let level = if a.signed > 0 { Level::Warn } else { Level::Error };
+        out.add(level, b"RFC 4034 section 5", &[Piece::Number(a.alone as u64), Piece::Text(b" of "), Piece::Number(a.records as u64), Piece::Text(b" DS records match no DNSKEY of the zone (the first at fault has tag "), Piece::Number(a.tag as u64), Piece::Text(b")")]);
+    }
+    check_algorithms(zone, out);
+    if a.old > 0 {
+        out.add(Level::Warn, b"RFC 9905 section 2", &[Piece::Text(b"A DS record has a SHA-1 digest, which isn't to be used any more")]);
+    }
+    if a.retired > 0 {
+        out.add(Level::Warn, b"RFC 9906 section 2", &[Piece::Text(b"A DS record has a digest of GOST R 34.11-94 (type 3), which nobody may use any more")]);
+    }
+    if a.plain > 0 {
+        out.add(Level::Warn, b"RFC 4034 section 2.1.1", &[Piece::Text(b"A DS record is for a key without the SEP flag, a zone-signing key")]);
+    }
+    match zone.trust {
+        Trust::Secure => {
+            out.add(Level::Pass, b"RFC 4035 section 5.2", &[Piece::Number(a.signed as u64), Piece::Text(if a.signed == 1 { b" DS record is for a key".as_slice() } else { b" DS records are for a key".as_slice() }), Piece::Text(b" that signs the DNSKEY set, and the chain up to the root verifies")]);
+        }
+        Trust::Unknown => {
+            out.add(Level::Warn, b"RFC 4035 section 5.2", &[Piece::Text(b"dnscheck can't verify the chain: a key on it has an algorithm or a form that it doesn't know, or one that nobody may use any more")]);
+        }
+        Trust::Insecure => {
+            out.add(Level::Warn, b"RFC 4035 section 5.2", &[Piece::Text(b"The parent has a DS record, and the chain ends above it: resolvers take the zone as unsigned")]);
+        }
+        Trust::Bogus => {
+            if let (true, 0, Some(fault)) = (a.same > 0, a.signed, a.fault) {
+                out.add(Level::Error, b"RFC 4035 section 5.2", &[Piece::Text(b"The DNSKEY set isn't signed by the key of the DS record with tag "), Piece::Number(a.tag as u64), Piece::Text(b": "), Piece::Because(fault)]);
+            }
+            out.add(Level::Error, b"RFC 4035 section 5", &[Piece::Text(b"The chain from the root to the zone is broken: resolvers that validate refuse the zone")]);
+        }
+    }
+    true
+}
+
+/// One set in an answer: whether it is signed well, and for how long still.
+fn check_set(world: &World, zone: &Zone, answer: &Answer, part: Part, owner: &Name, kind: u16, out: &mut Findings) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let j = judge(answer.view(), part, owner, kind, zone.keys.view(), &zone.name, None, world.now);
+    if j.good == 0 {
+        let fault = j.fault.unwrap_or(Fault::Unsigned);
+        let level = match fault {
+            Fault::Algorithm | Fault::Retired | Fault::Key => Level::Warn,
+            _ => Level::Error,
+        };
+        out.add(level, b"RFC 4035 section 5.3", &[Piece::Text(b"The "), Piece::Kind(kind), Piece::Text(b" set of "), Piece::Domain(owner), Piece::Text(b" doesn't verify: "), Piece::Because(fault)]);
+        return false;
+    }
+    if let Some(at) = ends_soon(answer, part, owner, kind, world.now, world.expire) {
+        out.add(Level::Warn, b"RFC 6781 section 4.4.2", &[Piece::Text(b"The signature of the "), Piece::Kind(kind), Piece::Text(b" set of "), Piece::Domain(owner), Piece::Text(b" ends on "), Piece::When(at), Piece::Text(b" and hasn't been renewed")]);
+        return false;
+    }
+    true
+}
+
+/// The signatures of the sets at the zone's name, and the proof that a random name doesn't exist.
+fn check_signatures(world: &World, zone: &Zone, servers: &Addresses, out: &mut Findings)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sets: u64 = 0;
+    let mut well = true;
+    for kind in KINDS {
+        let mut answer = Answer::new();
+        if ask_any(servers, &world.ask, &zone.name, kind, &mut answer).is_none() || answer.count(Part::Answer, &zone.name, kind) == 0 {
+            continue;
+        }
+        sets = sets.saturating_add(1);
+        if !check_set(world, zone, &answer, Part::Answer, &zone.name, kind, out) {
+            well = false;
+        }
+    }
+    if well && sets > 0 {
+        out.add(Level::Pass, b"RFC 4035 section 5.3", &[Piece::Text(b"The signatures of all "), Piece::Number(sets), Piece::Text(b" sets found at the zone's name verify")]);
+    }
+
+    let mut random = [0u8; 10];
+    if sys::getrandom(&mut random, 0) != 10 {
+        return;
+    }
+    let mut label = *b"dnscheck-aaaaaaaaaa";
+    for k in 0..10 {
+        label[9 + k] = b'a' + random[k] % 26;
+    }
+    let Some(name) = zone.name.child(&label) else { return };
+    let mut answer = Answer::new();
+    if ask_any(servers, &world.ask, &name, dnswire::TYPE_A, &mut answer).is_none() {
+        return;
+    }
+    let msg = answer.view();
+    let keys = zone.keys.view();
+    let (proof, what): (Result<Proof, dnssec::Lack>, &[u8]) = if answer.rcode() == 3 {
+        (no_name(msg, &name, &zone.name, keys, world.now), b"a random name doesn't exist")
+    } else if answer.count(Part::Answer, &name, dnswire::TYPE_A) > 0 {
+        let j = judge(msg, Part::Answer, &name, dnswire::TYPE_A, keys, &zone.name, None, world.now);
+        if !check_set(world, zone, &answer, Part::Answer, &name, dnswire::TYPE_A, out) {
+            return;
+        }
+        // A server that signs as it answers may sign the name itself.
+        if !j.wildcard {
+            return;
+        }
+        (no_closer(msg, &name, j.labels, &zone.name, keys, world.now), b"a wildcard stands for a random name")
+    } else if answer.count(Part::Answer, &name, dnssec::TYPE_CNAME) > 0 {
+        let j = judge(msg, Part::Answer, &name, dnssec::TYPE_CNAME, keys, &zone.name, None, world.now);
+        if !check_set(world, zone, &answer, Part::Answer, &name, dnssec::TYPE_CNAME, out) || !j.wildcard {
+            return;
+        }
+        (no_closer(msg, &name, j.labels, &zone.name, keys, world.now), b"a wildcard stands for a random name")
+    } else {
+        (no_type(msg, &name, dnswire::TYPE_A, &zone.name, keys, world.now), b"a random name has no address")
+    };
+    match proof {
+        Ok(p) => {
+            out.add(Level::Pass, b"RFC 4035 section 5.4", &[Piece::Text(b"The zone proves that "), Piece::Text(what), Piece::Text(b", by "), Piece::Kind(if p.hashed { TYPE_NSEC3 } else { TYPE_NSEC })]);
+            if p.iterations > 0 {
+                // Validators may refuse zones above a limit of theirs; BIND's is 50.
+                let level = if p.iterations > 50 { Level::Warn } else { Level::Note };
+                out.add(level, b"RFC 9276 section 3.1", &[Piece::Text(b"NSEC3's count of extra iterations is "), Piece::Number(p.iterations as u64), Piece::Text(b", and should be 0")]);
+            }
+            if p.salt > 0 {
+                out.add(Level::Note, b"RFC 9276 section 3.1", &[Piece::Text(b"NSEC3 has a salt, which helps nothing")]);
+            }
+        }
+        Err(dnssec::Lack::Unsigned(Fault::Algorithm | Fault::Retired | Fault::Key, _, _)) => {
+            out.add(Level::Warn, b"RFC 4035 section 5.4", &[Piece::Text(b"dnscheck can't verify the proof that a random name doesn't exist: it doesn't know its algorithm, or nobody may use it any more")]);
+        }
+        Err(lack) => {
+            out.add(Level::Error, b"RFC 4035 section 5.4", &[Piece::Text(b"The zone doesn't prove that "), Piece::Text(what), Piece::Text(b": "), Piece::Lacking(lack)]);
+        }
+    }
+}
+
+/// Goes down from the root to the zone and checks it.
+fn check_zone(world: &World, roots: &Addresses, anchors: &Answer, name: &Name, rules: &[u8], out: &mut Findings)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(mut zone) = root(world, roots, anchors, out) else { return };
+    let labels = name.labels();
+    let mut found: Option<Cut> = None;
+    for k in 0..dnssec::LABELS_MOST {
+        if k >= labels {
+            break;
+        }
+        let errors = out.errors;
+        let child = name.parent(labels - 1 - k);
+        let last = k + 1 == labels;
+        match step(world, &zone, &child, last, out) {
+            Some((cut, next)) => {
+                zone = next;
+                if last {
+                    found = Some(cut);
+                }
+            }
+            None => {
+                if last || out.errors > errors {
+                    return;
+                }
+            }
+        }
+    }
+    let Some(cut) = found else { return };
+    let all = check_delegation(world, &cut, &zone, out);
+    check_spread(&all, out);
+    let good = check_servers(world, &cut, &zone, &all, out);
+    if good.count == 0 {
+        return;
+    }
+    if check_keys(&cut, &zone, out) {
+        check_signatures(world, &zone, &good, out);
+    }
+    policy::check(world, &zone.name, &good, rules, out);
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            dnsclient::say(&text[..n]);
+            return 3;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 3 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            dnsclient::say(&text[..n]);
+            return 3;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let Some(name) = m.positional(0) else { return 3 };
+    let Some(name) = Name::from_text(name) else {
+        dnsclient::say(b"dnscheck: ZONE is no domain name\n");
+        return 3;
+    };
+    if name.labels() == 0 {
+        dnsclient::say(b"dnscheck: the root has no parent to check it against\n");
+        return 3;
+    }
+
+    // The rules first: a file that can't be read is no fault of the zone.
+    let mut rules = [0u8; 8192];
+    let mut rules_len: usize = 0;
+    if let Some(path) = m.value(POLICY) {
+        match dnsclient::read_file(path, &mut rules) {
+            Ok(n) => rules_len = n,
+            Err(_) => {
+                dnsclient::say(b"dnscheck: the policy file can't be read, or is longer than 8191 bytes\n");
+                return 3;
+            }
+        }
+    }
+    let Some(rules) = rules.get(..rules_len) else { return 3 };
+    if let Some(line) = policy::bad_line(rules, &name) {
+        dnsclient::say(b"dnscheck: the policy file has no NAME TYPE DATA on line ");
+        let _ = dnsclient::print_number(dnsclient::STDERR, line);
+        dnsclient::say(b"\n");
+        return 3;
+    }
+
+    let mut resolver_text = [0u8; 64];
+    let resolver = match m.value(RESOLVER) {
+        Some(r) => address_of(r),
+        None => match resolver(0, &mut resolver_text) {
+            Some(n) => match resolver_text.get(..n) {
+                Some(r) => address_of(r),
+                None => None,
+            },
+            None => None,
+        },
+    };
+    let port = number_of(&m, PORT, 53, 65535);
+    let ask = Ask { port: (port % 65536) as u16, seconds: number_of(&m, TIMEOUT, 3, 60), tries: 2 };
+    let expire = match m.value(EXPIRE) {
+        Some(_) => Some(((number_of(&m, EXPIRE, 1, 3650) % 4294967296) as u32).saturating_mul(86400)),
+        None => None,
+    };
+    let world = World { ask, resolver, now: (now_seconds() % 4294967296) as u32, expire };
+    let mut roots = Addresses::new();
+    let anchors = match m.value(ROOT) {
+        Some(r) => {
+            if let Some(a) = address_of(r) {
+                roots.add(a);
+            }
+            match m.value(ANCHOR) {
+                Some(ds) => anchors_of(&[ds]),
+                None => Some(Answer::new()),
+            }
+        }
+        None => {
+            for a in ROOTS {
+                roots.add(a);
+            }
+            anchors_of(&ANCHORS)
+        }
+    };
+    let Some(anchors) = anchors else {
+        dnsclient::say(b"dnscheck: --anchor isn't a DS record: a key tag, an algorithm, a digest type and the digest\n");
+        return 3;
+    };
+    let mut out = Findings { json: m.has(JSON), quiet: m.has(QUIET), any: false, warnings: 0, errors: 0 };
+    out.open(&name);
+    check_zone(&world, &roots, &anchors, &name, rules, &mut out);
+    out.close(&name)
+}
