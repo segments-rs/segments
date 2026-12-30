@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A user's private key for SSH: read from a file, and used to sign. Also the messages of ssh-agent, in `agent`.
+//!
+//! | File | Keys |
+//! |---|---|
+//! | `OPENSSH PRIVATE KEY`, as ssh-keygen writes it | Ed25519, ECDSA on P-256, P-384 and P-521, RSA |
+//! | `PRIVATE KEY`, `RSA PRIVATE KEY`, `EC PRIVATE KEY` | the same |
+//!
+//! A file with a passphrase isn't read, since bcrypt isn't here: such a key can be used through the agent. RSA signs with
+//! SHA-256 or SHA-512, never SHA-1.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub mod agent;
+
+use ecdsa::Curve;
+use hashes::Hash;
+use pkcs8::Key;
+use ssh_keys::Kind;
+use ssh_wire::{mpint, put_mpint, put_string, string, u32_of};
+
+/// Room for a public key as SSH sends it.
+pub const PUBLIC_MOST: usize = 1100;
+/// Room for a signature.
+pub const SIGNATURE_MOST: usize = 1100;
+
+/// Why a file gives no key.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Refusal {
+    /// It has no private key, or one that isn't built as it should be.
+    Malformed,
+    /// It has a passphrase.
+    Encrypted,
+    /// Its kind of key, or its size, can't sign here.
+    Unsupported,
+    /// Its numbers don't belong together.
+    Mismatch,
+    NoMemory,
+}
+
+#[derive(Drop)]
+enum Signer {
+    Ed25519(ed25519::PrivateKey),
+    Ec(Curve, [u8; 66]),
+    Rsa(rsa::PrivateKey),
+}
+
+/// A private key, with its public one.
+#[derive(Drop)]
+pub struct Identity {
+    kind: Kind,
+    signer: Signer,
+    public: [u8; PUBLIC_MOST],
+    len: usize,
+}
+
+const MAGIC: &[u8] = b"openssh-key-v1\0";
+
+/// The remainder of a number, both with their highest byte first, in the last bytes of 512. It takes as long for any
+/// numbers of these lengths. The modulus has at most 512 bytes and isn't zero.
+fn remainder(number: &[u8], modulus: &[u8]) -> [u8; 512] {
+    let mut rest = [0u8; 512];
+    let mut by = [0u8; 512];
+    if modulus.len() > 512 {
+        return rest;
+    }
+    let from = 512 - modulus.len();
+    for i in 0..modulus.len() {
+        by[from + i] = modulus[i];
+    }
+    for n in 0..number.len() {
+        for bit in 0..8 {
+            let next = number[n] >> (7 - bit) as u32 & 1;
+            // Twice the rest and the next bit, which may be one bit longer than the modulus.
+            let mut carry = next;
+            for i in 0..512 {
+                let at = 511 - i;
+                let high = rest[at] >> 7;
+                rest[at] = rest[at] << 1 | carry;
+                carry = high;
+            }
+            // Take the modulus away, if it fits.
+            let mut less = [0u8; 512];
+            let mut borrow = 0u32;
+            for i in 0..512 {
+                let at = 511 - i;
+                let d = 256 + rest[at] as u32 - by[at] as u32 - borrow;
+                less[at] = (d % 256) as u8;
+                borrow = 1 - d / 256;
+            }
+            let keep = if borrow > carry as u32 { 255u8 } else { 0 };
+            for i in 0..512 {
+                rest[i] = rest[i] & keep | less[i] & !keep;
+            }
+        }
+    }
+    rest
+}
+
+/// A number less one, in the last bytes of 512.
+fn one_less(number: &[u8]) -> [u8; 512] {
+    let mut out = [0u8; 512];
+    if number.len() > 512 {
+        return out;
+    }
+    let from = 512 - number.len();
+    for i in 0..number.len() {
+        out[from + i] = number[i];
+    }
+    // A prime is odd.
+    out[511] = out[511] & 254;
+    out
+}
+
+/// RSA's key from OpenSSH's numbers, which leave out the two exponents that the primes have.
+fn rsa_key(n: &[u8], e: &[u8], d: &[u8], inverse: &[u8], p: &[u8], q: &[u8]) -> Result<rsa::PrivateKey, Refusal> {
+    if d.len() > 1024 || p.len() < 64 || q.len() < 64 || p.len() > 512 || q.len() > 512 {
+        return Err(Refusal::Unsupported);
+    }
+    let dp = remainder(d, &one_less(p)[512 - p.len()..]);
+    let dq = remainder(d, &one_less(q)[512 - q.len()..]);
+    rsa::PrivateKey::new(n, e, p, q, ssh_wire::trim(&dp), ssh_wire::trim(&dq), inverse).ok_or(Refusal::Mismatch)
+}
+
+impl Identity {
+    /// Reads the first private key of a file.
+    pub fn read(text: &[u8]) -> Result<Identity, Refusal> {
+        let mut left = text;
+        'blocks: for _ in 0..text.len() {
+            let block = match pem::next(left) {
+                pem::Next::Block(block) => block,
+                _ => return Err(Refusal::Malformed),
+            };
+            left = block.rest;
+            let ours = block.label == b"OPENSSH PRIVATE KEY";
+            let plain = block.label == b"PRIVATE KEY";
+            let old = block.label == b"RSA PRIVATE KEY" || block.label == b"EC PRIVATE KEY";
+            if block.label == b"ENCRYPTED PRIVATE KEY" || old && block.body.contains(&b':') {
+                return Err(Refusal::Encrypted);
+            }
+            if !ours && !plain && !old {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            match pem::decode(block.body, &mut bytes) {
+                Ok(()) => {}
+                Err(pem::Refusal::NoMemory) => return Err(Refusal::NoMemory),
+                Err(_) => return Err(Refusal::Malformed),
+            }
+            if ours {
+                return Identity::openssh(&bytes);
+            }
+            if plain {
+                return Identity::pkcs8(&bytes);
+            }
+            let mut whole = Vec::new();
+            pkcs8::wrap(&bytes, &mut whole).map_err(|_| Refusal::Malformed)?;
+            return Identity::pkcs8(&whole);
+        }
+        Err(Refusal::Malformed)
+    }
+
+    fn pkcs8(der: &[u8]) -> Result<Identity, Refusal> {
+        let info = pkcs8::read(der).map_err(|_| Refusal::Malformed)?;
+        match Key::read(&info).map_err(|_| Refusal::Malformed)? {
+            Key::Ed25519(key) => Identity::of(Signer::Ed25519(key)),
+            Key::Rsa(key) => Identity::of(Signer::Rsa(key)),
+            Key::Ec(key) => {
+                let mut private = [0u8; 66];
+                let bytes = key.private();
+                if bytes.len() > 66 {
+                    return Err(Refusal::Unsupported);
+                }
+                for i in 0..bytes.len() {
+                    private[i] = bytes[i];
+                }
+                Identity::of(Signer::Ec(key.curve(), private))
+            }
+            _ => Err(Refusal::Unsupported),
+        }
+    }
+
+    /// OpenSSH's own form (its PROTOCOL.key).
+    fn openssh(bytes: &[u8]) -> Result<Identity, Refusal> {
+        let bad = Refusal::Malformed;
+        if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
+            return Err(bad);
+        }
+        let (cipher, rest) = string(&bytes[MAGIC.len()..]).ok_or(bad)?;
+        let (_kdf, rest) = string(rest).ok_or(bad)?;
+        let (_options, rest) = string(rest).ok_or(bad)?;
+        let (count, rest) = u32_of(rest).ok_or(bad)?;
+        let (public, rest) = string(rest).ok_or(bad)?;
+        let (secret, _) = string(rest).ok_or(bad)?;
+        if cipher != b"none" {
+            return Err(Refusal::Encrypted);
+        }
+        if count != 1 {
+            return Err(Refusal::Unsupported);
+        }
+        let (one, rest) = u32_of(secret).ok_or(bad)?;
+        let (two, rest) = u32_of(rest).ok_or(bad)?;
+        let (name, rest) = string(rest).ok_or(bad)?;
+        if one != two {
+            return Err(bad);
+        }
+        let identity = match Kind::named(name).ok_or(Refusal::Unsupported)? {
+            Kind::Ed25519 => {
+                let (_public, rest) = string(rest).ok_or(bad)?;
+                let (pair, _) = string(rest).ok_or(bad)?;
+                if pair.len() != 64 {
+                    return Err(bad);
+                }
+                let mut seed = [0u8; 32];
+                for i in 0..32 {
+                    seed[i] = pair[i];
+                }
+                Identity::of(Signer::Ed25519(ed25519::PrivateKey::new(&seed)))?
+            }
+            Kind::Rsa => {
+                let (n, rest) = mpint(rest).ok_or(bad)?;
+                let (e, rest) = mpint(rest).ok_or(bad)?;
+                let (d, rest) = mpint(rest).ok_or(bad)?;
+                let (inverse, rest) = mpint(rest).ok_or(bad)?;
+                let (p, rest) = mpint(rest).ok_or(bad)?;
+                let (q, _) = mpint(rest).ok_or(bad)?;
+                Identity::of(Signer::Rsa(rsa_key(n, e, d, inverse, p, q)?))?
+            }
+            kind => {
+                let curve = match kind {
+                    Kind::Ecdsa256 => Curve::P256,
+                    Kind::Ecdsa384 => Curve::P384,
+                    _ => Curve::P521,
+                };
+                let (_curve, rest) = string(rest).ok_or(bad)?;
+                let (_public, rest) = string(rest).ok_or(bad)?;
+                let (d, _) = mpint(rest).ok_or(bad)?;
+                let size = curve.size();
+                if d.len() > size {
+                    return Err(bad);
+                }
+                let mut private = [0u8; 66];
+                for i in 0..d.len() {
+                    private[size - d.len() + i] = d[i];
+                }
+                Identity::of(Signer::Ec(curve, private))?
+            }
+        };
+        // The file says which public key it has. A signature under another one could tell the private key.
+        if identity.public() != public { Err(Refusal::Mismatch) } else { Ok(identity) }
+    }
+
+    /// Adds the public key, which is always made from the private one.
+    fn of(signer: Signer) -> Result<Identity, Refusal> {
+        let mut public = [0u8; PUBLIC_MOST];
+        let no = Refusal::Unsupported;
+        let (kind, len) = match &signer {
+            Signer::Ed25519(key) => {
+                let at = put_string(&mut public, 0, b"ssh-ed25519").ok_or(no)?;
+                (Kind::Ed25519, put_string(&mut public, at, &key.public_key()).ok_or(no)?)
+            }
+            Signer::Ec(curve, private) => {
+                let (kind, name): (Kind, &[u8]) = match curve {
+                    Curve::P256 => (Kind::Ecdsa256, b"nistp256"),
+                    Curve::P384 => (Kind::Ecdsa384, b"nistp384"),
+                    Curve::P521 => (Kind::Ecdsa521, b"nistp521"),
+                    _ => return Err(no),
+                };
+                let size = curve.size();
+                let mut point = [0u8; 133];
+                if !curve.public_key(&private[..size], &mut point[..2 * size + 1]) {
+                    return Err(Refusal::Mismatch);
+                }
+                let at = put_string(&mut public, 0, kind.name()).ok_or(no)?;
+                let at = put_string(&mut public, at, name).ok_or(no)?;
+                (kind, put_string(&mut public, at, &point[..2 * size + 1]).ok_or(no)?)
+            }
+            Signer::Rsa(key) => {
+                let key = key.public_key();
+                let mut modulus = [0u8; 1024];
+                let size = key.size();
+                if size > 1024 {
+                    return Err(no);
+                }
+                key.write_modulus(&mut modulus[..size]);
+                let at = put_string(&mut public, 0, b"ssh-rsa").ok_or(no)?;
+                let at = put_mpint(&mut public, at, &key.exponent().to_be_bytes()).ok_or(no)?;
+                (Kind::Rsa, put_mpint(&mut public, at, &modulus[..size]).ok_or(no)?)
+            }
+        };
+        Ok(Identity { kind, signer, public, len })
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The public key, as SSH sends it.
+    pub fn public(&self) -> &[u8] {
+        if self.len <= self.public.len() { &self.public[..self.len] } else { &self.public }
+    }
+
+    /// Signs a message, and writes the signature as SSH sends it. For RSA, the algorithm is `rsa-sha2-256` or
+    /// `rsa-sha2-512`, and for the others the key's own name.
+    pub fn sign(&self, algorithm: &[u8], message: &[u8], out: &mut [u8]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    {
+        let at = put_string(out, 0, algorithm)?;
+        if let Signer::Rsa(key) = &self.signer {
+            let hash = if algorithm == b"rsa-sha2-512" {
+                Hash::Sha512
+            } else if algorithm == b"rsa-sha2-256" {
+                Hash::Sha256
+            } else {
+                return None;
+            };
+            let mut signature = [0u8; 1024];
+            let size = key.public_key().size();
+            if size > 1024 || !key.sign_pkcs1(hash, hash.digest(message).bytes(), &mut signature[..size]) {
+                return None;
+            }
+            return put_string(out, at, &signature[..size]);
+        }
+        if algorithm != self.kind.name() {
+            return None;
+        }
+        match &self.signer {
+            Signer::Ed25519(key) => put_string(out, at, &key.sign(message)),
+            Signer::Ec(curve, private) => {
+                let hash = match curve {
+                    Curve::P256 => Hash::Sha256,
+                    Curve::P384 => Hash::Sha384,
+                    _ => Hash::Sha512,
+                };
+                let size = curve.size();
+                let signature = curve.sign(hash, &private[..size], message)?;
+                let mut plain = [0u8; 132];
+                if !signature.write_plain(&mut plain[..2 * size]) {
+                    return None;
+                }
+                let mut both = [0u8; 160];
+                let end = put_mpint(&mut both, 0, &plain[..size])?;
+                let end = put_mpint(&mut both, end, &plain[size..2 * size])?;
+                put_string(out, at, &both[..end])
+            }
+            Signer::Rsa(_) => None,
+        }
+    }
+}
