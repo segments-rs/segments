@@ -1,0 +1,842 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! HQC, the code-based KEM NIST selected in March 2025 as a second KEM beside ML-KEM: HQC-1, HQC-3 and HQC-5.
+//! FIPS 207 is not yet published, so this follows the reference implementation v5.1.0 that liboqs ships
+//! (pqc-hqc) and reproduces liboqs's keys, ciphertexts and shared secrets byte for byte. The decapsulation key
+//! is the 32-byte seed seed_kem, from which decapsulation re-derives the PKE key pair and the rejection value σ
+//! each time.
+//!
+//! Vectors of F_2[X]/(X^n - 1) are little-endian 64-bit words. Every product multiplies a sparse vector (y, or
+//! r2, given by its positions) by a dense one, as the XOR of the dense vector shifted by each position; the
+//! reduction folds the product exactly as the reference's does, so a public key or ciphertext with bits set
+//! past n gives the reference's results too. The message is Reed-Solomon over GF(2^8) then a duplicated
+//! Reed-Muller RM(1,7) code; decoding is the reference's Hadamard transform and its constant-time
+//! Berlekamp-Massey, Chien search and Forney.
+//!
+//! Constant time: no branch, index or loop count depends on a secret (the seeds, σ, x, y, r1, r2, e, the
+//! message and the decoded message). Positions are compared and written by masks; a shift by a secret
+//! position is a masked barrel shift over words and one variable bit shift, which is constant time on
+//! x86-64. Decoding uses masks throughout, and decapsulation chooses between K' and K̄ by a mask.
+//!
+//! One deviation, invisible in practice: the reference samples x and y by rejection, drawing 24-bit candidates
+//! until ω distinct ones below its threshold are accepted, so its time reveals how many were rejected. Here
+//! each of x and y always examines DRAWS = 192 candidates, and x's candidates start where y's accepting ones
+//! ended by a masked shift. The results are the reference's unless more than 192 - ω candidates of one vector
+//! are rejected, which has probability below 2^-356 (HQC-5; less for HQC-1 and HQC-3); the vector would then
+//! have fewer than ω ones.
+//!
+//! The randomness comes in as arguments: seed_kem for key generation, m ‖ salt for encapsulation, as liboqs
+//! draws them; the caller draws them from `getrandom`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use keccak::{Sha3_256, Sha3_512, Shake256};
+
+/// The largest n, its 64-bit words and bytes.
+const MAX_N: usize = 57637;
+const MAX_W: usize = 901;
+const MAX_NB: usize = 7205;
+/// The largest n1 (Reed-Solomon length), k (message bytes), t (errors corrected) and n2 / 128.
+const MAX_N1: usize = 90;
+const MAX_K: usize = 32;
+const MAX_T: usize = 29;
+const MAX_MULT: usize = 5;
+/// The largest ω (weight of x and y) and ω_r = ω_e (weight of r1, r2 and e).
+const MAX_OMEGA: usize = 132;
+const MAX_OR: usize = 150;
+/// Candidates examined for each of x and y.
+const DRAWS: usize = 192;
+/// The largest public key and ciphertext.
+const MAX_PK: usize = 7237;
+const MAX_CT: usize = 14421;
+const SEED: usize = 32;
+const SALT: usize = 16;
+/// The shared secret's length.
+pub const SHARED_LEN: usize = 32;
+
+/// A parameter set: n, n1, n2, ω, ω_r, t, k, floor(2^32 / n) for Barrett reduction, the rejection threshold
+/// floor(2^24 / n)·n, and the Reed-Solomon generator polynomial's 2t + 1 coefficients, lowest first.
+#[derive(Clone, Copy, Drop)]
+pub struct Params {
+    n: usize,
+    n1: usize,
+    n2: usize,
+    omega: usize,
+    omega_r: usize,
+    t: usize,
+    k: usize,
+    mu: u64,
+    threshold: u32,
+    g: [u8; 59],
+}
+
+pub const HQC1: Params = Params {
+    n: 17669, n1: 46, n2: 384, omega: 67, omega_r: 76, t: 15, k: 16, mu: 243079, threshold: 16767881,
+    g: [74, 81, 224, 114, 221, 115, 110, 88, 91, 151, 139, 151, 84, 184, 21, 242, 97, 199, 87, 113, 104, 184, 197,
+        111, 89, 81, 156, 71, 128, 217, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0],
+};
+
+pub const HQC3: Params = Params {
+    n: 35851, n1: 56, n2: 640, omega: 101, omega_r: 114, t: 16, k: 24, mu: 119800, threshold: 16742417,
+    g: [56, 180, 145, 30, 131, 105, 28, 60, 107, 33, 206, 184, 155, 249, 153, 231, 112, 11, 231, 1, 144, 201, 71,
+        62, 8, 150, 142, 246, 33, 214, 26, 150, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0],
+};
+
+pub const HQC5: Params = Params {
+    n: 57637, n1: 90, n2: 640, omega: 132, omega_r: 150, t: 29, k: 32, mu: 74517, threshold: 16772367,
+    g: [35, 203, 35, 52, 165, 121, 125, 73, 136, 42, 235, 82, 232, 122, 67, 98, 51, 188, 230, 82, 164, 117, 103,
+        184, 209, 218, 244, 181, 122, 10, 25, 138, 216, 182, 225, 145, 100, 244, 5, 142, 213, 238, 15, 150, 59, 28,
+        244, 222, 252, 85, 125, 59, 52, 215, 180, 34, 173, 208, 1],
+};
+
+/// α^i in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1, α = 3.
+const GF_EXP: [u8; 255] = [
+    1, 3, 5, 15, 17, 51, 85, 255, 26, 46, 114, 150, 161, 248, 19, 53, 95, 225, 56, 72, 216, 115, 149, 164, 247, 2,
+    6, 10, 30, 34, 102, 170, 229, 52, 92, 228, 55, 89, 235, 38, 106, 190, 217, 112, 144, 171, 230, 49, 83, 245, 4,
+    12, 20, 60, 68, 204, 79, 209, 104, 184, 211, 110, 178, 205, 76, 212, 103, 169, 224, 59, 77, 215, 98, 166, 241,
+    8, 24, 40, 120, 136, 131, 158, 185, 208, 107, 189, 220, 127, 129, 152, 179, 206, 73, 219, 118, 154, 181, 196,
+    87, 249, 16, 48, 80, 240, 11, 29, 39, 105, 187, 214, 97, 163, 254, 25, 43, 125, 135, 146, 173, 236, 47, 113,
+    147, 174, 233, 32, 96, 160, 251, 22, 58, 78, 210, 109, 183, 194, 93, 231, 50, 86, 250, 21, 63, 65, 195, 94,
+    226, 61, 71, 201, 64, 192, 91, 237, 44, 116, 156, 191, 218, 117, 159, 186, 213, 100, 172, 239, 42, 126, 130,
+    157, 188, 223, 122, 142, 137, 128, 155, 182, 193, 88, 232, 35, 101, 175, 234, 37, 111, 177, 200, 67, 197, 84,
+    252, 31, 33, 99, 165, 244, 7, 9, 27, 45, 119, 153, 176, 203, 70, 202, 69, 207, 74, 222, 121, 139, 134, 145,
+    168, 227, 62, 66, 198, 81, 243, 14, 18, 54, 90, 238, 41, 123, 141, 140, 143, 138, 133, 148, 167, 242, 13, 23,
+    57, 75, 221, 124, 132, 151, 162, 253, 28, 36, 108, 180, 199, 82, 246,
+];
+
+/// The public key: seed_ek ‖ s, s in ceil(n / 8) bytes.
+pub fn public_len(p: Params) -> usize {
+    SEED + (p.n % (MAX_N + 1) + 7) / 8
+}
+
+/// The decapsulation key, seed_kem.
+pub fn secret_len(p: Params) -> usize {
+    SEED
+}
+
+/// The ciphertext: u (ceil(n / 8) bytes) ‖ v (n1·n2 / 8 bytes) ‖ salt.
+pub fn ciphertext_len(p: Params) -> usize {
+    (p.n % (MAX_N + 1) + 7) / 8 + (p.n1 % (MAX_N1 + 1)) * (p.n2 % 641) / 8 + SALT
+}
+
+/// The randomness key generation takes, seed_kem, and encapsulation, m ‖ salt.
+pub fn keygen_random_len(p: Params) -> usize {
+    SEED
+}
+
+pub fn encaps_random_len(p: Params) -> usize {
+    p.k % (MAX_K + 1) + SALT
+}
+
+fn copy_in(dst: &mut [u8], at: usize, src: &[u8]) {
+    for i in 0..src.len() {
+        let idx = at.wrapping_add(i);
+        if idx < dst.len() {
+            dst[idx] = src[i];
+        }
+    }
+}
+
+fn byte_at(src: &[u8], at: usize) -> u8 {
+    match src.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+/// 1 if a = b, else 0, for a and b below 2^31.
+fn is_equal(a: u32, b: u32) -> u32 {
+    1 ^ ((a.wrapping_sub(b) | b.wrapping_sub(a)) >> 31)
+}
+
+/// 0xff if x is zero, else 0.
+fn zero_mask(x: u8) -> u8 {
+    let z = ((x as u32).wrapping_sub(1) >> 8) & 1;
+    0u8.wrapping_sub((z % 2) as u8)
+}
+
+// GF(2^8).
+
+/// a·b: a carry-less product by masks, then reduced by x^8 + x^4 + x^3 + x + 1 from the top bit down.
+fn gf_mul(a: u8, b: u8) -> u8 {
+    let mut c = 0u32;
+    for i in 0..8usize {
+        let bit = ((b as u32) >> i) & 1;
+        c = c ^ (((a as u32) << i) & 0u32.wrapping_sub(bit));
+    }
+    for j in 0..7usize {
+        let bit = (c >> (14 - j)) & 1;
+        c = c ^ ((0x11bu32 << (6 - j)) & 0u32.wrapping_sub(bit));
+    }
+    (c % 256) as u8
+}
+
+/// a^254, the inverse of a nonzero a (0 for 0).
+fn gf_inverse(a: u8) -> u8 {
+    let mut x = a;
+    let mut r = 1u8;
+    for _ in 0..7usize {
+        x = gf_mul(x, x);
+        r = gf_mul(r, x);
+    }
+    r
+}
+
+/// α^e.
+fn alpha(e: usize) -> u8 {
+    GF_EXP[e % 255]
+}
+
+// Reed-Solomon.
+
+/// The systematic codeword of the k message bytes: n1 - k parity bytes from the generator's shift register,
+/// then the message.
+fn rs_encode(p: Params, m: &[u8; MAX_K]) -> [u8; MAX_N1] {
+    let n1 = p.n1 % (MAX_N1 + 1);
+    let k = p.k % (MAX_K + 1);
+    let r = n1.wrapping_sub(k);
+    let mut c = [0u8; MAX_N1];
+    for i in 0..MAX_K {
+        if i < k {
+            let gate = m[k.wrapping_sub(1).wrapping_sub(i) % MAX_K] ^ c[r.wrapping_sub(1) % MAX_N1];
+            for s in 0..MAX_N1 {
+                if s + 1 < r {
+                    let j = r.wrapping_sub(1).wrapping_sub(s);
+                    c[j % MAX_N1] = c[j.wrapping_sub(1) % MAX_N1] ^ gf_mul(gate, p.g[j % 59]);
+                }
+            }
+            c[0] = gf_mul(gate, p.g[0]);
+        }
+    }
+    for i in 0..MAX_K {
+        if i < k {
+            c[r.wrapping_add(i) % MAX_N1] = m[i];
+        }
+    }
+    c
+}
+
+/// poly[0] + Σ_{j=1..t} poly[j]·α^{e·j}.
+fn evaluate(poly: &[u8; MAX_T + 1], t: usize, e: usize) -> u8 {
+    let mut out = poly[0];
+    for j in 1..(MAX_T + 1) {
+        if j <= t {
+            out = out ^ gf_mul(poly[j], alpha(e.wrapping_mul(j)));
+        }
+    }
+    out
+}
+
+/// The message bytes of a received codeword, corrected as the reference does: the 2t syndromes, the error
+/// locator σ(x) by Berlekamp-Massey without branches, and, at each message position that σ vanishes at, the
+/// Forney error value.
+fn rs_decode(p: Params, cdw: &[u8; MAX_N1]) -> [u8; MAX_K] {
+    let n1 = p.n1 % (MAX_N1 + 1);
+    let k = p.k % (MAX_K + 1);
+    let t = p.t % (MAX_T + 1);
+    let mut syn = [0u8; 2 * MAX_T];
+    for i in 0..(2 * MAX_T) {
+        if i < 2 * t {
+            let mut s = cdw[0];
+            for j in 1..MAX_N1 {
+                if j < n1 {
+                    s = s ^ gf_mul(cdw[j], alpha((i + 1) * j));
+                }
+            }
+            syn[i] = s;
+        }
+    }
+    let mut sigma = [0u8; MAX_T + 1];
+    sigma[0] = 1;
+    let mut deg_sigma = 0u16;
+    let mut x_sigma_rho = [0u8; MAX_T + 1];
+    x_sigma_rho[1] = 1;
+    let mut deg_sigma_rho = 0u16;
+    let mut rho = 0xffffu16;
+    let mut d_rho = 1u8;
+    let mut d_mu = syn[0];
+    for mu in 0..(2 * MAX_T) {
+        if mu < 2 * t {
+            let d_nonzero = 0u16.wrapping_sub(0u16.wrapping_sub(d_mu as u16) >> 15);
+            let sigma_mu = sigma;
+            let deg_sigma_mu = deg_sigma;
+            let q = gf_mul(d_mu, gf_inverse(d_rho));
+            for i in 1..(MAX_T + 1) {
+                if i <= mu + 1 && i <= t {
+                    sigma[i] = sigma[i] ^ gf_mul(q, x_sigma_rho[i]);
+                }
+            }
+            let mu16 = (mu % 65536) as u16;
+            let deg_x = mu16.wrapping_sub(rho).wrapping_add(deg_sigma_rho);
+            let grow = 0u16.wrapping_sub(deg_sigma_mu.wrapping_sub(deg_x) >> 15);
+            let promote = d_nonzero & grow;
+            let promote8 = (promote % 256) as u8;
+            deg_sigma = deg_sigma ^ (promote & (deg_x ^ deg_sigma));
+            for s in 0..MAX_T {
+                let i = MAX_T - s;
+                if i <= t {
+                    x_sigma_rho[i] = (promote8 & sigma_mu[i - 1]) | (!promote8 & x_sigma_rho[i - 1]);
+                }
+            }
+            deg_sigma_rho = deg_sigma_rho ^ (promote & (deg_sigma_mu ^ deg_sigma_rho));
+            rho = rho ^ (promote & (mu16 ^ rho));
+            d_rho = d_rho ^ (promote8 & (d_mu ^ d_rho));
+            if mu + 1 < 2 * t {
+                let mut d = syn[(mu + 1) % (2 * MAX_T)];
+                for i in 1..(MAX_T + 1) {
+                    if i <= mu + 1 && i <= t {
+                        d = d ^ gf_mul(sigma[i], syn[mu.wrapping_add(1).wrapping_sub(i) % (2 * MAX_T)]);
+                    }
+                }
+                d_mu = d;
+            }
+        }
+    }
+    // Z(x) = 1 + (S_0 + σ_1) x + ... for Forney, and σ's odd part, its formal derivative times x.
+    let mut z = [0u8; MAX_T + 1];
+    z[0] = 1;
+    for i in 0..MAX_T {
+        if i < t {
+            let mut v = syn[i] ^ sigma[i + 1];
+            for j in 0..MAX_T {
+                if j < i {
+                    v = v ^ gf_mul(sigma[j + 1], syn[i.wrapping_sub(1).wrapping_sub(j) % (2 * MAX_T)]);
+                }
+            }
+            z[i + 1] = v;
+        }
+    }
+    let mut odd = [0u8; MAX_T + 1];
+    for i in 0..(MAX_T + 1) {
+        if i % 2 == 1 {
+            odd[i] = sigma[i];
+        }
+    }
+    let mut m = [0u8; MAX_K];
+    for i in 0..MAX_K {
+        if i < k {
+            let pos = n1.wrapping_sub(k).wrapping_add(i);
+            let e = (255 - pos % 255) % 255;
+            let located = zero_mask(evaluate(&sigma, t, e));
+            let den = evaluate(&odd, t, e);
+            let num = evaluate(&z, t, e);
+            let valid = located & !zero_mask(den);
+            m[i] = cdw[pos % MAX_N1] ^ (valid & gf_mul(num, gf_inverse(den)));
+        }
+    }
+    m
+}
+
+// Reed-Muller RM(1,7), each codeword repeated n2 / 128 times.
+
+/// All ones if bit i of m is set.
+fn bit_mask(m: u32, i: usize) -> u32 {
+    0u32.wrapping_sub((m >> (i % 32)) & 1)
+}
+
+/// The 128-bit codeword of one byte, as two 64-bit words.
+fn rm_encode_byte(m: u8) -> (u64, u64) {
+    let x = m as u32;
+    let mut w = bit_mask(x, 7);
+    w = w ^ (bit_mask(x, 0) & 0x55555555);
+    w = w ^ (bit_mask(x, 1) & 0x33333333);
+    w = w ^ (bit_mask(x, 2) & 0x0f0f0f0f);
+    w = w ^ (bit_mask(x, 3) & 0xff00ff00);
+    w = w ^ (bit_mask(x, 4) & 0xffff0000);
+    let w0 = w;
+    w = w ^ bit_mask(x, 5);
+    let w1 = w;
+    w = w ^ bit_mask(x, 6);
+    let w3 = w;
+    w = w ^ bit_mask(x, 5);
+    let w2 = w;
+    ((w0 as u64) | ((w1 as u64) << 32), (w2 as u64) | ((w3 as u64) << 32))
+}
+
+/// The concatenated code's word of the message: n1·n2 bits.
+fn code_encode(p: Params, m: &[u8; MAX_K]) -> [u64; MAX_W] {
+    let n1 = p.n1 % (MAX_N1 + 1);
+    let mult = (p.n2 % 641) / 128;
+    let c = rs_encode(p, m);
+    let mut v = [0u64; MAX_W];
+    for i in 0..MAX_N1 {
+        if i < n1 {
+            let (lo, hi) = rm_encode_byte(c[i]);
+            for r in 0..MAX_MULT {
+                if r < mult {
+                    let at = i.wrapping_mul(mult).wrapping_add(r).wrapping_mul(2);
+                    v[at % MAX_W] = lo;
+                    v[at.wrapping_add(1) % MAX_W] = hi;
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Each byte back from its n2 bits: the copies summed bit by bit, the Hadamard transform, and the position and
+/// sign of the largest magnitude (the first of equal ones), all by masks. Signed values are two's complement.
+fn rm_decode(p: Params, v: &[u64; MAX_W]) -> [u8; MAX_N1] {
+    let n1 = p.n1 % (MAX_N1 + 1);
+    let mult = (p.n2 % 641) / 128;
+    let mut out = [0u8; MAX_N1];
+    for i in 0..MAX_N1 {
+        if i < n1 {
+            let mut a = [0u32; 128];
+            for r in 0..MAX_MULT {
+                if r < mult {
+                    let at = i.wrapping_mul(mult).wrapping_add(r).wrapping_mul(2);
+                    for part in 0..4usize {
+                        let word = v[at.wrapping_add(part / 2) % MAX_W] >> (32 * (part % 2));
+                        for bit in 0..32usize {
+                            let idx = part * 32 + bit;
+                            a[idx] = a[idx].wrapping_add(((word >> ((bit ^ 7) % 64)) & 1) as u32);
+                        }
+                    }
+                }
+            }
+            for _ in 0..7usize {
+                let mut b = [0u32; 128];
+                for j in 0..64usize {
+                    b[j] = a[2 * j].wrapping_add(a[2 * j + 1]);
+                    b[j + 64] = a[2 * j].wrapping_sub(a[2 * j + 1]);
+                }
+                a = b;
+            }
+            a[0] = a[0].wrapping_sub(64u32.wrapping_mul((mult % 8) as u32));
+            let mut peak_abs = 0u32;
+            let mut peak_value = 0u32;
+            let mut peak_pos = 0u32;
+            for j in 0..128usize {
+                let t = a[j];
+                let neg = 0u32.wrapping_sub(t >> 31);
+                let abs = (t ^ neg).wrapping_sub(neg);
+                let gt = 0u32.wrapping_sub(peak_abs.wrapping_sub(abs) >> 31);
+                peak_value = (gt & t) | (!gt & peak_value);
+                peak_pos = (gt & ((j % 128) as u32)) | (!gt & peak_pos);
+                peak_abs = (gt & abs) | (!gt & peak_abs);
+            }
+            let positive = (0u32.wrapping_sub(peak_value) >> 31) & 1;
+            out[i] = ((peak_pos | (positive << 7)) % 256) as u8;
+        }
+    }
+    out
+}
+
+// Vectors.
+
+/// x mod n for x below 2^24, by Barrett reduction and a masked subtraction.
+fn barrett(p: Params, x: u32) -> u32 {
+    let n = (p.n % (MAX_N + 1)) as u32;
+    let q = ((x as u64).wrapping_mul(p.mu)) >> 32;
+    let qn = (q.wrapping_mul(n as u64) % 4294967296) as u32;
+    let r = x.wrapping_sub(qn);
+    let over = ((r.wrapping_sub(n) >> 31) ^ 1) & 1;
+    r.wrapping_sub(0u32.wrapping_sub(over) & n)
+}
+
+/// `weight` distinct positions from 24-bit little-endian candidates in `bytes` (key generation's x and y): a
+/// candidate is kept if it is below the threshold and its residue mod n is new. All DRAWS candidates are
+/// examined; returns how many the reference reads, those up to the weight-th kept.
+fn sample_distinct(p: Params, bytes: &[u8], weight: usize, support: &mut [u32; MAX_OR]) -> usize {
+    let wanted = (weight % 256) as u32;
+    let mut count = 0u32;
+    let mut used = 0usize;
+    for d in 0..DRAWS {
+        let c = byte_at(bytes, 3 * d) as u32 | ((byte_at(bytes, 3 * d + 1) as u32) << 8)
+            | ((byte_at(bytes, 3 * d + 2) as u32) << 16);
+        let below = (c.wrapping_sub(p.threshold) >> 31) & 1;
+        let r = barrett(p, c);
+        let mut found = 0u32;
+        for j in 0..MAX_OMEGA {
+            let inside = (((j % 256) as u32).wrapping_sub(count) >> 31) & 1;
+            found = found | (is_equal(support[j], r) & inside);
+        }
+        let open = (count.wrapping_sub(wanted) >> 31) & 1;
+        let accept = below & (found ^ 1) & open;
+        let take = 0u32.wrapping_sub(accept);
+        for j in 0..MAX_OMEGA {
+            let m = take & 0u32.wrapping_sub(is_equal((j % 256) as u32, count));
+            support[j] = (support[j] & !m) | (r & m);
+        }
+        count = count.wrapping_add(accept);
+        used = used.wrapping_add(open as usize);
+    }
+    used
+}
+
+/// Drops the first `k` bytes of `buf` (k secret, below 1024), shifting the rest down, by masks.
+fn drop_front(buf: &mut [u8; 6 * DRAWS], k: usize) {
+    for level in 0..10usize {
+        let s = 1usize << level;
+        let m = 0u8.wrapping_sub(((k >> level) % 2) as u8);
+        for i in 0..(6 * DRAWS) {
+            let src = if i.wrapping_add(s) < 6 * DRAWS { buf[i.wrapping_add(s) % (6 * DRAWS)] } else { 0 };
+            buf[i] = (src & m) | (buf[i] & !m);
+        }
+    }
+}
+
+/// `weight` positions from 32-bit little-endian words (encryption's r1, r2 and e): position i is
+/// i + (word·(n - i) >> 32), and one equal to a later one becomes i.
+fn sample_positions(p: Params, bytes: &[u8], weight: usize, support: &mut [u32; MAX_OR]) {
+    let n = p.n % (MAX_N + 1);
+    for i in 0..MAX_OR {
+        if i < weight {
+            let mut w = 0u64;
+            for b in 0..4usize {
+                w = w | ((byte_at(bytes, 4 * i + b) as u64) << (8 * b));
+            }
+            let x = (i as u64).wrapping_add(w.wrapping_mul(n.wrapping_sub(i) as u64) >> 32);
+            support[i] = (x % 4294967296) as u32;
+        }
+    }
+    for s in 0..MAX_OR {
+        if s + 2 <= weight {
+            let i = weight.wrapping_sub(2).wrapping_sub(s) % MAX_OR;
+            let mut found = 0u32;
+            for j in 0..MAX_OR {
+                if j > i && j < weight {
+                    found = found | is_equal(support[j], support[i]);
+                }
+            }
+            let m = 0u32.wrapping_sub(found);
+            support[i] = (m & ((i % MAX_OR) as u32)) | (!m & support[i]);
+        }
+    }
+}
+
+/// The vector with ones at the positions, each word built by masks.
+fn from_support(p: Params, support: &[u32; MAX_OR], weight: usize) -> [u64; MAX_W] {
+    let w = (p.n % (MAX_N + 1) + 63) / 64;
+    let mut v = [0u64; MAX_W];
+    for j in 0..MAX_OR {
+        if j < weight {
+            let x = support[j];
+            let word = x >> 6;
+            let bit = 1u64 << (x % 64);
+            for i in 0..MAX_W {
+                if i < w {
+                    v[i] = v[i] | (bit & 0u64.wrapping_sub(is_equal((i % MAX_W) as u32, word) as u64));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// sparse·dense mod X^n - 1, the sparse vector given by its positions: the XOR of the dense vector shifted by
+/// each, in 2·W words, then folded as the reference's reduction does, (P + (P >> n)) mod 2^n.
+fn mul(p: Params, support: &[u32; MAX_OR], weight: usize, dense: &[u64; MAX_W]) -> [u64; MAX_W] {
+    let n = p.n % (MAX_N + 1);
+    let w = (n + 63) / 64;
+    let mut acc = [0u64; 2 * MAX_W];
+    for j in 0..MAX_OR {
+        if j < weight {
+            let k = support[j];
+            let bits = k % 64;
+            let words = (k >> 6) as usize;
+            let mut t = [0u64; 2 * MAX_W];
+            for i in 0..(MAX_W + 1) {
+                if i <= w {
+                    let lo = if i < MAX_W { dense[i] } else { 0 };
+                    let prev = if i > 0 { dense[(i - 1) % MAX_W] } else { 0 };
+                    t[i] = (lo << bits) | ((prev >> 1) >> (63u32.wrapping_sub(bits) % 64));
+                }
+            }
+            for level in 0..10usize {
+                let s = 1usize << level;
+                let m = 0u64.wrapping_sub(((words >> level) % 2) as u64);
+                for q in 0..(2 * MAX_W) {
+                    let i = 2 * MAX_W - 1 - q;
+                    if i < 2 * w {
+                        let src = if i >= s { t[i - s] } else { 0 };
+                        t[i] = (src & m) | (t[i] & !m);
+                    }
+                }
+            }
+            for i in 0..(2 * MAX_W) {
+                if i < 2 * w {
+                    acc[i] = acc[i] ^ t[i];
+                }
+            }
+        }
+    }
+    let s = n % 64;
+    let mut o = [0u64; MAX_W];
+    for i in 0..MAX_W {
+        if i < w {
+            let r = acc[i.wrapping_add(w).wrapping_sub(1) % (2 * MAX_W)] >> s;
+            let carry = acc[i.wrapping_add(w) % (2 * MAX_W)] << ((64 - s) % 64);
+            o[i] = acc[i] ^ r ^ carry;
+        }
+    }
+    let last = w.wrapping_sub(1) % MAX_W;
+    o[last] = o[last] & (1u64 << s).wrapping_sub(1);
+    o
+}
+
+/// `len` bytes of `src` from `at`, little-endian into words.
+fn words_from(src: &[u8], at: usize, len: usize) -> [u64; MAX_W] {
+    let mut v = [0u64; MAX_W];
+    for i in 0..MAX_W {
+        let mut x = 0u64;
+        for b in 0..8usize {
+            let idx = 8 * i + b;
+            if idx < len {
+                x = x | ((byte_at(src, at.wrapping_add(idx)) as u64) << (8 * b));
+            }
+        }
+        v[i] = x;
+    }
+    v
+}
+
+/// The first `len` bytes of the words into `dst` from `at`.
+fn words_to(v: &[u64; MAX_W], len: usize, dst: &mut [u8], at: usize) {
+    for i in 0..MAX_W {
+        for b in 0..8usize {
+            let idx = 8 * i + b;
+            let to = at.wrapping_add(idx);
+            if idx < len && to < dst.len() {
+                dst[to] = ((v[i] >> (8 * b)) % 256) as u8;
+            }
+        }
+    }
+}
+
+/// The vector h of the public key: SHAKE256(seed_ek), n bits.
+fn h_of(p: Params, seed_ek: &[u8]) -> [u64; MAX_W] {
+    let n = p.n % (MAX_N + 1);
+    let mut x = Shake256::new();
+    x.update(seed_ek);
+    let mut r = x.finish();
+    let mut bytes = [0u8; MAX_NB];
+    r.read(&mut bytes[..((n + 7) / 8) % (MAX_NB + 1)]);
+    let mut h = words_from(&bytes, 0, (n + 7) / 8);
+    let last = ((n + 63) / 64).wrapping_sub(1) % MAX_W;
+    h[last] = h[last] & (1u64 << (n % 64)).wrapping_sub(1);
+    h
+}
+
+/// HQC-PKE key generation from seed_pke: the public key seed_ek ‖ s, s = x + y·h, and y's positions.
+fn pke_keygen(p: Params, seed_pke: &[u8; 32]) -> ([u8; MAX_PK], [u32; MAX_OR]) {
+    let n = p.n % (MAX_N + 1);
+    let omega = p.omega % (MAX_OMEGA + 1);
+    let mut hi = Sha3_512::new();
+    hi.update(seed_pke);
+    hi.update(&[2u8]);
+    let seeds = hi.finish();
+    let mut dx = Shake256::new();
+    dx.update(&seeds[..32]);
+    let mut dr = dx.finish();
+    let mut buf = [0u8; 6 * DRAWS];
+    dr.read(&mut buf);
+    let mut y = [0u32; MAX_OR];
+    let used = sample_distinct(p, &buf, omega, &mut y);
+    drop_front(&mut buf, 3usize.wrapping_mul(used));
+    let mut x = [0u32; MAX_OR];
+    let _ = sample_distinct(p, &buf, omega, &mut x);
+    let h = h_of(p, &seeds[32..64]);
+    let yh = mul(p, &y, omega, &h);
+    let xv = from_support(p, &x, omega);
+    let mut s = [0u64; MAX_W];
+    for i in 0..MAX_W {
+        s[i] = xv[i] ^ yh[i];
+    }
+    let mut pk = [0u8; MAX_PK];
+    copy_in(&mut pk, 0, &seeds[32..64]);
+    words_to(&s, (n + 7) / 8, &mut pk, SEED);
+    (pk, y)
+}
+
+/// HQC-PKE encryption of m under pk with randomness θ: u = r1 + r2·h, v = encode(m) + truncate(r2·s + e).
+fn encrypt(p: Params, pk: &[u8], m: &[u8; MAX_K], theta: &[u8]) -> ([u64; MAX_W], [u64; MAX_W]) {
+    let n = p.n % (MAX_N + 1);
+    let wr = p.omega_r % (MAX_OR + 1);
+    let vwords = (p.n1 % (MAX_N1 + 1)) * (p.n2 % 641) / 64;
+    let mut seed_ek = [0u8; 32];
+    for i in 0..32usize {
+        seed_ek[i] = byte_at(pk, i);
+    }
+    let h = h_of(p, &seed_ek);
+    let s = words_from(pk, SEED, (n + 7) / 8);
+    let mut tx = Shake256::new();
+    tx.update(theta);
+    let mut tr = tx.finish();
+    let mut bytes = [0u8; 4 * MAX_OR];
+    let mut r2 = [0u32; MAX_OR];
+    let mut e = [0u32; MAX_OR];
+    let mut r1 = [0u32; MAX_OR];
+    tr.read(&mut bytes[..(4 * wr) % (4 * MAX_OR + 1)]);
+    sample_positions(p, &bytes, wr, &mut r2);
+    tr.read(&mut bytes[..(4 * wr) % (4 * MAX_OR + 1)]);
+    sample_positions(p, &bytes, wr, &mut e);
+    tr.read(&mut bytes[..(4 * wr) % (4 * MAX_OR + 1)]);
+    sample_positions(p, &bytes, wr, &mut r1);
+    let r2h = mul(p, &r2, wr, &h);
+    let r1v = from_support(p, &r1, wr);
+    let mut u = [0u64; MAX_W];
+    for i in 0..MAX_W {
+        u[i] = r1v[i] ^ r2h[i];
+    }
+    let mut v = code_encode(p, m);
+    let r2s = mul(p, &r2, wr, &s);
+    let ev = from_support(p, &e, wr);
+    for i in 0..MAX_W {
+        if i < vwords {
+            v[i] = v[i] ^ r2s[i] ^ ev[i];
+        }
+    }
+    (u, v)
+}
+
+/// H(ek) = SHA3-256(ek ‖ 1).
+fn hash_h(pk: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(pk);
+    h.update(&[1u8]);
+    h.finish()
+}
+
+/// G(H(ek) ‖ m ‖ salt) = SHA3-512(... ‖ 0): K, then θ.
+fn hash_g(p: Params, hek: &[u8; 32], m: &[u8; MAX_K], salt: &[u8; SALT]) -> [u8; 64] {
+    let k = p.k % (MAX_K + 1);
+    let mut g = Sha3_512::new();
+    g.update(hek);
+    g.update(&m[..k]);
+    g.update(salt);
+    g.update(&[0u8]);
+    g.finish()
+}
+
+/// The ciphertext u ‖ v ‖ salt into `out`.
+fn serialize(p: Params, u: &[u64; MAX_W], v: &[u64; MAX_W], salt: &[u8; SALT], out: &mut [u8]) {
+    let nb = (p.n % (MAX_N + 1) + 7) / 8;
+    let vb = (p.n1 % (MAX_N1 + 1)) * (p.n2 % 641) / 8;
+    words_to(u, nb, out, 0);
+    words_to(v, vb, out, nb);
+    copy_in(out, nb + vb, salt);
+}
+
+/// SHAKE256(seed_kem ‖ k): seed_pke, then σ.
+fn expand_seed(p: Params, seed_kem: &[u8], out: &mut [u8]) {
+    let mut x = Shake256::new();
+    x.update(seed_kem);
+    x.update(&[(p.k % 256) as u8]);
+    let mut r = x.finish();
+    r.read(out);
+}
+
+/// HQC-KEM key generation from `rnd` = seed_kem (keygen_random_len bytes, from `getrandom`): the public key, and
+/// the decapsulation key, which is seed_kem itself. False, writing nothing, if a length is wrong.
+pub fn keygen(p: Params, rnd: &[u8], pk: &mut [u8], sk: &mut [u8]) -> bool {
+    if rnd.len() != keygen_random_len(p) || pk.len() != public_len(p) || sk.len() != secret_len(p) {
+        return false;
+    }
+    let mut seed_pke = [0u8; 32];
+    expand_seed(p, rnd, &mut seed_pke);
+    let (ek, _) = pke_keygen(p, &seed_pke);
+    copy_in(pk, 0, &ek[..public_len(p) % (MAX_PK + 1)]);
+    copy_in(sk, 0, rnd);
+    true
+}
+
+/// HQC-KEM encapsulation under `pk` with `rnd` = m ‖ salt (encaps_random_len bytes, from `getrandom`): writes the
+/// ciphertext and the 32-byte shared secret. False if a length is wrong.
+pub fn encaps(p: Params, pk: &[u8], rnd: &[u8], ct: &mut [u8], ss: &mut [u8]) -> bool {
+    let k = p.k % (MAX_K + 1);
+    if pk.len() != public_len(p) || rnd.len() != encaps_random_len(p) || ct.len() != ciphertext_len(p)
+        || ss.len() != SHARED_LEN
+    {
+        return false;
+    }
+    let mut m = [0u8; MAX_K];
+    for i in 0..MAX_K {
+        if i < k {
+            m[i] = byte_at(rnd, i);
+        }
+    }
+    let mut salt = [0u8; SALT];
+    for i in 0..SALT {
+        salt[i] = byte_at(rnd, k + i);
+    }
+    let hek = hash_h(pk);
+    let g = hash_g(p, &hek, &m, &salt);
+    let (u, v) = encrypt(p, pk, &m, &g[32..64]);
+    serialize(p, &u, &v, &salt, ct);
+    copy_in(ss, 0, &g[..32]);
+    true
+}
+
+/// HQC-KEM decapsulation of `ct` with `sk` = seed_kem: the shared secret K', or K̄ = SHA3-256(H(ek) ‖ σ ‖ ct ‖ 3)
+/// when the ciphertext doesn't re-encrypt to itself, chosen by a mask. False if a length is wrong.
+pub fn decaps(p: Params, sk: &[u8], ct: &[u8], ss: &mut [u8]) -> bool {
+    let k = p.k % (MAX_K + 1);
+    let omega = p.omega % (MAX_OMEGA + 1);
+    if sk.len() != secret_len(p) || ct.len() != ciphertext_len(p) || ss.len() != SHARED_LEN {
+        return false;
+    }
+    let ct_len = ciphertext_len(p);
+    let nb = (p.n % (MAX_N + 1) + 7) / 8;
+    let vb = (p.n1 % (MAX_N1 + 1)) * (p.n2 % 641) / 8;
+    let pk_len = public_len(p) % (MAX_PK + 1);
+    let mut seeds = [0u8; SEED + MAX_K];
+    expand_seed(p, sk, &mut seeds[..(SEED + k) % (SEED + MAX_K + 1)]);
+    let mut seed_pke = [0u8; 32];
+    for i in 0..32usize {
+        seed_pke[i] = seeds[i];
+    }
+    let (ek, y) = pke_keygen(p, &seed_pke);
+    // m' = decode(v - truncate(u·y)).
+    let u = words_from(ct, 0, nb);
+    let v = words_from(ct, nb, vb);
+    let uy = mul(p, &y, omega, &u);
+    let mut w = [0u64; MAX_W];
+    for i in 0..MAX_W {
+        if i < vb / 8 {
+            w[i] = v[i] ^ uy[i];
+        }
+    }
+    let m = rs_decode(p, &rm_decode(p, &w));
+    let mut salt = [0u8; SALT];
+    for i in 0..SALT {
+        salt[i] = byte_at(ct, nb + vb + i);
+    }
+    let hek = hash_h(&ek[..pk_len]);
+    let g = hash_g(p, &hek, &m, &salt);
+    let (u2, v2) = encrypt(p, &ek[..pk_len], &m, &g[32..64]);
+    let mut again = [0u8; MAX_CT];
+    serialize(p, &u2, &v2, &salt, &mut again[..ct_len % (MAX_CT + 1)]);
+    let mut diff = 0u8;
+    for i in 0..MAX_CT {
+        if i < ct_len {
+            diff = diff | (again[i] ^ byte_at(ct, i));
+        }
+    }
+    let mut sigma = [0u8; MAX_K];
+    for i in 0..MAX_K {
+        sigma[i] = seeds[SEED + i];
+    }
+    let mut j = Sha3_256::new();
+    j.update(&hek);
+    j.update(&sigma[..k]);
+    j.update(ct);
+    j.update(&[3u8]);
+    let k_bar = j.finish();
+    // All ones when anything differs.
+    let reject = !zero_mask(diff);
+    let mut out = [0u8; 32];
+    for i in 0..32usize {
+        out[i] = (g[i] & !reject) | (k_bar[i] & reject);
+    }
+    copy_in(ss, 0, &out);
+    true
+}
