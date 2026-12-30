@@ -1,0 +1,283 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `zonevary check`: whether a set of variants is whole and rightly signed, and with `-o` putting it in the place where `authd` looks
+//! for it. The last file written is `FILE.ready`, and `authd` loads a set only when that changes. So it never sees half of one.
+
+use args::Matches;
+use dnssec::{Name, Part};
+use keep::Lock;
+use std::os::linux as sys;
+use zone::Zone;
+
+use crate::say::{complain, digits, join, line, named, named_set};
+use crate::{AT, BUDGET, FILE, OUT, ZONE};
+
+const TYPE_NS: u16 = 2;
+const TYPE_DS: u16 = 43;
+const TYPE_RRSIG: u16 = 46;
+const TYPE_NSEC: u16 = 47;
+const TYPE_DNSKEY: u16 = 48;
+
+/// Whether all of them go together: how many sets differ. `None` if not, and says why.
+pub fn together(all: &Vec<Zone>, names: &Vec<&[u8]>) -> Option<usize>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(first) = all.first() else { return Some(0) };
+    let one = names.first().copied().unwrap_or(b"");
+    for k in 1..all.len() {
+        let (Some(other), Some(name)) = (all.get(k), names.get(k)) else { break };
+        if let Err(why) = dnssites::agree(first, other) {
+            let (at, in_first) = why.at();
+            let text = match (if in_first { first } else { other }).get(at) {
+                Some(rr) => named(&rr),
+                None => Vec::new(),
+            };
+            complain(&[if in_first { one } else { *name }, b" and ", if in_first { *name } else { one }, b": ", text.as_slice(), b" ", why.says()]);
+            return None;
+        }
+    }
+    // Each set that isn't the same in all of them, once.
+    let mut count: usize = 0;
+    let mut last: Option<usize> = None;
+    for k in 0..first.len() {
+        let rr = first.get(k)?;
+        if !dnssites::may_differ(rr.kind) {
+            continue;
+        }
+        if let Some(last) = last {
+            let before = first.get(last)?;
+            if before.kind == rr.kind && before.owner == rr.owner {
+                continue;
+            }
+        }
+        last = Some(k);
+        let mut differs = false;
+        for j in 1..all.len() {
+            differs = differs || !same_set(first, all.get(j)?, rr.owner, rr.kind);
+        }
+        if differs {
+            count = count.saturating_add(1);
+        }
+    }
+    Some(count)
+}
+
+/// Whether two variants have the same records in a set. Both are in order.
+fn same_set(a: &Zone, b: &Zone, owner: &[u8], kind: u16) -> bool {
+    let (mut i, mut j) = (next_of(a, 0, owner, kind), next_of(b, 0, owner, kind));
+    for _ in 0..usize::MAX {
+        match (i, j) {
+            (Some(x), Some(y)) => {
+                match (a.get(x), b.get(y)) {
+                    (Some(r), Some(s)) if r.data == s.data => {}
+                    _ => return false,
+                }
+                i = next_of(a, x.saturating_add(1), owner, kind);
+                j = next_of(b, y.saturating_add(1), owner, kind);
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The place of the next record of a set from `from` on.
+fn next_of(zone: &Zone, from: usize, owner: &[u8], kind: u16) -> Option<usize> {
+    for k in from..zone.len() {
+        let rr = zone.get(k)?;
+        if rr.kind == kind && rr.owner == owner {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Puts bytes at the end of a message: false if they don't fit.
+fn put(out: &mut [u8], at: &mut usize, bytes: &[u8]) -> bool {
+    for k in 0..bytes.len() {
+        let Some(to) = out.get_mut(*at) else { return false };
+        *to = bytes[k];
+        *at = at.saturating_add(1);
+    }
+    true
+}
+
+/// A message with one set and its signatures as its answer: its length. The records of the set are among those from `from` to `end`.
+fn message(zone: &Zone, from: usize, end: usize, kind: u16, out: &mut [u8]) -> Option<usize> {
+    let mut at: usize = 0;
+    let mut count: usize = 0;
+    if !put(out, &mut at, &[0, 0, 0x84, 0, 0, 0, 0, 0, 0, 0, 0, 0]) {
+        return None;
+    }
+    for k in from..end {
+        let rr = zone.get(k)?;
+        let signs = rr.kind == TYPE_RRSIG && rr.data.get(..2) == Some(&kind.to_be_bytes());
+        if rr.kind != kind && !signs {
+            continue;
+        }
+        let long = ((rr.data.len() % 65536) as u16).to_be_bytes();
+        if !put(out, &mut at, rr.owner) || !put(out, &mut at, &rr.kind.to_be_bytes()) || !put(out, &mut at, &[0, 1])
+            || !put(out, &mut at, &rr.ttl.to_be_bytes()) || !put(out, &mut at, &long) || !put(out, &mut at, rr.data) {
+            return None;
+        }
+        count = count.saturating_add(1);
+    }
+    *out.get_mut(6)? = ((count >> 8) & 0xff) as u8;
+    *out.get_mut(7)? = (count & 0xff) as u8;
+    if count > 65535 { None } else { Some(at) }
+}
+
+/// Whether each set of a signed zone has a signature by one of its keys that is good now. False if not, and says which.
+fn is_signed(zone: &Zone, path: &[u8], now: u32) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some((apex, _)) = Name::read(zone.origin(), 0) else { return false };
+    let Ok(nodes) = zonesign::nodes(zone, &apex) else {
+        complain(&[path, b": its names can't be gone through"]);
+        return false;
+    };
+    let mut keys = [0u8; 65535];
+    let mut set = [0u8; 65535];
+    let Some(n) = message(zone, 0, zone.len(), TYPE_DNSKEY, &mut keys) else { return false };
+    let Some(keys) = keys.get(..n) else { return false };
+    for k in 0..nodes.len() {
+        let Some(node) = nodes.get(k) else { break };
+        let mut last: u16 = 0;
+        for j in node.first..node.end {
+            let Some(rr) = zone.get(j) else { break };
+            // A name's records are in the order of their types. At a delegation only two sets are the zone's own.
+            if rr.kind == TYPE_RRSIG || rr.kind == last || (node.cut && rr.kind != TYPE_DS && rr.kind != TYPE_NSEC) {
+                continue;
+            }
+            last = rr.kind;
+            let Some((owner, _)) = Name::read(rr.owner, 0) else { return false };
+            let good = match message(zone, node.first, node.end, rr.kind, &mut set) {
+                Some(n) => {
+                    let set = set.get(..n).unwrap_or(b"");
+                    dnssec::judge(set, Part::Answer, &owner, rr.kind, keys, &apex, None, now).good > 0
+                }
+                None => false,
+            };
+            if !good {
+                let name = named_set(rr.owner, rr.kind);
+                complain(&[path, b": ", name.as_slice(), b" has no signature that is good now"]);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The time since 1970, in seconds and nanoseconds.
+fn clock() -> (u64, u64)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return (0, 0);
+    }
+    (
+        u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]]),
+        u64::from_le_bytes([time[8], time[9], time[10], time[11], time[12], time[13], time[14], time[15]]),
+    )
+}
+
+/// Takes the right to replace a file. `None` if it can't, and says why.
+fn lock(path: &[u8]) -> Option<Lock>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    match Lock::take(path, b"zonevary") {
+        Ok(lock) => Some(lock),
+        Err(why) => {
+            complain(&[why.text(), path]);
+            None
+        }
+    }
+}
+
+pub fn run(m: &Matches<'_>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let (Some(origin), Some(file)) = (m.positional(ZONE), m.positional(FILE)) else { return 1 };
+    let (seconds, nanos) = clock();
+    let now = match m.value(AT) {
+        Some(text) => match dnswire::seconds_from_text(text) {
+            Some(now) => now,
+            None => return complain(&[b"not a time: ", text]),
+        },
+        None => (seconds % (1 << 32)) as u32,
+    };
+    let table = join(&[file, b".rules"]);
+    let Some(rules_text) = zonetool::read_file(table.as_slice()) else { return complain(&[table.as_slice(), b": it can't be read"]) };
+    let rules = match dnssites::read(rules_text.as_slice(), dnssites::ANY) {
+        Ok(rules) => rules,
+        Err(why) => return crate::bad_table(table.as_slice(), &why),
+    };
+    let mut names: Vec<&[u8]> = Vec::new();
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    let mut all: Vec<Zone> = Vec::new();
+    let mut signed = true;
+    for k in 0..rules.sites.len() {
+        let Some(site) = rules.sites.get(k) else { break };
+        let site = site.as_slice();
+        let path = join(&[file, b".", site]);
+        let path = path.as_slice();
+        let Some(text) = zonetool::read_file(path) else { return complain(&[path, b": it can't be read"]) };
+        let Some(zone) = zonetool::load_text(origin, text.as_slice(), path, BUDGET) else {
+            return complain(&[path, b": it can't be loaded: checkzone says why"]);
+        };
+        if next_of(&zone, 0, zone.origin(), TYPE_DNSKEY).is_none() {
+            signed = false;
+        } else if !is_signed(&zone, path, now) {
+            return 1;
+        }
+        if names.try_reserve(1).is_err() || names.push_within_capacity(site).is_err() || texts.try_reserve(1).is_err()
+            || texts.push_within_capacity(text).is_err() || all.try_reserve(1).is_err() || all.push_within_capacity(zone).is_err() {
+            return complain(&[b"no memory for ", path]);
+        }
+    }
+    let Some(differ) = together(&all, &names) else { return 1 };
+    let serial = match all.first() {
+        Some(zone) => match zonecopy::soa_of(zone) {
+            Some(soa) => soa.serial,
+            None => return complain(&[file, b": it has no SOA record"]),
+        },
+        None => return 1,
+    };
+    let (serial, differ, count) = (digits(serial as u64), digits(differ as u64), digits(all.len() as u64));
+    line(1, &[origin, b": ", count.text(), b" variants go together, serial ", serial.text(), b", sets that differ: ", differ.text(),
+        if signed { b"; all signatures are good" } else { b"; not signed" }]);
+    let Some(to) = m.value(OUT) else { return 0 };
+    // Every lock is taken before anything is written.
+    let ready = join(&[to, b".ready"]);
+    let to_table = join(&[to, b".rules"]);
+    let (Some(ready), Some(to_table)) = (lock(ready.as_slice()), lock(to_table.as_slice())) else { return 1 };
+    let mut locks: Vec<Lock> = Vec::new();
+    for k in 0..names.len() {
+        let path = join(&[to, b".", names[k]]);
+        let Some(lock) = lock(path.as_slice()) else { return 1 };
+        if locks.try_reserve(1).is_err() || locks.push_within_capacity(lock).is_err() {
+            return complain(&[b"no memory for ", path.as_slice()]);
+        }
+    }
+    let mut written = true;
+    for k in 0..locks.len() {
+        let (Some(lock), Some(text)) = (locks.get(k), texts.get(k)) else { break };
+        written = written && lock.replace(text.as_slice());
+    }
+    written = written && to_table.replace(rules_text.as_slice());
+    let (seconds, nanos) = (digits(seconds), digits(nanos));
+    let note = join(&[b"zonevary 1 ", serial.text(), b" ", seconds.text(), b".", nanos.text(), b"\n"]);
+    if !written || !ready.replace(note.as_slice()) {
+        return complain(&[to, b": not all of the set could be written, so authd keeps the one that it has"]);
+    }
+    line(1, &[b"in place: ", to, b".ready"]);
+    0
+}
