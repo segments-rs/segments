@@ -1,0 +1,3787 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The site over HTTP/3: one long-running process on one UDP socket, with QUIC version 1, TLS 1.3, HTTP/3 and QPACK
+//! (`//quic/server`, `//http3`) written in Rattle and no foreign code. It serves the document root as the HTTPS
+//! program does: GET and HEAD, the same path mapping (`static_path::map`) and `openat2` beneath the root, the same
+//! media types, dates, If-Modified-Since and security headers; other methods get 405.
+//!
+//! systemd binds the socket (`ListenDatagram=`, `Accept=no`) and passes it as fd 0 (`StandardInput=socket`), with
+//! the document root as the working directory, and the private key and certificate chain as open files from fd 3
+//! on (`OpenFile=`). One more, with `segment=SIZE`, says that the socket cuts what a `sendto` gives it into datagrams of that
+//! size, so up to 16 go in one call (docs/QUIC_SPEED.md, F6); and one more, with `worker=II/NN` and a secret, that this is one of
+//! several processes on the port, each with its own socket (F7): Linux gives it the datagrams that `//quic/steer` says are its. A last
+//! one, `turn=NUMBER drain=0`, is a page that whoever started this one may change (rexec/README.md): with `drain=1` the server tells its
+//! clients to go elsewhere (GOAWAY), answers what they still ask, and ends when the last has gone.
+//!
+//! The private key can stay with another process, `keyholderd` (`//tls/keyholderd`). Then the first of the open files, fd 3, is a
+//! connection to it, none of the others is a key, and this process asks for the signature of each handshake. If that connection ends, this
+//! process can't get another: it tells its clients to go elsewhere, and ends within seconds, with 1, so that whoever started it does so
+//! again with a new connection.
+//!
+//! Connections are those of `rattle_quic_echo`: a table of 1,024 on the heap, found through an index
+//! from connection ID (`quic_conns`) and timed by a heap of deadlines, so a datagram's work is its own connection's
+//! and the timers that are due, never a visit to every connection (docs/QUIC_SCALE.md, S1). Found by connection ID,
+//! the stateless screen in front (Version Negotiation, Retry once more than half are in use, Stateless Reset), the
+//! anti-amplification limit kept by each connection and proved in `quic_server`, and clients followed when they move.
+//!
+//! Each connection opens its control stream (SETTINGS: no dynamic table) once the handshake completes, reads the
+//! client's control and QPACK streams (`http3::Uni`), gathers each request stream to its end (at most 4 KiB, its head within
+//! ten seconds) and answers it: the HEADERS frame, then the file's bytes in one DATA frame. Files of up to 1 MB are kept in memory, 256 MB
+//! in all (`//http/filecache`), and sent from there with no copy for each client; lost bytes are taken from there again
+//! (docs/QUIC_MEMORY.md, M1). A larger one is read by `pread64` when each part is to go, and again if it is lost
+//! (docs/QUIC_SPEED.md, F2). The headers aren't kept either: they are written again from what they depend on (`//http3/head`;
+//! docs/QUIC_MEMORY.md, M2), but for a redirect's and a twin's, which stay in the stream's ring. A client never gets mixed
+//! bytes: what is in memory stays as it was, and a file that changes while it is read ends its stream with an error. A protocol error
+//! closes the connection with its HTTP/3 code.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): `recvfrom`, `sendto`, `write` to fd 2 only, the
+//! receive timeout, `openat2`, `fstat`, `pread64` and `close` for the files and the credentials, `clock_gettime`,
+//! `getrandom`, and the heap's own work. It may not panic, spawn, or make any other call. And it receives, sends and
+//! sets the timeout only on fd 0, its socket, and on fd 3 (`specs.OnSocket`, after each of its calls).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use hpack::Fields;
+use http3::{control_stream, goaway, request, request_head, Uni, H3_CLOSED_CRITICAL_STREAM, H3_EXCESSIVE_LOAD, H3_INTERNAL_ERROR, H3_REQUEST_CANCELLED,
+    H3_NO_ERROR, H3_REQUEST_INCOMPLETE, H3_REQUEST_REJECTED, H3_STREAM_CREATION_ERROR};
+use content_encoding::{choose, container_of, is_dictionary, may_vary, PAGE_VARY, TABLE, VARY};
+use http_cache::{matches, policy, policy_unchanged, tag};
+use http_range::{choose as part_asked, content_range, Answer, TEXT};
+use http_date::{format, parse};
+use log_visitor::{append, append_target};
+use p256::public_key;
+use canonical_link::{canonical, is_page, page_links, page_of, twin_of, wants_markdown, HEAD_MOST};
+use tls_keyholder::{leaf, request as signing, signature, Kind, ANSWER_MOST, REQUEST_MOST as SIGNING_MOST};
+use quic_steer::{is_for, mark, own, WORKERS_MOST};
+use settings::{Next, Settings};
+use static_path::map;
+use web_settings::names;
+use host_route::{bare, check, folder, kept, leaves, respelled, sent, site, unslashed, NAME, SITES_MOST};
+use http3_head::{plain, Head};
+use quic_server::screen::{admit, reply, reset_token, stateless_reset};
+use quic_server::tickets::Tickets;
+use quic_server::{Conn, Flights, Piece, Rings, CID_LEN, PIECE, EVENT_MIGRATED, EVENT_REVERTED, PATH_OTHER, PATH_PORT, PATH_SAME};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+ghost { from native.List use get_elem? };
+
+const SOCKET: u32 = 0;
+/// A connection to the program that has the private key, if there is one: the first of the files that the service opens.
+const KEYHOLDER: u32 = 3;
+/// How many seconds that program has for an answer. Everything waits for it, so it isn't long.
+const SIGNING: u8 = 1;
+/// How long the clients have to go elsewhere, in microseconds, once that connection is lost.
+const LOST_US: u64 = 5_000_000;
+/// The longest rules for other host names taken (`//http/route`), as the HTTPS program's.
+const RULES_MOST: usize = 1024;
+/// The longest `Link` value: `//http/link`'s longest URL and what goes around it.
+const LINK_MOST: usize = 512;
+/// The longest `Location`: `https://`, a host name and a target, as `//http/route` bounds them.
+const LOCATION_MOST: usize = 1024;
+const LOG: u32 = 2;
+/// Connections at most (docs/QUIC_SCALE.md, S5). The table's room is reserved at the start but its slots are
+/// filled CHUNK at a time, when the free ones run out, so its memory follows the most connections there have been:
+/// about 2 KB each, and 8.4 KB more for as many as had something going on at once (docs/QUIC_MEMORY.md, M4).
+const CONN_MOST: usize = 250_000;
+/// Slots added to the table at a time, and at the start.
+const CHUNK: usize = 1024;
+/// Places in the connection-ID index (16 bytes each): each connection holds about five keys (at most KEYS of its own
+/// IDs and its admission key), so at CONN_MOST it is under a third full and searches stay short.
+const INDEX: usize = 1 << 22;
+/// Handshakes in progress at once: each connection holds one from its admission until its handshake is confirmed
+/// (docs/QUIC_SCALE.md, S3). Past half of them in use, new clients get a Retry first.
+const HS: usize = 256;
+/// Stream rings (12.5 KB each) lent to streams while they hold bytes (docs/QUIC_SCALE.md, S4): a request's stream
+/// until it is read, and the control and QPACK streams only while they have something in them. A response holds none, but for
+/// a head with a `Location` or a `Link` until it has arrived. Pages and their twins have a `Link`.
+const RINGS: usize = 2048;
+/// Responses on their way at once (docs/QUIC_MEMORY.md, M2): how far each has gone and what was lost (0.6 KB), and what
+/// its head is written from (0.3 KB). With none free a request waits in its buffer.
+const BODIES: usize = 20_000;
+/// Room for a head: `//http3/head`'s longest field section, and the headers of its HEADERS and DATA frames.
+const HEAD_ROOM: usize = http3_head::HEAD_MOST + 16;
+/// Datagrams from connections in the middle of a response (their acknowledgments, nearly all) held aside, HELD at
+/// most, and worked on HELD_TURN at a time between looks at the socket. A download has a whole window of them on the
+/// way: left in the socket's queue, another visitor's request waited behind every download's.
+const HELD: usize = 4096;
+const HELD_TURN: usize = 8;
+const HELD_MOST: usize = 256;
+/// Admission under load (docs/QUIC_SCALE.md, S7). Handshakes in progress from one source prefix (a /24 for IPv4,
+/// a /56 for IPv6) at most, counted in PREFIXES counters by keyed hash: two prefixes that share a counter share
+/// the limit, and no client can aim at another's.
+const PREFIX_MOST: u16 = 32;
+const PREFIXES: usize = 65536;
+/// The time handshakes may take: a leaky bucket that drains at HS_SHARE_NUM / HS_SHARE_DEN of wall time (60%), so
+/// connections already open keep the rest of the core. Past HS_BURST microseconds in it, new clients get a Retry;
+/// past twice that, those that came back from one are dropped (and send their Initial again later).
+const HS_SHARE_NUM: u64 = 3;
+const HS_SHARE_DEN: u64 = 5;
+const HS_BURST: u64 = 200_000;
+/// Flights (0.6 KB each): where a connection's Application Data packets in flight are recorded, lent while it has
+/// any outstanding (docs/QUIC_SCALE.md, S5b). An idle connection holds none. As many as responses, so that every client
+/// that waits for a small one can have it on its way (docs/QUIC_MEMORY.md, M3).
+const FLIGHTS: usize = 20_000;
+/// Wide directories (12 KB each), lent to connections with more than about 240 packets in flight. With none free they go
+/// on with that many.
+const WIDES: usize = 1024;
+/// The records, 16 packets in each (0.9 KB), lent as a connection's flight grows (docs/QUIC_SPEED.md, F1): enough for
+/// every flight's first, a second for the quarter that begin near one's end, and the sixth that `take_chunk` keeps back.
+const RECORDS: usize = 30_720;
+/// Request buffers (4 KB each), lent to a request while its head arrives, until it is answered (S4).
+const REQ_BUFS: usize = 1024;
+/// How long after its first bytes a request's head must be whole, in microseconds, as in the HTTPS program (`DEADLINE`): so
+/// nobody keeps a buffer with half a request.
+const REQUEST_US: u64 = 10_000_000;
+/// How long a stream may hold a buffer of the pool (`quic_server::Ring`). Only a request or a short answer of which a
+/// part is missing holds one, which a lost packet explains for a second or two. A client that leaves it so longer is
+/// disconnected.
+const RING_US: u64 = 30_000_000;
+/// While fewer than SCARCE places for a response are free, one keeps its place only if at least MOVED_LEAST bytes of it,
+/// or all that is left, arrive in each STALL_US. While there are more, a client may take as long as it likes, as one
+/// does that plays a film and has paused it.
+const STALL_US: u64 = 30_000_000;
+const MOVED_LEAST: u64 = 16384;
+const SCARCE: usize = BODIES / 4;
+/// Files in memory: how many at most, their bytes in all, and the largest one kept; larger ones are read when they are to go.
+/// On enodia 15,436 files of up to 1 MB have 163 MB (docs/QUIC_MEMORY.md).
+const FILES: usize = 32768;
+const FILES_INDEX: usize = 65536;
+const FILES_BYTES: u64 = 256 << 20;
+const FILE_MOST: u64 = 1 << 20;
+/// A file changed less than this many seconds ago isn't kept yet: a second change could leave the same time.
+const SETTLED: u64 = 2;
+/// The most files dropped to make room for one; if that isn't enough, it isn't kept this time.
+const DROPS: usize = 64;
+/// A connection's own IDs the index holds for it: its live ones (four) and retired ones until they're purged.
+const KEYS: usize = 8;
+const RECEIVE_MOST: usize = 2048;
+/// The longest socket address kept: sockaddr_in6.
+const PEER_MOST: usize = 28;
+const SOL_SOCKET: u32 = 1;
+/// recvfrom's flag: return at once if nothing is waiting.
+const MSG_DONTWAIT: u32 = 0x40;
+/// sendto's flag: no signal if the other side is gone.
+const MSG_NOSIGNAL: u32 = 0x4000;
+/// Datagrams taken at a time, before any is worked on.
+const BATCH: usize = 16;
+const SO_RCVTIMEO: u32 = 20;
+const CREDENTIAL_FIRST: u32 = 3;
+const CREDENTIAL_END: u32 = 9;
+const KEY_MOST: usize = 256;
+const CHAIN_MOST: usize = 8192;
+/// The longest wait for a datagram, in microseconds.
+const WAIT_MOST: u64 = 100_000;
+/// A deadline this near, in microseconds, isn't slept for: the kernel would wake the program 1 to 2 ms late.
+const SOON: u64 = 200;
+const AT_FDCWD: u32 = 4294967196;
+/// No descriptor: `openat2` refuses it, so nothing is found beneath it.
+const NO_FOLDER: u32 = 4294967295;
+const PATH_LIMIT: usize = 1024;
+/// The longest request stream gathered, the requests at once, and the client's unidirectional streams.
+const REQUEST_MOST: usize = 4096;
+/// The longest line of the access log: all the fields a request can decode to (16,384 bytes), and the rest.
+const LINE_MOST: usize = 16784;
+const REQS: usize = 8;
+const UNIS: usize = 4;
+/// The page `turn=NUMBER drain=0` and a newline: its length, and where its parts are.
+const PAGE: usize = 30;
+const PAGE_TURN: usize = 5;
+const PAGE_DRAIN: usize = 28;
+/// How often it is read, if no new client comes.
+const LOOK_US: u64 = 250_000;
+/// The time a client has between being told to go and the end of its connection, once it asks nothing more: enough for what it
+/// asked before it was told.
+const GONE_US: u64 = 1_000_000;
+/// The control stream: the first that a server opens, and the only one that this one does.
+const CONTROL: u64 = 3;
+/// The first GOAWAY's stream: the last there can be, so all that a client still asks is answered (RFC 9114 section 5.2).
+const ANY_REQUEST: u64 = 0x3fff_ffff_ffff_fffc;
+
+mod heap_slots {
+    /// A request stream: its bytes until its end, then the response until all of it has arrived.
+    #[derive(Clone, Copy, Drop)]
+    pub struct Req {
+        pub used: bool,
+        pub id: u64,
+        /// When its first bytes came, and whether what has come is only a part of its head: then REQUEST_US counts. One that
+        /// waits for a place among the responses has all the time it needs.
+        pub since: u64,
+        pub partial: bool,
+        /// Its buffer in the pool (`ReqBufs`), or NOWHERE: from its first bytes until it is answered.
+        pub buf: u32,
+        /// Its response in the pool (`Files.sends`), or NOWHERE: from its answer until all of it has arrived.
+        pub send: u32,
+        pub len: usize,
+        pub fin: bool,
+        pub answered: bool,
+        pub sending: bool,
+        /// The response is longer than one piece, so what the client sends meanwhile may wait for others (`to_hold`).
+        pub long: bool,
+        /// While it sends: since when `left` bytes of the response hadn't arrived (`stalled`).
+        pub moved: u64,
+        pub left: u64,
+    }
+
+    /// A response on its way, marked with its connection's serial and its stream (`owner` 0: free). Its bytes are the head's
+    /// and then the file's, and neither is kept: what is to go is written from `head`, and read from the file, each
+    /// time (docs/QUIC_MEMORY.md, M2).
+    #[derive(Clone, Copy, Drop)]
+    pub struct Send {
+        pub owner: u64,
+        pub id: u64,
+        pub head: http3_head::Head,
+        /// The length of the head; 0 if it went through the stream's ring.
+        pub head_len: usize,
+        pub has_file: bool,
+        pub file: u32,
+        /// `file` is an entry of the files in memory (`Files`), held until all of it has arrived, and not a descriptor.
+        pub cached: bool,
+        /// The place in `file` of the body's first byte.
+        pub start: u64,
+        /// The file's size and modification time when it was opened: if they change, what was sent is of another file.
+        pub mark: [u64; 3],
+    }
+
+    /// A connection: the client's address, its QUIC state, and its HTTP/3 streams.
+    #[derive(Drop)]
+    pub struct Slot {
+        pub live: bool,
+        pub peer: [u8; 28],
+        pub peer_len: usize,
+        /// The address before the client moved, to go back to if the new path fails validation.
+        pub before: [u8; 28],
+        pub before_len: usize,
+        pub conn: quic_server::Conn,
+        pub control: bool,
+        /// How far the farewell is (`leave`): 0, nothing said; 1, told to go; 2, told which requests were the last. And since when.
+        pub gone: u8,
+        pub gone_at: u64,
+        pub unis: [http3::Uni; 4],
+        pub uni_ids: [u64; 4],
+        pub uni_used: [bool; 4],
+        pub reqs: [Req; 8],
+        pub names: Names,
+        /// The size of datagrams that may go several to a `sendto` (`Credentials`), or 0: one at a time.
+        pub segment: usize,
+        /// Which of the pool's handshakes it holds, or NOWHERE.
+        pub hs: u32,
+        /// A request wanted a buffer and the pool had none: try again shortly.
+        pub buf_wait: bool,
+        /// Its source prefix's counter, while its handshake is in progress (`counted`).
+        pub prefix: u32,
+        pub counted: bool,
+    }
+
+    /// The keys a connection has in the index: its own connection IDs, and its admission key (the ID the client chose,
+    /// then its address).
+    #[derive(Clone, Copy, Drop)]
+    pub struct Names {
+        pub keys: [[u8; 8]; 8],
+        pub key_n: usize,
+        pub adm: [u8; 48],
+        pub adm_len: usize,
+    }
+
+    /// A connection of the table: while something is going on, only where its `Slot` is; and at rest, what is left of it, a
+    /// quarter of a `Slot`'s size (docs/QUIC_MEMORY.md, M4).
+    #[derive(Drop)]
+    pub struct Client {
+        pub live: bool,
+        /// Which of the table's slots it has, or NOWHERE: it is at rest, or not live.
+        pub at: u32,
+        pub rest: Option<quic_server::rest::Rest>,
+        pub peer: [u8; 28],
+        pub peer_len: u8,
+        pub before: [u8; 28],
+        pub before_len: u8,
+        pub control: bool,
+        pub unis: [Option<http3::UniRest>; 4],
+        pub uni_ids: [u64; 4],
+        pub uni_used: [bool; 4],
+        pub names: Names,
+    }
+
+    /// The table: a `Client` for each connection, by its number, and the slots of those that something is going on with,
+    /// with the free ones (`free[..free_n]`). `blank` and `blank_uni` are what a connection at rest is woken with.
+    #[derive(Drop)]
+    pub struct Table {
+        pub clients: Vec<Client>,
+        pub slots: Vec<Slot>,
+        pub free: Vec<u32>,
+        pub free_n: usize,
+        pub blank: quic_server::Conn,
+        pub blank_uni: http3::Uni,
+    }
+
+    /// A request's bytes until it is answered, marked with its connection's serial and its stream.
+    #[derive(Clone, Copy, Drop)]
+    pub struct ReqBuf {
+        pub owner: u64,
+        pub id: u64,
+        pub bytes: [u8; 4096],
+    }
+
+    /// The pool of request buffers, lent for the length of a call, and the free ones (`free[..free_n]`).
+    #[derive(Drop)]
+    pub struct ReqBufs<'a> {
+        pub buf: &'a mut [ReqBuf],
+        pub free: &'a mut [u32],
+        pub free_n: usize,
+    }
+
+    /// Files in memory (docs/QUIC_MEMORY.md, M1): the book of them (`//http/filecache`), the bytes of each, the index from
+    /// a file's key, the free entries, where the next one to drop is looked for, and the bytes held in all.
+    #[derive(Drop)]
+    pub struct Files {
+        pub entries: Vec<file_cache::Entry>,
+        pub bytes: Vec<Vec<u8>>,
+        pub index: Vec<quic_conns::Entry>,
+        pub sip: [u8; 16],
+        pub free: Vec<u32>,
+        pub free_n: usize,
+        pub hand: usize,
+        /// Entries from here on have never been used, so the search for one to drop ends here.
+        pub top: usize,
+        pub total: u64,
+        /// The responses on their way, and the free ones.
+        pub sends: Vec<Send>,
+        pub send_free: Vec<u32>,
+        pub send_free_n: usize,
+    }
+
+    /// Access-log lines gathered between waits, written to fd 2 in one call when full or before the program waits
+    /// (docs/QUIC_SCALE.md, S6a).
+    #[derive(Clone, Copy, Drop)]
+    pub struct LogBuf {
+        pub bytes: [u8; 32768],
+        pub len: usize,
+    }
+
+    /// A datagram held aside, and who sent it.
+    #[derive(Clone, Copy, Drop)]
+    pub struct Held {
+        pub len: usize,
+        pub from_len: usize,
+        pub from: [u8; 28],
+        pub bytes: [u8; 256],
+    }
+
+    /// What finds and times the connections: the index from connection ID, the heap of deadlines (`heap`, `pos`
+    /// and `at`, as `quic_conns::Timers` keeps them), the free slots, and how many are live.
+    #[derive(Drop)]
+    pub struct Book {
+        pub index: Vec<quic_conns::Entry>,
+        pub sip: [u8; 16],
+        /// Whether the connection to the program with the key is lost, or an answer didn't come in time.
+        pub lost: bool,
+        pub heap: Vec<u32>,
+        pub pos: Vec<u32>,
+        pub at: Vec<u64>,
+        pub timers: quic_conns::Timers,
+        pub free: Vec<u32>,
+        pub free_n: usize,
+        pub live: usize,
+        /// The handshake pool: HS of them, then one spare that no connection ever holds, passed for those that
+        /// hold none (they never touch it); and the free ones.
+        pub hs: Vec<quic_server::Handshake>,
+        pub hs_free: Vec<u32>,
+        pub hs_free_n: usize,
+        /// The stream rings, and the free ones.
+        pub rings: Vec<quic_server::Ring>,
+        pub ring_free: Vec<u32>,
+        pub ring_free_n: usize,
+        /// The state of files being sent, and the free ones.
+        pub bodies: Vec<quic_body::Body>,
+        pub body_free: Vec<u32>,
+        pub body_free_n: usize,
+        /// The request buffers, and the free ones.
+        pub reqbufs: Vec<ReqBuf>,
+        pub rb_free: Vec<u32>,
+        pub rb_free_n: usize,
+        /// The flights, and the free ones.
+        pub flights: Vec<quic_server::Flight>,
+        pub fl_free: Vec<u32>,
+        pub fl_free_n: usize,
+        /// The wide directories, and the free ones.
+        pub wides: Vec<quic_server::Wide>,
+        pub wd_free: Vec<u32>,
+        pub wd_free_n: usize,
+        /// The flights' records, and the free ones.
+        pub records: Vec<quic_recovery::Records>,
+        pub rec_free: Vec<u32>,
+        pub rec_free_n: usize,
+        pub logbuf: LogBuf,
+        pub files: Files,
+        /// The datagrams held aside: a queue round `held`, its first at `held_at`, `held_n` of them.
+        pub held: Vec<Held>,
+        pub held_at: usize,
+        pub held_n: usize,
+        /// Handshakes in progress per source prefix, and the handshake bucket: microseconds in it, and when it last
+        /// drained.
+        pub prefix_n: Vec<u16>,
+        pub hs_spent: u64,
+        pub hs_at: u64,
+    }
+}
+
+use heap_slots::{Book, Client, Files, Held, LogBuf, Names, Req, ReqBuf, ReqBufs, Send, Slot, Table};
+
+fn word(bytes: &[u8], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Microseconds on the monotonic clock, or zero if Linux refuses.
+fn monotonic_us() -> u64
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = word(&time, 0, 8);
+    let nanos = word(&time, 8, 8);
+    if seconds > (1 << 40) || nanos >= 1_000_000_000 {
+        return 0;
+    }
+    seconds * 1_000_000 + nanos / 1000
+}
+
+/// A line on fd 2.
+fn log(line: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(LOG, line);
+}
+
+/// Reads a whole regular file of at most `buf.len()` bytes by `pread64`.
+fn slurp(fd: u32, buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return None;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > buf.len() as u64 {
+        return None;
+    }
+    let size = size as usize;
+    let mut got = 0;
+    while got < size {
+        let n = sys::pread64(fd, &mut buf[got..size], got);
+        if n <= 0 || n as usize > size - got {
+            return None;
+        }
+        got += n as usize;
+    }
+    Some(size)
+}
+
+/// Where `needle` first occurs in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i + length needle.now ≤ length hay.now | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let mut same = true;
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false;
+            }
+        }
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1.
+fn private_key(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    find(der, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])?;
+    let at = find(der, &[0x02, 0x01, 0x01, 0x04, 0x20])?;
+    if at + 5 + 32 > der.len() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = der[at + 5 + i];
+    }
+    Some(key)
+}
+
+#[derive(Drop)]
+struct Credentials {
+    key: [u8; 32],
+    /// Whether another program has the key, and what it knows it as.
+    apart: bool,
+    key_id: [u8; 32],
+    chain: [u8; CHAIN_MOST],
+    chain_len: usize,
+    /// Rules for other host names, from an open file whose text starts `canonical=`, or nothing; and where the
+    /// canonical name ends in them.
+    rules: [u8; RULES_MOST],
+    rules_len: usize,
+    name_end: usize,
+    /// The folders of the websites that `site` lines give other names, open, or `NO_FOLDER`.
+    sites: [u32; SITES_MOST],
+    /// The socket cuts what one `sendto` gives it into datagrams of this size (its UDP_SEGMENT option), as an open file
+    /// whose text is `segment=SIZE` says; 0 without one.
+    segment: usize,
+    /// Which of how many processes on the port this is, and the secret they share, from an open file; one of one without it.
+    worker: u8,
+    workers: u8,
+    /// How many of them get new clients, as one release's do, and this one's number among those. The rest are an older release's or
+    /// a newer one's.
+    peers: u8,
+    peer: u8,
+    shared: bool,
+    secret: [u8; 32],
+    /// The page, or 0 without one; the turn it had when last read; and whether it says to leave.
+    page: u32,
+    turn: [u8; 16],
+    leaving: bool,
+}
+
+/// Two decimal digits of `text` at `at`, or 255.
+fn two(text: &[u8], at: usize) -> u8
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if at >= text.len() || text.len() - at < 2 {
+        return 255;
+    }
+    let a = text[at];
+    let b = text[at + 1];
+    if a < b'0' || a > b'9' || b < b'0' || b > b'9' {
+        return 255;
+    }
+    (a - b'0') * 10 + (b - b'0')
+}
+
+/// Reads `worker=II/NN`, a line end and 32 secret bytes (`deploy/segments-rs/h3-workers.py`), or `worker=II/NN/PP` with how many
+/// of the NN a release has (rexecd): false for anything else.
+fn worker_from(c: &mut Credentials, text: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if text.len() != 45 && text.len() != 48 || !same(&text[..7], b"worker=") || text[9] != b'/' {
+        return false;
+    }
+    let releases = text.len() == 48;
+    if releases && (text[12] != b'/' || text[15] != b'\n') || !releases && text[12] != b'\n' {
+        return false;
+    }
+    let i = two(text, 7);
+    let n = two(text, 10);
+    let peers = if releases { two(text, 13) } else { n };
+    if n > WORKERS_MOST || i >= n || peers == 0 {
+        return false;
+    }
+    if n % peers != 0 {
+        return false;
+    }
+    c.worker = i;
+    c.workers = n;
+    c.peers = peers;
+    c.peer = i % peers;
+    c.shared = true;
+    let from = text.len() - 32;
+    for k in 0..32 {
+        if from + k < text.len() {
+            c.secret[k] = text[from + k];
+        }
+    }
+    true
+}
+
+/// The size in `segment=SIZE` and a newline, from 1200 to 1472, or 0 if `text` isn't that.
+fn segment_of(text: &[u8]) -> usize
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if text.len() != 13 || !same(&text[..8], b"segment=") || text[12] != b'\n' {
+        return 0;
+    }
+    let mut size: usize = 0;
+    for i in 8..12 {
+        if text[i] < b'0' || text[i] > b'9' {
+            return 0;
+        }
+        size = size.saturating_mul(10).saturating_add((text[i] - b'0') as usize);
+    }
+    if size < 1200 || size > 1472 { 0 } else { size }
+}
+
+/// Takes the program's settings as rexecd gives them, an `re.qed.servers.v1.Http3Settings`: the site's names, if no file said them
+/// before. False if anything in them isn't as it has to be.
+fn take_settings(c: &mut Credentials, text: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let Some(mut settings) = Settings::new(text, b"re.qed.servers.v1.Http3Settings") else {
+        return false;
+    };
+    let mut next = settings.next();
+    if let Next::Open(b"names") = next {
+        if c.rules_len != 0 {
+            return false;
+        }
+        let Some((n, end)) = names(&mut settings, &mut c.rules) else {
+            return false;
+        };
+        c.rules_len = n;
+        c.name_end = end;
+        next = settings.next();
+    }
+    match next {
+        Next::End => true,
+        _ => false,
+    }
+}
+
+/// Finds the key and the chain among the open files; refuses unless the key's public key is in the chain. If fd 3 is a connection to the
+/// program with the key, it refuses a key among the files.
+fn credentials(c: &mut Credentials) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut have_key = false;
+    let mut have_chain = false;
+    let mut file = [0u8; CHAIN_MOST];
+    for fd in CREDENTIAL_FIRST..CREDENTIAL_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n <= CHAIN_MOST && n > 0 {
+                match private_key(&file[..n]) {
+                    Some(k) => {
+                        c.key = k;
+                        have_key = true;
+                    }
+                    None => {
+                        if file[0] == 0x30 {
+                            for i in 0..n {
+                                c.chain[i] = file[i];
+                            }
+                            c.chain_len = n;
+                            have_chain = true;
+                        } else if file[0] == b'[' {
+                            if !take_settings(c, &file[..n]) {
+                                return false;
+                            }
+                        } else if file[0] == b'c' {
+                            // The rules for other host names. A server told to redirect, but not how, doesn't start.
+                            if n > RULES_MOST || c.rules_len != 0 {
+                                return false;
+                            }
+                            match check(&file[..n]) {
+                                Some(end) => c.name_end = end,
+                                None => return false,
+                            }
+                            for i in 0..n {
+                                if i < RULES_MOST {
+                                    c.rules[i] = file[i];
+                                }
+                            }
+                            c.rules_len = n;
+                        } else if file[0] == b's' {
+                            // A server told that its socket cuts datagrams, but not to what size, doesn't start.
+                            c.segment = segment_of(&file[..n]);
+                            if c.segment == 0 {
+                                return false;
+                            }
+                        } else if file[0] == b'w' {
+                            // One of several that doesn't know which would answer for the others: it doesn't start.
+                            if !worker_from(c, &file[..n]) {
+                                return false;
+                            }
+                        } else if file[0] == b't' {
+                            if n != PAGE {
+                                return false;
+                            }
+                            c.page = fd;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    c.apart = is_socket(KEYHOLDER);
+    if have_key == c.apart || !have_chain || c.chain_len > CHAIN_MOST {
+        return false;
+    }
+    if c.apart {
+        let Some(l) = leaf(&c.chain[..c.chain_len]) else {
+            return false;
+        };
+        c.key_id = l.id;
+        let timeout = [SIGNING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        return matches!(l.kind, Kind::P256)
+            && sys::setsockopt_rcvtimeo(KEYHOLDER, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16) == 0;
+    }
+    match public_key(&c.key) {
+        Some(public) => find(&c.chain[..c.chain_len], &public).is_some(),
+        None => false,
+    }
+}
+
+/// Whether a descriptor is a socket.
+fn is_socket(fd: u32) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    sys::fstat(fd, &mut stat) == 0 && word(&stat, 24, 4) & 0xf000 == 0xc000
+}
+
+/// Gets the signature that a connection's handshake waits for, if it does, and goes on with it. Without one the connection closes. False if
+/// nothing came from the program with the key: a later answer would be for this handshake, so its connection is of no more use.
+fn certify(conn: &mut Conn, hs: &mut quic_server::Handshake, c: &Credentials, now: u64, lost: bool) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(text) = conn.unsigned(hs) else {
+        return true;
+    };
+    let mut answer = [0u8; ANSWER_MOST];
+    let mut got = 0;
+    if !lost {
+        let mut asking = [0u8; SIGNING_MOST];
+        let n = signing(&mut asking, &c.key_id, &text);
+        if sys::sendto(KEYHOLDER, &asking[..n], MSG_DONTWAIT | MSG_NOSIGNAL, None, 0) == n as isize {
+            let mut address = [0u8; 128];
+            let mut address_len = [128u8, 0, 0, 0];
+            let r = sys::recvfrom(KEYHOLDER, &mut answer, 0, &mut address, &mut address_len);
+            if r > 0 && r as usize <= answer.len() {
+                got = r as usize;
+            }
+        }
+    }
+    match signature(&answer[..got]) {
+        Some(s) => conn.signed(s, now, hs),
+        None => {
+            log(b"h3: no signature\n");
+            conn.signed(b"", now, hs);
+        }
+    }
+    got > 0
+}
+
+/// Reads the page, if there is one: whether its turn is another than before. Then other clients come to this process than did, so
+/// 0-RTT that another process took could come here once more.
+fn look(c: &mut Credentials) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if c.page == 0 {
+        return false;
+    }
+    let mut text = [0u8; PAGE];
+    let n = sys::pread64(c.page, &mut text, 0);
+    if n != PAGE as isize {
+        return false;
+    }
+    c.leaving = text[PAGE_DRAIN] == b'1';
+    let mut other = false;
+    for i in 0..16 {
+        if c.turn[i] != text[PAGE_TURN + i] {
+            c.turn[i] = text[PAGE_TURN + i];
+            other = true;
+        }
+    }
+    other
+}
+
+/// Sends one datagram to `peer`, or several that the socket cuts apart; a failure (the socket's buffer full, say) is a
+/// datagram lost, which QUIC mends.
+fn send_to(bytes: &[u8], peer: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.is_empty() || peer.len() > PEER_MOST {
+        return;
+    }
+    sys::sendto(SOCKET, bytes, 0, Some(peer), peer.len() as u32);
+}
+
+/// The most datagrams one `sendto` carries, and the room for them: Linux takes 45 of 1,452 bytes, and the work it saves
+/// is mostly saved by 16 (docs/QUIC_SPEED.md, F6).
+const GROUP: usize = 16;
+const GROUP_MOST: usize = (GROUP - 1) * 1472 + 1500;
+
+/// Sends `bytes` to the slot's client: one datagram, or several of `slot.segment` bytes and a last one no longer, which the
+/// socket cuts apart.
+fn send_group(slot: &Slot, bytes: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let len = if slot.peer_len > PEER_MOST { PEER_MOST } else { slot.peer_len };
+    send_to(bytes, &slot.peer[..len]);
+}
+
+/// A datagram of `n` bytes was put at `at` in `out`, after others of the group: where the next one goes. The group is sent
+/// if none can follow this one: only full datagrams can, since the socket cuts at every `slot.segment` bytes.
+fn gather(slot: &Slot, out: &[u8], at: usize, n: usize) -> usize
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if at > out.len() || n > out.len() - at {
+        return 0;
+    }
+    let end = at + n;
+    if n == slot.segment && out.len() - end >= 1500 {
+        return end;
+    }
+    send_group(slot, &out[..end]);
+    0
+}
+
+/// The most datagrams a connection sends before others have their turn.
+const TURN: usize = 64;
+
+/// Sends what the connection has to send now, to its client: at most TURN datagrams.
+fn flush(slot: &mut Slot, hs: &mut quic_server::Handshake, now: u64, rings: &mut Rings, fl: &mut Flights, files: &Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if slot.conn.body_need(rings, now).is_some() {
+        flush_files(slot, hs, now, rings, fl, files);
+        return;
+    }
+    let mut out = [0u8; GROUP_MOST];
+    let mut at: usize = 0;
+    let mut cut = true;
+    for _ in 0..TURN {
+        if at > GROUP_MOST - 1500 {
+            at = 0;
+        }
+        match slot.conn.datagram(&mut out[at..at + 1500], now, hs, rings, fl) {
+            Some(n) => at = gather(slot, &out, at, n),
+            None => {
+                cut = false;
+                break;
+            }
+        }
+    }
+    if at > 0 && at <= out.len() {
+        send_group(slot, &out[..at]);
+    }
+    if cut {
+        slot.conn.turn_over(now);
+    }
+}
+
+/// Reads the `buf.len()` bytes at `at` of response `i`'s file. False if they aren't there, or the file isn't the one that
+/// was opened any more: its size or modification time, looked at after reading, has changed.
+fn read_at(files: &Files, i: usize, at: u64, buf: &mut [u8]) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if i >= files.sends.len() || buf.is_empty() || at > 0x7fff_ffff_ffff_ffff {
+        return false;
+    }
+    let file = files.sends[i].file;
+    let mark = files.sends[i].mark;
+    let want = buf.len();
+    if files.sends[i].cached {
+        let i = file as usize;
+        let at = at as usize;
+        if i >= files.bytes.len() || at > files.bytes[i].len() || want > files.bytes[i].len() - at {
+            return false;
+        }
+        for j in 0..want {
+            if j < buf.len() && at + j < files.bytes[i].len() {
+                buf[j] = files.bytes[i][at + j];
+            }
+        }
+        return true;
+    }
+    let n = sys::pread64(file, buf, at as usize);
+    if n <= 0 || n as usize != want {
+        return false;
+    }
+    let mut stat = [0u8; 144];
+    if sys::fstat(file, &mut stat) != 0 {
+        return false;
+    }
+    let now = mark_of(&stat);
+    now[0] == mark[0] && now[1] == mark[1] && now[2] == mark[2]
+}
+
+/// Response `i`, if it is marked as `owner`'s stream `id`: the only way a stream reaches a response. Its contract says so,
+/// so the build fails if the check is dropped.
+fn owned_send(sends: &[Send], i: usize, owner: u64, id: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ i) × (elim (get_elem? sends.now i) [ Some x ↦ (x.owner ≡ owner) × (x.id ≡ id) | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if i < sends.len() && sends[i].owner == owner && sends[i].id == id { Some(i) } else { None }
+}
+
+/// The beginning of response `i` from `at` on, a place in its head: the rest of the head, written again from what it
+/// was written from (`http3_head::write`, whose contract says which bytes those are), and then the file's first bytes.
+fn read_head(files: &Files, i: usize, at: usize, buf: &mut [u8]) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if i >= files.sends.len() {
+        return false;
+    }
+    let mut out = [0u8; HEAD_ROOM];
+    let Some(n) = http3_head::write(&files.sends[i].head, b"", b"", &mut out) else { return false; };
+    if n != files.sends[i].head_len || n > HEAD_ROOM || at >= n {
+        return false;
+    }
+    let part = if n - at < buf.len() { n - at } else { buf.len() };
+    for k in 0..HEAD_ROOM {
+        if k < part && k < buf.len() && at + k < n {
+            buf[k] = out[at + k];
+        }
+    }
+    part == buf.len() || (files.sends[i].has_file && read_at(files, i, files.sends[i].start, &mut buf[part..]))
+}
+
+/// What tells one state of a file from another, in what `fstat` gave: its size, and its modification time in seconds and
+/// nanoseconds.
+fn mark_of(stat: &[u8; 144]) -> [u64; 3]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    [word_le(stat, 48, 8), word_le(stat, 88, 8), word_le(stat, 96, 8)]
+}
+
+/// `flush` while a stream sends a file: reads the parts that are to go, PIECE bytes at a time. Nothing of a file is kept
+/// after the call. Streams with files take turns, a piece each.
+fn flush_files(slot: &mut Slot, hs: &mut quic_server::Handshake, now: u64, rings: &mut Rings, fl: &mut Flights, files: &Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; GROUP_MOST];
+    let mut end: usize = 0;
+    let mut buf = [0u8; PIECE];
+    // What is at hand: `have` bytes of stream `id`'s file, from `at`: in `buf`, or in memory already, entry `held_at`
+    // from `start` on.
+    let mut held_at: usize = FILES;
+    let mut start: usize = 0;
+    let mut id: u64 = 0;
+    let mut at: u64 = 0;
+    let mut have: usize = 0;
+    let mut cut = true;
+    for _ in 0..TURN {
+        if let Some(n) = slot.conn.body_need(rings, now) {
+            let least = if n.len < slot.conn.size { n.len } else { slot.conn.size };
+            let past = n.offset.saturating_sub(at);
+            let held = n.id == id && n.offset >= at && past.saturating_add(least as u64) <= have as u64;
+            if !held {
+                let mut n = n;
+                if have > 0 {
+                    slot.conn.next_file(id);
+                    if let Some(m) = slot.conn.body_need(rings, now) {
+                        n = m;
+                    }
+                }
+                let want = if n.len < PIECE { n.len } else { PIECE };
+                let mut read = false;
+                for k in 0..REQS {
+                    if slot.reqs[k].used && slot.reqs[k].sending && slot.reqs[k].id == n.id {
+                        if let Some(i) = owned_send(files.sends.as_slice(), slot.reqs[k].send as usize, slot.conn.serial, n.id) {
+                            if i < files.sends.len() {
+                                let head = files.sends[i].head_len as u64;
+                                held_at = FILES;
+                                if n.offset < head {
+                                    read = read_head(files, i, n.offset as usize, &mut buf[..want]);
+                                } else {
+                                    let from = files.sends[i].start.saturating_add(n.offset - head);
+                                    if files.sends[i].cached {
+                                        held_at = files.sends[i].file as usize;
+                                        read = from <= FILE_MOST;
+                                        start = if read { from as usize } else { 0 };
+                                    } else {
+                                        read = read_at(files, i, from, &mut buf[..want]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                id = n.id;
+                at = n.offset;
+                have = if read { want } else { 0 };
+                if !read {
+                    // The file changed or can't be read: no mixed bytes, the client gets an error.
+                    log(b"h3: a file changed while it was sent\n");
+                    slot.conn.reset_stream(n.id, H3_INTERNAL_ERROR);
+                }
+            }
+        }
+        let have = if have > PIECE { PIECE } else { have };
+        let bytes: &[u8] = if held_at >= files.bytes.len() {
+            &buf[..have]
+        } else if start <= files.bytes[held_at].len() && have <= files.bytes[held_at].len() - start {
+            &files.bytes[held_at][start..start + have]
+        } else {
+            b""
+        };
+        let piece = Piece { id, offset: at, bytes };
+        if end > GROUP_MOST - 1500 {
+            end = 0;
+        }
+        match slot.conn.datagram_with(&mut out[end..end + 1500], now, hs, rings, fl, &piece) {
+            Some(n) => end = gather(slot, &out, end, n),
+            None => {
+                cut = false;
+                break;
+            }
+        }
+    }
+    if end > 0 && end <= out.len() {
+        send_group(slot, &out[..end]);
+    }
+    if cut {
+        slot.conn.turn_over(now);
+    }
+    if have > 0 {
+        slot.conn.next_file(id);
+    }
+}
+
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → linux.is_string bytes.now ≡ true }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Writes `n` in decimal to `out` at `at`.
+fn put_number(out: &mut [u8], at: usize, n: u64) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[19 - count] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        count += 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    put(out, at, &digits[20 - count..])
+}
+
+/// The media type of a path, by its extension (as the HTTPS program has it).
+fn media_type(path: &[u8]) -> &'static [u8]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut dot = path.len();
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            break;
+        }
+        if path[i] == b'.' {
+            dot = i;
+            break;
+        }
+    }
+    if dot == path.len() {
+        return b"application/octet-stream";
+    }
+    let ext = &path[dot + 1..];
+    if ext == b"html".as_slice() || ext == b"htm".as_slice() {
+        b"text/html; charset=utf-8"
+    } else if ext == b"css".as_slice() {
+        b"text/css; charset=utf-8"
+    } else if ext == b"js".as_slice() || ext == b"mjs".as_slice() {
+        b"text/javascript; charset=utf-8"
+    } else if ext == b"json".as_slice() {
+        b"application/json"
+    } else if ext == b"md".as_slice() {
+        b"text/markdown; charset=utf-8"
+    } else if ext == b"txt".as_slice() || ext == b"sh".as_slice() {
+        b"text/plain; charset=utf-8"
+    } else if ext == b"gz".as_slice() {
+        b"application/gzip"
+    } else if ext == b"svg".as_slice() {
+        b"image/svg+xml"
+    } else if ext == b"png".as_slice() {
+        b"image/png"
+    } else if ext == b"jpg".as_slice() || ext == b"jpeg".as_slice() {
+        b"image/jpeg"
+    } else if ext == b"webp".as_slice() {
+        b"image/webp"
+    } else if ext == b"ico".as_slice() {
+        b"image/x-icon"
+    } else if ext == b"woff2".as_slice() {
+        b"font/woff2"
+    } else if ext == b"mp3".as_slice() {
+        b"audio/mpeg"
+    } else if ext == b"xml".as_slice() {
+        b"application/xml"
+    } else if ext == b"pdf".as_slice() {
+        b"application/pdf"
+    } else if ext == b"wasm".as_slice() {
+        b"application/wasm"
+    } else {
+        b"application/octet-stream"
+    }
+}
+
+/// Seconds of a clock, or zero if Linux refuses or the clock is before 1970.
+fn seconds_of(time: &[u8]) -> u64
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let value = word_le(time, 0, 8);
+    if value >= 0x8000_0000_0000_0000 { 0 } else { value }
+}
+
+/// A little-endian value of `size` bytes at `at`.
+fn word_le(bytes: &[u8], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+fn realtime() -> u64
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    seconds_of(&time)
+}
+
+/// Writes the gathered access-log lines, if any.
+fn flush_log(lb: &mut LogBuf)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if lb.len > 0 && lb.len <= lb.bytes.len() {
+        sys::write(LOG, &lb.bytes[..lb.len]);
+    }
+    lb.len = 0;
+}
+
+/// Adds one line to the access log: status, method, the whole target, the body's size and who asked.
+fn access(lb: &mut LogBuf, status: u16, method: &[u8], target: &[u8], size: u64, referer: &[u8], agent: &[u8])
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; LINE_MOST];
+    let Some(at) = put(&mut line, 0, b"h3: ") else { return; };
+    let Some(at) = put_number(&mut line, at, status as u64) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, method) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = append_target(&mut line, at, target) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put_number(&mut line, at, size) else { return; };
+    let Some(at) = append(&mut line, at, referer, agent) else { return; };
+    let Some(end) = put(&mut line, at, b"\n") else { return; };
+    if end > line.len() {
+        return;
+    }
+    if lb.len > lb.bytes.len() || end > lb.bytes.len() - lb.len {
+        flush_log(lb);
+    }
+    if lb.len <= lb.bytes.len() && end <= lb.bytes.len() - lb.len {
+        for i in 0..end {
+            lb.bytes[lb.len + i] = line[i];
+        }
+        lb.len += end;
+    }
+}
+
+/// A file opened for a response: its descriptor, size and modification time.
+#[derive(Clone, Copy, Drop)]
+struct Opened {
+    file: u32,
+    size: u64,
+    modified: u64,
+    /// The nanoseconds of `modified`, for the entity tag.
+    nanos: u64,
+    mark: [u64; 3],
+    key: [u64; 6],
+    /// Whether the path named a folder without the `/` at its end, and this is the folder's page.
+    bare_folder: bool,
+}
+
+fn close_file(file: u32)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    unsafe {
+        sys::close(file);
+    }
+}
+
+/// The key of a file (`file_cache::Key`), from what `fstat` gave.
+fn key_of(stat: &[u8; 144]) -> [u64; 6]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let changed = word_le(stat, 104, 8).wrapping_mul(1_000_000_000).wrapping_add(word_le(stat, 112, 8));
+    [word_le(stat, 0, 8), word_le(stat, 8, 8), word_le(stat, 48, 8), word_le(stat, 88, 8), word_le(stat, 96, 8), changed]
+}
+
+/// The entry that has the file `key` in memory.
+fn find_file(files: &Files, key: &[u64; 6]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let mut found = [quic_conns::NOWHERE; quic_conns::CANDIDATES];
+    let n = quic_conns::candidates(files.index.as_slice(), &files.sip, &file_cache::key_bytes(key), &mut found);
+    for k in 0..quic_conns::CANDIDATES {
+        if k < n && file_cache::is(files.entries.as_slice(), found[k] as usize, key) {
+            return Some(found[k] as usize);
+        }
+    }
+    None
+}
+
+/// Drops entry `i` and its bytes, unless a response holds it (`file_cache::evict`).
+fn drop_file(files: &mut Files, i: usize)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if i >= files.entries.len() || i >= files.bytes.len() || i >= FILES {
+        return;
+    }
+    let key = files.entries[i].key;
+    if !file_cache::evict(files.entries.as_mut_slice(), i) {
+        return;
+    }
+    quic_conns::remove(files.index.as_mut_slice(), &files.sip, &file_cache::key_bytes(&key), i as u32);
+    files.total = files.total.saturating_sub(files.bytes[i].len() as u64);
+    files.bytes[i] = Vec::new();
+    if files.free_n < files.free.len() {
+        let n = files.free_n;
+        files.free[n] = i as u32;
+        files.free_n = n + 1;
+    }
+}
+
+/// The entry with the file `key`, open as `file`, held for one more response: found in memory, or read into it. None if
+/// it is too large, changed just now or while it was read, or there is no room.
+fn keep_file(files: &mut Files, file: u32, key: &[u64; 6]) -> Option<u32>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(i) = find_file(files, key) {
+        return if i < FILES && file_cache::hold(files.entries.as_mut_slice(), i) { Some(i as u32) } else { None };
+    }
+    let size = key[2];
+    if size == 0 || size > FILE_MOST || realtime() <= (key[5] / 1_000_000_000).saturating_add(SETTLED) {
+        return None;
+    }
+    for _ in 0..DROPS {
+        if files.free_n > 0 && files.total.saturating_add(size) <= FILES_BYTES {
+            break;
+        }
+        let top = if files.top < files.entries.len() { files.top } else { files.entries.len() };
+        // Twice round: the first time may only clear the marks of those asked for.
+        match file_cache::victim(&mut files.entries.as_mut_slice()[..top], &mut files.hand, top.saturating_mul(2).saturating_add(2)) {
+            Some(i) => drop_file(files, i),
+            None => return None,
+        }
+    }
+    if files.free_n == 0 || files.free_n > files.free.len() || files.total.saturating_add(size) > FILES_BYTES {
+        return None;
+    }
+    let size = size as usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    if bytes.try_reserve(size).is_err() {
+        return None;
+    }
+    let mut part = [0u8; PIECE];
+    // Each round reads something, and a file of FILE_MOST has 64 pieces.
+    for _ in 0..FILE_MOST as usize / PIECE + 1 {
+        let at = bytes.len();
+        if at < size {
+            let want = if size - at < PIECE { size - at } else { PIECE };
+            if sys::pread64(file, &mut part[..want], at) != want as isize {
+                return None;
+            }
+            for k in 0..PIECE {
+                if k < want && bytes.push_within_capacity(part[k]).is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut stat = [0u8; 144];
+    if bytes.len() != size || sys::fstat(file, &mut stat) != 0 || key_of(&stat).as_slice() != key.as_slice() {
+        return None;
+    }
+    let i = files.free[files.free_n - 1] as usize;
+    if i >= files.bytes.len() || i >= FILES || !file_cache::place(files.entries.as_mut_slice(), i, key) {
+        return None;
+    }
+    files.free_n -= 1;
+    if files.top <= i {
+        files.top = i + 1;
+    }
+    files.bytes[i] = bytes;
+    files.total = files.total.saturating_add(size as u64);
+    quic_conns::insert(files.index.as_mut_slice(), &files.sip, &file_cache::key_bytes(key), i as u32);
+    Some(i as u32)
+}
+
+/// A response is done with its file: an entry in memory is let go, a descriptor closed.
+fn done_with(file: u32, cached: bool, files: &mut Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if cached {
+        file_cache::let_go(files.entries.as_mut_slice(), file as usize);
+    } else {
+        close_file(file);
+    }
+}
+
+/// Adds `/index.html` after the first `n` bytes of `path`, a directory's path, leaving room for a NUL after it.
+fn append_index(path: &mut [u8], n: usize) -> Option<usize>
+    requires { n ≤ length path.old }
+    ensures { elim result [ Some m ↦ (m < length path.new) | None ↦ ⊤ ] }
+    ensures same { length path.new ≡ length path.old }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let index = b"/index.html";
+    if path.len() - n <= index.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < index.len() {
+        path[n + k] = index[k];
+        k += 1;
+    }
+    Some(n + index.len())
+}
+
+/// The status for a file that `openat2` didn't open: 503 if the process or the system has no descriptor or no memory left
+/// for it (EMFILE, ENFILE, ENOMEM), since the file may well be there; otherwise 404.
+fn not_opened(error: isize) -> u16
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if error == -24 || error == -23 || error == -12 { 503 } else { 404 }
+}
+
+/// Opens the regular file a request target names, beneath the document root, as the HTTPS program does (a
+/// directory gives its `index.html`), and gives its path's length in `path`. For anything else, the status to answer.
+fn open_target(root: u32, target: &[u8], path: &mut [u8]) -> Result<(Opened, usize), u16>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if path.len() < 2 {
+        return Err(404);
+    }
+    let last = path.len() - 1;
+    let Some(n) = map(target, &mut path[..last]) else { return Err(404); };
+    if n >= path.len() {
+        return Err(404);
+    }
+    path[n] = 0;
+    if !is_c_string(&path[..n + 1]) {
+        return Err(404);
+    }
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC; RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &path[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return Err(not_opened(file));
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    if sys::fstat(file, &mut stat) != 0 {
+        close_file(file);
+        return Err(404);
+    }
+    let kind = word_le(&stat, 24, 4) & 0xf000;
+    if kind == 0x8000 {
+        return Ok((Opened { file, size: word_le(&stat, 48, 8), modified: seconds_of(&stat[88..]), nanos: word_le(&stat, 96, 8), mark: mark_of(&stat), key: key_of(&stat), bare_folder: false }, n));
+    }
+    close_file(file);
+    if kind != 0x4000 {
+        return Err(404);
+    }
+    let Some(m) = append_index(path, n) else { return Err(404); };
+    path[m] = 0;
+    if !is_c_string(&path[..m + 1]) {
+        return Err(404);
+    }
+    let file = sys::openat2(root, &path[..m + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return Err(not_opened(file));
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    if sys::fstat(file, &mut stat) != 0 || word_le(&stat, 24, 4) & 0xf000 != 0x8000 {
+        close_file(file);
+        return Err(404);
+    }
+    Ok((Opened { file, size: word_le(&stat, 48, 8), modified: seconds_of(&stat[88..]), nanos: word_le(&stat, 96, 8), mark: mark_of(&stat), key: key_of(&stat), bare_folder: true }, m))
+}
+
+/// The client's streams: its control and QPACK streams read as they come, its request streams gathered to their
+/// ends. A protocol error closes the connection with its HTTP/3 code.
+/// Request buffer `b`, if it is marked as `owner`'s stream `id`: the only way a request reaches a buffer
+/// (docs/QUIC_SCALE.md, S5c). Its contract says so, so the build fails if the check is dropped.
+fn owned_req(buf: &[ReqBuf], b: usize, owner: u64, id: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ b) × (elim (get_elem? buf.now b) [ Some x ↦ (x.owner ≡ owner) × (x.id ≡ id) | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if b < buf.len() && buf[b].owner == owner && buf[b].id == id { Some(b) } else { None }
+}
+
+/// Request `k`'s buffer, taking one from the pool if it holds none. None if the pool is empty.
+fn take_req_buf(slot: &mut Slot, k: usize, rb: &mut ReqBufs) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if k >= REQS {
+        return None;
+    }
+    if let Some(b) = owned_req(&*rb.buf, slot.reqs[k].buf as usize, slot.conn.serial, slot.reqs[k].id) {
+        return Some(b);
+    }
+    if rb.free_n == 0 || rb.free_n > rb.free.len() {
+        return None;
+    }
+    let b = rb.free[rb.free_n - 1] as usize;
+    if b >= rb.buf.len() || b >= quic_conns::NOWHERE as usize || rb.buf[b].owner != 0 {
+        return None;
+    }
+    rb.free_n -= 1;
+    rb.buf[b].owner = slot.conn.serial;
+    rb.buf[b].id = slot.reqs[k].id;
+    slot.reqs[k].buf = b as u32;
+    owned_req(&*rb.buf, b, slot.conn.serial, slot.reqs[k].id)
+}
+
+/// Gives request `k`'s buffer back to the pool, if it holds its own.
+fn give_req_buf(slot: &mut Slot, k: usize, rb: &mut ReqBufs)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if k >= REQS {
+        return;
+    }
+    if let Some(b) = owned_req(&*rb.buf, slot.reqs[k].buf as usize, slot.conn.serial, slot.reqs[k].id) {
+        if b < rb.buf.len() && b < quic_conns::NOWHERE as usize {
+            rb.buf[b].owner = 0;
+            if rb.free_n < rb.free.len() {
+                let n = rb.free_n;
+                rb.free[n] = b as u32;
+                rb.free_n = n + 1;
+            }
+        }
+    }
+    slot.reqs[k].buf = quic_conns::NOWHERE;
+}
+
+fn streams(slot: &mut Slot, now: u64, rings: &mut Rings, rb: &mut ReqBufs)
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut tmp = [0u8; 2048];
+    for _ in 0..64 {
+        let id = match slot.conn.readable() {
+            Some(id) => id,
+            None => return,
+        };
+        if id & 2 != 0 {
+            let (n, fin) = slot.conn.read(id, &mut tmp, rings);
+            if n > tmp.len() {
+                return;
+            }
+            let mut k = UNIS;
+            for i in 0..UNIS {
+                if k == UNIS && slot.uni_used[i] && slot.uni_ids[i] == id {
+                    k = i;
+                }
+            }
+            if k == UNIS {
+                for i in 0..UNIS {
+                    if k == UNIS && !slot.uni_used[i] {
+                        k = i;
+                    }
+                }
+                if k < UNIS {
+                    slot.uni_used[k] = true;
+                    slot.uni_ids[k] = id;
+                    slot.unis[k] = Uni::new();
+                }
+            }
+            if k >= UNIS {
+                slot.conn.close(H3_STREAM_CREATION_ERROR, true, 0, now);
+                return;
+            }
+            if let Err(code) = slot.unis[k].feed(&tmp[..n]) {
+                slot.conn.close(code, true, 0, now);
+                return;
+            }
+            for i in 0..UNIS {
+                if i != k && slot.uni_used[i] && slot.unis[k].is_second(&slot.unis[i]) {
+                    slot.conn.close(H3_STREAM_CREATION_ERROR, true, 0, now);
+                    return;
+                }
+            }
+            if fin && slot.unis[k].is_critical() {
+                slot.conn.close(H3_CLOSED_CRITICAL_STREAM, true, 0, now);
+                return;
+            }
+        } else {
+            // What comes after a request was answered (a POST's body, the stream's end) is read and dropped: it must
+            // not start another request.
+            if slot.conn.is_answered(id) {
+                slot.conn.read(id, &mut tmp, rings);
+                continue;
+            }
+            let mut k = REQS;
+            for i in 0..REQS {
+                if k == REQS && slot.reqs[i].used && slot.reqs[i].id == id {
+                    k = i;
+                }
+            }
+            if k == REQS {
+                for i in 0..REQS {
+                    if k == REQS && !slot.reqs[i].used {
+                        k = i;
+                    }
+                }
+                if k < REQS {
+                    slot.reqs[k] = Req { used: true, id, since: now, partial: false, buf: quic_conns::NOWHERE, send: quic_conns::NOWHERE, len: 0, fin: false, answered: false, sending: false, long: false, moved: 0, left: 0 };
+                }
+            }
+            if k >= REQS {
+                slot.conn.close(H3_EXCESSIVE_LOAD, true, 0, now);
+                return;
+            }
+            // Its buffer first: with none to be had, its bytes wait in the stream until one is free.
+            let b = match take_req_buf(slot, k, rb) {
+                Some(b) => b,
+                None => {
+                    slot.buf_wait = true;
+                    return;
+                }
+            };
+            if b >= rb.buf.len() {
+                return;
+            }
+            let (n, fin) = slot.conn.read(id, &mut tmp, rings);
+            if n > tmp.len() {
+                return;
+            }
+            let r = &mut slot.reqs[k];
+            if r.len > REQUEST_MOST || n > REQUEST_MOST - r.len {
+                slot.conn.close(H3_EXCESSIVE_LOAD, true, 0, now);
+                return;
+            }
+            for i in 0..n {
+                rb.buf[b].bytes[r.len + i] = tmp[i];
+            }
+            r.len += n;
+            r.partial = false;
+            if fin {
+                r.fin = true;
+            }
+        }
+    }
+}
+
+/// The value of the field `name` among the first `count` fields, if any.
+fn value_of<'a>(fields: &'a Fields, count: usize, name: &[u8]) -> Option<&'a [u8]>
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    for i in 0..hpack::LIST_FIELDS {
+        if i < count {
+            if let Some((n, v)) = fields.field(i) {
+                if same(n, name) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The file that a request for the page at `path`, `n` bytes long, gets: the page `opened`, or its Markdown twin if the
+/// client's Accept asks for it (`//http/link`) and there is one. Then `path` is the twin's. It takes the descriptor over:
+/// the one in the answer is the only one left open. The last value is whether Accept had a part in it, for Vary.
+fn negotiated(root: u32, opened: Opened, path: &mut [u8], n: usize, accept: &[u8]) -> (Opened, usize, bool)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if n > path.len() || !is_page(&path[..n]) {
+        return (opened, n, false);
+    }
+    if !wants_markdown(accept) {
+        return (opened, n, true);
+    }
+    let mut target = [0u8; PATH_LIMIT];
+    let Some(t) = twin_of(&path[..n], &mut target) else { return (opened, n, true); };
+    let mut other = [0u8; PATH_LIMIT];
+    let Ok((twin, m)) = open_target(root, &target[..t], &mut other) else { return (opened, n, true); };
+    // A folder of that name gives its own page, which isn't the twin.
+    if m <= PATH_LIMIT && !is_page(&other[..m]) {
+        if let Some(len) = put(path, 0, &other[..m]) {
+            close_file(opened.file);
+            return (twin, len, true);
+        }
+    }
+    close_file(twin.file);
+    (opened, n, true)
+}
+
+/// Writes the `Link` header of the file at `path` to `link`, and gives its length: for a page, its Markdown twin and the
+/// site's `llms.txt`, and for a Markdown or JSON twin, the page's canonical URL. The page itself declares them, and they
+/// are read from its head (`//http/link`). 0 for any other file.
+fn link_header(root: u32, path: &[u8], link: &mut [u8]) -> usize
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut page = [0u8; PATH_LIMIT];
+    let html = is_page(path);
+    let found = if html { put(&mut page[..PATH_LIMIT - 1], 0, path) } else { page_of(path, &mut page[..PATH_LIMIT - 1]) };
+    let Some(n) = found else { return 0; };
+    if n >= PATH_LIMIT {
+        return 0;
+    }
+    page[n] = 0;
+    if !is_c_string(&page[..n + 1]) {
+        return 0;
+    }
+    // As in `open_target`: read-only, beneath the root, through no symbolic link.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &page[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return 0;
+    }
+    let file = file as u32;
+    let mut text = [0u8; HEAD_MOST];
+    let got = sys::pread64(file, &mut text, 0);
+    close_file(file);
+    if got <= 0 || got as usize > HEAD_MOST {
+        return 0;
+    }
+    let text = &text[..got as usize];
+    if html {
+        return page_links(text, link);
+    }
+    let Some((start, end)) = canonical(text) else { return 0; };
+    let Some(at) = put(link, 0, b"<") else { return 0; };
+    let Some(at) = put(link, at, &text[start..end]) else { return 0; };
+    put(link, at, b">; rel=\"canonical\"").unwrap_or(0)
+}
+
+/// What a response sends of a file: the bytes from `start` to `end` of `file`, the file itself or its container.
+#[derive(Clone, Copy, Drop)]
+struct Body {
+    file: u32,
+    start: u64,
+    end: u64,
+    /// Its content coding's number, 0 for the file as it is, and its name.
+    coding: u8,
+    name: &'static [u8],
+    mark: [u64; 3],
+    key: [u64; 6],
+}
+
+/// The coding of the file `opened` at `path` that the client gets, by its Accept-Encoding and Available-Dictionary
+/// (`//http/encoding`). It takes the descriptor over: the one in the answer is the only one left open.
+fn encoded(root: u32, path: &[u8], opened: Opened, accept: &[u8], available: &[u8], files: &Files) -> Body
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let plain = Body { file: opened.file, start: 0, end: opened.size, coding: 0, name: b"", mark: opened.mark, key: opened.key };
+    if accept.is_empty() || !may_vary(path) {
+        return plain;
+    }
+    let mut name = [0u8; PATH_LIMIT + 16];
+    let Some(n) = container_of(path, &mut name[..PATH_LIMIT + 15]) else { return plain; };
+    if n >= PATH_LIMIT + 16 {
+        return plain;
+    }
+    name[n] = 0;
+    if !is_c_string(&name[..n + 1]) {
+        return plain;
+    }
+    // As in `open_target`: read-only, beneath the root, through no symbolic link.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &name[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return plain;
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    let mut table = [0u8; TABLE];
+    if sys::fstat(file, &mut stat) != 0 || word_le(&stat, 24, 4) & 0xf000 != 0x8000 {
+        close_file(file);
+        return plain;
+    }
+    // Its table, from memory if the container is there.
+    let key = key_of(&stat);
+    let mut have = false;
+    if let Some(i) = find_file(files, &key) {
+        if i < files.bytes.len() && files.bytes[i].len() >= TABLE {
+            for k in 0..TABLE {
+                table[k] = files.bytes[i][k];
+            }
+            have = true;
+        }
+    }
+    if !have && sys::pread64(file, &mut table, 0) != TABLE as isize {
+        close_file(file);
+        return plain;
+    }
+    match choose(&table, opened.size, word_le(&stat, 48, 8), accept, available) {
+        Some(c) => {
+            close_file(opened.file);
+            Body { file, start: c.start, end: c.start + c.len, coding: c.coding, name: c.name, mark: mark_of(&stat), key }
+        }
+        None => {
+            close_file(file);
+            plain
+        }
+    }
+}
+
+/// What the rules for other host names say of one request, as in the HTTPS program.
+#[derive(Clone, Copy, Drop)]
+enum Place {
+    /// Answer it here.
+    Here,
+    /// Answer it here, for programs and not for search engines: a `keep` line has it.
+    Hidden,
+    /// Answer it here, from the folder of another website, which is this descriptor: a `site` line has the name.
+    Site(u32),
+    /// Redirect it: this many bytes of the `Location` written.
+    Gone(usize),
+    /// It is a short link: this many bytes of the `Location` written.
+    Short(usize),
+}
+
+/// Opens the folder of each `site` line of the rules, for `openat2` to open that website's files beneath, as `root` is for
+/// the canonical name's. A folder that isn't there stays `NO_FOLDER`: its website then has no files, and the others go on.
+fn open_sites(c: &mut Credentials)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if c.rules_len > RULES_MOST {
+        return;
+    }
+    // O_PATH | O_DIRECTORY | O_CLOEXEC, mode 0, RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS.
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06, 0, 0, 0, 0, 0, 0, 0];
+    for k in 0..SITES_MOST {
+        let mut path = [0u8; PATH_LIMIT];
+        let Some(name) = folder(&c.rules[..c.rules_len], k) else { return; };
+        let Some(n) = put(&mut path[..PATH_LIMIT - 1], 0, name) else { continue; };
+        if n >= PATH_LIMIT || !is_c_string(&path[..n + 1]) {
+            continue;
+        }
+        let file = sys::openat2(AT_FDCWD, &path[..n + 1], &how, 24);
+        if file >= 0 && file <= 0x7fff_ffff {
+            c.sites[k] = file as u32;
+        }
+    }
+}
+
+/// Where a request for `target` at `host` (an `:authority` or a Host value) is answered. A redirect goes to the same
+/// target at the canonical name, or from a short link to the path that its `to` line gives there. `leaves` and `sent`
+/// prove that neither ever redirects the canonical name, and `site` that it never gets another website. There, only a path in
+/// another case than its `case` line has it goes on, to that spelling, and `respelled` proves that it does so once.
+fn place(c: &Credentials, host: &[u8], target: &[u8], location: &mut [u8]) -> Place
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if c.rules_len == 0 || c.rules_len > RULES_MOST || c.name_end < NAME || c.name_end > c.rules_len {
+        return Place::Here;
+    }
+    let rules = &c.rules[..c.rules_len];
+    let canonical = &rules[NAME..c.name_end];
+    let host = &host[..bare(host)];
+    if let Some(k) = site(canonical, rules, host) {
+        return Place::Site(if k < SITES_MOST { c.sites[k] } else { NO_FOLDER });
+    }
+    if let Some((to, rest)) = sent(canonical, rules, host, target) {
+        let Some(at) = put(location, 0, b"https://") else { return Place::Here; };
+        let Some(at) = put(location, at, canonical) else { return Place::Here; };
+        let Some(at) = put(location, at, to) else { return Place::Here; };
+        let Some(at) = put(location, at, rest) else { return Place::Here; };
+        return Place::Short(at);
+    }
+    if !leaves(canonical, rules, host, target) {
+        if kept(rules, host, target) {
+            return Place::Hidden;
+        }
+        let Some((to, rest)) = respelled(rules, target) else { return Place::Here; };
+        let Some(at) = put(location, 0, b"https://") else { return Place::Here; };
+        let Some(at) = put(location, at, canonical) else { return Place::Here; };
+        let Some(at) = put(location, at, to) else { return Place::Here; };
+        let Some(at) = put(location, at, rest) else { return Place::Here; };
+        return Place::Gone(at);
+    }
+    let Some(at) = put(location, 0, b"https://") else { return Place::Here; };
+    let Some(at) = put(location, at, canonical) else { return Place::Here; };
+    let Some(at) = put(location, at, target) else { return Place::Here; };
+    Place::Gone(at)
+}
+
+/// The address of the folder that `target` names at `host`, another website's name, when the target lacks the `/` at its end: a
+/// folder's page then has one address there. `unslashed` proves that the new address has it, so nobody is sent on twice.
+fn with_slash(host: &[u8], target: &[u8], location: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length location.new | None ↦ ⊤ ] }
+    ensures same { length location.new ≡ length location.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let (path, rest) = unslashed(target)?;
+    let at = put(location, 0, b"https://")?;
+    let at = put(location, at, &host[..bare(host)])?;
+    let at = put(location, at, path)?;
+    let at = put(location, at, b"/")?;
+    put(location, at, rest)
+}
+
+/// What part of a file a response sends, by its place in the file, with the status and the Content-Range that say so.
+#[derive(Clone, Copy, Drop)]
+struct Part {
+    status: u16,
+    start: u64,
+    end: u64,
+    text: [u8; TEXT],
+    len: usize,
+}
+
+/// The part of the bytes from `start` to `end` that `answer` gives.
+fn part_of(answer: Answer, start: u64, end: u64) -> Part
+    ensures { result.len ≤ 72 }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let (text, len) = content_range(answer, end.saturating_sub(start));
+    match answer {
+        Answer::Whole => Part { status: 200, start, end, text, len },
+        Answer::Outside => Part { status: 416, start: end, end, text, len },
+        Answer::Part(from, to) => Part { status: 206, start: start.saturating_add(from), end: start.saturating_add(to), text, len },
+    }
+}
+
+/// Answers request `k`, now whole: its HEADERS, and its body as a pending file.
+fn answer(slot: &mut Slot, k: usize, c: &Credentials, root: u32, now: u64, rings: &mut Rings, rb: &mut ReqBufs, lb: &mut LogBuf, files: &mut Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if k >= REQS {
+        return;
+    }
+    // The request's bytes, from its buffer, if it holds its own.
+    let mut bytes = [0u8; REQUEST_MOST];
+    match owned_req(&*rb.buf, slot.reqs[k].buf as usize, slot.conn.serial, slot.reqs[k].id) {
+        Some(b) => {
+            if b < rb.buf.len() {
+                bytes = rb.buf[b].bytes;
+            } else {
+                return;
+            }
+        }
+        None => return,
+    }
+    // A place for the response first; with none free, the request waits in its buffer.
+    if files.send_free_n == 0 || rings.body_free_n == 0 {
+        slot.buf_wait = true;
+        return;
+    }
+    slot.reqs[k].answered = true;
+    let id = slot.reqs[k].id;
+    let len = if slot.reqs[k].len > REQUEST_MOST { REQUEST_MOST } else { slot.reqs[k].len };
+    let mut fields = Fields::new();
+    // The whole stream once it has ended; before that, the head alone, if it is whole.
+    let parsed = if slot.reqs[k].fin { request(&bytes[..len], true, &mut fields) } else { request_head(&bytes[..len], &mut fields) };
+    let r = match parsed {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            slot.reqs[k].answered = false;
+            slot.reqs[k].partial = true;
+            return;
+        }
+        Err(code) => {
+            slot.conn.close(code, true, 0, now);
+            return;
+        }
+    };
+    let method: &[u8] = match fields.field(r.method) {
+        Some((_, v)) => v,
+        None => b"",
+    };
+    let target: &[u8] = match fields.field(r.path) {
+        Some((_, v)) => v,
+        None => b"",
+    };
+    let get = same(method, b"GET");
+    let head_only = same(method, b"HEAD");
+    let verb: &[u8] = if get { b"GET" } else if head_only { b"HEAD" } else { b"OTHER" };
+    let referer: &[u8] = match value_of(&fields, r.head_fields, b"referer") {
+        Some(v) => v,
+        None => b"",
+    };
+    let agent: &[u8] = match value_of(&fields, r.head_fields, b"user-agent") {
+        Some(v) => v,
+        None => b"",
+    };
+    let date = format(realtime());
+    let text = b"text/plain; charset=utf-8";
+    if !get && !head_only {
+        // A request that came in 0-RTT may be a replay: only safe methods are answered (RFC 9114 section 10.9,
+        // RFC 8470); the client sends it again after the handshake.
+        let status: u16 = if slot.conn.is_early(id) { 425 } else { 405 };
+        respond(slot, k, &of_head(Head { media: text, ..plain(status, &date) }), 0, b"", b"", rings, files);
+        access(lb, status, verb, target, 0, referer, agent);
+        return;
+    }
+    // The authority, or the Host of a client that sends that instead (RFC 9114 section 4.3.1).
+    let host: &[u8] = match fields.field(r.authority) {
+        Some((_, v)) => v,
+        None => match value_of(&fields, r.head_fields, b"host") {
+            Some(v) => v,
+            None => b"",
+        },
+    };
+    let mut location = [0u8; LOCATION_MOST];
+    let mut hidden = false;
+    let mut is_other = false;
+    let mut root = root;
+    match place(c, host, target, &mut location) {
+        Place::Here => {}
+        Place::Hidden => hidden = true,
+        Place::Site(own) => {
+            root = own;
+            is_other = true;
+        }
+        Place::Gone(n) => {
+            if n <= LOCATION_MOST {
+                // It may be kept for a day, so browsers forget it that long after `hosts.sh withdraw`.
+                let head = Head { media: text, cache: b"public, max-age=86400", ..plain(301, &date) };
+                if !respond(slot, k, &of_head(head), 0, &location[..n], b"", rings, files) {
+                    slot.reqs[k].answered = false;
+                    slot.buf_wait = true;
+                    return;
+                }
+                access(lb, 301, verb, target, 0, referer, agent);
+                return;
+            }
+        }
+        Place::Short(n) => {
+            if n <= LOCATION_MOST {
+                // Where a short link leads can change, so it is kept for an hour.
+                let head = Head { media: text, cache: b"public, max-age=3600", ..plain(302, &date) };
+                if !respond(slot, k, &of_head(head), 0, &location[..n], b"", rings, files) {
+                    slot.reqs[k].answered = false;
+                    slot.buf_wait = true;
+                    return;
+                }
+                access(lb, 302, verb, target, 0, referer, agent);
+                return;
+            }
+        }
+    }
+    let mut path = [0u8; PATH_LIMIT];
+    let (opened, n) = match open_target(root, target, &mut path) {
+        Ok(found) => found,
+        Err(status) => {
+            respond(slot, k, &of_head(Head { media: text, ..plain(status, &date) }), 0, b"", b"", rings, files);
+            access(lb, status, verb, target, 0, referer, agent);
+            return;
+        }
+    };
+    if is_other && opened.bare_folder {
+        if let Some(n) = with_slash(host, target, &mut location) {
+            close_file(opened.file);
+            let head = Head { media: text, cache: b"public, max-age=86400", ..plain(301, &date) };
+            if !respond(slot, k, &of_head(head), 0, &location[..n], b"", rings, files) {
+                slot.reqs[k].answered = false;
+                slot.buf_wait = true;
+                return;
+            }
+            access(lb, 301, verb, target, 0, referer, agent);
+            return;
+        }
+    }
+    let formats: &[u8] = match value_of(&fields, r.head_fields, b"accept") {
+        Some(v) => v,
+        None => b"",
+    };
+    let (opened, n, page) = negotiated(root, opened, &mut path, n, formats);
+    if n > PATH_LIMIT {
+        close_file(opened.file);
+        slot.conn.reset_stream(id, H3_INTERNAL_ERROR);
+        slot.reqs[k].used = false;
+        return;
+    }
+    let accept: &[u8] = match value_of(&fields, r.head_fields, b"accept-encoding") {
+        Some(v) => v,
+        None => b"",
+    };
+    let available: &[u8] = match value_of(&fields, r.head_fields, b"available-dictionary") {
+        Some(v) => v,
+        None => b"",
+    };
+    let sends = encoded(root, &path[..n], opened, accept, available, files);
+    let size = sends.end.saturating_sub(sends.start);
+    let media = media_type(&path[..n]);
+    let etag = tag(opened.modified, opened.nanos, opened.size, sends.coding);
+    // If-None-Match decides alone when there is one (RFC 9110 section 13.2.2).
+    let unchanged = match value_of(&fields, r.head_fields, b"if-none-match") {
+        Some(names) => matches(names, &etag),
+        None => match value_of(&fields, r.head_fields, b"if-modified-since") {
+            Some(since) => match parse(since) {
+                Some(when) => opened.modified != 0 && opened.modified <= when,
+                None => false,
+            },
+            None => false,
+        },
+    };
+    // A part of the file, if a GET asks for one.
+    let range: &[u8] = match if head_only || unchanged { None } else { value_of(&fields, r.head_fields, b"range") } {
+        Some(v) => v,
+        None => b"",
+    };
+    let condition: &[u8] = match value_of(&fields, r.head_fields, b"if-range") {
+        Some(v) => v,
+        None => b"",
+    };
+    let part = part_of(part_asked(range, condition, &etag, size), sends.start, sends.end);
+    if part.status == 416 {
+        close_file(sends.file);
+        let head = Head { media: text, range: part.text, range_len: part.len, ..plain(416, &date) };
+        respond(slot, k, &of_head(head), 0, b"", b"", rings, files);
+        access(lb, 416, verb, target, 0, referer, agent);
+        return;
+    }
+    let size = part.end.saturating_sub(part.start);
+    let status: u16 = if unchanged { 304 } else { part.status };
+    let body = !head_only && !unchanged && size > 0;
+    let mut link = [0u8; LINK_MOST];
+    let l = if unchanged || hidden { 0 } else { link_header(root, &path[..n], &mut link) };
+    let link: &[u8] = if l <= LINK_MOST { &link[..l] } else { b"" };
+    // From memory if it is there or can be, and then nothing stays open.
+    let (file, cached) = if body {
+        match keep_file(files, sends.file, &sends.key) {
+            Some(i) => {
+                close_file(sends.file);
+                (i, true)
+            }
+            None => (sends.file, false),
+        }
+    } else {
+        close_file(sends.file);
+        (0, false)
+    };
+    let head = Head {
+        media: if unchanged { b"" } else { media },
+        size,
+        body,
+        dated: opened.modified != 0,
+        modified: format(opened.modified),
+        tagged: true,
+        etag,
+        ranges: !unchanged,
+        range: part.text,
+        range_len: part.len,
+        hidden,
+        cache: if is_other { policy_unchanged(&path[..n]) } else { policy(&path[..n]) },
+        encoding: sends.name,
+        vary: if page { PAGE_VARY } else if may_vary(&path[..n]) { VARY } else { b"" },
+        shares: if is_dictionary(&path[..n]) && part.len == 0 { b"match=\"/*\", match-dest=(\"document\")" } else { b"" },
+        ..plain(status, &date)
+    };
+    let send = Send { has_file: body, file, cached, start: part.start, mark: sends.mark, ..of_head(head) };
+    if !respond(slot, k, &send, if body { size } else { 0 }, b"", link, rings, files) {
+        if body {
+            done_with(file, cached, files);
+        }
+        slot.reqs[k].answered = false;
+        slot.buf_wait = true;
+        return;
+    }
+    access(lb, status, verb, target, if body { size } else { 0 }, referer, agent);
+}
+
+/// A response with a head and no file, not yet marked as anyone's.
+fn of_head(head: Head) -> Send
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    Send { owner: 0, id: 0, head, head_len: 0, has_file: false, file: 0, cached: false, start: 0, mark: [0, 0, 0] }
+}
+
+/// Starts the response to request `k`: `send`'s head, then `size` bytes of its file, which it lets go of when they have arrived.
+/// None of it is kept: `flush_files` writes and reads each part when it is to go. Only a head with a `Location` or a `Link`,
+/// which don't fit the record, goes through the stream's ring. False if there is no ring for it now: nothing was sent, and
+/// the caller still has the file.
+fn respond(slot: &mut Slot, k: usize, send: &Send, size: u64, location: &[u8], link: &[u8], rings: &mut Rings, files: &mut Files) -> bool
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if k >= REQS {
+        return false;
+    }
+    let id = slot.reqs[k].id;
+    let mut send = *send;
+    let ringed = !location.is_empty() || !link.is_empty();
+    let mut out = [0u8; HEAD_ROOM];
+    let mut fits = false;
+    // A client that wants no more gets no more.
+    if !slot.conn.gave_up(id) {
+        if let Some(n) = http3_head::write(&send.head, location, link, &mut out) {
+            if n <= HEAD_ROOM {
+                if ringed {
+                    let took = slot.conn.write(id, &out[..n], rings);
+                    if took == 0 {
+                        return false;
+                    }
+                    fits = took == n;
+                } else {
+                    send.head_len = n;
+                    fits = true;
+                }
+            }
+        }
+    }
+    let total = size.saturating_add(send.head_len as u64);
+    if fits && total == 0 {
+        slot.conn.finish(id);
+        slot.reqs[k].used = false;
+        return true;
+    }
+    if fits && files.send_free_n > 0 && files.send_free_n <= files.send_free.len() {
+        let i = files.send_free[files.send_free_n - 1] as usize;
+        if i < files.sends.len() && i < BODIES && files.sends[i].owner == 0 && slot.conn.send_file(id, total, rings) {
+            files.send_free_n -= 1;
+            send.owner = slot.conn.serial;
+            send.id = id;
+            files.sends[i] = send;
+            slot.reqs[k].send = i as u32;
+            slot.reqs[k].sending = true;
+            slot.reqs[k].long = total > PIECE as u64;
+            slot.reqs[k].moved = 0;
+            return true;
+        }
+    }
+    slot.conn.reset_stream(id, H3_INTERNAL_ERROR);
+    if send.has_file {
+        done_with(send.file, send.cached, files);
+    }
+    slot.reqs[k].used = false;
+    true
+}
+
+/// Request `k`'s response is over: its file is let go, and its place in the pool is free.
+fn give_send(slot: &mut Slot, k: usize, files: &mut Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if k >= REQS {
+        return;
+    }
+    if let Some(i) = owned_send(files.sends.as_slice(), slot.reqs[k].send as usize, slot.conn.serial, slot.reqs[k].id) {
+        if i < files.sends.len() && i < BODIES {
+            if files.sends[i].has_file {
+                let (file, cached) = (files.sends[i].file, files.sends[i].cached);
+                done_with(file, cached, files);
+            }
+            if i < files.sends.len() {
+                files.sends[i].owner = 0;
+            }
+            if files.send_free_n < files.send_free.len() {
+                let n = files.send_free_n;
+                files.send_free[n] = i as u32;
+                files.send_free_n = n + 1;
+            }
+        }
+    }
+    slot.reqs[k].send = quic_conns::NOWHERE;
+    slot.reqs[k].sending = false;
+}
+
+/// Ends the responses that have arrived, or that the client wants no more of.
+fn pump(slot: &mut Slot, files: &mut Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for k in 0..REQS {
+        if slot.reqs[k].used && slot.reqs[k].sending && !slot.conn.sends_file(slot.reqs[k].id) {
+            give_send(slot, k, files);
+            slot.reqs[k].used = false;
+        }
+    }
+}
+
+/// Lets go of a connection's files, when it is over.
+fn release(slot: &mut Slot, rb: &mut ReqBufs, files: &mut Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for k in 0..REQS {
+        give_req_buf(slot, k, rb);
+        if slot.reqs[k].used && slot.reqs[k].sending {
+            give_send(slot, k, files);
+        }
+        slot.reqs[k].used = false;
+    }
+}
+
+/// Gives up the requests that get no answer: the client reset the stream or ended it empty, or its head isn't whole after
+/// REQUEST_US. Their buffers are free again, the client is told, and what else it sends on the stream is dropped.
+fn give_up(slot: &mut Slot, now: u64, rb: &mut ReqBufs)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    for k in 0..REQS {
+        if slot.reqs[k].used && !slot.reqs[k].answered {
+            let id = slot.reqs[k].id;
+            let code = if slot.conn.was_reset(id) {
+                H3_REQUEST_CANCELLED
+            } else if slot.reqs[k].fin && slot.reqs[k].len == 0 {
+                H3_REQUEST_INCOMPLETE
+            } else if slot.reqs[k].partial && now >= slot.reqs[k].since.saturating_add(REQUEST_US) {
+                H3_REQUEST_REJECTED
+            } else {
+                continue;
+            };
+            give_req_buf(slot, k, rb);
+            slot.reqs[k].used = false;
+            slot.conn.set_answered(id);
+            slot.conn.reset_stream(id, code);
+        }
+    }
+}
+
+/// Ends what holds a place that others need: a connection with a stream buffer it has held for RING_US, and, while
+/// places for responses are scarce, a response of which too little arrives.
+fn stalled(slot: &mut Slot, now: u64, rings: &Rings, files: &Files)
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if let Some(since) = slot.conn.ring_since() {
+        if now >= since.saturating_add(RING_US) {
+            slot.conn.close(H3_EXCESSIVE_LOAD, true, 0, now);
+            return;
+        }
+    }
+    for k in 0..REQS {
+        if slot.reqs[k].used && slot.reqs[k].sending {
+            let id = slot.reqs[k].id;
+            let left = slot.conn.file_left(id, rings).unwrap_or(0);
+            if slot.reqs[k].moved == 0 {
+                slot.reqs[k].moved = now;
+                slot.reqs[k].left = left;
+            } else if now >= slot.reqs[k].moved.saturating_add(STALL_US) {
+                if left != 0 && left.saturating_add(MOVED_LEAST) > slot.reqs[k].left && files.send_free_n < SCARCE {
+                    slot.conn.reset_stream(id, H3_EXCESSIVE_LOAD);
+                }
+                slot.reqs[k].moved = now;
+                slot.reqs[k].left = left;
+            }
+        }
+    }
+}
+
+/// HTTP/3's work after a datagram or a timer: the control stream once the handshake is done, the client's streams,
+/// the answers, and the bodies.
+fn h3(slot: &mut Slot, c: &Credentials, root: u32, now: u64, rings: &mut Rings, rb: &mut ReqBufs, lb: &mut LogBuf, files: &mut Files)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if slot.conn.complete && !slot.control {
+        if let Some(id) = slot.conn.open_uni() {
+            let mut out = [0u8; 64];
+            if let Some(n) = control_stream(&mut out, 0) {
+                if n <= out.len() {
+                    slot.conn.write(id, &out[..n], rings);
+                }
+            }
+            slot.control = true;
+        }
+    }
+    slot.buf_wait = false;
+    stalled(slot, now, rings, files);
+    // First what is over, so that a new request finds a place.
+    pump(slot, files);
+    streams(slot, now, rings, rb);
+    for k in 0..REQS {
+        if slot.reqs[k].used && !slot.reqs[k].answered && slot.reqs[k].len > 0 {
+            answer(slot, k, c, root, now, rings, rb, lb, files);
+            if slot.reqs[k].answered {
+                let id = slot.reqs[k].id;
+                slot.conn.set_answered(id);
+                give_req_buf(slot, k, rb);
+            }
+        }
+    }
+    give_up(slot, now, rb);
+    pump(slot, files);
+    if c.leaving {
+        leave(slot, now, rings);
+    }
+}
+
+/// This server is about to end: tells the client to open its next connection elsewhere, answers what it still asks here, and once
+/// it asks nothing more, says which requests were the last and closes. No request is lost: one that came too late for this server
+/// is, by the second GOAWAY, one that the client may safely ask again.
+fn leave(slot: &mut Slot, now: u64, rings: &mut Rings)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if !slot.conn.complete || !slot.control {
+        return;
+    }
+    if slot.gone != 0 {
+        if now < slot.gone_at.saturating_add(GONE_US) {
+            return;
+        }
+        // Its time counts from when it asks nothing.
+        for k in 0..REQS {
+            if slot.reqs[k].used {
+                slot.gone_at = now;
+                return;
+            }
+        }
+        if slot.gone > 1 {
+            slot.conn.close(H3_NO_ERROR, true, 0, now);
+            return;
+        }
+    }
+    let last = if slot.gone == 0 { ANY_REQUEST } else { slot.conn.streams.opened_remote[0].saturating_mul(4) };
+    let mut out = [0u8; 16];
+    if let Some(n) = goaway(&mut out, 0, last) {
+        if n <= out.len() && slot.conn.write(CONTROL, &out[..n], rings) == n {
+            slot.gone = slot.gone.saturating_add(1);
+            slot.gone_at = now;
+            return;
+        }
+    }
+    // No ring is free: again in a moment.
+    slot.buf_wait = true;
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The admission key: the ID a client chose for its first Initials, then its address. Its length, or 0.
+fn admission_key(dcid: &[u8], peer: &[u8], out: &mut [u8; 48]) -> usize
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if dcid.len() > 20 || peer.len() > PEER_MOST {
+        return 0;
+    }
+    for i in 0..48 {
+        out[i] = if i < dcid.len() {
+            dcid[i]
+        } else if i - dcid.len() < peer.len() {
+            peer[i - dcid.len()]
+        } else {
+            0
+        };
+    }
+    dcid.len() + peer.len()
+}
+
+/// Whether connection `i` is live and has the ID `dcid`.
+fn owns(table: &Table, i: usize, dcid: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if i >= table.clients.len() || !table.clients[i].live {
+        return false;
+    }
+    let w = table.clients[i].at as usize;
+    if w < table.slots.len() {
+        return table.slots[w].conn.owns(dcid);
+    }
+    match &table.clients[i].rest {
+        Some(r) => r.owns(dcid),
+        None => false,
+    }
+}
+
+/// Whether connection `i` is live and was admitted under `key`: the ID the client chose, then its address then.
+fn admitted(table: &Table, i: usize, key: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if i >= table.clients.len() || !table.clients[i].live {
+        return false;
+    }
+    let w = table.clients[i].at as usize;
+    if w < table.slots.len() {
+        let s = &table.slots[w].names;
+        return s.adm_len <= 48 && same(key, &s.adm[..s.adm_len]);
+    }
+    let c = &table.clients[i].names;
+    c.adm_len <= 48 && same(key, &c.adm[..c.adm_len])
+}
+
+/// The slot of connection `i`: its own, or, if it is at rest, a free one that it is woken into. None if it isn't live, or
+/// no slot is free: then what came is dropped, as on a full link, and the table grows before the next (`serve`).
+fn wake(table: &mut Table, i: usize, segment: usize) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if i >= table.clients.len() || !table.clients[i].live {
+        return None;
+    }
+    let w = table.clients[i].at as usize;
+    if w < table.slots.len() {
+        return Some(w);
+    }
+    let w = free_slot(table)?;
+    let c = &mut table.clients[i];
+    let Some(r) = c.rest else { return None; };
+    if w >= table.slots.len() || w >= quic_conns::NOWHERE as usize {
+        return None;
+    }
+    let s = &mut table.slots[w];
+    clear(s);
+    s.conn = Conn::wake(&r, &table.blank);
+    s.live = true;
+    s.segment = segment;
+    s.peer = c.peer;
+    s.peer_len = c.peer_len as usize;
+    s.before = c.before;
+    s.before_len = c.before_len as usize;
+    s.control = c.control;
+    for k in 0..UNIS {
+        if let Some(u) = &c.unis[k] {
+            s.unis[k] = Uni::wake(u, &table.blank_uni);
+        }
+    }
+    s.uni_ids = c.uni_ids;
+    s.uni_used = c.uni_used;
+    s.names = c.names;
+    c.at = w as u32;
+    c.rest = None;
+    table.free_n = table.free_n.saturating_sub(1);
+    Some(w)
+}
+
+/// The slot that `wake` or `open` is to take next: they take it off the free ones.
+fn free_slot(table: &Table) -> Option<usize>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if table.free_n == 0 || table.free_n > table.free.len() {
+        return None;
+    }
+    let w = table.free[table.free_n - 1] as usize;
+    if w < table.slots.len() && !table.slots[w].live { Some(w) } else { None }
+}
+
+/// No keys in the index.
+fn no_names() -> Names
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    Names { keys: [[0u8; 8]; KEYS], key_n: 0, adm: [0u8; 48], adm_len: 0 }
+}
+
+/// No request.
+fn no_req() -> Req
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    Req { used: false, id: 0, since: 0, partial: false, buf: quic_conns::NOWHERE, send: quic_conns::NOWHERE, len: 0, fin: false, answered: false, sending: false, long: false, moved: 0, left: 0 }
+}
+
+/// A slot without what its last connection left: but for `conn`, which is set after.
+fn clear(s: &mut Slot)
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    s.live = false;
+    s.peer_len = 0;
+    s.before_len = 0;
+    s.control = false;
+    s.gone = 0;
+    s.unis = [Uni::new(); UNIS];
+    s.uni_used = [false; UNIS];
+    s.reqs = [no_req(); REQS];
+    s.names = no_names();
+    s.hs = quic_conns::NOWHERE;
+    s.buf_wait = false;
+    s.counted = false;
+}
+
+/// Lets connection `i` rest, if nothing is going on with it: what is left of it goes in the table, and its slot is free.
+fn lie_down(table: &mut Table, i: usize)
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if i >= table.clients.len() || !table.clients[i].live {
+        return;
+    }
+    let w = table.clients[i].at as usize;
+    if w >= table.slots.len() {
+        return;
+    }
+    let s = &mut table.slots[w];
+    if s.buf_wait || s.counted || s.gone != 0 || s.hs != quic_conns::NOWHERE || s.peer_len > PEER_MOST || s.before_len > PEER_MOST {
+        return;
+    }
+    for k in 0..REQS {
+        if s.reqs[k].used {
+            return;
+        }
+    }
+    let mut unis = [None; UNIS];
+    for k in 0..UNIS {
+        if s.uni_used[k] {
+            unis[k] = s.unis[k].rest();
+            if unis[k].is_none() {
+                return;
+            }
+        }
+    }
+    if !s.conn.settle_down() {
+        return;
+    }
+    let Some(r) = s.conn.rest(&table.blank) else { return; };
+    let c = &mut table.clients[i];
+    c.rest = Some(r);
+    c.peer = s.peer;
+    c.peer_len = s.peer_len as u8;
+    c.before = s.before;
+    c.before_len = s.before_len as u8;
+    c.control = s.control;
+    c.unis = unis;
+    c.uni_ids = s.uni_ids;
+    c.uni_used = s.uni_used;
+    c.names = s.names;
+    give_slot(table, i);
+}
+
+/// Gives connection `i`'s slot back, if it has one.
+fn give_slot(table: &mut Table, i: usize)
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if i >= table.clients.len() {
+        return;
+    }
+    let w = table.clients[i].at as usize;
+    table.clients[i].at = quic_conns::NOWHERE;
+    if w < table.slots.len() && w < quic_conns::NOWHERE as usize {
+        table.slots[w].live = false;
+        if table.free_n < table.free.len() {
+            let n = table.free_n;
+            table.free[n] = w as u32;
+            table.free_n = n + 1;
+        }
+    }
+}
+
+/// The connection a datagram names, through the index: by one of its connection IDs (a short header's first 8
+/// bytes after the first byte; a long header's Destination Connection ID), wherever it came from, or, for a
+/// client's first Initials, by the ID it chose and its address. What the index says is checked against the
+/// connection itself.
+fn lookup(table: &Table, book: &Book, dg: &[u8], peer: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if dg.is_empty() {
+        return None;
+    }
+    let (at, len) = if dg[0] & 0x80 == 0 {
+        (1, CID_LEN)
+    } else {
+        if dg.len() < 6 {
+            return None;
+        }
+        (6, dg[5] as usize)
+    };
+    if at + len > dg.len() || len > 20 {
+        return None;
+    }
+    let dcid = &dg[at..at + len];
+    let mut out = [0u32; quic_conns::CANDIDATES];
+    let n = quic_conns::candidates(book.index.as_slice(), &book.sip, dcid, &mut out);
+    for k in 0..quic_conns::CANDIDATES {
+        if k < n {
+            let i = out[k] as usize;
+            if owns(table, i, dcid) {
+                return Some(i);
+            }
+        }
+    }
+    if dg[0] & 0x80 != 0 {
+        let mut key = [0u8; 48];
+        let n = admission_key(dcid, peer, &mut key);
+        if n > 0 && n <= 48 {
+            let m = quic_conns::candidates(book.index.as_slice(), &book.sip, &key[..n], &mut out);
+            for k in 0..quic_conns::CANDIDATES {
+                if k < m {
+                    let i = out[k] as usize;
+                    if admitted(table, i, &key[..n]) {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Which path a datagram from `from` came on, against the connection's address: the same, the same host on
+/// another port (a NAT rebinding, most likely), or another address. sockaddr_in and sockaddr_in6 both have the
+/// family in bytes 0 and 1 and the port in 2 and 3.
+fn path_of(slot: &Slot, from: &[u8]) -> u8
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if slot.peer_len > PEER_MOST || from.len() != slot.peer_len || from.len() < 4 {
+        return if slot.peer_len <= PEER_MOST && same(from, &slot.peer[..slot.peer_len]) { PATH_SAME } else { PATH_OTHER };
+    }
+    if same(from, &slot.peer[..slot.peer_len]) {
+        return PATH_SAME;
+    }
+    if from[0] == slot.peer[0] && from[1] == slot.peer[1] && same(&from[4..], &slot.peer[4..slot.peer_len]) {
+        PATH_PORT
+    } else {
+        PATH_OTHER
+    }
+}
+
+/// The most UDP carries over a 1,500-byte link to `peer`: 1,472 bytes over IPv4 (family 2), 1,452 over IPv6. And no more
+/// than `segment`, if it isn't 0: the socket would cut a longer one in two.
+fn size_most(peer: &[u8], segment: usize) -> usize
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let most = if peer.len() > 1 && peer[0] == 2 && peer[1] == 0 { 1472 } else { 1452 };
+    if segment != 0 && segment < most { segment } else { most }
+}
+
+/// Sends a PATH_RESPONSE owed on another path, to `to`: within three times what came from there (proved in
+/// `quic_server`).
+fn answer_probe(slot: &mut Slot, to: &[u8], now: u64, fl: &mut Flights)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; 1500];
+    if let Some(n) = slot.conn.probe_datagram(&mut out, now, fl) {
+        if n <= out.len() {
+            send_to(&out[..n], to);
+        }
+    }
+}
+
+/// After a datagram: follow the client to the address it came from if it moved, or answer its probe there.
+fn moved(slot: &mut Slot, events: u8, from: &[u8], path: u8, now: u64, segment: usize, fl: &mut Flights)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if from.len() > PEER_MOST || slot.peer_len > PEER_MOST {
+        return;
+    }
+    if events & EVENT_MIGRATED != 0 {
+        for i in 0..PEER_MOST {
+            slot.before[i] = slot.peer[i];
+            slot.peer[i] = if i < from.len() { from[i] } else { 0 };
+        }
+        slot.before_len = slot.peer_len;
+        slot.peer_len = from.len();
+        slot.conn.try_sizes(size_most(from, segment));
+        log(b"quic: moved\n");
+    } else if path != PATH_SAME {
+        answer_probe(slot, from, now, fl);
+    }
+}
+
+/// Connection IDs the connection wants, each with the reset token this server derives for it.
+fn fresh_cids(slot: &mut Slot, secret: &[u8; 32], c: &Credentials)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..4 {
+        if slot.conn.wants_cid() {
+            let mut cid = [0u8; CID_LEN];
+            if sys::getrandom(&mut cid, 0) != CID_LEN as isize {
+                return;
+            }
+            cid[0] = own(cid[0], c.worker, c.workers);
+            cid[1] = mark(cid[0]);
+            let token = reset_token(secret, &cid);
+            slot.conn.add_cid(&cid, &token);
+        }
+    }
+}
+
+/// Whether connection `slot` has `cid` among the keys it holds in the index.
+fn holds(slot: &Slot, cid: &[u8; 8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    for k in 0..KEYS {
+        if k < slot.names.key_n && same(&slot.names.keys[k], cid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Takes out of the index the connection's IDs it no longer has (retired by the client), to make room.
+fn purge(slot: &mut Slot, i: usize, book: &mut Book)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if i >= CONN_MOST {
+        return;
+    }
+    let mut kept: usize = 0;
+    for k in 0..KEYS {
+        if k < slot.names.key_n && kept <= k {
+            let cid = slot.names.keys[k];
+            if slot.conn.owns(&cid) {
+                slot.names.keys[kept] = cid;
+                kept += 1;
+            } else {
+                quic_conns::remove(book.index.as_mut_slice(), &book.sip, &cid, i as u32);
+            }
+        }
+    }
+    slot.names.key_n = kept;
+}
+
+/// Puts in the index the connection's own IDs that aren't there yet: its first, and those `fresh_cids` added.
+fn register(slot: &mut Slot, i: usize, book: &mut Book)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if i >= CONN_MOST {
+        return;
+    }
+    for k in 0..quic_server::OWN_CIDS {
+        let own = slot.conn.own_cids[k];
+        if own.live && !holds(slot, &own.cid) {
+            if slot.names.key_n >= KEYS {
+                purge(slot, i, book);
+            }
+            if slot.names.key_n < KEYS && quic_conns::insert(book.index.as_mut_slice(), &book.sip, &own.cid, i as u32) {
+                let n = slot.names.key_n;
+                slot.names.keys[n] = own.cid;
+                slot.names.key_n = n + 1;
+            }
+        }
+    }
+}
+
+/// Takes every key of the connection out of the index, when it is over.
+fn forget(slot: &mut Slot, i: usize, book: &mut Book)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if i >= CONN_MOST {
+        return;
+    }
+    for k in 0..KEYS {
+        if k < slot.names.key_n {
+            let cid = slot.names.keys[k];
+            quic_conns::remove(book.index.as_mut_slice(), &book.sip, &cid, i as u32);
+        }
+    }
+    slot.names.key_n = 0;
+    if slot.names.adm_len > 0 && slot.names.adm_len <= 48 {
+        let n = slot.names.adm_len;
+        let key = slot.names.adm;
+        quic_conns::remove(book.index.as_mut_slice(), &book.sip, &key[..n], i as u32);
+    }
+    slot.names.adm_len = 0;
+}
+
+/// Where in the pool the connection's handshake is: its own, or the spare (HS) if it holds none.
+fn hs_at(slot: &Slot) -> usize
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if (slot.hs as usize) < HS { slot.hs as usize } else { HS }
+}
+
+/// Gives the connection's handshake back to the pool, if it holds one.
+/// The counter of `peer`'s source prefix: its /24 (IPv4) or /56 (IPv6), by keyed hash.
+fn prefix_of(peer: &[u8], sip: &[u8; 16]) -> usize
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let mut key = [0u8; 8];
+    let n = if peer.len() >= 8 && peer[0] == 2 {
+        // sockaddr_in: the family, the port, then the address from byte 4.
+        key[0] = 4;
+        for i in 0..3 {
+            key[1 + i] = peer[4 + i];
+        }
+        4
+    } else if peer.len() >= 24 && peer[0] == 10 {
+        // sockaddr_in6: the family, the port, the flow label, then the address from byte 8.
+        key[0] = 6;
+        for i in 0..7 {
+            key[1 + i] = peer[8 + i];
+        }
+        8
+    } else {
+        1
+    };
+    (quic_conns::siphash24(sip, &key[..n]) % PREFIXES as u64) as usize
+}
+
+/// Drains the handshake bucket for the time since it last drained.
+fn drain_bucket(book: &mut Book, now: u64)
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if now > book.hs_at {
+        let leak = (now - book.hs_at).saturating_mul(HS_SHARE_NUM) / HS_SHARE_DEN;
+        book.hs_spent = book.hs_spent.saturating_sub(leak);
+    }
+    book.hs_at = now;
+}
+
+fn give_back(slot: &mut Slot, book: &mut Book)
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let h = slot.hs as usize;
+    if h < HS && h < book.hs.len() {
+        slot.conn.drop_handshake(&mut book.hs[h]);
+        if book.hs_free_n < book.hs_free.len() {
+            let n = book.hs_free_n;
+            book.hs_free[n] = h as u32;
+            book.hs_free_n = n + 1;
+        }
+    } else if HS < book.hs.len() {
+        slot.conn.drop_handshake(&mut book.hs[HS]);
+    }
+    slot.hs = quic_conns::NOWHERE;
+    // Its handshake is over: one fewer in progress from its prefix.
+    let p = slot.prefix as usize;
+    if slot.counted && p < book.prefix_n.len() {
+        book.prefix_n[p] = book.prefix_n[p].saturating_sub(1);
+    }
+    slot.counted = false;
+}
+
+/// The earlier of the deadline `due`, if there is one, and `t`.
+fn sooner(due: Option<u64>, t: u64) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    match due {
+        Some(d) => Some(if d < t { d } else { t }),
+        None => Some(t),
+    }
+}
+
+/// After anything happened to connection `i`: if it is over, its files, keys, timer and slot are let go; otherwise
+/// its new IDs go in the index and its timer is set to its next deadline.
+fn settle(table: &mut Table, i: usize, book: &mut Book, now: u64)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if i >= table.clients.len() {
+        return;
+    }
+    let w = table.clients[i].at as usize;
+    if !table.clients[i].live || w >= table.slots.len() {
+        book.timers.clear(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i);
+        return;
+    }
+    if table.slots[w].conn.is_closed() {
+        let mut rb = ReqBufs { buf: book.reqbufs.as_mut_slice(), free: book.rb_free.as_mut_slice(), free_n: book.rb_free_n };
+        release(&mut table.slots[w], &mut rb, &mut book.files);
+        book.rb_free_n = rb.free_n;
+        give_back(&mut table.slots[w], book);
+        let mut rings = Rings { ring: book.rings.as_mut_slice(), free: book.ring_free.as_mut_slice(), free_n: book.ring_free_n, body: book.bodies.as_mut_slice(), body_free: book.body_free.as_mut_slice(), body_free_n: book.body_free_n };
+        table.slots[w].conn.drop_rings(&mut rings);
+        book.ring_free_n = rings.free_n;
+        book.body_free_n = rings.body_free_n;
+        let mut fl = Flights { flight: book.flights.as_mut_slice(), free: book.fl_free.as_mut_slice(), free_n: book.fl_free_n, wide: book.wides.as_mut_slice(), wide_free: book.wd_free.as_mut_slice(), wide_free_n: book.wd_free_n, chunk: book.records.as_mut_slice(), chunk_free: book.rec_free.as_mut_slice(), chunk_free_n: book.rec_free_n };
+        table.slots[w].conn.drop_flight(&mut fl);
+        book.fl_free_n = fl.free_n;
+        book.wd_free_n = fl.wide_free_n;
+        book.rec_free_n = fl.chunk_free_n;
+        forget(&mut table.slots[w], i, book);
+        table.clients[i].live = false;
+        give_slot(table, i);
+        book.timers.clear(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i);
+        if book.free_n < book.free.len() && i < CONN_MOST {
+            let n = book.free_n;
+            book.free[n] = i as u32;
+            book.free_n = n + 1;
+        }
+        book.live = book.live.saturating_sub(1);
+        log(b"quic: closed\n");
+        return;
+    }
+    // Its handshake is confirmed: the handshake state goes back to the pool.
+    if table.slots[w].conn.handshake_spent() {
+        give_back(&mut table.slots[w], book);
+    }
+    register(&mut table.slots[w], i, book);
+    let mut due = table.slots[w].conn.deadline();
+    // A request waiting for a buffer tries again in 2 ms.
+    if table.slots[w].buf_wait {
+        due = sooner(due, now.saturating_add(2000));
+    }
+    if table.slots[w].gone != 0 {
+        due = sooner(due, table.slots[w].gone_at.saturating_add(GONE_US));
+    }
+    // What holds a buffer or a place too long is ended when its time is over (`stalled`).
+    if let Some(since) = table.slots[w].conn.ring_since() {
+        due = sooner(due, since.saturating_add(RING_US));
+    }
+    for k in 0..REQS {
+        if table.slots[w].reqs[k].used && table.slots[w].reqs[k].sending && table.slots[w].reqs[k].moved != 0 {
+            due = sooner(due, table.slots[w].reqs[k].moved.saturating_add(STALL_US));
+        }
+    }
+    // And one whose head isn't whole is given up when its time is over.
+    for k in 0..REQS {
+        if table.slots[w].reqs[k].used && !table.slots[w].reqs[k].answered && table.slots[w].reqs[k].partial {
+            due = sooner(due, table.slots[w].reqs[k].since.saturating_add(REQUEST_US));
+        }
+    }
+    match due {
+        // A deadline that is already past after the connection's work would wake the loop at once, over and
+        // over: it waits a millisecond instead. One whose turn to send was cut short goes on after the others due now.
+        Some(t) => {
+            let t = if t > now { t } else if table.slots[w].conn.sends_at() <= now { now.saturating_add(1) } else { now.saturating_add(1000) };
+            book.timers.set(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i, t);
+        }
+        None => book.timers.clear(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i),
+    }
+    lie_down(table, i);
+}
+
+/// A datagram from `peer`.
+fn arrived(table: &mut Table, book: &mut Book, dg: &mut [u8], peer: &[u8], now: u64, secret: &[u8; 32], c: &Credentials, root: u32, tickets: &mut Tickets)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.is_empty() || peer.len() > PEER_MOST || c.chain_len > CHAIN_MOST {
+        return;
+    }
+    if let Some(i) = lookup(table, book, dg, peer) {
+        let Some(w) = wake(table, i, c.segment) else { return; };
+        if w < table.slots.len() {
+            let slot = &mut table.slots[w];
+            let h = hs_at(slot);
+            if h >= book.hs.len() {
+                return;
+            }
+            // While its handshake is in progress, the time this datagram takes goes in the handshake bucket too:
+            // a handshake's cost is spread over the client's Initial, its Finished and what comes between.
+            let handshaking = h < HS;
+            let hs = &mut book.hs[h];
+            let mut rings = Rings { ring: book.rings.as_mut_slice(), free: book.ring_free.as_mut_slice(), free_n: book.ring_free_n, body: book.bodies.as_mut_slice(), body_free: book.body_free.as_mut_slice(), body_free_n: book.body_free_n };
+            let path = path_of(slot, peer);
+            let mut fl = Flights { flight: book.flights.as_mut_slice(), free: book.fl_free.as_mut_slice(), free_n: book.fl_free_n, wide: book.wides.as_mut_slice(), wide_free: book.wd_free.as_mut_slice(), wide_free_n: book.wd_free_n, chunk: book.records.as_mut_slice(), chunk_free: book.rec_free.as_mut_slice(), chunk_free_n: book.rec_free_n };
+            let events = slot.conn.receive(dg, now, &c.chain[..c.chain_len], &c.key, path, tickets, hs, &mut rings, &mut fl);
+            if c.apart && !certify(&mut slot.conn, hs, c, now, book.lost) {
+                book.lost = true;
+            }
+            moved(slot, events, peer, path, now, c.segment, &mut fl);
+            let mut rb = ReqBufs { buf: book.reqbufs.as_mut_slice(), free: book.rb_free.as_mut_slice(), free_n: book.rb_free_n };
+            h3(slot, c, root, now, &mut rings, &mut rb, &mut book.logbuf, &mut book.files);
+            book.rb_free_n = rb.free_n;
+            fresh_cids(slot, secret, c);
+            flush(slot, hs, now, &mut rings, &mut fl, &book.files);
+            book.ring_free_n = rings.free_n;
+            book.body_free_n = rings.body_free_n;
+            book.fl_free_n = fl.free_n;
+            book.wd_free_n = fl.wide_free_n;
+            book.rec_free_n = fl.chunk_free_n;
+            if handshaking {
+                let end = monotonic_us();
+                book.hs_spent = book.hs_spent.saturating_add(end.saturating_sub(now));
+            }
+            settle(table, i, book, now);
+        }
+        return;
+    }
+    // A stranger that another process of this release is to have: Linux doesn't bring one here, and to answer would be wrong. What keeps 0-RTT from
+    // being replayed relies on it: the same bytes always come to the same process, but for a new turn (`look`).
+    if !is_for(dg, c.peer, c.peers) {
+        return;
+    }
+    let mut noise = [0u8; 64];
+    if sys::getrandom(&mut noise, 0) != 64 {
+        return;
+    }
+    let mut out = [0u8; 1500];
+    // A short header to a connection ID no connection has: a Stateless Reset, shorter than what came.
+    if let Some(n) = stateless_reset(dg, CID_LEN, secret, &noise, &mut out) {
+        if n <= out.len() && n < dg.len() {
+            send_to(&out[..n], peer);
+        }
+        return;
+    }
+    // A Retry when more than half the table, or more than half the handshakes, are in use, or handshakes have had
+    // more than their share of time: those clients prove their address first.
+    drain_bucket(book, now);
+    let demand = book.live > CONN_MOST / 2 || book.hs_free_n < HS / 2 || book.hs_spent > HS_BURST;
+    let mut fresh = [0u8; 8];
+    for i in 0..8 {
+        fresh[i] = noise[i];
+    }
+    fresh[0] = own(fresh[0], c.worker, c.workers);
+    fresh[1] = mark(fresh[0]);
+    if let Some(n) = reply(dg, peer, secret, now / 1_000_000, demand, &fresh, &mut out) {
+        // Never longer than what came (proved in `screen::reply`).
+        if n <= out.len() && n <= dg.len() {
+            send_to(&out[..n], peer);
+        }
+        return;
+    }
+    if let Some(a) = admit(dg, peer, secret, now / 1_000_000, demand) {
+        open(table, book, dg, peer, now, &a, c, secret, root, tickets);
+    }
+}
+
+/// A new connection, in a free slot.
+fn open(table: &mut Table, book: &mut Book, dg: &mut [u8], peer: &[u8], now: u64, a: &quic_server::screen::Admission, c: &Credentials, secret: &[u8; 32], root: u32, tickets: &mut Tickets)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if peer.len() > PEER_MOST || c.chain_len > CHAIN_MOST {
+        return;
+    }
+    if book.free_n == 0 || book.free_n > book.free.len() {
+        log(b"quic: table full\n");
+        return;
+    }
+    if book.hs_free_n == 0 || book.hs_free_n > book.hs_free.len() {
+        // Every handshake is in progress: this client, which came back from a Retry, sends its Initial again soon.
+        log(b"quic: handshakes busy\n");
+        return;
+    }
+    // Admission under load: past twice its share, handshakes wait (this client came back from a Retry, and sends
+    // its Initial again); and one prefix has at most PREFIX_MOST in progress.
+    if book.hs_spent > 2 * HS_BURST {
+        return;
+    }
+    let pi = prefix_of(peer, &book.sip);
+    if pi >= book.prefix_n.len() || book.prefix_n[pi] >= PREFIX_MOST || pi >= 0x1_0000_0000 {
+        return;
+    }
+    let chosen = book.free[book.free_n - 1] as usize;
+    if chosen >= table.clients.len() || table.clients[chosen].live {
+        return;
+    }
+    let Some(w) = free_slot(table) else { return; };
+    if w >= table.slots.len() || w >= quic_conns::NOWHERE as usize {
+        return;
+    }
+    let mut random = [0u8; quic_server::RANDOM_LEN + CID_LEN];
+    if sys::getrandom(&mut random, 0) != (quic_server::RANDOM_LEN + CID_LEN) as isize {
+        return;
+    }
+    let hs_i = book.hs_free[book.hs_free_n - 1] as usize;
+    if hs_i >= HS || hs_i >= book.hs.len() {
+        return;
+    }
+    let mut key = [0u8; 48];
+    let n = admission_key(a.dcid(), peer, &mut key);
+    if n == 0 || n > 48 || !quic_conns::insert(book.index.as_mut_slice(), &book.sip, &key[..n], chosen as u32) {
+        // Another connection has that ID from that address already, or the index is full.
+        return;
+    }
+    book.free_n -= 1;
+    book.live = book.live.saturating_add(1);
+    book.hs_free_n -= 1;
+    book.prefix_n[pi] = book.prefix_n[pi].saturating_add(1);
+    let mut keys = [0u8; quic_server::RANDOM_LEN];
+    let mut cid = [0u8; CID_LEN];
+    for i in 0..quic_server::RANDOM_LEN {
+        keys[i] = random[i];
+    }
+    for i in 0..CID_LEN {
+        cid[i] = random[quic_server::RANDOM_LEN + i];
+    }
+    cid[0] = own(cid[0], c.worker, c.workers);
+    cid[1] = mark(cid[0]);
+    let token = reset_token(secret, &cid);
+    table.free_n = table.free_n.saturating_sub(1);
+    table.clients[chosen].live = true;
+    table.clients[chosen].at = w as u32;
+    table.clients[chosen].rest = None;
+    let slot = &mut table.slots[w];
+    clear(slot);
+    slot.conn = Conn::new(&keys, &cid, &token, a, b"h3", now);
+    slot.hs = hs_i as u32;
+    let hs = &mut book.hs[hs_i];
+    slot.conn.take_handshake(hs);
+    if c.apart {
+        hs.sign_apart();
+    }
+    slot.live = true;
+    for i in 0..PEER_MOST {
+        slot.peer[i] = if i < peer.len() { peer[i] } else { 0 };
+    }
+    slot.peer_len = peer.len();
+    slot.segment = c.segment;
+    slot.conn.try_sizes(size_most(peer, c.segment));
+    slot.names.adm = key;
+    slot.names.adm_len = n;
+    slot.prefix = pi as u32;
+    slot.counted = true;
+    log(b"quic: open\n");
+    let mut rings = Rings { ring: book.rings.as_mut_slice(), free: book.ring_free.as_mut_slice(), free_n: book.ring_free_n, body: book.bodies.as_mut_slice(), body_free: book.body_free.as_mut_slice(), body_free_n: book.body_free_n };
+    let mut fl = Flights { flight: book.flights.as_mut_slice(), free: book.fl_free.as_mut_slice(), free_n: book.fl_free_n, wide: book.wides.as_mut_slice(), wide_free: book.wd_free.as_mut_slice(), wide_free_n: book.wd_free_n, chunk: book.records.as_mut_slice(), chunk_free: book.rec_free.as_mut_slice(), chunk_free_n: book.rec_free_n };
+    slot.conn.receive(dg, now, &c.chain[..c.chain_len], &c.key, PATH_SAME, tickets, hs, &mut rings, &mut fl);
+    if c.apart && !certify(&mut slot.conn, hs, c, now, book.lost) {
+        book.lost = true;
+    }
+    let mut rb = ReqBufs { buf: book.reqbufs.as_mut_slice(), free: book.rb_free.as_mut_slice(), free_n: book.rb_free_n };
+    h3(slot, c, root, now, &mut rings, &mut rb, &mut book.logbuf, &mut book.files);
+    book.rb_free_n = rb.free_n;
+    flush(slot, hs, now, &mut rings, &mut fl, &book.files);
+    book.ring_free_n = rings.free_n;
+    book.body_free_n = rings.body_free_n;
+    book.fl_free_n = fl.free_n;
+    book.wd_free_n = fl.wide_free_n;
+    book.rec_free_n = fl.chunk_free_n;
+    // The time this handshake took goes in the bucket (its key exchange and signature are most of it).
+    let end = monotonic_us();
+    book.hs_spent = book.hs_spent.saturating_add(end.saturating_sub(now));
+    settle(table, chosen, book, now);
+}
+
+/// The timers that are due, earliest first: each connection's loss detection, probes, ACK delay, path validation,
+/// closing and idle timeout, then its HTTP/3 work and what it has to send.
+fn expire(table: &mut Table, book: &mut Book, now: u64, c: &Credentials, root: u32)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for _ in 0..CONN_MOST {
+        let Some((i, t)) = book.timers.first(book.heap.as_slice(), book.at.as_slice()) else { return; };
+        if t > now || i >= table.clients.len() {
+            return;
+        }
+        let Some(w) = wake(table, i, c.segment) else {
+            if i < table.clients.len() && table.clients[i].live {
+                // No slot is free: the table grows before the next round (`serve`), and its turn comes then.
+                book.timers.set(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i, now.saturating_add(1000));
+            } else {
+                book.timers.clear(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i);
+            }
+            continue;
+        };
+        if w >= table.slots.len() {
+            return;
+        }
+        let h = hs_at(&table.slots[w]);
+        if h < book.hs.len() {
+            let hs = &mut book.hs[h];
+            let mut rings = Rings { ring: book.rings.as_mut_slice(), free: book.ring_free.as_mut_slice(), free_n: book.ring_free_n, body: book.bodies.as_mut_slice(), body_free: book.body_free.as_mut_slice(), body_free_n: book.body_free_n };
+            let mut fl = Flights { flight: book.flights.as_mut_slice(), free: book.fl_free.as_mut_slice(), free_n: book.fl_free_n, wide: book.wides.as_mut_slice(), wide_free: book.wd_free.as_mut_slice(), wide_free_n: book.wd_free_n, chunk: book.records.as_mut_slice(), chunk_free: book.rec_free.as_mut_slice(), chunk_free_n: book.rec_free_n };
+            table.slots[w].conn.poll(now, hs, &mut rings, &mut fl);
+            // A new path that failed validation: back to the address before.
+            if table.slots[w].conn.events() & EVENT_REVERTED != 0 && table.slots[w].before_len > 0 && table.slots[w].before_len <= PEER_MOST {
+                let s = &mut table.slots[w];
+                for k in 0..PEER_MOST {
+                    s.peer[k] = s.before[k];
+                }
+                s.peer_len = s.before_len;
+                log(b"quic: back\n");
+            }
+            if !table.slots[w].conn.is_closed() {
+                let mut rb = ReqBufs { buf: book.reqbufs.as_mut_slice(), free: book.rb_free.as_mut_slice(), free_n: book.rb_free_n };
+                h3(&mut table.slots[w], c, root, now, &mut rings, &mut rb, &mut book.logbuf, &mut book.files);
+                book.rb_free_n = rb.free_n;
+                flush(&mut table.slots[w], hs, now, &mut rings, &mut fl, &book.files);
+            }
+            book.ring_free_n = rings.free_n;
+            book.body_free_n = rings.body_free_n;
+            book.fl_free_n = fl.free_n;
+            book.wd_free_n = fl.wide_free_n;
+            book.rec_free_n = fl.chunk_free_n;
+        }
+        settle(table, i, book, now);
+    }
+}
+
+/// How long to wait for the next datagram: until the earliest deadline, at least 1 ms and at most 100 ms; 0, not at all,
+/// if that is less than SOON away.
+fn wait_us(book: &Book, now: u64) -> u64
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let wait = match book.timers.first(book.heap.as_slice(), book.at.as_slice()) {
+        Some((_, t)) => {
+            if t > now { t - now } else { 0 }
+        }
+        None => WAIT_MOST,
+    };
+    if wait < SOON {
+        0
+    } else if wait < 1000 {
+        1000
+    } else if wait > WAIT_MOST {
+        WAIT_MOST
+    } else {
+        wait
+    }
+}
+
+/// An empty slot.
+fn fresh_slot() -> Slot
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    let none = quic_server::screen::Admission {
+        version: 1,
+        odcid: [0u8; 20],
+        odcid_len: 0,
+        dcid: [0u8; 20],
+        dcid_len: 0,
+        scid: [0u8; 20],
+        scid_len: 0,
+        retried: false,
+    };
+    Slot {
+        live: false,
+        peer: [0u8; PEER_MOST],
+        peer_len: 0,
+        before: [0u8; PEER_MOST],
+        before_len: 0,
+        conn: Conn::new(&[0u8; quic_server::RANDOM_LEN], &[0u8; CID_LEN], &[0u8; 16], &none, b"h3", 0),
+        control: false,
+        gone: 0,
+        gone_at: 0,
+        unis: [Uni::new(); UNIS],
+        uni_ids: [0u64; UNIS],
+        uni_used: [false; UNIS],
+        reqs: [no_req(); REQS],
+        names: no_names(),
+        segment: 0,
+        hs: quic_conns::NOWHERE,
+        buf_wait: false,
+        prefix: 0,
+        counted: false,
+    }
+}
+
+/// A place for a connection.
+fn no_client() -> Client
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    Client { live: false, at: quic_conns::NOWHERE, rest: None, peer: [0u8; PEER_MOST], peer_len: 0, before: [0u8; PEER_MOST], before_len: 0, control: false,
+        unis: [None; UNIS], uni_ids: [0u64; UNIS], uni_used: [false; UNIS], names: no_names() }
+}
+
+/// The table of connections: room for CONN_MOST reserved (memory the program doesn't touch until it fills it),
+/// and the first CHUNK of clients and of slots.
+fn table() -> Option<Table>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut t = Table { clients: Vec::new(), slots: Vec::new(), free: Vec::new(), free_n: 0, blank: fresh_slot().conn, blank_uni: Uni::new() };
+    if t.clients.try_reserve(CONN_MOST).is_err() || t.slots.try_reserve(CONN_MOST).is_err() || t.free.try_reserve(CONN_MOST).is_err() {
+        return None;
+    }
+    for _ in 0..CHUNK {
+        if t.clients.push_within_capacity(no_client()).is_err() {
+            return None;
+        }
+    }
+    more_slots(&mut t);
+    Some(t)
+}
+
+/// CHUNK more slots, if the table has room, all free, the lowest on top.
+fn more_slots(table: &mut Table)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let base = table.slots.len();
+    if base >= CONN_MOST {
+        return;
+    }
+    let add = if CONN_MOST - base < CHUNK { CONN_MOST - base } else { CHUNK };
+    for k in 0..CHUNK {
+        if k < add && (table.free.push_within_capacity(0).is_err() || table.slots.push_within_capacity(fresh_slot()).is_err()) {
+            return;
+        }
+    }
+    for k in 0..CHUNK {
+        if k < add && table.free_n < table.free.len() && base + add - 1 - k < CONN_MOST {
+            let n = table.free_n;
+            table.free[n] = (base + add - 1 - k) as u32;
+            table.free_n = n + 1;
+        }
+    }
+}
+
+/// CHUNK more places for connections, when every one is in use and the table has room: their numbers go on the free
+/// stack, the lowest on top.
+fn grow(table: &mut Table, book: &mut Book)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let base = table.clients.len();
+    if base >= CONN_MOST || book.free_n != 0 {
+        return;
+    }
+    // A whole chunk, or the room that is left (CONN_MOST need not be a multiple of CHUNK).
+    let add = if CONN_MOST - base < CHUNK { CONN_MOST - base } else { CHUNK };
+    for k in 0..CHUNK {
+        if k < add && table.clients.push_within_capacity(no_client()).is_err() {
+            return;
+        }
+    }
+    let added = table.clients.len().saturating_sub(base);
+    for k in 0..CHUNK {
+        if k < added && book.free_n < book.free.len() && base + added - 1 - k < CONN_MOST {
+            let n = book.free_n;
+            book.free[n] = (base + added - 1 - k) as u32;
+            book.free_n = n + 1;
+        }
+    }
+    log(b"quic: the table grows\n");
+}
+
+/// The index, the heap of deadlines and the free slots, made once: every slot free, the lowest taken first.
+fn book(sip: &[u8; 16]) -> Option<Book>
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut index = Vec::new();
+    let mut heap = Vec::new();
+    let mut pos = Vec::new();
+    let mut at = Vec::new();
+    let mut free = Vec::new();
+    let mut hs = Vec::new();
+    let mut hs_free = Vec::new();
+    if hs.try_reserve(HS + 1).is_err() || hs_free.try_reserve(HS).is_err() {
+        return None;
+    }
+    for k in 0..HS + 1 {
+        if hs.push_within_capacity(quic_server::Handshake::new()).is_err() {
+            return None;
+        }
+        if k < HS && hs_free.push_within_capacity((HS - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    let mut held = Vec::new();
+    if held.try_reserve(HELD).is_err() {
+        return None;
+    }
+    for _ in 0..HELD {
+        if held.push_within_capacity(Held { len: 0, from_len: 0, from: [0u8; PEER_MOST], bytes: [0u8; HELD_MOST] }).is_err() {
+            return None;
+        }
+    }
+    let mut prefix_n = Vec::new();
+    if prefix_n.try_reserve(PREFIXES).is_err() {
+        return None;
+    }
+    for _ in 0..PREFIXES {
+        if prefix_n.push_within_capacity(0u16).is_err() {
+            return None;
+        }
+    }
+    let mut flights = Vec::new();
+    let mut fl_free = Vec::new();
+    if flights.try_reserve(FLIGHTS).is_err() || fl_free.try_reserve(FLIGHTS).is_err() {
+        return None;
+    }
+    for k in 0..FLIGHTS {
+        if flights.push_within_capacity(quic_server::Flight::new()).is_err() || fl_free.push_within_capacity((FLIGHTS - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    let mut wides = Vec::new();
+    let mut wd_free = Vec::new();
+    if wides.try_reserve(WIDES).is_err() || wd_free.try_reserve(WIDES).is_err() {
+        return None;
+    }
+    for k in 0..WIDES {
+        if wides.push_within_capacity(quic_server::Wide::new()).is_err() || wd_free.push_within_capacity((WIDES - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    let mut records = Vec::new();
+    let mut rec_free = Vec::new();
+    if records.try_reserve(RECORDS).is_err() || rec_free.try_reserve(RECORDS).is_err() {
+        return None;
+    }
+    for k in 0..RECORDS {
+        if records.push_within_capacity(quic_recovery::Records::new()).is_err() || rec_free.push_within_capacity((RECORDS - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    let mut reqbufs = Vec::new();
+    let mut rb_free = Vec::new();
+    if reqbufs.try_reserve(REQ_BUFS).is_err() || rb_free.try_reserve(REQ_BUFS).is_err() {
+        return None;
+    }
+    for k in 0..REQ_BUFS {
+        if reqbufs.push_within_capacity(ReqBuf { owner: 0, id: 0, bytes: [0u8; REQUEST_MOST] }).is_err()
+            || rb_free.push_within_capacity((REQ_BUFS - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    let mut rings = Vec::new();
+    let mut ring_free = Vec::new();
+    let mut bodies = Vec::new();
+    let mut body_free = Vec::new();
+    if bodies.try_reserve(BODIES).is_err() || body_free.try_reserve(BODIES).is_err() {
+        return None;
+    }
+    for k in 0..BODIES {
+        if bodies.push_within_capacity(quic_body::Body::new()).is_err() || body_free.push_within_capacity((BODIES - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    if rings.try_reserve(RINGS).is_err() || ring_free.try_reserve(RINGS).is_err() {
+        return None;
+    }
+    for k in 0..RINGS {
+        if rings.push_within_capacity(quic_server::Ring::new()).is_err() || ring_free.push_within_capacity((RINGS - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    let mut files = Files { entries: Vec::new(), bytes: Vec::new(), index: Vec::new(), sip: *sip, free: Vec::new(), free_n: FILES, hand: 0, top: 0, total: 0, sends: Vec::new(), send_free: Vec::new(), send_free_n: BODIES };
+    if files.sends.try_reserve(BODIES).is_err() || files.send_free.try_reserve(BODIES).is_err() {
+        return None;
+    }
+    for k in 0..BODIES {
+        if files.sends.push_within_capacity(of_head(plain(200, &[0; 29]))).is_err() || files.send_free.push_within_capacity((BODIES - 1 - k) as u32).is_err() {
+            return None;
+        }
+    }
+    if files.entries.try_reserve(FILES).is_err() || files.bytes.try_reserve(FILES).is_err() || files.index.try_reserve(FILES_INDEX).is_err()
+        || files.free.try_reserve(FILES).is_err() {
+        return None;
+    }
+    for k in 0..FILES_INDEX {
+        if files.index.push_within_capacity(quic_conns::EMPTY).is_err() {
+            return None;
+        }
+        if k < FILES && (files.entries.push_within_capacity(file_cache::EMPTY).is_err() || files.bytes.push_within_capacity(Vec::new()).is_err()
+            || files.free.push_within_capacity((FILES - 1 - k) as u32).is_err()) {
+            return None;
+        }
+    }
+    if index.try_reserve(INDEX).is_err() || heap.try_reserve(CONN_MOST).is_err() || pos.try_reserve(CONN_MOST).is_err()
+        || at.try_reserve(CONN_MOST).is_err() || free.try_reserve(CONN_MOST).is_err() {
+        return None;
+    }
+    for _ in 0..INDEX {
+        if index.push_within_capacity(quic_conns::EMPTY).is_err() {
+            return None;
+        }
+    }
+    // The free stack holds the first CHUNK slots, the lowest on top; grow adds the rest as they come.
+    for k in 0..CONN_MOST {
+        let f = if k < CHUNK { (CHUNK - 1 - k) as u32 } else { 0 };
+        if heap.push_within_capacity(0u32).is_err() || pos.push_within_capacity(quic_conns::NOWHERE).is_err()
+            || at.push_within_capacity(0u64).is_err() || free.push_within_capacity(f).is_err() {
+            return None;
+        }
+    }
+    Some(Book { index, sip: *sip, lost: false, heap, pos, at, timers: quic_conns::Timers::new(), free, free_n: CHUNK, live: 0, hs, hs_free, hs_free_n: HS, rings, ring_free, ring_free_n: RINGS, bodies, body_free, body_free_n: BODIES, reqbufs, rb_free, rb_free_n: REQ_BUFS, flights, fl_free, fl_free_n: FLIGHTS, wides, wd_free, wd_free_n: WIDES, records, rec_free, rec_free_n: RECORDS, logbuf: LogBuf { bytes: [0u8; 32768], len: 0 }, files, held, held_at: 0, held_n: 0, prefix_n, hs_spent: 0, hs_at: 0 })
+}
+
+/// Whether a datagram is to be held aside: small, from a connection in the middle of a long response, with room for it.
+fn to_hold(table: &Table, book: &Book, dg: &[u8], peer: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if dg.len() > HELD_MOST || book.held_n >= HELD {
+        return false;
+    }
+    match lookup(table, book, dg, peer) {
+        Some(i) => {
+            if i < table.clients.len() {
+                let w = table.clients[i].at as usize;
+                if w >= table.slots.len() {
+                    return false;
+                }
+                for k in 0..REQS {
+                    if table.slots[w].reqs[k].used && table.slots[w].reqs[k].sending && table.slots[w].reqs[k].long {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+/// Puts a datagram at the end of the held ones.
+fn hold(book: &mut Book, dg: &[u8], peer: &[u8])
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let at = book.held_at.saturating_add(book.held_n) % HELD;
+    if book.held_n >= HELD || at >= book.held.len() || dg.len() > HELD_MOST || peer.len() > PEER_MOST {
+        return;
+    }
+    let mut h = Held { len: dg.len(), from_len: peer.len(), from: [0u8; PEER_MOST], bytes: [0u8; HELD_MOST] };
+    for i in 0..dg.len() {
+        h.bytes[i] = dg[i];
+    }
+    for i in 0..peer.len() {
+        h.from[i] = peer[i];
+    }
+    book.held[at] = h;
+    book.held_n += 1;
+}
+
+/// This server is about to end: each connection gets its turn soon, a tenth of a millisecond after the one before, in which it says
+/// so (`leave`). At rest or not, it would else only do so when its client sends something.
+fn rouse(table: &Table, book: &mut Book, now: u64)
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut t = now;
+    for i in 0..table.clients.len() {
+        if i < CONN_MOST && table.clients[i].live {
+            t = t.saturating_add(100);
+            let sooner = i < book.pos.len() && i < book.at.len() && book.pos[i] != quic_conns::NOWHERE && book.at[i] <= t;
+            if !sooner {
+                book.timers.set(book.heap.as_mut_slice(), book.pos.as_mut_slice(), book.at.as_mut_slice(), i, t);
+            }
+        }
+    }
+}
+
+/// Serves until it is stopped, or until the page says to leave and the last client has gone, or until LOST_US after it could get no more
+/// signatures.
+fn serve(table: &mut Table, book: &mut Book, secret: &[u8; 32], c: &mut Credentials, root: u32, tickets: &mut Tickets)
+    always io { specs.Own specs.OnSocket io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // Up to BATCH datagrams at a time, each with its length and its sender's address.
+    let mut q = [[0u8; RECEIVE_MOST]; BATCH];
+    let mut q_len = [0usize; BATCH];
+    let mut q_from = [[0u8; PEER_MOST]; BATCH];
+    let mut q_from_len = [0usize; BATCH];
+    // The receive timeout last set, in microseconds (0: none yet), and the time of the last datagram or wait.
+    let mut set_wait: u64 = 0;
+    let mut now = monotonic_us();
+    let mut look_at = now;
+    let mut ends_at = u64::MAX;
+    loop {
+        if book.free_n == 0 {
+            grow(table, book);
+        }
+        // Slots for those that wake before the next round: a batch, and the timers due.
+        if table.free_n < CHUNK / 4 {
+            more_slots(table);
+        }
+        // The datagrams already waiting, taken at once (MSG_DONTWAIT), up to BATCH: under load the program never
+        // sets a timeout or blocks (docs/QUIC_SCALE.md, S6a).
+        let mut count: usize = 0;
+        for k in 0..BATCH {
+            if count == k {
+                let mut address = [0u8; 128];
+                let mut address_len = [128u8, 0, 0, 0];
+                let n = sys::recvfrom(SOCKET, &mut q[k], MSG_DONTWAIT, &mut address, &mut address_len);
+                let len = address_len[0] as usize;
+                if n > 0 && n as usize <= RECEIVE_MOST && len > 0 && len <= PEER_MOST {
+                    q_len[k] = n as usize;
+                    for i in 0..PEER_MOST {
+                        q_from[k][i] = address[i];
+                    }
+                    q_from_len[k] = len;
+                    count = k + 1;
+                }
+            }
+        }
+        if count == 0 && book.held_n == 0 {
+            // Nothing waiting: the timers due, the access log written, then a wait until the next deadline. The
+            // timeout, in whole milliseconds, is set only when it differs from the one set last.
+            expire(table, book, now, c, root);
+            flush_log(&mut book.logbuf);
+            now = monotonic_us();
+            let wait = (wait_us(book, now) / 1000).saturating_mul(1000);
+            if wait != 0 && wait != set_wait {
+                let mut timeout = [0u8; 16];
+                let usec = wait.to_le_bytes();
+                for i in 0..8 {
+                    timeout[8 + i] = usec[i];
+                }
+                sys::setsockopt_rcvtimeo(SOCKET, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+                set_wait = wait;
+            }
+            let mut address = [0u8; 128];
+            let mut address_len = [128u8, 0, 0, 0];
+            let n = if wait != 0 { sys::recvfrom(SOCKET, &mut q[0], 0, &mut address, &mut address_len) } else { 0 };
+            let len = address_len[0] as usize;
+            if n > 0 && n as usize <= RECEIVE_MOST && len > 0 && len <= PEER_MOST {
+                q_len[0] = n as usize;
+                for i in 0..PEER_MOST {
+                    q_from[0][i] = address[i];
+                }
+                q_from_len[0] = len;
+                count = 1;
+            }
+        }
+        // The time now, whatever came: after a wait that timed out, the timers due must see it.
+        now = monotonic_us();
+        // The page, before any new client is let in: it changes before other clients are sent here, so this sees it in time.
+        let mut long = false;
+        for k in 0..BATCH {
+            if k < count && q[k][0] & 0x80 != 0 {
+                long = true;
+            }
+        }
+        if long || now >= look_at {
+            look_at = now.saturating_add(LOOK_US);
+            let stayed = !c.leaving;
+            if look(c) {
+                *tickets = Tickets::again(secret, now / 1000);
+            }
+            if book.lost && ends_at == u64::MAX {
+                ends_at = now.saturating_add(LOST_US);
+                log(b"h3: no more signatures\n");
+            }
+            if book.lost {
+                c.leaving = true;
+            }
+            if c.leaving && stayed {
+                log(b"h3: leaving\n");
+                rouse(table, book, now);
+            }
+            if now >= ends_at {
+                flush_log(&mut book.logbuf);
+                return;
+            }
+            if c.leaving && book.live == 0 && count == 0 && book.held_n == 0 {
+                flush_log(&mut book.logbuf);
+                log(b"h3: the last client has gone\n");
+                return;
+            }
+        }
+        // Open connections first (short headers), then handshakes and new clients (long headers): a request waits
+        // behind at most the handshake being worked on, not a queue of them (docs/QUIC_SCALE.md, S7).
+        for pass in 0..2usize {
+            for k in 0..BATCH {
+                if k < count && q_len[k] > 0 && q_len[k] <= RECEIVE_MOST && q_from_len[k] <= PEER_MOST {
+                    let long = q[k][0] & 0x80 != 0;
+                    if (pass == 0 && !long) || (pass == 1 && long) {
+                        let n = q_len[k];
+                        let len = q_from_len[k];
+                        let from = q_from[k];
+                        if !long && to_hold(table, book, &q[k][..n], &from[..len]) {
+                            hold(book, &q[k][..n], &from[..len]);
+                            continue;
+                        }
+                        now = monotonic_us();
+                        arrived(table, book, &mut q[k][..n], &from[..len], now, secret, c, root, tickets);
+                    }
+                }
+            }
+        }
+        // Then a few of those held aside, first come first served.
+        for _ in 0..HELD_TURN {
+            if book.held_n > 0 && book.held_at < book.held.len() {
+                let mut h = book.held[book.held_at];
+                book.held_at = book.held_at.saturating_add(1) % HELD;
+                book.held_n -= 1;
+                if h.len <= HELD_MOST && h.from_len <= PEER_MOST {
+                    now = monotonic_us();
+                    arrived(table, book, &mut h.bytes[..h.len], &h.from[..h.from_len], now, secret, c, root, tickets);
+                }
+            }
+        }
+        expire(table, book, now, c, root);
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own specs.OnSocket io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    // The document root: the working directory, as a descriptor files are opened beneath.
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let root = sys::openat2(AT_FDCWD, b".\0".as_slice(), &how, 24);
+    if root < 0 || root > 0x7fff_ffff {
+        log(b"h3: no document root\n");
+        return 1;
+    }
+    let mut c = Credentials { key: [0u8; 32], apart: false, key_id: [0u8; 32], chain: [0u8; CHAIN_MOST], chain_len: 0, rules: [0u8; RULES_MOST], rules_len: 0, name_end: 0, sites: [NO_FOLDER; SITES_MOST], segment: 0, worker: 0, workers: 1, peers: 1, peer: 0, shared: false, secret: [0u8; 32], page: 0, turn: [0u8; 16], leaving: false };
+    if !credentials(&mut c) {
+        log(b"quic: no credentials\n");
+        return 1;
+    }
+    open_sites(&mut c);
+    let mut secret = c.secret;
+    if !c.shared && sys::getrandom(&mut secret, 0) != 32 {
+        log(b"quic: getrandom\n");
+        return 1;
+    }
+    // 100 ms, and a check that fd 0 is a socket.
+    let timeout = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x86, 0x01, 0, 0, 0, 0, 0];
+    if sys::setsockopt_rcvtimeo(SOCKET, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16) != 0 {
+        log(b"quic: not a socket on fd 0\n");
+        return 1;
+    }
+    let Some(mut clients) = table() else {
+        log(b"quic: no memory\n");
+        return 1;
+    };
+    let mut sip = [0u8; 16];
+    if sys::getrandom(&mut sip, 0) != 16 {
+        log(b"quic: getrandom\n");
+        return 1;
+    }
+    let Some(mut book) = book(&sip) else {
+        log(b"quic: no memory\n");
+        return 1;
+    };
+    if c.segment != 0 {
+        log(b"h3: datagrams go in groups\n");
+    }
+    log(b"h3: ready\n");
+    // A shared secret outlives this process, and its record of 0-RTT doesn't: it takes none until older ones are too old.
+    let mut tickets = if c.shared { Tickets::again(&secret, monotonic_us() / 1000) } else { Tickets::from_secret(&secret) };
+    serve(&mut clients, &mut book, &secret, &mut c, root as u32, &mut tickets);
+    if book.lost { 1 } else { 0 }
+}
