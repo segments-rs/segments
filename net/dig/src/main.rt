@@ -1,0 +1,1097 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `dig`, in Rattle: asks a DNS server one question and prints the answer as BIND's dig prints it, section by
+//! section (`//net/dnswire`), from options read by `//cli/args`.
+//!
+//! The server is `@server` (an address, or a name looked up first), or else the first `nameserver` in
+//! /etc/resolv.conf. The question goes over UDP with EDNS, and again over TCP if the answer comes back
+//! truncated, or over TCP from the start with `+tcp`. An answer counts only if its id and question match.
+//!
+//! `AXFR` and `IXFR=SERIAL` transfer a zone over TCP: each message is written as it comes, so a zone of any size goes
+//! through the same buffers, and `dnswire::Xfr` says where the transfer ends. As in BIND's dig, `+tries` starts a
+//! transfer that broke off again, `+time` is how long to wait for each part, and a server that refuses gives
+//! `; Transfer failed.` with exit code 0.
+//!
+//! `-y` or `-k` gives a key (`//net/tsig`): the query is signed, and each answer's signature checked, with what is wrong
+//! told in BIND's words. Three things differ from BIND's dig on purpose. A key that can't be used is an error, where
+//! BIND's asks without a signature. The first lines leave out the secret that `-y` gave. And a transfer whose last
+//! message isn't signed is reported, since nothing vouches for what came after the last signature.
+//!
+//! `+save=FILE`, ours alone, keeps an AXFR's messages for `compilezone -f transfer`. A file whose transfer broke off, or whose
+//! signatures aren't all good, lacks the zone's last record, so compilezone refuses it, and dig's exit code isn't 0.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it may not panic, spawn, map pages, or make a call
+//! the list leaves out.
+//!
+//! Exit codes, as BIND's: 0 an answer (whatever its status), 1 a usage error, 9 no answer, 10 anything else.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use args::{Check, Command, Matches, Opt, Positional, Problem, Reason, Slot, Takes, Validate};
+use dnsclient::{
+    address_of, ask_tcp, hang_up, now_ms, now_seconds, other_question, over_tcp, over_udp, print_number, print_when,
+    create_file, read_file, read_message, report, report_setup, resolver, say, unfit, write_all, Address, Ask, Failure, MESSAGE_MOST, QUERY_MOST, STDOUT,
+};
+use dnswire::{At, Edns, Query, Reading, Show, Took, Xfr};
+use tsig::{Checker, Key, KeyError, Verdict};
+
+const TEXT_MOST: usize = 524288;
+/// Room for the text of the longest record: a byte takes at most four, or in SVCB's alpn, which is escaped twice, six.
+const RECORD_ROOM: usize = 400000;
+const TYPE_AXFR: u16 = 252;
+const TYPE_IXFR: u16 = 251;
+
+// The options, by index into `OPTIONS`.
+const HELP: usize = 0;
+const SERVER: usize = 1;
+const PORT: usize = 2;
+const TYPE: usize = 3;
+const CLASS: usize = 4;
+const REVERSE: usize = 5;
+const NAME: usize = 6;
+const FOUR: usize = 7;
+const SIX: usize = 8;
+const SHORT: usize = 9;
+const TCP: usize = 10;
+const NOTCP: usize = 11;
+const RECURSE: usize = 12;
+const NORECURSE: usize = 13;
+const DNSSEC: usize = 14;
+const NODNSSEC: usize = 15;
+const EDNS: usize = 16;
+const NOEDNS: usize = 17;
+const BUFSIZE: usize = 18;
+const TIME: usize = 19;
+const TRIES: usize = 20;
+const ALL: usize = 21;
+const NOALL: usize = 22;
+const QUESTION: usize = 23;
+const NOQUESTION: usize = 24;
+const ANSWER: usize = 25;
+const NOANSWER: usize = 26;
+const AUTHORITY: usize = 27;
+const NOAUTHORITY: usize = 28;
+const ADDITIONAL: usize = 29;
+const NOADDITIONAL: usize = 30;
+const COMMENTS: usize = 31;
+const NOCOMMENTS: usize = 32;
+const STATS: usize = 33;
+const NOSTATS: usize = 34;
+const CMD: usize = 35;
+const NOCMD: usize = 36;
+const ADFLAG: usize = 37;
+const NOADFLAG: usize = 38;
+const CDFLAG: usize = 39;
+const NOCDFLAG: usize = 40;
+const KEY: usize = 41;
+const KEY_FILE: usize = 42;
+const SAVE: usize = 43;
+
+// The program's own checks, by tag.
+const CHECK_SERVER: u16 = 1;
+const CHECK_TYPE: u16 = 2;
+const CHECK_CLASS: u16 = 3;
+const CHECK_NAME: u16 = 4;
+const CHECK_WORD: u16 = 5;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"@"], takes: Takes::Value(b"SERVER"), check: Check::Custom(CHECK_SERVER), required: false, repeats: false, stops: false, help: b"the server to ask: an address or a host name (default: /etc/resolv.conf)" },
+    Opt { names: &[b"-p"], takes: Takes::Value(b"PORT"), check: Check::Number { least: 1, most: 65535 }, required: false, repeats: false, stops: false, help: b"the server's port (default 53)" },
+    Opt { names: &[b"-t"], takes: Takes::Value(b"TYPE"), check: Check::Custom(CHECK_TYPE), required: false, repeats: false, stops: false, help: b"the record type, such as A, MX or TYPE65280 (default A); AXFR or IXFR=SERIAL transfers the zone" },
+    Opt { names: &[b"-c"], takes: Takes::Value(b"CLASS"), check: Check::Custom(CHECK_CLASS), required: false, repeats: false, stops: false, help: b"the class: IN, CH, HS or CLASSn (default IN)" },
+    Opt { names: &[b"-x"], takes: Takes::Value(b"ADDRESS"), check: Check::Address, required: false, repeats: false, stops: false, help: b"a reverse lookup: the PTR record of an IPv4 or IPv6 address" },
+    Opt { names: &[b"-q"], takes: Takes::Value(b"NAME"), check: Check::Custom(CHECK_NAME), required: false, repeats: false, stops: false, help: b"the name to look up, if it looks like a type or a class" },
+    Opt { names: &[b"-4"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"use IPv4 only" },
+    Opt { names: &[b"-6"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"use IPv6 only" },
+    Opt { names: &[b"+short"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print only the answers' data" },
+    Opt { names: &[b"+tcp", b"+vc"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"ask over TCP" },
+    Opt { names: &[b"+notcp", b"+novc"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"ask over UDP, then TCP if truncated (default; AXFR always uses TCP)" },
+    Opt { names: &[b"+recurse"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"set RD, asking the server to recurse (default)" },
+    Opt { names: &[b"+norecurse"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"clear RD" },
+    Opt { names: &[b"+dnssec", b"+do"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"set DO, asking for DNSSEC records" },
+    Opt { names: &[b"+nodnssec", b"+nodo"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"clear DO (default)" },
+    Opt { names: &[b"+edns"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"send an OPT record (default)" },
+    Opt { names: &[b"+noedns"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"send no OPT record" },
+    Opt { names: &[b"+bufsize"], takes: Takes::Value(b"BYTES"), check: Check::Number { least: 0, most: 65535 }, required: false, repeats: true, stops: false, help: b"the UDP size to offer in EDNS (default 1232)" },
+    Opt { names: &[b"+time"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 1, most: 300 }, required: false, repeats: true, stops: false, help: b"how long to wait for each answer, or each part of a transfer (default 5)" },
+    Opt { names: &[b"+tries"], takes: Takes::Value(b"N"), check: Check::Number { least: 1, most: 10 }, required: false, repeats: true, stops: false, help: b"how many times to ask (default 3)" },
+    Opt { names: &[b"+all"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print every part (default)" },
+    Opt { names: &[b"+noall"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print no part, for the + options after it to add back" },
+    Opt { names: &[b"+question"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the question section" },
+    Opt { names: &[b"+noquestion"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the question section" },
+    Opt { names: &[b"+answer"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the answer section" },
+    Opt { names: &[b"+noanswer"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the answer section" },
+    Opt { names: &[b"+authority"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the authority section" },
+    Opt { names: &[b"+noauthority"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the authority section" },
+    Opt { names: &[b"+additional"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the additional section" },
+    Opt { names: &[b"+noadditional"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the additional section" },
+    Opt { names: &[b"+comments"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the header and section titles" },
+    Opt { names: &[b"+nocomments"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the header and section titles" },
+    Opt { names: &[b"+stats"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the time, server and size" },
+    Opt { names: &[b"+nostats"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the time, server and size" },
+    Opt { names: &[b"+cmd"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"print the first lines, with the command" },
+    Opt { names: &[b"+nocmd"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't print the first lines" },
+    Opt { names: &[b"+adflag"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"set AD in the query (default)" },
+    Opt { names: &[b"+noadflag"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"clear AD in the query" },
+    Opt { names: &[b"+cdflag"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"set CD, asking the server not to validate" },
+    Opt { names: &[b"+nocdflag"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"clear CD (default)" },
+    Opt { names: &[b"-y"], takes: Takes::Value(b"[HMAC:]NAME:SECRET"), check: Check::Any, required: false, repeats: false, stops: false, help: b"sign with this key and check the answers' signatures (TSIG); others can see the secret in the process list, so -k is better" },
+    Opt { names: &[b"-k"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"sign with the key in this file, as tsig-keygen writes it or as for -y" },
+    Opt { names: &[b"+save"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"keep an AXFR's messages in this file, for compilezone -f transfer; with a key, only while their signatures are good" },
+];
+
+const POSITIONALS: &[Positional] = &[Positional {
+    name: b"NAME|TYPE|CLASS",
+    check: Check::Custom(CHECK_WORD),
+    required: false,
+    repeats: true,
+    help: b"the name to look up (default .), and a type and a class, in any order",
+}];
+
+const DIG: Command = Command {
+    program: b"dig",
+    summary: b"Asks a DNS server one question and prints its answer, as BIND's dig does.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"dig --help",
+};
+
+const IXFR_FORM: &[u8] = b"an incremental transfer needs the serial of the zone you have, such as IXFR=2026122201";
+
+/// Whether a word is `IXFR`, alone or with `=` and something.
+fn names_ixfr(word: &[u8]) -> bool {
+    match (word.get(..4), word.get(4)) {
+        (Some(head), None) => dnswire::type_number(head) == Some(TYPE_IXFR),
+        (Some(head), Some(c)) => *c == b'=' && dnswire::type_number(head) == Some(TYPE_IXFR),
+        _ => false,
+    }
+}
+
+/// The type a word names, and for `IXFR=SERIAL` the serial. IXFR alone isn't a question.
+fn kind_of(word: &[u8]) -> Option<(u16, Option<u32>)> {
+    if names_ixfr(word) {
+        let serial = args::number(word.get(5..)?)?;
+        if serial > 0xffff_ffff {
+            return None;
+        }
+        return Some((TYPE_IXFR, Some(serial as u32)));
+    }
+    Some((dnswire::type_number(word)?, None))
+}
+
+/// dig's own checks.
+#[derive(Clone, Copy, Drop)]
+struct DigChecks;
+
+impl Validate for DigChecks {
+    fn check(&self, tag: u16, value: &[u8]) -> Result<(), Reason> {
+        match tag {
+            CHECK_SERVER => {
+                if args::ipv4(value).is_some() || args::ipv6(value).is_some() || args::host_name(value) {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be an IP address or a host name"))
+                }
+            }
+            CHECK_TYPE => {
+                if kind_of(value).is_some() {
+                    Ok(())
+                } else if names_ixfr(value) {
+                    Err(Reason::Says(IXFR_FORM))
+                } else {
+                    Err(Reason::Says(b"it must be a record type, such as A, AAAA, MX, TXT or TYPE65280"))
+                }
+            }
+            CHECK_CLASS => {
+                if dnswire::class_number(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be a class: IN, CH, HS, or CLASS and a number"))
+                }
+            }
+            CHECK_NAME | CHECK_WORD => {
+                let mut wire = [0u8; dnswire::NAME_MOST];
+                if tag == CHECK_WORD && names_ixfr(value) && kind_of(value).is_none() {
+                    return Err(Reason::Says(IXFR_FORM));
+                }
+                if dnswire::encode_name(value, &mut wire).is_some()
+                    || (tag == CHECK_WORD && (kind_of(value).is_some() || dnswire::class_number(value).is_some()))
+                {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be a domain name: labels of 1 to 63 bytes split by '.', 255 bytes in all"))
+                }
+            }
+            _ => Err(Reason::Says(b"dig has no such check")),
+        }
+    }
+}
+
+/// How dig will ask, from its options in the order given.
+#[derive(Clone, Copy, Drop)]
+struct Settings {
+    show: Show,
+    /// Whether the header and the question were asked for: a transfer is shown without them otherwise.
+    comments_asked: bool,
+    question_asked: bool,
+    cmd: bool,
+    stats: bool,
+    tcp: bool,
+    /// Whether +tcp or +notcp was given, which overrides TCP's being the default for ANY and IXFR.
+    tcp_chosen: bool,
+    recurse: bool,
+    authentic: bool,
+    checking_disabled: bool,
+    edns: bool,
+    dnssec: bool,
+    udp_size: u16,
+    seconds: u64,
+    tries: u64,
+    port: u16,
+    /// 0 for either, or 4 or 6.
+    family: u8,
+}
+
+fn number_of(m: &Matches<'_>, option: usize, default: u64) -> u64 {
+    match m.value(option) {
+        Some(v) => match args::number(v) {
+            Some(n) => n,
+            None => default,
+        },
+        None => default,
+    }
+}
+
+fn settings(m: &Matches<'_>) -> Settings {
+    let mut s = Settings {
+        show: Show::all(),
+        comments_asked: false,
+        question_asked: false,
+        cmd: true,
+        stats: true,
+        tcp: false,
+        tcp_chosen: false,
+        recurse: true,
+        authentic: true,
+        checking_disabled: false,
+        edns: true,
+        dnssec: false,
+        udp_size: 1232,
+        seconds: 5,
+        tries: 3,
+        port: 53,
+        family: 0,
+    };
+    for k in 0..args::ARGS_MOST {
+        let Some(found) = m.get(k) else { break };
+        let Slot::Option(o) = found.slot else { continue };
+        match o {
+            FOUR => s.family = 4,
+            SIX => s.family = 6,
+            SHORT => s.show.short = true,
+            TCP => {
+                s.tcp = true;
+                s.tcp_chosen = true;
+            }
+            NOTCP => {
+                s.tcp = false;
+                s.tcp_chosen = true;
+            }
+            RECURSE => s.recurse = true,
+            NORECURSE => s.recurse = false,
+            DNSSEC => s.dnssec = true,
+            NODNSSEC => s.dnssec = false,
+            EDNS => s.edns = true,
+            NOEDNS => s.edns = false,
+            ALL | NOALL => {
+                let on = o == ALL;
+                s.show.comments = on;
+                s.show.question = on;
+                s.comments_asked = on;
+                s.question_asked = on;
+                s.show.answer = on;
+                s.show.authority = on;
+                s.show.additional = on;
+                s.stats = on;
+                s.cmd = on;
+            }
+            QUESTION => {
+                s.show.question = true;
+                s.question_asked = true;
+            }
+            NOQUESTION => {
+                s.show.question = false;
+                s.question_asked = false;
+            }
+            ANSWER => s.show.answer = true,
+            NOANSWER => s.show.answer = false,
+            AUTHORITY => s.show.authority = true,
+            NOAUTHORITY => s.show.authority = false,
+            ADDITIONAL => s.show.additional = true,
+            NOADDITIONAL => s.show.additional = false,
+            COMMENTS => {
+                s.show.comments = true;
+                s.comments_asked = true;
+            }
+            NOCOMMENTS => {
+                s.show.comments = false;
+                s.comments_asked = false;
+            }
+            STATS => s.stats = true,
+            NOSTATS => s.stats = false,
+            CMD => s.cmd = true,
+            NOCMD => s.cmd = false,
+            ADFLAG => s.authentic = true,
+            NOADFLAG => s.authentic = false,
+            CDFLAG => s.checking_disabled = true,
+            NOCDFLAG => s.checking_disabled = false,
+            _ => {}
+        }
+    }
+    let size = number_of(m, BUFSIZE, 1232);
+    s.udp_size = if size > 65535 { 65535 } else { size as u16 };
+    s.seconds = number_of(m, TIME, 5);
+    s.tries = number_of(m, TRIES, 3);
+    let port = number_of(m, PORT, 53);
+    s.port = if port == 0 || port > 65535 { 53 } else { port as u16 };
+    // +dnssec needs EDNS, as in BIND.
+    if s.dnssec {
+        s.edns = true;
+    }
+    s
+}
+
+/// The question, but for its name.
+#[derive(Clone, Copy, Drop)]
+struct Asked {
+    name_len: usize,
+    kind: u16,
+    class: u16,
+    /// IXFR's serial.
+    have: Option<u32>,
+}
+
+/// What the positionals and -q, -t, -c and -x ask, with the name in text into `name`.
+fn question_of(m: &Matches<'_>, name: &mut [u8; 1024]) -> Result<Asked, &'static [u8]> {
+    let mut kind: Option<(u16, Option<u32>)> = match m.value(TYPE) {
+        Some(t) => kind_of(t),
+        None => None,
+    };
+    let mut class: Option<u16> = match m.value(CLASS) {
+        Some(c) => dnswire::class_number(c),
+        None => None,
+    };
+    let mut given: Option<&[u8]> = m.value(NAME);
+    if let Some(address_text) = m.value(REVERSE) {
+        let mut reversed = [0u8; 80];
+        let n = match (args::ipv4(address_text), args::ipv6(address_text)) {
+            (Some(a), _) => dnswire::reverse_name(&a, &mut reversed),
+            (None, Some(a)) => dnswire::reverse_name(&a, &mut reversed),
+            _ => None,
+        };
+        let Some(n) = n else { return Err(b"dig: -x needs an IPv4 or IPv6 address\n".as_slice()) };
+        if n > name.len() || n > reversed.len() {
+            return Err(b"dig: -x needs an IPv4 or IPv6 address\n".as_slice());
+        }
+        for k in 0..n {
+            name[k] = reversed[k];
+        }
+        if kind.is_none() {
+            kind = Some((dnswire::TYPE_PTR, None));
+        }
+        // Positionals may still give a type or a class.
+        for k in 0..args::ARGS_MOST {
+            let Some(found) = m.get(k) else { break };
+            let Slot::Positional(_) = found.slot else { continue };
+            let word = found.value;
+            if m.value(TYPE).is_none() && kind_of(word).is_some() {
+                kind = kind_of(word);
+            } else if class.is_none() && dnswire::class_number(word).is_some() {
+                class = dnswire::class_number(word);
+            } else {
+                return Err(b"dig: a reverse lookup (-x) takes no other name\n".as_slice());
+            }
+        }
+        let (kind, have) = kind.unwrap_or((dnswire::TYPE_PTR, None));
+        return Ok(Asked { name_len: n, kind, class: class.unwrap_or(dnswire::CLASS_IN), have });
+    }
+    // Each word is the type if none has been given and it names one, else the class likewise, else the name.
+    for k in 0..args::ARGS_MOST {
+        let Some(found) = m.get(k) else { break };
+        let Slot::Positional(_) = found.slot else { continue };
+        let word = found.value;
+        if kind.is_none() && kind_of(word).is_some() {
+            kind = kind_of(word);
+        } else if class.is_none() && dnswire::class_number(word).is_some() {
+            class = dnswire::class_number(word);
+        } else if given.is_none() {
+            given = Some(word);
+        } else {
+            return Err(b"dig: more than one name to look up; this dig asks one question at a time\n".as_slice());
+        }
+    }
+    let (text, default_kind) = match given {
+        Some(t) => (t, dnswire::TYPE_A),
+        // No name: the root's name servers, as BIND's dig asks.
+        None => (b".".as_slice(), dnswire::TYPE_NS),
+    };
+    if text.len() > name.len() {
+        return Err(b"dig: the name is too long\n".as_slice());
+    }
+    for k in 0..text.len() {
+        name[k] = text[k];
+    }
+    let (kind, have) = kind.unwrap_or((default_kind, None));
+    Ok(Asked { name_len: text.len(), kind, class: class.unwrap_or(dnswire::CLASS_IN), have })
+}
+
+/// An argument as the first lines show it: how much of it, and whether the rest is the secret of the `-y` value `key`.
+fn shown_word(word: &[u8], key: Option<&[u8]>) -> (usize, bool)
+    ensures { result.0 ≤ length word.now }
+{
+    let Some(k) = key else { return (word.len(), false) };
+    // The value stands alone or after `-y` in one word.
+    let start = word.len().saturating_sub(k.len());
+    let Some(tail) = word.get(start..) else { return (word.len(), false) };
+    if k.is_empty() || !dnsclient::same(tail, k) {
+        return (word.len(), false);
+    }
+    let mut colon = start;
+    for i in start..word.len() {
+        if word[i] == b':' {
+            colon = i + 1;
+        }
+    }
+    (if colon > word.len() { word.len() } else { colon }, true)
+}
+
+/// Prints the first lines: `; <<>> dig (Rattle) <<>> args`, without the secret in the `-y` value `key`.
+fn print_cmd(list: &[&[u8]], server_given: bool, key: Option<&[u8]>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !write_all(STDOUT, b"\n; <<>> dig (Rattle) <<>>") {
+        return false;
+    }
+    for k in 0..list.len() {
+        let (n, hidden) = shown_word(list[k], key);
+        let Some(part) = list[k].get(..n) else { return false };
+        if !write_all(STDOUT, b" ") || !write_all(STDOUT, part) || (hidden && !write_all(STDOUT, b"[secret]")) {
+            return false;
+        }
+    }
+    write_all(STDOUT, b"\n")
+        && (!server_given || write_all(STDOUT, b"; (1 server found)\n"))
+        && write_all(STDOUT, b";; global options: +cmd\n")
+}
+
+/// The size on the last line of the statistics.
+#[derive(Clone, Copy, Drop)]
+enum Size {
+    Message(usize),
+    Transfer { records: u64, messages: u64, bytes: u64 },
+}
+
+/// The last lines: the time, the server at the address `shown` as it was `given`, the clock and the size.
+fn print_stats(elapsed: u64, shown: &[u8], given: &[u8], port: u16, tcp: bool, size: Size, verified: bool) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let ok = write_all(STDOUT, b";; Query time: ")
+        && print_number(STDOUT, elapsed)
+        && write_all(STDOUT, b" msec\n;; SERVER: ")
+        && write_all(STDOUT, shown)
+        && write_all(STDOUT, b"#")
+        && print_number(STDOUT, port as u64)
+        && write_all(STDOUT, b"(")
+        && write_all(STDOUT, given)
+        && write_all(STDOUT, if tcp { b") (TCP)\n".as_slice() } else { b") (UDP)\n".as_slice() })
+        && write_all(STDOUT, b";; WHEN: ")
+        && print_when(STDOUT, now_seconds());
+    if !ok {
+        return false;
+    }
+    let ok = match size {
+        Size::Message(n) => write_all(STDOUT, b"\n;; MSG SIZE  rcvd: ") && print_number(STDOUT, n as u64) && write_all(STDOUT, b"\n"),
+        Size::Transfer { records, messages, bytes } => {
+            write_all(STDOUT, b"\n;; XFR size: ")
+                && print_number(STDOUT, records)
+                && write_all(STDOUT, b" records (messages ")
+                && print_number(STDOUT, messages)
+                && write_all(STDOUT, b", bytes ")
+                && print_number(STDOUT, bytes)
+                && write_all(STDOUT, b")\n")
+        }
+    };
+    ok && (verified || write_all(STDOUT, b";; WARNING -- Some TSIG could not be validated\n")) && write_all(STDOUT, b"\n")
+}
+
+/// Says why an answer's signature is no good; whether it is fine.
+fn vouched(verdict: Verdict) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(why) = verdict.complaint() else { return true };
+    let _ = write_all(STDOUT, b";; Couldn't verify signature: ") && write_all(STDOUT, why) && write_all(STDOUT, b"\n");
+    false
+}
+
+/// Says why a key can't be used.
+fn refuse_key(option: &[u8], why: KeyError)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(b"dig: can't use the key that ");
+    say(option);
+    say(b" gives: ");
+    say(why.says());
+    say(b"\n");
+}
+
+/// The key that -y or -k gives, if any; or dig's exit code, once it has said what is wrong. The secret is never shown.
+fn key_given(m: &Matches<'_>) -> Result<Option<Key>, u8>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if let Some(text) = m.value(KEY) {
+        if m.has(KEY_FILE) {
+            say(b"dig: -y and -k can't both be given\n");
+            return Err(1);
+        }
+        return match tsig::key_from_text(text) {
+            Ok(key) => Ok(Some(key)),
+            Err(why) => {
+                refuse_key(b"-y", why);
+                Err(1)
+            }
+        };
+    }
+    let Some(path) = m.value(KEY_FILE) else { return Ok(None) };
+    let mut text = [0u8; 8192];
+    let n = match read_file(path, &mut text) {
+        Ok(n) => n,
+        Err(code) => {
+            say(b"dig: can't read the key file ");
+            say(path);
+            say(why_not(code));
+            return Err(1);
+        }
+    };
+    let Some(text) = text.get(..n) else { return Err(10) };
+    match tsig::key_from_file(text) {
+        Ok(key) => Ok(Some(key)),
+        Err(why) => {
+            refuse_key(b"-k", why);
+            Err(1)
+        }
+    }
+}
+
+/// One message as far as `reading` goes, through `text`, part by part.
+fn print_message(msg: &[u8], show: &Show, reading: &Reading, text: &mut [u8; TEXT_MOST]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut at = At::start(reading);
+    // Each part but the first writes a record or more, and a message has fewer than this.
+    for _ in 0..65536 {
+        if at.ended() {
+            return true;
+        }
+        let Some(n) = dnswire::render_part(msg, show, reading, &mut at, RECORD_ROOM, text) else {
+            say(b"dig: a record's text doesn't fit\n");
+            return false;
+        };
+        if !write_all(STDOUT, &text[..n]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How a transfer is asked for and shown.
+#[derive(Clone, Copy, Drop)]
+struct Transfer<'a> {
+    server: &'a Address,
+    ask: &'a Ask,
+    settings: &'a Settings,
+    /// The query, its class, and IXFR's serial.
+    asked: &'a [u8],
+    class: u16,
+    have: Option<u32>,
+    /// The server's address, the server as it was given, and the zone's name.
+    shown: &'a [u8],
+    given: &'a [u8],
+    name: &'a [u8],
+    /// What checks the answers' signatures, and the `-y` value that the first lines hide.
+    checker: Option<Checker>,
+    key: Option<&'a [u8]>,
+    /// Where to keep the messages.
+    save: Option<&'a [u8]>,
+}
+
+/// The file that `+save` keeps a transfer's messages in, each after its length.
+#[derive(Clone, Copy, Drop)]
+struct Keep {
+    fd: Option<u32>,
+    /// It holds a transfer to its end.
+    whole: bool,
+}
+
+impl Keep {
+    /// Opens the file, if one is wanted, and empties it: a transfer that is tried again starts it again. False, once it has
+    /// said why, if it can't.
+    fn start(&mut self, path: Option<&[u8]>) -> bool
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.close();
+        let Some(path) = path else { return true };
+        match create_file(path) {
+            Ok(fd) => {
+                self.fd = Some(fd);
+                true
+            }
+            Err(code) => {
+                say(b"dig: can't write ");
+                say(path);
+                say(why_not(code));
+                false
+            }
+        }
+    }
+
+    /// Adds a message. If it can't be written, the file is given up.
+    fn add(&mut self, msg: &[u8])
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let Some(fd) = self.fd else { return };
+        let written = match dnswire::frame_head(msg.len()) {
+            Some(len) => write_all(fd, &len) && write_all(fd, msg),
+            None => false,
+        };
+        if !written {
+            self.close();
+        }
+    }
+
+    fn close(&mut self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        if let Some(fd) = self.fd {
+            hang_up(fd);
+        }
+        self.fd = None;
+    }
+}
+
+/// The end of a line that says why a file can't be used.
+fn why_not(code: isize) -> &'static [u8] {
+    match code {
+        -2 => b": there is no such file\n".as_slice(),
+        -13 => b": permission denied\n".as_slice(),
+        -21 => b": it is a directory\n".as_slice(),
+        -27 => b": it is longer than a key file\n".as_slice(),
+        -36 => b": its path is too long\n".as_slice(),
+        _ => b"\n".as_slice(),
+    }
+}
+
+/// Transfers a zone (RFC 5936, RFC 1995), writing each message as it comes; dig's exit code. `words` are its
+/// arguments, for the first lines.
+fn transfer(t: &Transfer<'_>, words: &[&[u8]], server_given: bool, answer: &mut [u8; MESSAGE_MOST], text: &mut [u8; TEXT_MOST], keep: &mut Keep) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let s = t.settings;
+    let mut show = s.show;
+    show.comments = s.comments_asked;
+    show.question = s.question_asked;
+    // The first lines come before the first message, or before the end if there is none.
+    let mut untitled = s.cmd && !show.short;
+    let mut setup_failed = false;
+    for attempt in 0..t.ask.tries {
+        if attempt > 0 && setup_failed {
+            let _ = write_all(STDOUT, b";; no servers could be reached\n");
+        }
+        setup_failed = false;
+        let started = now_ms();
+        let fd = match ask_tcp(t.server, t.ask, t.asked) {
+            Ok(fd) => fd,
+            Err(trouble) => {
+                setup_failed = trouble.setup;
+                if trouble.setup {
+                    report_setup(true, t.shown, t.given, t.ask.port, t.name, trouble.failure);
+                } else {
+                    report(t.shown, t.ask.port, trouble.failure);
+                }
+                continue;
+            }
+        };
+        if !keep.start(t.save) {
+            hang_up(fd);
+            return 10;
+        }
+        let mut xfr = Xfr::new(t.have);
+        let mut checker = t.checker;
+        let mut verified = true;
+        // Until the transfer ends or the connection does.
+        for _ in 0..usize::MAX {
+            let got = match read_message(fd, answer) {
+                Ok(got) => got,
+                Err(failure) => {
+                    report(t.shown, t.ask.port, failure);
+                    break;
+                }
+            };
+            let Some(a) = answer.get(..got) else { break };
+            let later = xfr.messages > 0;
+            if unfit(t.asked, a, later) {
+                hang_up(fd);
+                return 0;
+            }
+            let Some(reading) = dnswire::read_through(a, Some(t.class)) else {
+                hang_up(fd);
+                let _ = write_all(STDOUT, b";; Got bad packet: a name in it isn't well formed\n");
+                return 0;
+            };
+            if reading.malformed {
+                let _ = write_all(STDOUT, b";; Warning: Message parser reports malformed message packet.\n");
+            }
+            if reading.questions == 0 {
+                // Only the first message has to repeat it (RFC 5936 section 2.2.1).
+                if !later && !reading.malformed_question {
+                    let _ = write_all(STDOUT, b";; missing question section\n");
+                }
+            } else if other_question(t.asked, a) {
+                hang_up(fd);
+                return 0;
+            }
+            if let Some(c) = &mut checker {
+                if !vouched(c.check(a, now_seconds())) {
+                    verified = false;
+                }
+            }
+            if untitled {
+                untitled = false;
+                if !print_cmd(words, server_given, t.key) {
+                    hang_up(fd);
+                    return 10;
+                }
+            }
+            if show.comments && !show.short && !write_all(STDOUT, b";; Got answer:\n") {
+                hang_up(fd);
+                return 10;
+            }
+            if !print_message(a, &show, &reading, text) {
+                hang_up(fd);
+                return 10;
+            }
+            let said = match xfr.take(a, &reading) {
+                Took::More => {
+                    if verified {
+                        keep.add(a);
+                    }
+                    continue;
+                }
+                Took::Empty => write_all(STDOUT, b"; Transfer failed.\n"),
+                Took::NotSoa => write_all(STDOUT, b"; Transfer failed.  Didn't start with SOA answer.\n"),
+                Took::Done => {
+                    let elapsed = now_ms().saturating_sub(started);
+                    if let Some(c) = &checker {
+                        if verified && c.open() {
+                            verified = vouched(Verdict::Missing);
+                        }
+                    }
+                    // Only now, so that a file whose transfer can't be trusted has no end.
+                    if verified {
+                        keep.add(a);
+                        keep.whole = keep.fd.is_some();
+                    }
+                    let size = Size::Transfer { records: xfr.records, messages: xfr.messages, bytes: xfr.bytes };
+                    !s.stats || show.short || print_stats(elapsed, t.shown, t.given, t.ask.port, true, size, verified)
+                }
+            };
+            hang_up(fd);
+            return if said { 0 } else { 10 };
+        }
+        hang_up(fd);
+    }
+    if untitled && !setup_failed {
+        let _ = print_cmd(words, server_given, t.key);
+    }
+    let _ = write_all(STDOUT, b";; no servers could be reached\n");
+    9
+}
+
+/// `transfer`, and what becomes of `+save`'s file: unless it holds the whole transfer, dig says so and its exit code isn't 0.
+fn transfer_kept(t: &Transfer<'_>, words: &[&[u8]], server_given: bool, answer: &mut [u8; MESSAGE_MOST], text: &mut [u8; TEXT_MOST]) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut keep = Keep { fd: None, whole: false };
+    let code = transfer(t, words, server_given, answer, text, &mut keep);
+    keep.close();
+    if t.save.is_none() || keep.whole {
+        return code;
+    }
+    say(b"dig: the transfer wasn't saved whole\n");
+    if code == 0 { 10 } else { code }
+}
+
+/// Asks the question and prints the answer.
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // The arguments, after the program's name.
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; TEXT_MOST];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&DIG, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 10 };
+    let m = match args::parse(&DIG, given, &DigChecks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&DIG, problem, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&DIG, &mut text);
+        let _ = write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let s = settings(&m);
+    if m.has(FOUR) && m.has(SIX) {
+        say(b"dig: -4 and -6 can't both be given\n");
+        return 1;
+    }
+
+    let key = match key_given(&m) {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+
+    let mut name = [0u8; 1024];
+    let question = match question_of(&m, &mut name) {
+        Ok(q) => q,
+        Err(message) => {
+            say(message);
+            return 1;
+        }
+    };
+
+    // Randomness for the ids.
+    let mut random = [0u8; 4];
+    if sys::getrandom(&mut random, 0) != 4 {
+        say(b"dig: no random bytes for the query id\n");
+        return 10;
+    }
+    let id = ((random[0] as u16) << 8) | (random[1] as u16);
+
+    // The server: as given, looked up, or from resolv.conf.
+    let mut server_text = [0u8; 256];
+    let mut server_len: usize = 0;
+    let server = match m.value(SERVER) {
+        Some(given_server) => {
+            if given_server.len() > server_text.len() {
+                say(b"dig: the server's name is too long\n");
+                return 1;
+            }
+            for k in 0..given_server.len() {
+                server_text[k] = given_server[k];
+            }
+            server_len = given_server.len();
+            match address_of(given_server) {
+                Some(a) => Some(a),
+                None => {
+                    let lookup_id = ((random[2] as u16) << 8) | (random[3] as u16);
+                    dnsclient::look_up(given_server, s.family == 6, s.seconds, lookup_id)
+                }
+            }
+        }
+        None => {
+            let mut found = [0u8; 64];
+            match resolver(s.family, &mut found) {
+                Some(n) => {
+                    if n <= 64 {
+                        for k in 0..n {
+                            server_text[k] = found[k];
+                        }
+                        server_len = n;
+                    }
+                    match found.get(..n) {
+                        Some(t) => address_of(t),
+                        None => None,
+                    }
+                }
+                None => None,
+            }
+        }
+    };
+    let Some(server) = server else {
+        say(b"dig: couldn't get the server's address\n");
+        return 10;
+    };
+    if (s.family == 4 && server.v6) || (s.family == 6 && !server.v6) {
+        say(b"dig: the server's address isn't of the family asked for (-4 or -6)\n");
+        return 10;
+    }
+    let Some(server_given) = server_text.get(..server_len) else { return 10 };
+    let mut address_shown = [0u8; 64];
+    let shown_len = match server.bytes.get(..if server.v6 { 16 } else { 4 }) {
+        Some(b) => dnswire::address_text(b, &mut address_shown),
+        None => 0,
+    };
+    let Some(server_shown) = address_shown.get(..shown_len) else { return 10 };
+    let kind = question.kind;
+    let transfers = kind == TYPE_AXFR || kind == TYPE_IXFR;
+    if m.has(SAVE) && kind != TYPE_AXFR {
+        say(b"dig: +save keeps a whole zone, so it needs AXFR\n");
+        return 1;
+    }
+
+    let q = Query {
+        id,
+        name: match name.get(..question.name_len) {
+            Some(n) => n,
+            None => return 10,
+        },
+        kind,
+        class: question.class,
+        // BIND's dig never asks a server to recurse for a transfer.
+        recurse: s.recurse && !transfers,
+        authentic: s.authentic && kind != TYPE_IXFR,
+        checking_disabled: s.checking_disabled,
+        edns: if s.edns { Some(Edns { udp_size: s.udp_size, dnssec_ok: s.dnssec }) } else { None },
+        have: question.have,
+    };
+    let mut wire = [0u8; QUERY_MOST];
+    let Some(mut len) = dnswire::query(&mut wire, &q) else {
+        say(b"dig: couldn't make the query\n");
+        return 10;
+    };
+    let mut checker: Option<Checker> = None;
+    if let Some(k) = &key {
+        let Some(signed) = tsig::sign(k, &mut wire, len, now_seconds()) else {
+            say(b"dig: couldn't sign the query\n");
+            return 10;
+        };
+        len = signed.len;
+        checker = Some(signed.checker);
+    }
+    let Some(asked) = wire.get(..len) else { return 10 };
+
+    // As in BIND, ANY and IXFR go over TCP unless +notcp says otherwise, and AXFR always does.
+    let ask = Ask { port: s.port, seconds: s.seconds, tries: s.tries };
+    let use_tcp = s.tcp || kind == TYPE_AXFR || (!s.tcp_chosen && (kind == 255 || kind == TYPE_IXFR));
+    let whole = Transfer {
+        server: &server,
+        ask: &ask,
+        settings: &s,
+        asked,
+        class: question.class,
+        have: question.have,
+        shown: server_shown,
+        given: server_given,
+        name: q.name,
+        checker,
+        key: m.value(KEY),
+        save: m.value(SAVE),
+    };
+    let started = now_ms();
+    let mut answer = [0u8; MESSAGE_MOST];
+    if transfers && use_tcp {
+        return transfer_kept(&whole, given, m.value(SERVER).is_some(), &mut answer, &mut text);
+    }
+    // An IXFR over UDP is one message, shown as a transfer is.
+    let mut show = s.show;
+    if transfers {
+        show.comments = s.comments_asked;
+        show.question = s.question_asked;
+    }
+    let mut over_tcp_now = use_tcp;
+    let mut outcome = if use_tcp {
+        over_tcp(&server, &ask, asked, &mut answer, server_shown, server_given, q.name)
+    } else {
+        over_udp(&server, &ask, asked, &mut answer, server_shown, server_given, q.name)
+    };
+    if let Ok(got) = outcome {
+        let truncated = match answer.get(..got) {
+            Some(a) => match dnswire::header(a) {
+                Some(h) => h.truncated(),
+                None => false,
+            },
+            None => false,
+        };
+        if truncated && !use_tcp {
+            if !show.short && show.comments {
+                let _ = write_all(STDOUT, b";; Truncated, retrying in TCP mode.\n");
+            }
+            if transfers {
+                return transfer_kept(&whole, given, m.value(SERVER).is_some(), &mut answer, &mut text);
+            }
+            over_tcp_now = true;
+            outcome = over_tcp(&server, &ask, asked, &mut answer, server_shown, server_given, q.name);
+        }
+    }
+    let elapsed = now_ms().saturating_sub(started);
+    let got = match outcome {
+        Ok(got) => got,
+        Err(trouble) => {
+            // An answer to something else has been reported; as in BIND, that isn't a failure.
+            if let Failure::Unfit = trouble.failure {
+                return 0;
+            }
+            // Each failed try has been reported; then the first lines, as BIND writes them, unless the socket
+            // couldn't be set up.
+            if s.cmd && !s.show.short && !trouble.setup {
+                let _ = print_cmd(given, m.value(SERVER).is_some(), m.value(KEY));
+            }
+            let _ = write_all(STDOUT, b";; no servers could be reached\n");
+            return 9;
+        }
+    };
+    let Some(a) = answer.get(..got) else { return 10 };
+    let verified = match &mut checker {
+        Some(c) => vouched(c.check(a, now_seconds())),
+        None => true,
+    };
+    if s.cmd && !s.show.short && !print_cmd(given, m.value(SERVER).is_some(), m.value(KEY)) {
+        return 10;
+    }
+
+    if show.comments && !show.short && !write_all(STDOUT, b";; Got answer:\n") {
+        return 10;
+    }
+    let Some(n) = dnswire::render(a, &show, &mut text) else {
+        say(b";; Got bad packet: the answer isn't a well-formed DNS message\n");
+        return 10;
+    };
+    if !write_all(STDOUT, &text[..n]) {
+        return 10;
+    }
+    if s.stats && !show.short && !print_stats(elapsed, server_shown, server_given, s.port, over_tcp_now, Size::Message(got), verified) {
+        return 10;
+    }
+    0
+}
