@@ -1,0 +1,790 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Whether a certificate was taken back, from the revocation lists and OCSP answers that a program has (RFC 5280 section 6.3,
+//! RFC 6960). It never fetches any: `certificate::points` has the addresses, and `ocsp::request` the question.
+//!
+//! ```
+//! let evidence = Evidence { lists: &lists, answers: &answers, others: &others };
+//! let path = certpath::find(&certificate, &others, &anchors, &Rules::at(time))?;
+//! for status in revocation::of_path(&certificate, &others, &anchors, &path, &evidence, &When::at(time))? { … }
+//! ```
+//!
+//! **There are three answers, not two.** `Unknown` means that nothing at hand says anything, and why: the list is too old, or
+//! its signature is wrong, or it is about other certificates. A program that treats that as `Good` can be kept from learning
+//! of a revocation by whoever stands between it and the authority.
+//!
+//! Evidence counts only if it is about the certificate, was good at the time in question, and is signed by the certificate's
+//! issuer or by someone whom that one appointed: a responder with a certificate from the same key, or a signer of lists with a
+//! path to the same anchor. Appointed signers are checked for revocation too, with evidence that the issuer itself signed.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub use crl::Why;
+
+use certificate::{name, points, Certificate, CRL_SIGN, DIGITAL_SIGNATURE, MOST, NON_REPUDIATION};
+use certpath::{Anchor, Path, Rules};
+use crl::{Entry, List, Scope, ALL_REASONS};
+use ocsp::{Answer, Responder, State};
+use refusals::Refusal;
+use signature::{PublicKey, Scheme};
+
+/// How far two clocks may be apart, in seconds.
+pub const SKEW: u64 = 300;
+/// How many signatures one certificate's status may take, with those of whoever signed the evidence.
+const SIGNATURES: u32 = 200;
+/// How many certificates are tried as a list's signer. Each may take a search for a path.
+const SIGNERS: usize = 16;
+
+/// What a program has.
+#[derive(Clone, Copy, Drop)]
+pub struct Evidence<'a, 's> {
+    /// Whole lists and deltas, in any order.
+    pub lists: &'s [List<'a>],
+    pub answers: &'s [Answer<'a>],
+    /// Certificates that may have signed them. Answers bring their own.
+    pub others: &'s [Certificate<'a>],
+}
+
+/// When the certificate has to have been good, in seconds since 1970.
+#[derive(Clone, Copy, Drop)]
+pub struct When {
+    pub time: u64,
+    /// The time now. Evidence from after that is refused. For a document with a time stamp, `time` is earlier than `now`.
+    pub now: u64,
+    /// For how many seconds evidence is good that doesn't say it.
+    pub fresh: u64,
+}
+
+impl When {
+    /// Now, with evidence that is good for a day if it doesn't say for how long.
+    pub fn at(now: u64) -> When {
+        When { time: now, now, fresh: 86_400 }
+    }
+}
+
+/// How a certificate was taken back.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Taken {
+    pub at: u64,
+    pub why: Option<Why>,
+    /// Since when the key may have been somebody else's, if that is known.
+    pub invalid_since: Option<u64>,
+}
+
+impl Taken {
+    /// Whether what the key signed before then still counts, if nothing but the signature itself says that it was before: a time
+    /// stamp of an authority that was taken back later, or a certificate from one. It does only if the reason that is given
+    /// means that nobody else has the key (RFC 3161 section 4). Whoever stole a key can write any date.
+    pub fn spares_older(&self) -> bool {
+        match self.why {
+            Some(Why::Unspecified) | Some(Why::Changed) | Some(Why::Replaced) | Some(Why::Ended) => true,
+            _ => false,
+        }
+    }
+
+    /// Since when nothing counts that the key signed: when it was taken back, or before that, if the key was no longer safe.
+    pub fn since(&self) -> u64 {
+        match self.invalid_since {
+            Some(earlier) => if earlier < self.at { earlier } else { self.at },
+            None => self.at,
+        }
+    }
+
+    /// What this and other evidence say together: the earliest date, and a reason that spares nothing, if either has one.
+    fn and(&self, other: &Taken) -> Taken {
+        let (first, second) = if other.at < self.at { (other, self) } else { (self, other) };
+        let invalid_since = match (first.invalid_since, second.invalid_since) {
+            (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        Taken { at: first.at, why: if first.spares_older() && !second.spares_older() { second.why } else { first.why }, invalid_since }
+    }
+}
+
+/// Which evidence said so, by its number among those that were given.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Kind {
+    List(usize),
+    /// A whole list, and the changes to it.
+    Delta(usize, usize),
+    Answer(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Source {
+    pub kind: Kind,
+    /// When that was known, and until when it is good.
+    pub made: u64,
+    pub next: Option<u64>,
+    pub signer: By,
+}
+
+/// Who signed the evidence.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum By {
+    /// The certificate's issuer.
+    Issuer,
+    /// Someone whom the issuer appointed, or the anchor. It is known not to have been taken back, or needs no such check.
+    Appointed,
+    /// Someone whom the issuer appointed, and nothing at hand says whether that one was taken back.
+    Unchecked,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Status {
+    /// It wasn't taken back at the time in question. It may have been since.
+    Good(Source, Option<Taken>),
+    Revoked(Source, Taken),
+    /// It is valid for such a short time that its authority doesn't take it back, and says so in it.
+    Exempt,
+    Unknown(Doubt),
+}
+
+/// Why nothing is known. If there are several reasons, it is that of the evidence that came closest.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Doubt {
+    /// Nothing at hand is about the certificate.
+    Nothing,
+    /// It was made after now, or is too old.
+    TooNew,
+    TooOld,
+    /// Its signer isn't the issuer or anyone whom the issuer appointed, or was taken back.
+    Signer,
+    SignerRevoked,
+    /// Whoever has the last word on authorities doesn't let its signer say so. This crate never gives this reason: callers do.
+    SignerBlocked,
+    /// It can't be read, or its signature isn't right.
+    Refused(Refusal),
+    /// It was made after the certificate ended, when authorities may forget it.
+    Forgotten,
+    /// Lists only cover some of the reasons for revoking.
+    SomeReasons,
+    /// The responder doesn't know the certificate, or answered about another one with the same number.
+    NotKnown,
+    TooMuch,
+}
+
+impl Doubt {
+    /// The reason for a person to read.
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Doubt::Nothing => b"there is no list and no answer about it",
+            Doubt::TooNew => b"what there is about it is from the future",
+            Doubt::TooOld => b"what there is about it is out of date",
+            Doubt::Signer => b"what there is about it isn't signed by its issuer",
+            Doubt::SignerRevoked => b"whoever signed what there is about it was taken back",
+            Doubt::SignerBlocked => b"whoever signed what there is about it is blocked, or isn't trusted for that",
+            Doubt::Refused(r) => r.text(),
+            Doubt::Forgotten => b"what there is about it was made after it ended",
+            Doubt::SomeReasons => b"the lists only have some reasons for taking certificates back",
+            Doubt::NotKnown => b"the responder doesn't know it",
+            Doubt::TooMuch => b"it takes more work to check than is allowed",
+        }
+    }
+
+    /// How close such evidence came.
+    fn rank(&self) -> u8 {
+        match self {
+            Doubt::Nothing => 0,
+            Doubt::TooNew => 1,
+            Doubt::TooOld => 2,
+            Doubt::Signer => 3,
+            Doubt::Refused(_) => 4,
+            Doubt::SignerRevoked => 5,
+            Doubt::Forgotten => 6,
+            Doubt::NotKnown => 7,
+            Doubt::SomeReasons => 8,
+            Doubt::TooMuch => 9,
+            Doubt::SignerBlocked => 10,
+        }
+    }
+}
+
+/// Whoever issued a certificate.
+#[derive(Clone, Copy, Drop)]
+pub struct Issuer<'a> {
+    /// The contents of its Name, and of its SubjectPublicKeyInfo.
+    pub name: &'a [u8],
+    pub key: &'a [u8],
+    /// Whether its key may sign revocation lists.
+    pub lists: bool,
+}
+
+impl<'a> Issuer<'a> {
+    pub fn new(c: &Certificate<'a>) -> Issuer<'a> {
+        Issuer { name: c.subject, key: c.key, lists: c.extensions.allows(CRL_SIGN) }
+    }
+
+    /// An anchor. Its certificate's limits count only if the caller holds it to them.
+    pub fn anchor(a: &Anchor<'a>) -> Issuer<'a> {
+        let lists = match &a.certificate {
+            Some(c) => !a.limited || c.extensions.allows(CRL_SIGN),
+            None => true,
+        };
+        Issuer { name: a.name, key: a.key, lists }
+    }
+}
+
+/// Someone who signs in the issuer's place.
+#[derive(Clone, Copy, Drop)]
+struct Appointed<'a> {
+    certificate: Certificate<'a>,
+    by: Option<By>,
+}
+
+/// Everything that one certificate's status depends on.
+#[derive(Drop)]
+struct Look<'a, 's> {
+    c: &'s Certificate<'a>,
+    issuer: &'s Issuer<'a>,
+    /// The anchor of the certificate's path, which may sign lists too: an authority has several keys when it changes them.
+    anchor: Issuer<'a>,
+    evidence: &'s Evidence<'a, 's>,
+    when: &'s When,
+    /// Whoever else may sign, for answers and for lists.
+    responders: &'s [Appointed<'a>],
+    signers: &'s [Appointed<'a>],
+    left: u32,
+    doubt: Doubt,
+    /// Until now: that it is good, that it is on hold, and that it was taken back for good.
+    good: Option<Source>,
+    held: Option<(Source, Taken)>,
+    gone: Option<(Source, Taken)>,
+    later: Option<Taken>,
+    /// When it was last good before the time in question.
+    back: u64,
+    /// The reasons that the lists cover which don't have it, and the last of those lists.
+    reasons: u16,
+    list: Option<Source>,
+}
+
+fn push<T: Copy>(list: &mut Vec<T>, item: T) -> Result<(), Refusal> {
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+fn later_of(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Whether some signature is right for a key, both as their contents stand in DER.
+fn signed(algorithm: &[u8], key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Refusal> {
+    let scheme = Scheme::read(algorithm)?;
+    signature::verify(&scheme, &PublicKey::read(key)?, message, signature)
+}
+
+impl When {
+    /// Whether evidence from `made` to `next` says anything about the time in question.
+    fn covers(&self, made: u64, next: Option<u64>) -> Result<(), Doubt> {
+        if made > self.now.saturating_add(SKEW) {
+            return Err(Doubt::TooNew);
+        }
+        let end = match next {
+            Some(next) => next,
+            None => made.saturating_add(self.fresh),
+        };
+        if end.saturating_add(SKEW) < self.time { Err(Doubt::TooOld) } else { Ok(()) }
+    }
+}
+
+impl<'a, 's> Look<'a, 's> {
+    fn note(&mut self, doubt: Doubt) {
+        if doubt.rank() > self.doubt.rank() {
+            self.doubt = doubt;
+        }
+    }
+
+    fn check(&mut self, algorithm: &[u8], key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Doubt> {
+        if self.left == 0 {
+            return Err(Doubt::TooMuch);
+        }
+        self.left = self.left - 1;
+        match signed(algorithm, key, message, signature) {
+            Ok(()) => Ok(()),
+            Err(r) => Err(Doubt::Refused(r)),
+        }
+    }
+
+    /// Who signed a list.
+    fn list_signer(&mut self, l: &List<'a>) -> Result<By, Doubt> {
+        // The search for signers may have used all of it.
+        if self.left == 0 {
+            return Err(Doubt::TooMuch);
+        }
+        let mut doubt = Doubt::Signer;
+        if self.issuer.lists && name::same(l.issuer, self.issuer.name) {
+            match self.check(l.algorithm, self.issuer.key, l.signed, l.signature) {
+                Ok(()) => return Ok(By::Issuer),
+                Err(d) => doubt = d,
+            }
+        }
+        let anchor = self.anchor;
+        if anchor.lists && anchor.key != self.issuer.key && name::same(l.issuer, anchor.name) {
+            match self.check(l.algorithm, anchor.key, l.signed, l.signature) {
+                Ok(()) => return Ok(By::Appointed),
+                Err(d) => if d.rank() > doubt.rank() { doubt = d },
+            }
+        }
+        let signers = self.signers;
+        for s in signers {
+            if !name::same(l.issuer, s.certificate.subject) {
+                continue;
+            }
+            match self.check(l.algorithm, s.certificate.key, l.signed, l.signature) {
+                Ok(()) => match s.by {
+                    Some(by) => return Ok(by),
+                    None => doubt = Doubt::SignerRevoked,
+                },
+                Err(d) => if d.rank() > doubt.rank() { doubt = d },
+            }
+        }
+        Err(doubt)
+    }
+
+    /// Who signed an answer.
+    fn answer_signer(&mut self, a: &Answer<'a>) -> Result<By, Doubt> {
+        if self.left == 0 {
+            return Err(Doubt::TooMuch);
+        }
+        let mut doubt = Doubt::Signer;
+        // An anchor may be only a name and a key, so a key that is named by its hash is just tried.
+        let maybe = match a.responder {
+            Responder::Name(n) => name::same(n, self.issuer.name),
+            Responder::Key(_) => true,
+        };
+        if maybe {
+            match self.check(a.algorithm, self.issuer.key, a.signed, a.signature) {
+                Ok(()) => return Ok(By::Issuer),
+                Err(Doubt::TooMuch) => return Err(Doubt::TooMuch),
+                Err(d) => if let Responder::Name(_) = a.responder { doubt = d },
+            }
+        }
+        let responders = self.responders;
+        for r in responders {
+            if !a.may_be_by(&r.certificate) || later_of(a.made, self.when.time) > r.certificate.until || a.made < r.certificate.from {
+                continue;
+            }
+            match self.check(a.algorithm, r.certificate.key, a.signed, a.signature) {
+                Ok(()) => match r.by {
+                    Some(by) => return Ok(by),
+                    None => doubt = Doubt::SignerRevoked,
+                },
+                Err(d) => if d.rank() > doubt.rank() { doubt = d },
+            }
+        }
+        Err(doubt)
+    }
+
+    /// Takes in that the certificate was taken back. Returns whether that was only after the time in question.
+    fn taken(&mut self, source: Source, t: Taken) -> bool {
+        if t.since() > self.when.time {
+            self.later = Some(match &self.later {
+                Some(other) => other.and(&t),
+                None => t,
+            });
+            return true;
+        }
+        if t.why == Some(Why::Hold) {
+            let newer = match &self.held {
+                Some((other, _)) => source.made >= other.made,
+                None => true,
+            };
+            if newer {
+                self.held = Some((source, t));
+            }
+        } else {
+            self.gone = Some(match &self.gone {
+                Some((earlier, other)) => (if t.at < other.at { source } else { *earlier }, other.and(&t)),
+                None => (source, t),
+            });
+        }
+        false
+    }
+
+    /// Takes in that the certificate is good, for all reasons.
+    fn fine(&mut self, source: Source) {
+        let newer = match &self.good {
+            Some(other) => source.made > other.made,
+            None => true,
+        };
+        if newer {
+            self.good = Some(source);
+        }
+        if source.made <= self.when.time.saturating_add(SKEW) && source.made > self.back {
+            self.back = source.made;
+        }
+    }
+
+    /// Whether whoever made the evidence then may already have forgotten the certificate.
+    fn forgotten(&self, made: u64, keeps_since: Option<u64>) -> bool {
+        made > self.c.until && match keeps_since {
+            Some(since) => since > self.c.until,
+            None => true,
+        }
+    }
+
+    fn answer(&mut self, n: usize, a: &Answer<'a>) -> Result<(), Doubt> {
+        let about = match a.find(self.c, self.issuer.key) {
+            Ok(Some(about)) => about,
+            Ok(None) => return Ok(()),
+            Err(r) => return Err(Doubt::Refused(r)),
+        };
+        if let Some(id) = a.unknown {
+            return Err(Doubt::Refused(Refusal::Unsupported(id)));
+        }
+        if let Some(id) = about.unknown {
+            return Err(Doubt::Refused(Refusal::Unsupported(id)));
+        }
+        let current = self.when.covers(about.at, about.next);
+        if current == Err(Doubt::TooNew) {
+            return current;
+        }
+        let signer = self.answer_signer(a)?;
+        let source = Source { kind: Kind::Answer(n), made: about.at, next: about.next, signer };
+        let knows = about.knows(self.c);
+        if knows == Some(false) {
+            return Err(Doubt::NotKnown);
+        }
+        let good = match about.state {
+            State::Unknown => return Err(Doubt::NotKnown),
+            State::Revoked(at, why) => {
+                // Old news of a hold may have changed since. What was taken back for good stays so.
+                if why == Some(Why::Hold) {
+                    current?;
+                }
+                self.taken(source, Taken { at, why, invalid_since: None })
+            }
+            State::Good => {
+                if knows.is_none() && self.forgotten(about.at, about.keeps_since) {
+                    return Err(Doubt::Forgotten);
+                }
+                true
+            }
+        };
+        if good {
+            current?;
+            self.fine(source);
+        }
+        Ok(())
+    }
+
+    /// The newest changes to a whole list that count, and their number.
+    fn changes(&mut self, whole: &List<'a>) -> Option<(usize, List<'a>)> {
+        let lists = self.evidence.lists;
+        let mut best: Option<(usize, List<'a>)> = None;
+        for n in 0..lists.len() {
+            let d = lists[n];
+            let newer = match &best {
+                Some((_, other)) => d.made > other.made,
+                None => true,
+            };
+            if !newer || d.base.is_none() || !whole.takes(&d) || d.unknown.is_some() || self.when.covers(d.made, d.next).is_err() {
+                continue;
+            }
+            match self.list_signer(&d) {
+                Ok(_) => best = Some((n, d)),
+                Err(doubt) => self.note(doubt),
+            }
+        }
+        best
+    }
+
+    fn list(&mut self, n: usize, l: &List<'a>) -> Result<(), Doubt> {
+        // Changes count with their whole list.
+        let Scope::Covers(reasons) = l.covers(self.c) else { return Ok(()) };
+        if let Some(id) = l.unknown {
+            return Err(Doubt::Refused(Refusal::Unsupported(id)));
+        }
+        let mut current = self.when.covers(l.made, l.next);
+        if current == Err(Doubt::TooNew) {
+            return current;
+        }
+        let changes = self.changes(l);
+        let signer = self.list_signer(l)?;
+        let mut source = Source { kind: Kind::List(n), made: l.made, next: l.next, signer };
+        let mut keeps = l.keeps_since;
+        let mut entry: Option<Entry<'a>> = match l.find(self.c) {
+            Ok(e) => e,
+            Err(r) => return Err(Doubt::Refused(r)),
+        };
+        if let Some((m, d)) = changes {
+            source.kind = Kind::Delta(n, m);
+            source.made = d.made;
+            source.next = d.next;
+            keeps = d.keeps_since;
+            // An old list is good as long as there are changes to it.
+            current = Ok(());
+            match d.find(self.c) {
+                Ok(Some(e)) => entry = if e.why == Some(Why::Back) { None } else { Some(e) },
+                Ok(None) => {}
+                Err(r) => return Err(Doubt::Refused(r)),
+            }
+        }
+        if let Some(e) = entry {
+            // Only changes can say this.
+            if e.why == Some(Why::Back) {
+                return Err(Doubt::Refused(Refusal::Malformed));
+            }
+            if e.why == Some(Why::Hold) {
+                current?;
+            }
+            if !self.taken(source, Taken { at: e.at, why: e.why, invalid_since: e.invalid_since }) {
+                return Ok(());
+            }
+        }
+        current?;
+        if entry.is_none() && self.forgotten(source.made, keeps) {
+            return Err(Doubt::Forgotten);
+        }
+        self.reasons = self.reasons | reasons;
+        // What several lists say together is as old as the oldest.
+        let older = match &self.list {
+            Some(other) => other.made <= source.made,
+            None => false,
+        };
+        if !older {
+            self.list = Some(source);
+        }
+        if reasons == ALL_REASONS {
+            self.fine(source);
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Status {
+        let answers = self.evidence.answers;
+        for n in 0..answers.len() {
+            let a = answers[n];
+            if let Err(doubt) = self.answer(n, &a) {
+                self.note(doubt);
+            }
+        }
+        let lists = self.evidence.lists;
+        for n in 0..lists.len() {
+            let l = lists[n];
+            if let Err(doubt) = self.list(n, &l) {
+                self.note(doubt);
+            }
+        }
+        if let Some((source, t)) = self.gone {
+            return Status::Revoked(source, t);
+        }
+        if self.good.is_none() && self.reasons == ALL_REASONS {
+            if let Some(source) = self.list {
+                self.fine(source);
+            }
+        }
+        if let Some((source, t)) = self.held {
+            // It was on hold at the time in question, unless something newer from before that says that the hold was over.
+            if source.made >= self.when.time || self.back <= source.made {
+                return Status::Revoked(source, t);
+            }
+        }
+        if self.doubt == Doubt::TooMuch {
+            return Status::Unknown(Doubt::TooMuch);
+        }
+        match self.good {
+            Some(source) => Status::Good(source, self.later),
+            None => {
+                if self.reasons != 0 {
+                    self.note(Doubt::SomeReasons);
+                }
+                Status::Unknown(self.doubt)
+            }
+        }
+    }
+}
+
+/// A certificate's status, from evidence that its issuer signed itself, or one of those that are given. `left` is how many
+/// signatures may still be checked, and the other result how many are left after that.
+fn look<'a>(c: &Certificate<'a>, issuer: &Issuer<'a>, anchor: &Anchor<'a>, evidence: &Evidence<'a, '_>, when: &When, responders: &[Appointed<'a>], signers: &[Appointed<'a>], left: u32) -> (Status, u32) {
+    let mut l = Look {
+        c,
+        issuer,
+        anchor: Issuer::anchor(anchor),
+        evidence,
+        when,
+        responders,
+        signers,
+        left,
+        doubt: Doubt::Nothing,
+        good: None,
+        held: None,
+        gone: None,
+        later: None,
+        back: 0,
+        reasons: 0,
+        list: None,
+    };
+    let status = l.run();
+    (status, l.left)
+}
+
+/// What an appointed signer's own status makes of its signatures. Whoever stole a key since can write lists and answers of any date.
+fn appointed(s: Status) -> Option<By> {
+    match s {
+        Status::Good(_, Some(taken)) if !taken.spares_older() => None,
+        Status::Good(_, _) | Status::Exempt => Some(By::Appointed),
+        Status::Revoked(_, _) => None,
+        Status::Unknown(_) => Some(By::Unchecked),
+    }
+}
+
+/// The same for a signer and one of the authorities above it.
+fn both(a: Option<By>, b: Option<By>) -> Option<By> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(By::Unchecked), _) | (_, Some(By::Unchecked)) => Some(By::Unchecked),
+        _ => Some(By::Appointed),
+    }
+}
+
+fn has<'a>(list: &Vec<Appointed<'a>>, c: &Certificate<'a>) -> bool {
+    for a in list {
+        if a.certificate.der == c.der {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whoever may answer for the issuer: those with a certificate for that from the same key (RFC 6960 section 4.2.2.2).
+fn responders<'a>(c: &Certificate<'a>, issuer: &Issuer<'a>, anchor: &Anchor<'a>, evidence: &Evidence<'a, '_>, when: &When, left: u32) -> Result<(Vec<Appointed<'a>>, u32), Refusal> {
+    let mut out = Vec::new();
+    let mut left = left;
+    for a in evidence.answers {
+        // Only answers about the certificate are worth the work.
+        match a.find(c, issuer.key) {
+            Ok(Some(_)) => {}
+            _ => continue,
+        }
+        let own = match certificate::read_all(a.certificates) {
+            Ok(own) => own,
+            Err(Refusal::NoMemory) => return Err(Refusal::NoMemory),
+            Err(_) => Vec::new(),
+        };
+        for list in [own.as_slice(), evidence.others] {
+            for r in list {
+                let e = &r.extensions;
+                let may_sign = e.allows(DIGITAL_SIGNATURE) || e.allows(NON_REPUDIATION);
+                if out.len() >= 16 || !a.may_be_by(r) || !may_sign || !e.names_purpose(certificate::OCSP) || e.unknown.is_some() || has(&out, r) {
+                    continue;
+                }
+                if left == 0 || !name::same(r.issuer, issuer.name) {
+                    continue;
+                }
+                left = left - 1;
+                if certpath::check(r, issuer.key).is_err() {
+                    continue;
+                }
+                let mut by = Some(By::Appointed);
+                if !e.no_check {
+                    let (status, rest) = look(r, issuer, anchor, evidence, when, &[], &[], left);
+                    left = rest;
+                    by = appointed(status);
+                }
+                push(&mut out, Appointed { certificate: *r, by })?;
+            }
+        }
+    }
+    Ok((out, left))
+}
+
+/// Whoever may sign lists for the issuer: those that a list about the certificate names, with a path to the same anchor
+/// (RFC 5280 section 6.3.3). None of the certificates on that path may have been taken back either.
+fn signers<'a>(c: &Certificate<'a>, issuer: &Issuer<'a>, anchor: &Anchor<'a>, evidence: &Evidence<'a, '_>, when: &When, left: u32) -> Result<(Vec<Appointed<'a>>, u32), Refusal> {
+    let mut out = Vec::new();
+    let mut left = left;
+    let mut tried = 0usize;
+    for l in evidence.lists {
+        match l.covers(c) {
+            Scope::Covers(_) | Scope::Changes(_) => {}
+            _ => continue,
+        }
+        for s in evidence.others {
+            if !name::same(s.subject, l.issuer) || !s.extensions.allows(CRL_SIGN) || s.key == issuer.key || has(&out, s) {
+                continue;
+            }
+            if tried >= SIGNERS {
+                // Somebody made these to waste time. Nothing is known then.
+                return Ok((out, 0));
+            }
+            tried += 1;
+            let mut rules = Rules::at(later_of(l.made, when.time));
+            rules.usage = CRL_SIGN;
+            let Ok(path) = certpath::find(s, evidence.others, &[*anchor], &rules) else { continue };
+            let steps = path.others();
+            let (status, rest) = look(s, &above(evidence.others, anchor, steps, 0), anchor, evidence, when, &[], &[], left);
+            left = rest;
+            let mut by = appointed(status);
+            for n in 0..steps.len() {
+                let Some(one) = evidence.others.get(steps[n]) else { continue };
+                let (status, rest) = look(one, &above(evidence.others, anchor, steps, n.saturating_add(1)), anchor, evidence, when, &[], &[], left);
+                left = rest;
+                by = both(by, appointed(status));
+            }
+            push(&mut out, Appointed { certificate: *s, by })?;
+        }
+    }
+    Ok((out, left))
+}
+
+/// The issuer of a path's certificate number `n`, counted from the one in question.
+fn above<'a>(others: &[Certificate<'a>], anchor: &Anchor<'a>, steps: &[usize], n: usize) -> Issuer<'a> {
+    match steps.get(n) {
+        Some(i) => match others.get(*i) {
+            Some(c) => Issuer::new(c),
+            None => Issuer::anchor(anchor),
+        },
+        None => Issuer::anchor(anchor),
+    }
+}
+
+/// Whether one certificate was taken back. The caller knows its issuer and the anchor from its path.
+pub fn of<'a>(c: &Certificate<'a>, issuer: &Issuer<'a>, anchor: &Anchor<'a>, evidence: &Evidence<'a, '_>, when: &When) -> Result<Status, Refusal> {
+    // An authority's certificate may not say that, and one that also says where to ask contradicts itself (RFC 9608).
+    let e = &c.extensions;
+    let asks = match e.issuer_services {
+        Some(list) => points::address(list, points::OCSP).is_some(),
+        None => false,
+    };
+    let exempt = e.no_news && !e.authority && e.lists.is_none() && e.delta_lists.is_none() && !asks;
+    let (responders, left) = responders(c, issuer, anchor, evidence, when, SIGNATURES)?;
+    let (signers, left) = signers(c, issuer, anchor, evidence, when, left)?;
+    let (status, _) = look(c, issuer, anchor, evidence, when, responders.as_slice(), signers.as_slice(), left);
+    // What its issuer says all the same still counts.
+    match status {
+        Status::Unknown(_) => Ok(if exempt { Status::Exempt } else { status }),
+        _ => Ok(status),
+    }
+}
+
+/// The status of each certificate of a path, from the one in question up, without the anchor. `path` is what `certpath::find`
+/// gave for the same certificates.
+pub fn of_path<'a>(first: &Certificate<'a>, others: &[Certificate<'a>], anchors: &[Anchor<'a>], path: &Path<'a>, evidence: &Evidence<'a, '_>, when: &When) -> Result<Vec<Status>, Refusal> {
+    match anchors.get(path.anchor()) {
+        Some(anchor) => of_path_to(first, others, anchor, path, evidence, when),
+        None => Err(Refusal::Malformed),
+    }
+}
+
+/// The same for whoever has the path's anchor at hand and no list of them.
+pub fn of_path_to<'a>(first: &Certificate<'a>, others: &[Certificate<'a>], anchor: &Anchor<'a>, path: &Path<'a>, evidence: &Evidence<'a, '_>, when: &When) -> Result<Vec<Status>, Refusal> {
+    let mut out = Vec::new();
+    // The certificate may be the anchor itself. Nobody else's word counts for that.
+    if first.key == anchor.key && name::same(first.subject, anchor.name) {
+        return Ok(out);
+    }
+    push(&mut out, of(first, &above(others, anchor, path.others(), 0), anchor, evidence, when)?)?;
+    let steps = path.others();
+    for n in 0..steps.len() {
+        let Some(c) = others.get(steps[n]) else { return Err(Refusal::Malformed) };
+        push(&mut out, of(c, &above(others, anchor, steps, n.saturating_add(1)), anchor, evidence, when)?)?;
+    }
+    Ok(out)
+}
