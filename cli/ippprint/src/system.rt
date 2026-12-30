@@ -1,0 +1,477 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The program's system calls: one file to read, one connection at a time to one address, and the clock.
+
+use std::os::linux as sys;
+use http_reader::{Reader, Step};
+use print_job::{Format, Place};
+use tls_client::{Client, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST, UNKNOWN_CA};
+use tls_client::Step as Tls;
+
+const AT_FDCWD: u32 = 4294967196;
+const ENOSYS: isize = -38;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// No SIGPIPE when the printer answers and hangs up before it has read everything, as it may.
+const MSG_NOSIGNAL: u32 = 0x4000;
+
+/// The longest answer taken. A printer with many paper sizes sends some 100 KB.
+const ANSWER_MOST: usize = 4194304;
+
+/// How much of the file goes at a time.
+const PIECE: usize = 65536;
+
+/// The file to print.
+#[derive(Clone, Copy, Drop)]
+pub struct File {
+    pub fd: u32,
+    pub size: u64,
+    pub format: Format,
+}
+
+/// How to reach the printer.
+#[derive(Clone, Copy, Drop)]
+pub struct Line<'a> {
+    pub place: Place<'a>,
+    /// The SHA-256 of the printer's certificate, for a `secure` place.
+    pub pin: Option<&'a [u8; 32]>,
+}
+
+/// What came of a request.
+#[derive(Clone, Copy, Drop)]
+pub enum Sent {
+    /// The printer's answer is whole.
+    Answered,
+    /// There was no connection, so nothing was sent.
+    Unreached,
+    /// The answer is an HTTP error, or no HTTP.
+    Http,
+    /// The file ended early, or couldn't be read. The printer didn't get all that it was told to expect.
+    File,
+    /// There was no memory for the request, and nothing was sent.
+    Memory,
+    /// The connection ended without a whole answer.
+    Lost,
+    /// There is no TLS 1.3 with it, and nothing of the request was sent.
+    Untold,
+    /// The printer showed a certificate that isn't the pinned one, or none is pinned. Nothing of the request was sent.
+    Stranger([u8; 32]),
+}
+
+/// Writes all of `bytes` to a descriptor.
+pub fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let n = sys::write(fd, rest);
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        rest = &rest[n as usize..];
+    }
+    true
+}
+
+/// Two seconds.
+pub fn pause()
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let time = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::clock_nanosleep(1, 0, Some(&time), None);
+}
+
+/// Whether `bytes` ends at its first zero, as Linux's paths do: `specs.linux`'s own definition, clause by clause.
+fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.linux.ends_at_first_zero bytes.now }
+{
+    match bytes.split_first() {
+        Some((first, rest)) => {
+            if *first == 0 { rest.is_empty() } else { ends_at_first_zero(rest) }
+        }
+        None => false,
+    }
+}
+
+/// `path` with its zero, in `buf`, if Linux can take it.
+fn terminated<'b>(path: &[u8], buf: &'b mut [u8; 4096]) -> Option<&'b [u8]> {
+    if path.len() >= buf.len() {
+        return None;
+    }
+    'bytes: for k in 0..path.len() {
+        if k >= buf.len() {
+            return None;
+        }
+        buf[k] = path[k];
+    }
+    if path.len() >= buf.len() {
+        return None;
+    }
+    buf[path.len()] = 0;
+    buf.get(..path.len() + 1)
+}
+
+/// Opens the document at `path`, or says why it can't be printed.
+pub fn open_file(path: &[u8]) -> Result<File, &'static [u8]>
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut name = [0u8; 4096];
+    let Some(string) = terminated(path, &mut name) else { return Err(b"FILE: no such path can be") };
+    if !(ends_at_first_zero(string) && string.len() <= 4096) {
+        return Err(b"FILE: no such path can be");
+    }
+    // O_RDONLY | O_NOCTTY | O_CLOEXEC, in a struct open_how. Some sandboxes don't have openat2.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fd = sys::openat2(AT_FDCWD, string, &how, 24);
+    if fd == ENOSYS {
+        fd = sys::openat(AT_FDCWD, string, 0x80100, 0);
+    }
+    if fd < 0 || fd > 0x7fff_ffff {
+        return Err(b"FILE can't be opened");
+    }
+    let fd = fd as u32;
+    // struct stat of x86-64: st_mode at 24, st_size at 48.
+    let mut s = [0u8; 144];
+    if sys::fstat(fd, &mut s) != 0 || s[25] / 16 != 8 {
+        return Err(b"FILE isn't a regular file");
+    }
+    let size = u64::from_le_bytes([s[48], s[49], s[50], s[51], s[52], s[53], s[54], s[55]]);
+    let mut start = [0u8; 8];
+    let n = sys::pread64(fd, &mut start, 0);
+    if n < 0 || n as usize > start.len() {
+        return Err(b"FILE can't be read");
+    }
+    let Some(first) = start.get(..n as usize) else { return Err(b"FILE can't be read") };
+    let Some(format) = Format::of(first) else {
+        return Err(b"FILE isn't a PDF, nor Apple's or PWG's raster, nor a JPEG: it doesn't start as one does");
+    };
+    if size > 0xffff_ffff_ffff {
+        return Err(b"FILE is too large");
+    }
+    Ok(File { fd, size, format })
+}
+
+/// Where to connect: a `sockaddr_in`.
+pub fn sockaddr(address: [u8; 4], port: u16) -> [u8; 16] {
+    [2, 0, (port / 256) as u8, (port % 256) as u8, address[0], address[1], address[2], address[3], 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A TCP connection to `there`. It gives up on a printer that takes nothing for 30 seconds, or says nothing for 120.
+fn connected(there: &[u8; 16]) -> Option<u32>
+    always io { specs.Own (specs.Keeps (specs.talks there.now)) io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let fd = sys::socket(2, 0x80001, 6);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let to_send = [30u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let to_receive = [120u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&to_send), 16);
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&to_receive), 16);
+    if sys::connect(fd, Some(there), 16) != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+fn send_all(fd: u32, bytes: &[u8]) -> bool
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let n = sys::sendto(fd, rest, MSG_NOSIGNAL, None, 0);
+        if n <= 0 || n as usize > rest.len() {
+            return false;
+        }
+        rest = &rest[n as usize..];
+    }
+    true
+}
+
+/// Fills `buf`, or returns false if the connection ends first.
+fn read_exact(fd: u32, buf: &mut [u8]) -> bool
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(fd, &mut buf[got..]);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the printer, its header included.
+fn read_record(fd: u32, record: &mut [u8; RECORD_MOST]) -> Option<usize>
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if !read_exact(fd, &mut record[..5]) {
+        return None;
+    }
+    let len = record[3] as usize * 256 + record[4] as usize;
+    if len > RECORD_MOST - 5 || !read_exact(fd, &mut record[5..5 + len]) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+/// Random bytes from the kernel, or `None` if it has none to give.
+fn random() -> Option<[u8; RANDOM_LEN]>
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut bytes = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut bytes, 0) != RANDOM_LEN as isize { None } else { Some(bytes) }
+}
+
+/// TLS 1.3 with the printer, whose certificate must be the pinned one, or why there is none. Until this returns, nothing of
+/// a request is sent. Without a pin it is a look at the certificate, and always ends with that.
+fn handshake(fd: u32, pin: Option<&[u8; 32]>) -> Result<Client, Sent>
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(seed) = random() else { return Err(Sent::Untold) };
+    let nobody = [0u8; 32];
+    let mut tls = Client::pinned(&seed, match pin {
+        Some(pin) => pin,
+        None => &nobody,
+    });
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let Some(n) = tls.start(b"", &mut out) else { return Err(Sent::Untold) };
+    if n > out.len() || !send_all(fd, &out[..n]) {
+        return Err(Sent::Untold);
+    }
+    while !tls.is_open() {
+        let Some(r) = read_record(fd, &mut record) else { return Err(Sent::Untold) };
+        if r > record.len() {
+            return Err(Sent::Untold);
+        }
+        match tls.receive(&record[..r], &mut out, &mut data) {
+            Tls::Nothing => {}
+            Tls::Write(w) => {
+                if w > out.len() || !send_all(fd, &out[..w]) {
+                    return Err(Sent::Untold);
+                }
+            }
+            Tls::Fatal(w) => {
+                if w <= out.len() {
+                    send_all(fd, &out[..w]);
+                }
+                return Err(match tls.presented() {
+                    Some(shown) if tls.alert == UNKNOWN_CA => Sent::Stranger(shown),
+                    _ => Sent::Untold,
+                });
+            }
+            _ => return Err(Sent::Untold),
+        }
+    }
+    if pin.is_none() { Err(Sent::Untold) } else { Ok(tls) }
+}
+
+/// Sends bytes as they are, or under TLS if there is any.
+fn put_all(fd: u32, tls: &mut Option<Client>, bytes: &[u8]) -> bool
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(tls) = tls else { return send_all(fd, bytes) };
+    let mut out = [0u8; OUT_MOST];
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(if rest.len() < PLAIN { rest.len() } else { PLAIN });
+        let Some(w) = tls.send(now, &mut out) else { return false };
+        if w > out.len() || !send_all(fd, &out[..w]) {
+            return false;
+        }
+        rest = later;
+    }
+    true
+}
+
+/// What the connection gave.
+#[derive(Clone, Copy, Drop)]
+enum Filled {
+    /// So many bytes.
+    Data(usize),
+    /// The printer ended the connection on purpose. Without TLS, every end looks so.
+    Closed,
+    /// It broke.
+    Broken,
+}
+
+/// The next bytes of the printer's answer, into `buffer`.
+fn fill(fd: u32, tls: &mut Option<Client>, buffer: &mut [u8; PLAIN]) -> Filled
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(tls) = tls else {
+        let n = sys::read(fd, buffer);
+        return if n < 0 {
+            Filled::Broken
+        } else if n == 0 {
+            Filled::Closed
+        } else {
+            Filled::Data(n as usize)
+        };
+    };
+    let mut out = [0u8; OUT_MOST];
+    let mut record = [0u8; RECORD_MOST];
+    loop {
+        let Some(r) = read_record(fd, &mut record) else { return Filled::Broken };
+        if r > record.len() {
+            return Filled::Broken;
+        }
+        match tls.receive(&record[..r], &mut out, buffer) {
+            Tls::Data(n) => {
+                if n > 0 {
+                    return Filled::Data(n);
+                }
+            }
+            Tls::Nothing => {}
+            Tls::Write(w) => {
+                // An answer to a new key. If it can't be sent, the printer has hung up, but may have answered before.
+                if w <= out.len() {
+                    send_all(fd, &out[..w]);
+                }
+            }
+            Tls::Closed => return Filled::Closed,
+            Tls::Fatal(_) => return Filled::Broken,
+        }
+    }
+}
+
+/// What came of sending the file.
+#[derive(Clone, Copy, Drop)]
+enum Went {
+    Through,
+    /// The connection took no more.
+    Stuck,
+    /// The file has less than it had.
+    Short,
+}
+
+/// Sends the file's bytes, as many as it had when it was opened.
+fn send_file(fd: u32, tls: &mut Option<Client>, file: File) -> Went
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut piece = [0u8; PIECE];
+    let mut at: u64 = 0;
+    while at < file.size {
+        let left = file.size - at;
+        let most = if left < PIECE as u64 { left as usize } else { PIECE };
+        let Some(part) = piece.get_mut(..most) else { return Went::Short };
+        let n = sys::pread64(file.fd, part, at as usize);
+        if n <= 0 || n as usize > most {
+            return Went::Short;
+        }
+        let Some(read) = piece.get(..n as usize) else { return Went::Short };
+        if !put_all(fd, tls, read) {
+            return Went::Stuck;
+        }
+        at += n as u64;
+    }
+    Went::Through
+}
+
+/// The body of the HTTP response, at the end of `answer`.
+fn receive(fd: u32, tls: &mut Option<Client>, answer: &mut Vec<u8>) -> Sent
+    always io { specs.Own (specs.Keeps specs.quiet) io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut reader = Reader::new(false);
+    let mut buffer = [0u8; PLAIN];
+    loop {
+        let n = match fill(fd, tls, &mut buffer) {
+            Filled::Data(n) => n,
+            Filled::Closed => {
+                if !reader.closed(true) {
+                    return Sent::Lost;
+                }
+                return if reader.status() == 200 { Sent::Answered } else { Sent::Http };
+            }
+            Filled::Broken => return Sent::Lost,
+        };
+        let Some(input) = buffer.get(..n) else { return Sent::Lost };
+        let mut at = 0;
+        loop {
+            match reader.read(input, at) {
+                Step::More => break,
+                Step::Head(next) => at = next,
+                Step::Body(from, to) => {
+                    let Some(bytes) = input.get(from..to) else { return Sent::Lost };
+                    if answer.len() > ANSWER_MOST || answer.try_extend_from_copies(bytes).is_err() {
+                        return Sent::Lost;
+                    }
+                    at = to;
+                }
+                Step::Done(_) => return if reader.status() == 200 { Sent::Answered } else { Sent::Http },
+                Step::Bad(_) => return Sent::Http,
+            }
+        }
+    }
+}
+
+/// Sends one request over a connection of its own, with the file after it if there is one, and puts the printer's answer
+/// into `answer`. Nothing is sent a second time.
+pub fn trade(there: &[u8; 16], line: &Line, request: &[u8], file: Option<File>, answer: &mut Vec<u8>) -> Sent
+    always io { specs.Own (specs.Keeps (specs.talks there.now)) io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    answer.clear();
+    let size = match file {
+        Some(file) => file.size,
+        None => 0,
+    };
+    let Some(length) = size.checked_add(request.len() as u64) else { return Sent::Memory };
+    let mut head = Vec::new();
+    if !print_job::head(&mut head, &line.place, length) {
+        return Sent::Memory;
+    }
+    let Some(fd) = connected(there) else { return Sent::Unreached };
+    let mut tls = None;
+    if line.place.secure {
+        match handshake(fd, line.pin) {
+            Ok(client) => tls = Some(client),
+            Err(why) => {
+                unsafe {
+                    sys::close(fd);
+                }
+                return why;
+            }
+        }
+    }
+    let went = if !(put_all(fd, &mut tls, &head) && put_all(fd, &mut tls, request)) {
+        Went::Stuck
+    } else {
+        match file {
+            Some(file) => send_file(fd, &mut tls, file),
+            None => Went::Through,
+        }
+    };
+    // A printer may answer, and hang up, before it has taken everything.
+    let sent = match went {
+        Went::Short => Sent::File,
+        _ => receive(fd, &mut tls, answer),
+    };
+    unsafe {
+        sys::close(fd);
+    }
+    sent
+}
