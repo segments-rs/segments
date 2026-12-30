@@ -1,0 +1,446 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `trustupdate`: checks signed updates of the trust bundle, and puts those that are right into a file, the store, which
+//! `verify --store` and `trust --store` read.
+//!
+//! It never uses the network. Something else fetches the files, and it needn't be trusted: each file is signed by several keys, and
+//! this program knows them. Everything is checked in memory. Then a new store is written beside the old one, and takes its place
+//! in one step. So there is never half of one, and what was refused never gets onto the disk.
+//!
+//! It exits with 0 if all files were taken or were there already, with 1 if one was refused or if something is missing that the list of
+//! keys names, and with 2 after a wrong command line. A file that is refused doesn't keep the others out.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): ask for the time, read files, and make, rename and remove one. It
+//! never panics, whatever is in the files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Check as Kind, Command, NoCustom, Opt, Positional, Problem, Slot, Takes};
+use files::{read_input, write_all, Trouble};
+use keep::{Lock, Locked};
+use std::os::linux as sys;
+use text::Text;
+use update::{Refused, Taken, Trust, What};
+
+const HELP: usize = 0;
+const KEYS: usize = 1;
+const CHECK: usize = 2;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Kind::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-k", b"--keys"], takes: Takes::Value(b"FILE"), check: Kind::Any, required: false, repeats: false, stops: false, help: b"whose signatures count: a list of keys in place of the one in this program. Take it only from somebody whom you trust" },
+    Opt { names: &[b"-n", b"--check"], takes: Takes::Nothing, check: Kind::Any, required: false, repeats: false, stops: false, help: b"only say what would happen, and write nothing" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"STORE", check: Kind::Any, required: true, repeats: false, help: b"the file with all that was taken so far. If there is none, it is made. It can't be a link" },
+    Positional { name: b"FILE", check: Kind::Any, required: false, repeats: true, help: b"signed files: bundles, emergency blocks and lists of keys. With none, it says what is in the store" },
+];
+
+const COMMAND: Command = Command {
+    program: b"trustupdate",
+    summary: b"Checks signed updates of the trust bundle, and puts them into a file for verify and trust.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"trustupdate --help",
+};
+
+/// What `--help` says after the options.
+const BESIDE: &[u8] = b"
+Beside a store x it makes two files: .x.trustupdate-lock, which is empty and stays, and .x.trustupdate-new, for a moment.
+";
+
+/// A line on standard error. `detail` is something that somebody else chose.
+fn complain(what: &[u8], detail: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Text::new();
+    text.add(b"trustupdate: ");
+    text.add(what);
+    text.visible(detail);
+    text.add(b"\n");
+    let _ = write_all(2, &text.bytes);
+}
+
+/// Seconds since 1970 by the real-time clock.
+fn now() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+fn kind(what: What) -> &'static [u8] {
+    match what {
+        What::Keys => b"list of keys",
+        What::Bundle => b"bundle",
+        What::Block => b"emergency block",
+    }
+}
+
+/// "bundle 3, signed by the safe, the office", and what somebody should know about it.
+fn taken(t: &Taken, text: &mut Text) {
+    text.add(kind(t.what));
+    text.add(b" ");
+    text.number(t.number);
+    text.add(if t.by.is_empty() { b", which the list of keys names" } else { b", signed by " });
+    let mut is_first = true;
+    for key in &t.by {
+        if !is_first {
+            text.add(b", ");
+        }
+        is_first = false;
+        text.visible(key.name);
+    }
+    text.add(b"\n");
+    let missed = t.missed();
+    if missed != 0 {
+        text.add(b"  The one before was ");
+        text.number(t.before);
+        text.add(b", so ");
+        text.number(missed);
+        text.add(b" in between never came here.\n");
+    }
+    if t.lost != 0 {
+        text.add(b"  It no longer blocks everything that the one before did: ");
+        text.number(t.lost as u64);
+        text.add(b" hashes of certificates and keys are gone. `trust diff` shows which.\n");
+    }
+}
+
+fn refused(why: &Refused, text: &mut Text) {
+    match why {
+        Refused::Content(why) => text.reason(why),
+        Refused::TooFew(have, need) => signatures(b"the keys that count", *have, *need, text),
+        Refused::TooFewNew(have, need) => signatures(b"its own new keys", *have, *need, text),
+        Refused::Same => text.add(b"it is there already"),
+        Refused::Old(ours) => {
+            text.add(b"there is a newer one, number ");
+            text.number(*ours);
+        }
+        Refused::Twice(ours) => {
+            text.add(b"it is another one with the same number, ");
+            text.number(*ours);
+            text.add(b", and enough keys signed it. Somebody made a mistake, or has keys that aren't theirs. Ask those who sign the bundle");
+        }
+        Refused::Next(number) => {
+            text.add(b"lists of keys come one after another, and number ");
+            text.number(*number);
+            text.add(b" is next");
+        }
+        Refused::Behind(what, number) => {
+            text.add(b"it names ");
+            text.add(kind(*what));
+            text.add(b" ");
+            text.number(*number);
+            text.add(b", which has to come here first");
+        }
+        Refused::Unnamed(what, number) => {
+            text.add(b"with it, ");
+            text.add(kind(*what));
+            text.add(b" ");
+            text.number(*number);
+            text.add(b" would count no longer: it doesn't name that, and too few of its keys signed it");
+        }
+        Refused::Forgets(count) => {
+            text.add(b"it no longer blocks everything that the emergency block before it does: ");
+            text.number(*count as u64);
+            text.add(b" hashes of certificates and keys are missing");
+        }
+    }
+}
+
+fn signatures(whose: &[u8], have: usize, need: usize, text: &mut Text) {
+    text.add(b"it needs good signatures by ");
+    text.number(need as u64);
+    text.add(b" of ");
+    text.add(whose);
+    text.add(b", and has ");
+    text.number(have as u64);
+}
+
+/// What is trusted now.
+fn overview(trust: &Trust, now: u64, text: &mut Text) {
+    let bundle = trust.bundle();
+    text.add(b"bundle ");
+    text.number(bundle.number);
+    text.add(b" of ");
+    text.time(bundle.made);
+    text.add(b", up to date until ");
+    text.time(bundle.until);
+    text.add(b"\n");
+    match trust.block() {
+        Some(block) => {
+            text.add(b"emergency block ");
+            text.number(block.number);
+            text.add(b" of ");
+            text.time(block.made);
+            text.add(b"\n");
+            for event in block.events() {
+                text.add(b"  ");
+                text.visible(event.name);
+                text.add(b"\n");
+            }
+        }
+        None => text.add(b"no emergency block\n"),
+    }
+    let keys = trust.keys();
+    text.add(b"list of keys ");
+    text.number(keys.number);
+    text.add(b": ");
+    text.number(keys.needed as u64);
+    text.add(b" of these have to sign\n");
+    for key in keys.keys() {
+        text.add(b"  ");
+        text.hex(key.id.get(..8).unwrap_or(&[]));
+        text.add(b"  ");
+        text.visible(key.name);
+        text.add(b"\n");
+    }
+    let (bundle_missing, block_missing) = trust.missing();
+    for (what, number) in [(What::Bundle, bundle_missing), (What::Block, block_missing)] {
+        if let Some(number) = number {
+            text.add(b"The list of keys names ");
+            text.add(kind(what));
+            text.add(b" ");
+            text.number(number);
+            text.add(b", which IS MISSING here. Get it.\n");
+        }
+    }
+    if now > bundle.until {
+        text.add(b"This bundle is OUT OF DATE, so newer changes are missing. Get a newer one.\n");
+    }
+}
+
+/// What was given after the store, by its number from 0.
+fn given<'a>(m: &args::Matches<'a>, number: usize) -> Option<&'a [u8]> {
+    let mut seen: usize = 0;
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        if let Slot::Positional(1) = found.slot {
+            if seen == number {
+                return Some(found.value);
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// Reads all files that were named. One that can't be read stays empty, and keeps no other out. False if there is no memory.
+fn read_all(m: &args::Matches, out: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    for n in 0..args::ARGS_MOST {
+        let Some(path) = given(m, n) else { break };
+        let file = match read_input(path) {
+            Ok(file) => file,
+            Err(_) => Vec::new(),
+        };
+        if out.try_reserve(1).is_err() || out.push_within_capacity(file).is_err() {
+            complain(b"there is no memory for ", path);
+            return false;
+        }
+    }
+    true
+}
+
+/// The store, or nothing if there is none. `None` after a complaint: one that can't be read isn't the same as none.
+fn read_store(path: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    match read_input(path) {
+        Ok(bytes) => {
+            // Something went wrong with it. To go on as if there had been none could lose an emergency block.
+            if bytes.is_empty() {
+                complain(b"there is nothing in ", path);
+                return None;
+            }
+            Some(bytes)
+        }
+        // ENOENT.
+        Err(Trouble::CantOpen(-2)) => Some(Vec::new()),
+        Err(_) => {
+            complain(b"can't read ", path);
+            None
+        }
+    }
+}
+
+/// Takes the files into what is in the store. The answer says whether none was refused and nothing is missing, and has the new store,
+/// if there is one. `None` after a complaint.
+fn work<'a>(m: &args::Matches, keys: &'a [u8], bundle: &'a [u8], old: &'a [u8], given_files: &'a [Vec<u8>], path: &[u8], text: &mut Text) -> Option<(bool, Option<Vec<u8>>)>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // First without the store, so as to know which of the two is wrong.
+    for store in [b"".as_slice(), old] {
+        if let Err(why) = Trust::with(keys, bundle, store) {
+            let mut line = Text::new();
+            if store.is_empty() {
+                line.add(b"the list of keys can't be used: ");
+            } else {
+                line.visible(path);
+                line.add(b" isn't a store that counts by this list of keys: ");
+            }
+            refused(&why, &mut line);
+            complain(b"", &line.bytes);
+            return None;
+        }
+    }
+    let Ok(mut trust) = Trust::with(keys, bundle, old) else { return None };
+    let mut all = true;
+    let mut is_changed = false;
+    for n in 0..given_files.len() {
+        text.visible(given(m, n).unwrap_or(b"?"));
+        text.add(b": ");
+        if given_files[n].is_empty() {
+            all = false;
+            text.add(b"REFUSED: it can't be read, or there is nothing in it\n");
+            continue;
+        }
+        match trust.take(given_files[n].as_slice()) {
+            Ok(t) => {
+                taken(&t, text);
+                is_changed = true;
+            }
+            Err(why) => {
+                if why != Refused::Same {
+                    all = false;
+                    text.add(b"REFUSED: ");
+                }
+                refused(&why, text);
+                text.add(b"\n");
+            }
+        }
+    }
+    if old.is_empty() && !is_changed {
+        text.add(b"There is no store ");
+        text.visible(path);
+        text.add(b". This is what the program has itself:\n");
+    } else if old.is_empty() {
+        text.add(b"There was no store ");
+        text.visible(path);
+        text.add(b", so this begins one.\n");
+    }
+    overview(&trust, now(), text);
+    if trust.missing() != (None, None) {
+        all = false;
+    }
+    if !is_changed {
+        return Some((all, None));
+    }
+    match trust.store() {
+        Some(new) => Some((all, Some(new))),
+        None => {
+            complain(b"there is no memory for the store", b"");
+            None
+        }
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut usage = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut usage);
+            let _ = write_all(2, &usage[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(line) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, line, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut usage);
+            let _ = write_all(2, &usage[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut usage);
+        let _ = write_all(1, &usage[..n]) && write_all(1, BESIDE);
+        return 0;
+    }
+    let Some(path) = m.positional(0) else { return 2 };
+    if path == b"-" {
+        complain(b"a store is a file, and can't come from the standard input", b"");
+        return 2;
+    }
+    let mut named = Vec::new();
+    if let Some(file) = m.value(KEYS) {
+        let Ok(bytes) = read_input(file) else {
+            complain(b"can't read ", file);
+            return 1;
+        };
+        named = bytes;
+    } else if carried::KEYS.is_empty() {
+        complain(b"this program has no list of keys yet, so name one with --keys", b"");
+        return 1;
+    }
+    let keys = if m.has(KEYS) { named.as_slice() } else { carried::KEYS };
+    let Some(bundle) = carried::bundle() else {
+        complain(b"there is no memory for the bundle", b"");
+        return 1;
+    };
+    let mut files = Vec::new();
+    if !read_all(&m, &mut files) {
+        return 1;
+    }
+    let mut text = Text::new();
+    if m.has(CHECK) || files.is_empty() {
+        let Some(old) = read_store(path) else { return 1 };
+        let Some((all, _)) = work(&m, keys, bundle.as_slice(), old.as_slice(), files.as_slice(), path, &mut text) else { return 1 };
+        return finish(&text, all, false);
+    }
+    // The lock comes before the store is read, so that of two updates at once none loses what the other took.
+    let lock = match Lock::take(path, b"trustupdate") {
+        Ok(lock) => lock,
+        // A message would end up in the lock.
+        Err(Locked::NoError) => return 1,
+        Err(why) => {
+            complain(why.text(), if let Locked::Closed = why { b"" } else { path });
+            return 1;
+        }
+    };
+    let Some(old) = read_store(path) else { return 1 };
+    let Some((all, new)) = work(&m, keys, bundle.as_slice(), old.as_slice(), files.as_slice(), path, &mut text) else { return 1 };
+    let is_stored = new.is_some();
+    if let Some(new) = new {
+        if !lock.replace(new.as_slice()) {
+            complain(b"the new store can't be written, so the old one stays: ", path);
+            return 1;
+        }
+    }
+    finish(&text, all, is_stored)
+}
+
+fn finish(text: &Text, all: bool, is_stored: bool) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if !write_all(1, &text.bytes) || !text.is_whole {
+        complain(if is_stored { b"the store is written, but not everything about it could be said" } else { b"not everything could be said" }, b"");
+        return 1;
+    }
+    if all { 0 } else { 1 }
+}
