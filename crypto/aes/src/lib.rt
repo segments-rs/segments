@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! AES-128, AES-192 and AES-256 (FIPS 197) and AES-GCM (NIST SP 800-38D) with 96-bit nonces and 128-bit tags, for TLS
+//! 1.3's `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`, and the single-block encryption QUIC's header protection
+//! uses. For key files and encrypted documents there are CBC with padding, and key wrap (RFC 3394). `encrypt_four` is for
+//! the way in which encrypted ZIP files count.
+//!
+//! **Only GCM shows whether somebody changed the data.** CBC and `encrypt_four` don't, so whatever uses them needs a MAC or
+//! a signature too.
+//!
+//! Constant time, with no table lookups: SubBytes is a circuit on bit planes, which `sliced.rt` computes for sixteen
+//! blocks at once and `narrow.rt` for a single one, and GHASH (`ghash.rt`) adds up masked multiples of its key. No branch or index depends on the key or the
+//! data, only on lengths and positions. The processor's own AES instructions would be faster, but Rattle has none.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod ghash;
+mod modes;
+mod narrow;
+mod sliced;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_modes;
+
+use sliced::WIDE;
+use std::simd::Simd;
+
+pub const NONCE: usize = 12;
+pub const TAG: usize = 16;
+
+/// A block, then fifteen of zeros.
+fn wide(block: &[u8; 16]) -> [u8; WIDE] {
+    let mut out = [0u8; WIDE];
+    for i in 0..16 {
+        out[i] = block[i];
+    }
+    out
+}
+
+/// The first of sixteen blocks.
+fn one(blocks: &[u8; WIDE]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = blocks[i];
+    }
+    out
+}
+
+/// Doubling in GF(2^8), with the reduction chosen by a mask.
+fn xtime(b: u8) -> u8
+    ensures { result ≡ specs.xtime b }
+{
+    (b << 1) ^ (0x1b & (b >> 7).wrapping_neg())
+}
+
+/// SubWord (FIPS 197 section 5.2): SubBytes on four bytes. The circuit takes its bits from any place, so bit i of each byte stays
+/// where it is and only moves to the byte's lowest place.
+fn sub_word(w: &[u8; 4]) -> [u8; 4]
+    ensures { result ≡ specs.sub_word w.now }
+{
+    let x = u32::from_le_bytes(*w);
+    let mut q = [0u64; 8];
+    for i in 0..8u32 {
+        q[i as usize] = ((x >> i) & 0x01010101) as u64;
+    }
+    let s = narrow::sub(&q);
+    let mut out = 0u32;
+    for i in 0..8u32 {
+        out = out | (((s[i as usize] & 0x01010101) as u32) << i);
+    }
+    out.to_le_bytes()
+}
+
+/// An expanded AES key: 11 round keys for AES-128, 13 for AES-192, 15 for AES-256.
+#[derive(Clone, Copy, Drop)]
+pub struct Aes {
+    keys: sliced::Keys,
+    rounds: usize,
+}
+
+/// The round keys as planes.
+fn slice(w: &[u8; 240]) -> sliced::Keys
+    ensures { result ≡ specs.slice w.now }
+{
+    let mut keys = [[0u16; 8]; 15];
+    for r in 0..15usize {
+        let mut block = [0u8; 16];
+        for i in 0..16usize {
+            block[i] = w[16 * r + i];
+        }
+        keys[r] = narrow::key(&block);
+    }
+    keys
+}
+
+impl Aes {
+    /// The AES-128 key schedule (FIPS 197 section 5.2).
+    pub fn new128(key: &[u8; 16]) -> Aes
+        ensures { (result.keys ≡ specs.keys128 key.now) × (result.rounds ≡ 10) }
+    {
+        let mut w = [0u8; 240];
+        for i in 0..16 {
+            w[i] = key[i];
+        }
+        let mut rcon = 1u8;
+        for i in 4..44usize {
+            let mut t = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]];
+            if i % 4 == 0 {
+                t = sub_word(&[t[1], t[2], t[3], t[0]]);
+                t[0] = t[0] ^ rcon;
+                rcon = xtime(rcon);
+            }
+            for j in 0..4 {
+                w[4 * i + j] = w[4 * i - 16 + j] ^ t[j];
+            }
+        }
+        Aes { keys: slice(&w), rounds: 10 }
+    }
+
+    /// The AES-256 key schedule.
+    pub fn new256(key: &[u8; 32]) -> Aes
+        ensures { (result.keys ≡ specs.keys256 key.now) × (result.rounds ≡ 14) }
+    {
+        let mut w = [0u8; 240];
+        for i in 0..32 {
+            w[i] = key[i];
+        }
+        let mut rcon = 1u8;
+        for i in 8..60usize {
+            let mut t = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]];
+            if i % 8 == 0 {
+                t = sub_word(&[t[1], t[2], t[3], t[0]]);
+                t[0] = t[0] ^ rcon;
+                rcon = xtime(rcon);
+            } else if i % 8 == 4 {
+                t = sub_word(&t);
+            }
+            for j in 0..4 {
+                w[4 * i + j] = w[4 * i - 32 + j] ^ t[j];
+            }
+        }
+        Aes { keys: slice(&w), rounds: 14 }
+    }
+
+    /// The AES-192 key schedule.
+    pub fn new192(key: &[u8; 24]) -> Aes
+        ensures { (result.keys ≡ specs.keys192 key.now) × (result.rounds ≡ 12) }
+    {
+        let mut w = [0u8; 240];
+        for i in 0..24 {
+            w[i] = key[i];
+        }
+        let mut rcon = 1u8;
+        for i in 6..52usize {
+            let mut t = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]];
+            if i % 6 == 0 {
+                t = sub_word(&[t[1], t[2], t[3], t[0]]);
+                t[0] = t[0] ^ rcon;
+                rcon = xtime(rcon);
+            }
+            for j in 0..4 {
+                w[4 * i + j] = w[4 * i - 24 + j] ^ t[j];
+            }
+        }
+        Aes { keys: slice(&w), rounds: 12 }
+    }
+
+    /// The key schedule for a key whose length tells which AES it is: 16, 24 or 32 bytes. `None` for any other.
+    pub fn new(key: &[u8]) -> Option<Aes> {
+        if key.len() == 16 {
+            Some(Aes::new128(&first::<16>(key)))
+        } else if key.len() == 24 {
+            Some(Aes::new192(&first::<24>(key)))
+        } else if key.len() == 32 {
+            Some(Aes::new256(&first::<32>(key)))
+        } else {
+            None
+        }
+    }
+
+    /// Encrypts one block in place (FIPS 197 section 5.1).
+    pub fn encrypt(&self, block: &mut [u8; 16])
+        ensures { block.new ≡ specs.encrypt self.now.keys self.now.rounds block.old }
+    {
+        *block = narrow::block(&self.keys, self.rounds, block);
+    }
+
+    /// Encrypts four blocks at once, in about the time that `encrypt` takes for one.
+    pub fn encrypt_four(&self, blocks: &[u8; 64]) -> [u8; 64]
+        ensures { result ≡ specs.encrypt_four self.now.keys self.now.rounds blocks.now }
+    {
+        narrow::encrypt(&self.keys, self.rounds, blocks)
+    }
+
+    /// Decrypts one block in place (FIPS 197 section 5.3).
+    pub fn decrypt(&self, block: &mut [u8; 16]) {
+        *block = one(&sliced::decrypt(&self.keys, self.rounds, &wide(block)));
+    }
+}
+
+/// The first N bytes of a slice, then zeros if it is shorter.
+fn first<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        if i < bytes.len() {
+            out[i] = bytes[i];
+        }
+    }
+    out
+}
+
+/// The counter block: the nonce, then a 32-bit big-endian counter.
+fn counter_block(nonce: &[u8; NONCE], counter: u32) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    for i in 0..12 {
+        b[i] = nonce[i];
+    }
+    let c = counter.to_be_bytes();
+    for i in 0..4 {
+        b[12 + i] = c[i];
+    }
+    b
+}
+
+/// The blocks of GCTR (SP 800-38D section 6.5) for counters 16p to 16p + 15, encrypted. Message bytes start at counter 2. In the
+/// first of these, block 1 is what hides the tag. Counter 0 isn't used, so its place has the block of zeros, which gives GHASH's key.
+fn stream(aes: &Aes, nonce: &[u8; NONCE], p: usize) -> [u8; WIDE] {
+    let from = ((p % 268435456) as u32).wrapping_mul(16);
+    let mut out = [0u8; WIDE];
+    for k in 0..16usize {
+        if p != 0 || k != 0 {
+            let b = counter_block(nonce, from.wrapping_add(k as u32));
+            for i in 0..16usize {
+                out[16 * k + i] = b[i];
+            }
+        }
+    }
+    sliced::encrypt(&aes.keys, aes.rounds, &out)
+}
+
+/// Adds `with` to `data` from `at` on, as far as both reach.
+fn add(data: &mut [u8], at: usize, with: &[u8]) {
+    if at < data.len() {
+        let rest = &mut data[at..];
+        let n = if rest.len() < with.len() { rest.len() } else { with.len() };
+        for k in 0..n / 32 {
+            let sum = Simd::<u8, 32>::from_slice(&rest[32 * k..32 * k + 32]) ^ Simd::<u8, 32>::from_slice(&with[32 * k..32 * k + 32]);
+            sum.copy_to_slice(&mut rest[32 * k..32 * k + 32]);
+        }
+        for i in n / 32 * 32..n {
+            rest[i] = rest[i] ^ with[i];
+        }
+    }
+}
+
+/// Encrypts or decrypts `data` in place. `first` is `stream`'s for 0.
+fn ctr(aes: &Aes, nonce: &[u8; NONCE], first: &[u8; WIDE], data: &mut [u8]) {
+    add(data, 0, &first[32..]);
+    if data.len() > 224 {
+        for p in 0..(data.len() - 224) / WIDE + 1 {
+            let at = p.wrapping_mul(WIDE).wrapping_add(224);
+            if at < data.len() {
+                add(data, at, &stream(aes, nonce, p.wrapping_add(1)));
+            }
+        }
+    }
+}
+
+/// GHASH's powers of its key, which is the encryption of a block of zeros.
+fn powers(zero: &[u8; 16]) -> ghash::Powers {
+    let mut high = [0u8; 8];
+    let mut low = [0u8; 8];
+    for i in 0..8 {
+        high[i] = zero[i];
+        low[i] = zero[8 + i];
+    }
+    ghash::Powers::of(&[u64::from_be_bytes(high), u64::from_be_bytes(low)])
+}
+
+/// The tag over the additional data and the ciphertext: GHASH masked by the encryption of counter 1.
+fn tag(first: &[u8; WIDE], p: &ghash::Powers, aad: &[u8], c: &[u8]) -> [u8; TAG] {
+    let s = ghash::ghash(p, aad, c);
+    let a = s[0].to_be_bytes();
+    let b = s[1].to_be_bytes();
+    let mut t = [0u8; TAG];
+    for i in 0..8 {
+        t[i] = a[i] ^ first[16 + i];
+        t[8 + i] = b[i] ^ first[24 + i];
+    }
+    t
+}
+
+/// A key for AES-GCM with all that is made from it once: the round keys and GHASH's 128 powers, 2.3 KB. For a key that seals
+/// or opens many messages, above all short ones.
+#[derive(Clone, Copy, Drop)]
+pub struct Gcm {
+    aes: Aes,
+    powers: ghash::Powers,
+}
+
+impl Gcm {
+    fn of(aes: Aes) -> Gcm {
+        let mut zero = [0u8; 16];
+        aes.encrypt(&mut zero);
+        Gcm { aes, powers: powers(&zero) }
+    }
+
+    /// An AES-128-GCM key.
+    pub fn new128(key: &[u8; 16]) -> Gcm {
+        Gcm::of(Aes::new128(key))
+    }
+
+    /// An AES-256-GCM key.
+    pub fn new256(key: &[u8; 32]) -> Gcm {
+        Gcm::of(Aes::new256(key))
+    }
+
+    /// Encrypts `data` in place and returns its tag.
+    pub fn seal(&self, nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+        let first = stream(&self.aes, nonce, 0);
+        ctr(&self.aes, nonce, &first, data);
+        tag(&first, &self.powers, aad, data)
+    }
+
+    /// Checks the tag and, only if it is right, decrypts `data` in place. Leaves `data` as it was otherwise.
+    pub fn open(&self, nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8], expected: &[u8; TAG]) -> bool {
+        let first = stream(&self.aes, nonce, 0);
+        opened(&self.aes, &self.powers, nonce, &first, aad, data, expected)
+    }
+}
+
+/// `first` is `stream`'s for 0.
+fn opened(
+    aes: &Aes,
+    p: &ghash::Powers,
+    nonce: &[u8; NONCE],
+    first: &[u8; WIDE],
+    aad: &[u8],
+    data: &mut [u8],
+    expected: &[u8; TAG],
+) -> bool {
+    let t = tag(first, p, aad, data);
+    let mut diff = 0u8;
+    for i in 0..TAG {
+        diff = diff | (t[i] ^ expected[i]);
+    }
+    if diff != 0 {
+        return false;
+    }
+    ctr(aes, nonce, first, data);
+    true
+}
+
+fn seal(aes: &Aes, nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+    let first = stream(aes, nonce, 0);
+    ctr(aes, nonce, &first, data);
+    tag(&first, &powers(&one(&first)), aad, data)
+}
+
+fn open(aes: &Aes, nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8], expected: &[u8; TAG]) -> bool {
+    let first = stream(aes, nonce, 0);
+    opened(aes, &powers(&one(&first)), nonce, &first, aad, data, expected)
+}
+
+/// AES-128-GCM: encrypts `data` in place and returns its tag.
+pub fn seal128(key: &[u8; 16], nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+    seal(&Aes::new128(key), nonce, aad, data)
+}
+
+/// AES-128-GCM: checks the tag and, only if it is right, decrypts `data` in place. Leaves `data` as it was
+/// otherwise.
+pub fn open128(key: &[u8; 16], nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> bool {
+    open(&Aes::new128(key), nonce, aad, data, tag)
+}
+
+/// AES-256-GCM: encrypts `data` in place and returns its tag.
+pub fn seal256(key: &[u8; 32], nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+    seal(&Aes::new256(key), nonce, aad, data)
+}
+
+/// AES-256-GCM: checks the tag and, only if it is right, decrypts `data` in place.
+pub fn open256(key: &[u8; 32], nonce: &[u8; NONCE], aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> bool {
+    open(&Aes::new256(key), nonce, aad, data, tag)
+}
