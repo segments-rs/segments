@@ -1,0 +1,537 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `keyinfo`: says what is in a key file, whatever its kind: PKCS#12 (`.p12`, `.pfx`), IIT's `Key-6.dat`, Java's `.jks`, or
+//! keys and certificates in PEM or DER. With `--convert` it writes the same keys and certificates as a PKCS#12 file.
+//!
+//! **It never shows a secret:** no private key, no password, and nothing that is made from them but the public key's
+//! hash. Without a password it says what kind of file it is and how that is protected.
+//!
+//! It says what certificates claim, and checks neither their signatures nor their dates.
+//!
+//! Passwords are in files, since other users of the computer can see a command line. It exits with 0 if all went well, 1
+//! if the file can't be read or its password is wrong, and 2 if the command line is wrong.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): ask for random bytes, open and read files and standard
+//! input, write to descriptors 1 and 2, and grow the heap. It never panics, whatever is in the files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Takes};
+use files::{read_input, write_all};
+use keyfile::certificate;
+use keyfile::{Facts, File, Format, Part, Protection, Refusal, Second, Use};
+use pkcs12::Way;
+use std::os::linux as sys;
+
+const HELP: usize = 0;
+const PASSWORD: usize = 1;
+const KEY_PASSWORD: usize = 2;
+const CONVERT: usize = 3;
+const UKRAINE: usize = 4;
+const NEW_PASSWORD: usize = 5;
+const ROUNDS: usize = 6;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-p", b"--password-file"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the file whose first line is the password" },
+    Opt { names: &[b"-k", b"--key-password-file"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the same for the keys in a Java keystore, if theirs is another" },
+    Opt { names: &[b"-c", b"--convert"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"write a PKCS#12 file to standard output instead" },
+    Opt { names: &[b"-u", b"--ukraine"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"with --convert: encrypt with Kalyna and Kupyna instead of AES and SHA-2" },
+    Opt { names: &[b"-n", b"--new-password-file"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"with --convert: the new file's password (the old one if not given)" },
+    Opt { names: &[b"-r", b"--rounds"], takes: Takes::Value(b"COUNT"), check: Check::Number { least: 1, most: 1000000000 }, required: false, repeats: false, stops: false, help: b"the most rounds of password hashing that FILE may ask for (10000000)" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"FILE", check: Check::Any, required: true, repeats: false, help: b"the key file, or - for standard input" },
+];
+
+const COMMAND: Command = Command {
+    program: b"keyinfo",
+    summary: b"Says what is in a key file: .p12, .pfx, Key-6.dat, .jks, PEM or DER.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"keyinfo --help",
+};
+
+/// Below this many rounds, a computer tries millions of passwords in a minute.
+const FEW: u32 = 100000;
+
+/// Text for the terminal. If memory runs out, the rest is missing, and `is_whole` says so.
+#[derive(Drop)]
+struct Text {
+    bytes: Vec<u8>,
+    is_whole: bool,
+}
+
+impl Text {
+    fn new() -> Text {
+        Text { bytes: Vec::new(), is_whole: true }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        if self.bytes.try_reserve(bytes.len()).is_err() {
+            self.is_whole = false;
+            return;
+        }
+        for &b in bytes {
+            if self.bytes.push_within_capacity(b).is_err() {
+                self.is_whole = false;
+            }
+        }
+    }
+
+    fn number(&mut self, n: u64) {
+        let mut digits = [0u8; 20];
+        let mut rest = n;
+        let mut from = 20usize;
+        for i in 0..20usize {
+            let at = 19 - i;
+            digits[at] = b'0' + (rest % 10) as u8;
+            rest = rest / 10;
+            if rest == 0 {
+                from = at;
+                break;
+            }
+        }
+        if from < 20 {
+            self.add(&digits[from..]);
+        }
+    }
+
+    /// The number that people give the thing with this index: they count from 1.
+    fn place(&mut self, index: usize) {
+        self.number((index as u64).saturating_add(1));
+    }
+
+    fn hex(&mut self, bytes: &[u8]) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        for &b in bytes {
+            self.add(&[DIGITS[(b >> 4) as usize], DIGITS[(b & 15) as usize]]);
+        }
+    }
+
+    /// Adds a name that somebody else chose. Characters that change what a terminal shows become question marks: control
+    /// characters, and the ones that turn the direction of the text. So does everything that isn't UTF-8.
+    fn name(&mut self, name: &[u8]) {
+        let is_text = core::str::from_utf8(name).is_ok();
+        let mut skip = 0usize;
+        for i in 0..name.len() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let b = name[i];
+            let next = if i + 1 < name.len() { name[i + 1] } else { 0 };
+            let third = if i + 2 < name.len() { name[i + 2] } else { 0 };
+            if b < 0x20 || b == 0x7f || (b >= 0x80 && !is_text) {
+                self.add(b"?");
+            } else if (b == 0xc2 && next < 0xa0) || (b == 0xd8 && next == 0x9c) {
+                self.add(b"?");
+                skip = 1;
+            } else if b == 0xe2 && ((next == 0x80 && ((third >= 0x8b && third <= 0x8f) || (third >= 0xa8 && third <= 0xae))) || (next == 0x81 && third >= 0xa0 && third <= 0xaf)) {
+                self.add(b"?");
+                skip = 2;
+            } else {
+                self.add(&[b]);
+            }
+        }
+    }
+}
+
+/// A line on standard error, after the program's name. `detail` is something that somebody else chose.
+fn complain(what: &[u8], detail: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    // A file's name can have anything in it.
+    let mut text = Text::new();
+    text.name(detail);
+    let _ = write_all(2, b"keyinfo: ");
+    let _ = write_all(2, what);
+    let _ = write_all(2, &text.bytes);
+    let _ = write_all(2, b"\n");
+}
+
+/// Adds an identifier in numbers, and its name if it has one.
+fn add_id(id: &[u8], text: &mut Text) {
+    let mut digits = [0u8; 256];
+    match oid::dotted(id, &mut digits) {
+        Some(n) => if n <= 256 { text.add(&digits[..n]) },
+        None => text.add(b"no identifier"),
+    }
+    if let Some(i) = oid::find(oid::NAMES, id, 0) {
+        if let Some(n) = oid::NAMES.get(i) {
+            text.add(b", ");
+            text.add(n.name);
+        }
+    }
+}
+
+/// Adds why something is refused.
+fn add_reason(why: Refusal, text: &mut Text) {
+    text.add(why.text());
+    if let Refusal::Unsupported(id) = why {
+        text.add(b" (");
+        add_id(id.bytes(), text);
+        text.add(b")");
+    }
+}
+
+/// How the file is protected, one line for each part.
+fn add_protection(format: Format, list: &Vec<Protection>, text: &mut Text) {
+    text.add(b"format: ");
+    text.add(format.name());
+    text.add(b"\n");
+    let mut few = false;
+    let mut broken = false;
+    let mut open = false;
+    for p in list {
+        if p.algorithm.is_empty() {
+            text.add(b"key not encrypted\n");
+            open = true;
+            continue;
+        }
+        text.add(match p.part {
+            Part::Whole => b"checked with ",
+            Part::Certificates => b"certificates encrypted with ",
+            Part::Key => b"key encrypted with ",
+        });
+        text.add(p.algorithm);
+        text.add(b"; password hashed by ");
+        text.add(p.derivation);
+        if p.rounds != 1 {
+            text.add(b", ");
+            text.number(p.rounds as u64);
+            text.add(b" rounds");
+        }
+        text.add(b"\n");
+        few = few || p.rounds < FEW;
+        broken = broken || p.is_broken;
+    }
+    if broken {
+        text.add(b"warning: one of these ciphers can be broken without the password\n");
+    }
+    if few {
+        text.add(b"warning: with so few rounds, a short password can be guessed\n");
+    }
+    if open {
+        text.add(b"warning: whoever has this file can use the key that isn't encrypted\n");
+    }
+}
+
+fn add_key(file: &File, n: usize, f: &Facts, text: &mut Text) {
+    text.add(b"\nkey ");
+    text.place(n);
+    text.add(b": ");
+    if let Some(why) = f.refused {
+        text.add(b"can't be used: ");
+        add_reason(why, text);
+    } else {
+        text.add(f.name);
+        text.add(b", ");
+        text.number(f.bits as u64);
+        text.add(b" bits, ");
+        text.add(match f.purpose {
+            Use::Signs => b"signs",
+            Use::Decrypts => b"decrypts",
+            Use::Both => b"signs and decrypts",
+            Use::Unknown => b"nothing in the file says what for",
+        });
+    }
+    text.add(b"\n");
+    if let Some(item) = file.contents.keys.get(n) {
+        if !item.name.is_empty() {
+            text.add(b"  name: ");
+            text.name(&item.name);
+            text.add(b"\n");
+        }
+    }
+    if !f.id.is_empty() {
+        text.add(b"  identifier: ");
+        text.hex(&f.id);
+        text.add(if f.kupyna_id.is_empty() { b" (SHA-1)\n" } else { b" (GOST 34.311)\n" });
+    }
+    if !f.kupyna_id.is_empty() {
+        text.add(b"  identifier: ");
+        text.hex(&f.kupyna_id);
+        text.add(b" (Kupyna-256)\n");
+    }
+    match f.second {
+        Second::Nothing => {}
+        Second::At(i) => {
+            text.add(b"  key ");
+            text.place(i);
+            text.add(b" was inside this one\n");
+        }
+        Second::Refused(why) => {
+            text.add(b"  another key is inside this one, but can't be used: ");
+            add_reason(why, text);
+            text.add(b"\n");
+        }
+    }
+    for i in 0..file.owners.len() {
+        if let Some(owner) = file.owners.get(i) {
+            if *owner == Some(n) {
+                text.add(b"  certificate ");
+                text.place(i);
+                text.add(b" belongs to it\n");
+            }
+        }
+    }
+}
+
+fn add_certificate(der: &[u8], n: usize, text: &mut Text) {
+    text.add(b"\ncertificate ");
+    text.place(n);
+    text.add(b": ");
+    let c = match certificate::read(der) {
+        Ok(c) => c,
+        Err(why) => {
+            add_reason(why, text);
+            text.add(b"\n");
+            return;
+        }
+    };
+    let mut name = Vec::new();
+    if certificate::write_name(c.subject, &mut name) {
+        text.name(&name);
+    } else {
+        text.add(b"no name");
+    }
+    let mut issuer = Vec::new();
+    if certificate::write_name(c.issuer, &mut issuer) {
+        text.add(b"\n  issued by: ");
+        text.name(&issuer);
+    }
+    text.add(b"\n  serial number: ");
+    text.hex(c.serial);
+    if let Some((first, last)) = c.days() {
+        text.add(b"\n  valid: ");
+        text.add(&first);
+        text.add(b" to ");
+        text.add(&last);
+    }
+    text.add(b"\n");
+}
+
+/// Opens a key file, and finds the key in it that a program would sign with. `rounds` is how often a password may be hashed
+/// at most, for all parts of the file together.
+fn open(bytes: &[u8], password: Option<&str>, key_password: Option<&str>, rounds: u64) -> Result<(File, Option<usize>), Refusal> {
+    let mut left = rounds;
+    let file = keyfile::open(bytes, password, key_password, &mut left)?;
+    let signer = file.signing();
+    Ok((file, signer))
+}
+
+/// Everything in an opened file but its secrets.
+fn add_contents(file: &File, signer: Option<usize>, text: &mut Text) {
+    for i in 0..file.facts.len() {
+        if let Some(f) = file.facts.get(i) {
+            add_key(file, i, f, text);
+        }
+    }
+    for i in 0..file.contents.certificates.len() {
+        if let Some(c) = file.contents.certificates.get(i) {
+            add_certificate(&c.der, i, text);
+        }
+    }
+    if file.contents.others > 0 {
+        text.add(b"\nother things that this program doesn't show: ");
+        text.number(file.contents.others as u64);
+        text.add(b"\n");
+    }
+    if let Some(i) = signer {
+        text.add(b"\nprograms sign with key ");
+        text.place(i);
+        text.add(b"\n");
+    } else if !file.facts.is_empty() {
+        text.add(b"\nno key here is clearly the one to sign with\n");
+    }
+}
+
+/// Writes the text to standard output. The result is the program's.
+fn print(text: &Text) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if !write_all(1, &text.bytes) {
+        return 1;
+    }
+    if !text.is_whole {
+        complain(b"out of memory", b"");
+        return 1;
+    }
+    0
+}
+
+/// Complains about the key file.
+fn refuse(path: &[u8], why: Refusal) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Text::new();
+    text.add(path);
+    text.add(b": ");
+    add_reason(why, &mut text);
+    complain(b"", &text.bytes);
+    1
+}
+
+/// The first line, without its end.
+fn first_line(text: &[u8]) -> &[u8] {
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            let end = if i > 0 && text[i - 1] == b'\r' { i - 1 } else { i };
+            return &text[..end];
+        }
+    }
+    text
+}
+
+/// The contents of a password file, or `None` after a complaint. Without a path it is empty.
+fn read_password(path: Option<&[u8]>) -> Option<Vec<u8>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(path) = path else { return Some(Vec::new()) };
+    match read_input(path) {
+        Ok(text) => if core::str::from_utf8(first_line(&text)).is_ok() {
+            Some(text)
+        } else {
+            complain(b"the password isn't UTF-8 in ", path);
+            None
+        },
+        Err(_) => {
+            complain(b"can't read ", path);
+            None
+        }
+    }
+}
+
+/// The password in the contents of a password file, if there is such a file.
+fn password_in<'a>(path: Option<&[u8]>, text: &'a [u8]) -> Option<&'a str> {
+    if path.is_none() {
+        return None;
+    }
+    core::str::from_utf8(first_line(text)).ok()
+}
+
+/// Writes the keys and certificates as a PKCS#12 file to standard output.
+fn convert(file: &File, way: Way, password: &str) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if file.contents.is_empty() {
+        complain(b"there is nothing to convert", b"");
+        return 1;
+    }
+    if password.is_empty() {
+        complain(b"the new file needs a password: give one with --new-password-file", b"");
+        return 1;
+    }
+    let mut random = [0u8; pbes::RANDOM];
+    if sys::getrandom(&mut random, 0) != 64 {
+        complain(b"the system gives no random bytes", b"");
+        return 1;
+    }
+    // As many as take about half a second for each part. Kupyna is the slower hash.
+    let rounds = if way == Way::Ukraine { 200000u32 } else { 600000 };
+    if file.contents.others > 0 {
+        let mut left_out = Text::new();
+        left_out.number(file.contents.others as u64);
+        complain(b"warning: the new file only has the keys and certificates. Other things that are left out: ", &left_out.bytes);
+    }
+    // One part for each key, one for the certificates, and the check.
+    let all = (file.contents.keys.len() as u64).saturating_add(2).saturating_mul(rounds as u64);
+    if all > pbes::ROUNDS {
+        let mut needed = Text::new();
+        needed.number(all);
+        complain(b"note: with so many keys, this program reads the new file only with --rounds ", &needed.bytes);
+    }
+    let mut made = Vec::new();
+    match pkcs12::write(way, password, rounds, &random, &file.contents, &mut made) {
+        Ok(()) => if write_all(1, &made) { 0 } else { 1 },
+        Err(why) => refuse(b"the new file", why),
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return 0;
+    }
+    let Some(path) = m.positional(0) else { return 2 };
+    if !m.has(CONVERT) && (m.has(UKRAINE) || m.value(NEW_PASSWORD).is_some()) {
+        complain(b"--ukraine and --new-password-file only go with --convert", b"");
+        return 2;
+    }
+    let mut rounds = pbes::ROUNDS;
+    if let Some(digits) = m.value(ROUNDS) {
+        rounds = 0;
+        for &c in digits {
+            rounds = rounds.wrapping_mul(10).wrapping_add(c.wrapping_sub(b'0') as u64);
+        }
+    }
+    let Some(password) = read_password(m.value(PASSWORD)) else { return 1 };
+    let Some(key_password) = read_password(m.value(KEY_PASSWORD)) else { return 1 };
+    let Some(new_password) = read_password(m.value(NEW_PASSWORD)) else { return 1 };
+    let old = password_in(m.value(PASSWORD), &password);
+    let Ok(bytes) = read_input(path) else {
+        complain(b"can't read ", path);
+        return 1;
+    };
+    let mut shown = Text::new();
+    if !m.has(CONVERT) {
+        match keyfile::look(&bytes) {
+            Ok((format, list)) => add_protection(format, &list, &mut shown),
+            Err(why) => return refuse(path, why),
+        }
+    }
+    let (file, signer) = match open(&bytes, old, password_in(m.value(KEY_PASSWORD), &key_password), rounds) {
+        Ok(v) => v,
+        Err(why) => {
+            if why == Refusal::NeedsPassword && !m.has(CONVERT) {
+                shown.add(b"\nThe rest shows with --password-file.\n");
+                return print(&shown);
+            }
+            return refuse(path, why);
+        }
+    };
+    if m.has(CONVERT) {
+        let new = password_in(m.value(NEW_PASSWORD), &new_password);
+        let way = if m.has(UKRAINE) { Way::Ukraine } else { Way::Aes };
+        return convert(&file, way, new.unwrap_or(old.unwrap_or("")));
+    }
+    add_contents(&file, signer, &mut shown);
+    print(&shown)
+}
