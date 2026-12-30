@@ -1,0 +1,343 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Looks up DNS records and proves them by DNSSEC, whatever resolver the messages come from. It does no IO: a `Lookup` says
+//! what to ask, takes the message that came, and in the end says what the answer is worth.
+//!
+//! A resolver's own word, the AD bit, counts for nothing here, so neither the resolver nor the network in between has to be
+//! trusted. What is proved: the end is `Worth::Secure` only if the answer's records are signed by keys of their zone, and
+//! those keys are vouched for from the root's anchors down, zone by zone. An alias (CNAME, DNAME) is followed when its zone
+//! proves it, up to 8 of them; that the last name is where they lead is by tests.
+//!
+//! Ask with the DO and the CD bit set: DO brings the signatures, and CD the answers that the resolver itself doubts.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use std::marker::Model;
+use dnschain::{Chain, End, Need, Verdict};
+use dnssec::{count, walk, Name, Part, Work, TYPE_CNAME, TYPE_DNSKEY, TYPE_DS};
+
+/// The longest message.
+pub const MESSAGE_MOST: usize = 65535;
+/// How many aliases are followed.
+const ALIASES_MOST: usize = 8;
+/// The most questions of one lookup. A name has at most 127 labels, but real ones a handful.
+const QUESTIONS_MOST: usize = 128;
+
+/// The DS records of the root's keys (https://data.iana.org/root-anchors/root-anchors.xml), KSK-2017 and KSK-2024, as an
+/// answer, which is the form that `Lookup::new` takes.
+pub const ROOT: &[u8] = b"\0\0\x84\0\0\0\0\x02\0\0\0\0\
+\0\0\x2b\0\x01\0\0\0\0\0\x24\x4f\x66\x08\x02\xe0\x6d\x44\xb8\x0b\x8f\x1d\x39\xa9\x5c\x0b\x0d\x7c\x65\xd0\x84\x58\xe8\x80\x40\x9b\xbc\x68\x34\x57\x10\x42\x37\xc7\xf8\xec\x8d\
+\0\0\x2b\0\x01\0\0\0\0\0\x24\x97\x28\x08\x02\x68\x3d\x2d\x0a\xcb\x8c\x9b\x71\x2a\x19\x48\xb2\x7f\x74\x12\x19\x29\x8d\x0a\x45\x0d\x61\x2c\x48\x3a\xf4\x44\xa4\xc0\xfb\x2b\x16";
+
+/// What an answer is worth.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Worth {
+    /// `Lookup::records` are proved.
+    Secure,
+    /// The answer has no such records. That isn't proved.
+    Nothing,
+    /// The name is in a zone that isn't signed, or that nobody here can check.
+    Unsigned,
+    /// The proof doesn't hold: a mistake in a zone, or somebody in between.
+    Bogus,
+    /// The resolver said that it can't, or the name has too many aliases or labels.
+    Failed,
+}
+
+/// What to do next.
+#[derive(Clone, Copy, Drop)]
+pub enum Next {
+    /// Ask for the records of this type of `Lookup::asked`, and give the message to `heard`.
+    Ask(u16),
+    Done(Worth),
+}
+
+/// A message that is kept.
+#[derive(Clone, Copy, Drop)]
+struct Message {
+    bytes: [u8; MESSAGE_MOST],
+    len: usize,
+    ghost short: { len ≤ 65535 },
+}
+
+impl Model for Message {
+    ghost Value = { List ℕ };
+    ghost Message = { λ bytes len. take len bytes };
+}
+
+impl Message {
+    fn of(msg: &[u8]) -> Option<Message>
+        ensures { elim result [ Some m ↦ m ≡ msg.now | None ↦ ⊤ ] }
+    {
+        if msg.len() > MESSAGE_MOST {
+            return None;
+        }
+        let mut bytes = [0u8; MESSAGE_MOST];
+        bytes[..msg.len()].copy_from_slice(msg);
+        Some(Message { bytes, len: msg.len() })
+    }
+
+    fn view(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
+        &self.bytes[..self.len]
+    }
+}
+
+/// A lookup. It is seen as what was looked up, and what came of it.
+#[derive(Drop)]
+pub struct Lookup {
+    name: Name,
+    kind: u16,
+    time: u32,
+    work: Work,
+    anchors: Message,
+    chain: Chain,
+    /// The records that were looked up, once they came.
+    answer: Option<Message>,
+    /// The keys of the zone that the walk is in, and the DS records that lead to the next.
+    keys: Message,
+    ds: Message,
+    aliases: usize,
+    questions: usize,
+    end: Option<Worth>,
+    ghost walking: { specs.Walking time anchors chain keys ds },
+    ghost proved: { end ≡ Some types.Secure → specs.Shown answer name kind time anchors chain.zone keys },
+}
+
+impl Model for Lookup {
+    ghost Value = { specs.Seen };
+    ghost Lookup = { λ name kind time _ anchors _ answer _ _ _ _ end. specs.seen name kind time anchors answer end };
+}
+
+/// Takes a message into the walk: the keys of a zone, or the DS records that lead to the next.
+fn step(chain: &mut Chain, keys: &mut Message, ds: &mut Message, msg: Message, time: u32, work: &mut Work)
+    ensures {
+        (anchors : List ℕ) → specs.Walking time anchors chain.old keys.old ds.old
+          → specs.Walking time anchors chain.new keys.new ds.new
+    }
+{
+    match chain.need {
+        Need::Keys => {
+            chain.heard_keys(ds.view(), msg.view(), time, work);
+            *keys = msg;
+        }
+        Need::Ds => {
+            chain.heard_ds(keys.view(), msg.view(), time, work);
+            *ds = msg;
+        }
+        Need::Done(_) => {}
+    }
+}
+
+/// What the lookup comes to if its walk ended before it reached the zone.
+fn lost(need: Need) -> Option<Worth>
+    ensures { result ≡ Some types.Secure → ⊥ }
+{
+    match need {
+        Need::Done(End::Insecure) | Need::Done(End::Unknown) => Some(Worth::Unsigned),
+        Need::Done(End::Bogus(_)) => Some(Worth::Bogus),
+        _ => None,
+    }
+}
+
+/// The walk from the root to a name.
+fn begin(name: &Name) -> Option<Chain>
+    ensures { elim result [ Some c ↦ specs.Begun c | None ↦ ⊤ ] }
+{
+    let chain = Chain::start(&Name::root(), name);
+    // Every name is in the root.
+    match chain.need {
+        Need::Keys => Some(chain),
+        _ => None,
+    }
+}
+
+/// Whether a message is an answer: no error, or that the name doesn't exist.
+fn says(msg: &[u8]) -> bool {
+    match dnswire::header(msg) {
+        Some(h) => h.flags & 15 == 0 || h.flags & 15 == 3,
+        None => false,
+    }
+}
+
+/// Where the alias of a name leads.
+fn alias(msg: &[u8], name: &Name) -> Option<Name> {
+    let mut records = walk(msg, Part::Answer);
+    for _ in 0..65536 {
+        let r = records.next()?;
+        if dnssec::is_of(msg, &r, name, TYPE_CNAME) {
+            let (to, _) = Name::read(msg, r.data)?;
+            return Some(to);
+        }
+    }
+    None
+}
+
+impl Lookup {
+    /// A lookup of a name's records of a type. `now` is the time in seconds since 1970, which signatures are checked by.
+    /// `anchors` are DS records of the root, as an answer: `ROOT`, but for a private root.
+    pub fn new(name: &Name, kind: u16, anchors: &[u8], now: u32) -> Option<Lookup>
+        ensures {
+            elim result [
+              Some l ↦ (l.name ≡ name.now) × (l.kind ≡ kind) × (l.time ≡ now) × (l.anchors ≡ anchors.now)
+            | None ↦ ⊤
+            ]
+        }
+    {
+        let anchors = Message::of(anchors)?;
+        let chain = begin(name)?;
+        Some(Lookup {
+            name: *name,
+            kind,
+            time: now,
+            work: Work::new(),
+            anchors,
+            chain,
+            answer: None,
+            keys: anchors,
+            ds: anchors,
+            aliases: 0,
+            questions: 0,
+            end: None,
+        })
+    }
+
+    /// What to do next. If it is `Done(Worth::Secure)`, there is a chain of keys from the anchors down to a zone that signed
+    /// `records` for `name`, each step of it good at the time given.
+    pub fn next(&self) -> Next
+        ensures { result ≡ types.Done types.Secure → specs.Proved self.now }
+    {
+        if let Some(worth) = self.end {
+            return Next::Done(worth);
+        }
+        if self.answer.is_none() {
+            return Next::Ask(self.kind);
+        }
+        match self.chain.need {
+            Need::Keys => Next::Ask(TYPE_DNSKEY),
+            Need::Ds => Next::Ask(TYPE_DS),
+            Need::Done(_) => Next::Done(Worth::Failed),
+        }
+    }
+
+    /// The name to ask for next.
+    pub fn asked(&self) -> Name {
+        if self.answer.is_none() { self.name } else { self.chain.child }
+    }
+
+    /// Takes the answer to what `next` asked. The caller has checked that it is one, as `dnswire::answers_query` does.
+    pub fn heard(&mut self, msg: &[u8])
+        ensures {
+            (self.new.kind ≡ self.old.kind) × (self.new.time ≡ self.old.time) × (self.new.anchors ≡ self.old.anchors)
+        }
+    {
+        if self.end.is_some() {
+            return;
+        }
+        self.questions = self.questions.saturating_add(1);
+        if !says(msg) || self.questions > QUESTIONS_MOST {
+            self.end = Some(Worth::Failed);
+            return;
+        }
+        let Some(new) = Message::of(msg) else {
+            self.end = Some(Worth::Failed);
+            return;
+        };
+        if self.answer.is_none() {
+            let any = count(msg, Part::Answer, &self.name, self.kind) > 0 || count(msg, Part::Answer, &self.name, TYPE_CNAME) > 0;
+            if any || dnschain::moved(msg, &self.name, &Name::root(), &mut self.work).is_some() {
+                self.answer = Some(new);
+            } else {
+                self.end = Some(Worth::Nothing);
+            }
+            return;
+        }
+        step(&mut self.chain, &mut self.keys, &mut self.ds, new, self.time, &mut self.work);
+        self.end = lost(self.chain.need);
+        self.judge();
+    }
+
+    /// Once the walk is in the zone that has the name: is the answer signed by it?
+    fn judge(&mut self)
+        ensures {
+            (self.new.kind ≡ self.old.kind) × (self.new.time ≡ self.old.time) × (self.new.anchors ≡ self.old.anchors)
+        }
+    {
+        let Need::Done(End::Secure) = self.chain.need else { return };
+        let Some(answer) = self.answer else { return };
+        let msg = answer.view();
+        let has = count(msg, Part::Answer, &self.name, self.kind) > 0;
+        // Below a DNAME record that is signed. The CNAME record of it isn't.
+        if !has {
+            if let Some((verdict, to)) = dnschain::redirected(msg, &self.name, &self.chain.zone, self.keys.view(), self.time, &mut self.work) {
+                match verdict {
+                    Verdict::Bogus(_) => self.end = Some(Worth::Bogus),
+                    Verdict::Insecure => self.end = Some(Worth::Unsigned),
+                    Verdict::Secure => self.follow(&to),
+                }
+                return;
+            }
+        }
+        let kind = if has { self.kind } else { TYPE_CNAME };
+        match dnschain::answer(msg, Part::Answer, &self.name, kind, &self.chain.zone, self.keys.view(), self.time, &mut self.work) {
+            Verdict::Bogus(_) => self.end = Some(Worth::Bogus),
+            Verdict::Insecure => self.end = Some(Worth::Unsigned),
+            Verdict::Secure => {
+                if has {
+                    self.end = Some(Worth::Secure);
+                    return;
+                }
+                let Some(to) = alias(msg, &self.name) else {
+                    self.end = Some(Worth::Failed);
+                    return;
+                };
+                self.follow(&to);
+            }
+        }
+    }
+
+    /// Begins again at the root, with the name that a proved alias leads to.
+    fn follow(&mut self, to: &Name)
+        ensures {
+            (self.new.kind ≡ self.old.kind) × (self.new.time ≡ self.old.time) × (self.new.anchors ≡ self.old.anchors)
+        }
+    {
+        self.aliases = self.aliases.saturating_add(1);
+        if self.aliases > ALIASES_MOST {
+            self.end = Some(Worth::Failed);
+            return;
+        }
+        let Some(chain) = begin(to) else {
+            self.end = Some(Worth::Failed);
+            return;
+        };
+        self.name = *to;
+        self.answer = None;
+        self.end = None;
+        self.ds = self.anchors;
+        self.chain = chain;
+    }
+
+    /// The name whose records were found: the one that was looked up, or the last of its aliases.
+    pub fn name(&self) -> &Name
+        ensures { result.now ≡ self.now.name }
+    {
+        &self.name
+    }
+
+    /// The message with the proved records of `name`. Others in it aren't proved. Empty before `Worth::Secure`.
+    pub fn records(&self) -> &[u8]
+        ensures { result.now ≡ self.now.records }
+    {
+        match (&self.answer, self.end) {
+            (Some(answer), Some(Worth::Secure)) => answer.view(),
+            _ => &[],
+        }
+    }
+}
