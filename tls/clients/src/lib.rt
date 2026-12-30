@@ -1,0 +1,304 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Which clients a server lets in that asks for certificates. That the authority signed the certificate is checked elsewhere
+//! (`x509::verify_client_cnsa`), and isn't enough: the authority signs one for every service, and a stolen key's certificate
+//! stays signed.
+//!
+//! - **By name:** the rules are lines `allow=NAME`. A client gets in if a dNSName in its certificate's subjectAltName is NAME,
+//!   in any case and whole: no wildcard counts, on either side. `allow=*` lets in every client that the authority signed.
+//!   With no rules nobody gets in. `permits` is proved to be `specs.permits`: a yes means that such a line is there.
+//! - **By revocation lists,** if there are any: each certificate that the client sent, but for the pinned root, has to be
+//!   covered by a list that its issuer signed with ML-DSA-87, that is current, and that it isn't on. A list that is out of
+//!   date, or missing for one of the authorities, keeps the clients out, since it can no longer say who was taken back.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use certificate::{name, Certificate};
+use crl::{List, Scope, Why, ALL_REASONS};
+use http_head::is_named;
+use mldsa::{verify87, PK87, SIG87};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_lists;
+
+/// The most certificates that a client sends, and the most lists.
+const CERTIFICATES: usize = 4;
+pub const LISTS: usize = 8;
+/// How far two clocks may be apart, in seconds.
+const SKEW: u64 = 300;
+/// The contents of ML-DSA-87's AlgorithmIdentifier, 2.16.840.1.101.3.4.3.19.
+const ML_DSA_87: &[u8] = b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13";
+
+/// What a server knows of its clients.
+#[derive(Clone, Copy, Drop)]
+pub struct Rules<'a> {
+    /// Lines `allow=NAME`, as `is_rules` takes them.
+    pub names: &'a [u8],
+    /// Revocation lists in DER, one after another, as `is_lists` takes them; or nothing, for no such check.
+    pub lists: &'a [u8],
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Verdict {
+    Welcome,
+    /// No rule has one of the client's names.
+    Stranger,
+    /// One of its certificates was taken back.
+    Revoked,
+    /// No current list says whether one of them was.
+    Unknown,
+    /// A certificate or a list can't be read.
+    Malformed,
+}
+
+/// ASCII lower case.
+fn lower(b: u8) -> u8
+    ensures { result ≡ specs.lower b }
+{
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+/// Whether `text` starts with `name`, in any case, and its line ends there.
+fn line_is(text: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.line_is text.now name.now }
+{
+    let mut i = 0;
+    while i < name.len() {
+        let next = name[i];
+        if i >= text.len() {
+            return false;
+        }
+        if lower(text[i]) != lower(next) {
+            return false;
+        }
+        i += 1;
+    }
+    i >= text.len() || text[i] == b'\n'
+}
+
+/// Whether `text` starts with the rule `allow=` and `name`.
+fn rule_is(text: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.rule_is text.now name.now }
+{
+    text.len() >= 6 && is_named(&text[..6], b"allow=") && line_is(&text[6..], name)
+}
+
+/// Whether one of the lines of `rules` is `allow=` and `name`.
+pub fn permits(rules: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.permits rules.now name.now }
+{
+    let mut fresh = true;
+    let mut i = 0;
+    while i < rules.len() {
+        if fresh && rule_is(&rules[i..], name) {
+            return true;
+        }
+        fresh = rules[i] == b'\n';
+        i += 1;
+    }
+    false
+}
+
+/// Whether `name` could be a host's: letters, digits, dots, hyphens and underscores. Others, such as a wildcard or a name
+/// with a line's end in it, never count.
+fn is_plain(name: &[u8]) -> bool {
+    for i in 0..name.len() {
+        let b = lower(name[i]);
+        if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'.' || b == b'-' || b == b'_') {
+            return false;
+        }
+    }
+    !name.is_empty() && name.len() <= 253
+}
+
+/// Whether a file is such rules: lines `allow=` and a name or `*`, the last one's end left out or not, and at least one.
+pub fn is_rules(text: &[u8]) -> bool {
+    let mut start = 0;
+    let mut count = 0usize;
+    for i in 0..text.len() {
+        let last = i == text.len() - 1;
+        if text[i] == b'\n' || last {
+            let end = if text[i] == b'\n' { i } else { i + 1 };
+            if start > end || end - start < 7 || !is_named(&text[start..start + 6], b"allow=") {
+                return false;
+            }
+            let name = &text[start + 6..end];
+            if name != b"*" && !is_plain(name) {
+                return false;
+            }
+            count = count.saturating_add(1);
+            start = i + 1;
+        }
+    }
+    count > 0
+}
+
+/// The first list in `lists`, and the others.
+fn next_list<'a>(lists: &'a [u8]) -> Option<(List<'a>, &'a [u8])> {
+    let e = der::read(lists)?;
+    if e.rest.len() >= lists.len() {
+        return None;
+    }
+    match crl::read(&lists[..lists.len() - e.rest.len()]) {
+        Ok(l) => Some((l, e.rest)),
+        Err(_) => None,
+    }
+}
+
+/// Whether a file is revocation lists in DER, one after another, at least one and at most `LISTS`.
+pub fn is_lists(file: &[u8]) -> bool {
+    let mut rest = file;
+    for _ in 0..LISTS {
+        match next_list(rest) {
+            Some((_, after)) => rest = after,
+            None => return false,
+        }
+        if rest.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the holder of the key in `key`, the contents of a SubjectPublicKeyInfo, signed the list.
+fn signed(l: &List, key: &[u8]) -> bool {
+    if l.algorithm != ML_DSA_87 {
+        return false;
+    }
+    let Some((algorithm, rest)) = der::expect(key, der::SEQUENCE) else { return false; };
+    let Some((bits, rest)) = der::expect(rest, der::BIT_STRING) else { return false; };
+    let Some((0, public)) = der::bits(bits) else { return false; };
+    if algorithm != ML_DSA_87 || !rest.is_empty() || public.len() != PK87 || l.signature.len() != SIG87 {
+        return false;
+    }
+    let mut pk = [0u8; PK87];
+    for i in 0..PK87 {
+        pk[i] = public[i];
+    }
+    let mut signature = [0u8; SIG87];
+    for i in 0..SIG87 {
+        signature[i] = l.signature[i];
+    }
+    verify87(&pk, l.signed, &[], &signature)
+}
+
+/// Whether the client with this certificate has a name that the rules let in.
+fn is_let_in(c: &Certificate, rules: &[u8]) -> bool {
+    if permits(rules, b"*") {
+        return true;
+    }
+    let Some(names) = c.extensions.other_names else { return false; };
+    let mut rest = names;
+    for _ in 0..100 {
+        let Some(e) = der::read(rest) else { return false; };
+        if e.tag == der::context(2, false) && is_plain(e.contents) && permits(rules, e.contents) {
+            return true;
+        }
+        rest = e.rest;
+    }
+    false
+}
+
+/// Which lines of the rules let in the client with this certificate, in DER: bit 0 for the first line, and so on, up to 64. So a program
+/// knows who of those that it lets in this is. It says nothing of the certificate's chain, or of lists.
+pub fn which(certificate: &[u8], rules: &[u8]) -> u64 {
+    let Ok(c) = certificate::read(certificate) else { return 0; };
+    let mut found: u64 = 0;
+    let mut start = 0;
+    let mut line: u64 = 0;
+    for i in 0..rules.len() {
+        if line < 64 && (rules[i] == b'\n' || i == rules.len() - 1) {
+            let end = if rules[i] == b'\n' { i } else { i + 1 };
+            if start <= end && is_let_in(&c, &rules[start..end]) {
+                found |= 1 << line;
+            }
+            line += 1;
+            start = i + 1;
+        }
+    }
+    found
+}
+
+/// What the lists say of the certificate `c`. `sent` are all that the client sent and `anchor` is the pinned root, the
+/// authorities whose signature counts.
+fn news(c: &Certificate, sent: &[Option<Certificate>; CERTIFICATES], anchor: &Certificate, lists: &[u8], now: u64) -> Verdict {
+    let mut rest = lists;
+    let mut covered = false;
+    for _ in 0..LISTS {
+        if rest.is_empty() {
+            break;
+        }
+        let Some((l, after)) = next_list(rest) else { return Verdict::Malformed; };
+        rest = after;
+        let scope = l.covers(c);
+        if scope == Scope::OtherIssuer {
+            continue;
+        }
+        // Whoever is on a list of this authority's stays out, whatever else is wrong with the list.
+        match l.find(c) {
+            Ok(Some(e)) => if e.why != Some(Why::Back) { return Verdict::Revoked; },
+            Ok(None) => {}
+            Err(_) => return Verdict::Unknown,
+        }
+        let current = l.made <= now.saturating_add(SKEW) && match l.next {
+            Some(next) => next >= now,
+            None => false,
+        };
+        if covered || !current || l.unknown.is_some() || scope != Scope::Covers(ALL_REASONS) {
+            continue;
+        }
+        if name::same(l.issuer, anchor.subject) && signed(&l, anchor.key) {
+            covered = true;
+            continue;
+        }
+        for i in 0..CERTIFICATES {
+            if let Some(by) = &sent[i] {
+                if !covered && name::same(l.issuer, by.subject) && signed(&l, by.key) {
+                    covered = true;
+                }
+            }
+        }
+    }
+    if covered { Verdict::Welcome } else { Verdict::Unknown }
+}
+
+/// Whether to let in the client whose certificates are at `starts` to `ends` in `buf`, its own first, at the time `now`, in
+/// seconds since 1970. They have to be a good chain to `anchor` already.
+pub fn judge(buf: &[u8], count: usize, starts: &[usize; CERTIFICATES], ends: &[usize; CERTIFICATES], anchor: &[u8], rules: &Rules, now: u64) -> Verdict {
+    if count == 0 || count > CERTIFICATES {
+        return Verdict::Malformed;
+    }
+    let Ok(root) = certificate::read(anchor) else { return Verdict::Malformed; };
+    let mut sent: [Option<Certificate>; CERTIFICATES] = [None; CERTIFICATES];
+    for i in 0..count {
+        if starts[i] > ends[i] || ends[i] > buf.len() {
+            return Verdict::Malformed;
+        }
+        match certificate::read(&buf[starts[i]..ends[i]]) {
+            Ok(c) => sent[i] = Some(c),
+            Err(_) => return Verdict::Malformed,
+        }
+    }
+    let Some(own) = &sent[0] else { return Verdict::Malformed; };
+    if !is_let_in(own, rules.names) {
+        return Verdict::Stranger;
+    }
+    if rules.lists.is_empty() {
+        return Verdict::Welcome;
+    }
+    for i in 0..count {
+        if let Some(c) = &sent[i] {
+            if c.der != anchor {
+                let verdict = news(c, &sent, &root, rules.lists, now);
+                if verdict != Verdict::Welcome {
+                    return verdict;
+                }
+            }
+        }
+    }
+    Verdict::Welcome
+}
