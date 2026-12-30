@@ -1,0 +1,829 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! QUIC version 1's loss detection and congestion control (RFC 9002), sans IO, for a server, following the
+//! pseudocode of its Appendices A and B: RTT estimates, loss by packet threshold (3) and time threshold (9/8 of
+//! the RTT, at least 1 ms), the probe timeout and its backoff, recovery periods and persistent congestion. What to send and
+//! how fast is BBR's to say (`//quic/bbr`). Times are microseconds from any start.
+//!
+//! RFC 9002 leaves these to the implementation, and this crate chooses:
+//! - Integer arithmetic: each 7/8, 3/4 and 9/8 is a multiplication, then a division rounding down.
+//! - Persistent congestion (section 7.6) is judged on the packets one ACK or timeout declares lost, in one number
+//!   space: a run of consecutive packet numbers, all lost, whose first and last ack-eliciting packets were sent at
+//!   least the persistent congestion duration apart, after the first RTT sample. Packets lost earlier don't extend
+//!   a run, so this declares persistent congestion no more often than the RFC's rule.
+//! - Each number space tracks at most `most` packets in flight (`app_most` for Application Data, HANDSHAKE_SENT_MOST
+//!   for Initial and Handshake), all within as many packet numbers of the oldest; `room` says whether another may go.
+//! - The packets themselves are kept by the caller (docs/QUIC_SPEED.md, F1): a `Record` of 56 bytes each, in chunks of
+//!   CHUNK consecutive packet numbers (about 0.9 KB each: a small response needs one or two), found by number through a
+//!   directory, a short one or one of DIR places (docs/QUIC_MEMORY.md, M3). A chunk is marked with its owner and
+//!   `owned_chunk` alone gives access to one, so a connection reads and writes only its own. Each chunk has a bit per
+//!   packet still outstanding, so an ACK costs what it newly acknowledges, whatever is in flight. `Recovery` keeps only
+//!   each space's counts and times, so `deadline` needs no records.
+//! - What an ACK or a timeout settled stays in its chunk, marked acknowledged or lost, until the caller takes it (`pop`).
+//! - A server takes its peer to have validated its address (the client, in RFC 9002's terms), so a PTO is armed
+//!   only while ack-eliciting packets are in flight, and an ACK resets the PTO backoff. The 3× limit before the
+//!   client's address is validated is the connection's to keep (Q5).
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use quic_bbr::{Bbr, Sample, Snap, NO_SAMPLE, NO_SNAP};
+
+ghost { from native.List use get_elem? };
+
+pub const INITIAL: usize = 0;
+pub const HANDSHAKE: usize = 1;
+pub const APPLICATION: usize = 2;
+/// Packets in one chunk of records, and the most chunks one space's directory names.
+pub const CHUNK: usize = 16;
+pub const DIR: usize = 2048;
+/// The most packets in flight Application Data can be given: whatever chunk the oldest starts in, they fit DIR chunks.
+pub const SENT_MOST: u64 = 32_704;
+/// What it has until the caller sets `app_most`.
+pub const APP_MOST: u64 = 256;
+/// Packets in flight in the Initial and Handshake spaces: a handshake's flight is a few packets, and a server
+/// that has sent this many there without an acknowledgment waits for one (docs/QUIC_SCALE.md, S2).
+pub const HANDSHAKE_SENT_MOST: u64 = 32;
+
+pub const GRANULARITY: u64 = 1000;
+pub const INITIAL_RTT: u64 = 333000;
+pub const PACKET_THRESHOLD: u64 = 3;
+pub const PERSISTENT_CONGESTION_THRESHOLD: u64 = 3;
+/// The most a PTO doubles.
+const BACKOFF_MOST: u32 = 16;
+
+pub const ELICITING: u8 = 1;
+pub const IN_FLIGHT: u8 = 2;
+pub const FIN: u8 = 4;
+/// The packet probes the path for a larger size: losing it says nothing of congestion (RFC 9000 section 14.4).
+pub const SIZE_PROBE: u8 = 8;
+
+/// A packet sent: when, its size and flags; and what it carried, which is the caller's to read (`offset` to `extra`).
+#[derive(Clone, Copy, Drop)]
+pub struct Record {
+    pub time: u64,
+    pub offset: u64,
+    pub id: u64,
+    pub size: u16,
+    pub len: u16,
+    pub kind: u8,
+    pub slot: u8,
+    pub flags: u8,
+    pub extra: u8,
+    pub snap: Snap,
+}
+
+pub const NO_RECORD: Record = Record { time: 0, offset: 0, id: 0, size: 0, len: 0, kind: 0, slot: 0, flags: 0, extra: 255, snap: NO_SNAP };
+
+/// The records of packets `block * CHUNK` to `block * CHUNK + CHUNK - 1`, one bit each in `live` (outstanding), `acked`
+/// and `lost` (settled, not yet taken by the caller). `owner` is 0 when it is free.
+#[derive(Clone, Copy, Drop)]
+pub struct Records {
+    pub owner: u64,
+    pub block: u64,
+    pub live: u64,
+    pub acked: u64,
+    pub lost: u64,
+    pub recs: [Record; CHUNK],
+}
+
+impl Records {
+    pub fn new() -> Records {
+        Records { owner: 0, block: 0, live: 0, acked: 0, lost: 0, recs: [NO_RECORD; CHUNK] }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live == 0 && self.acked == 0 && self.lost == 0
+    }
+}
+
+/// One space's records, lent for the length of a call: the chunks, the space's directory (its length a power of two;
+/// block b is named at b modulo it) and the connection's mark.
+#[derive(Drop)]
+pub struct Held<'a> {
+    pub chunks: &'a mut [Records],
+    pub dir: &'a [u32],
+    pub owner: u64,
+}
+
+/// Records `c`, if it is marked as `owner`'s for `block`.
+pub fn owned_chunk(chunks: &[Records], c: usize, owner: u64, block: u64) -> Option<usize>
+    ensures { elim result [ Some k ↦ (k ≡ c) × (elim (get_elem? chunks.now c) [ Some x ↦ (x.owner ≡ owner) × (x.block ≡ block) | None ↦ ⊥ ]) | None ↦ ⊤ ] }
+{
+    if c < chunks.len() && chunks[c].owner == owner && chunks[c].block == block { Some(c) } else { None }
+}
+
+/// Where a directory of `len` places names `block`.
+pub fn place(len: usize, block: u64) -> usize {
+    (block & (len as u64).wrapping_sub(1)) as usize
+}
+
+/// The chunk with `block`'s records, if the directory names one and it is the owner's.
+pub fn find(chunks: &[Records], dir: &[u32], owner: u64, block: u64) -> Option<usize> {
+    let d = place(dir.len(), block);
+    if d < dir.len() { owned_chunk(chunks, dir[d] as usize, owner, block) } else { None }
+}
+
+/// Makes the chunk a fixed directory names for `block` ready for it: marked as the owner's, and empty if it was
+/// another's or another block's. False if it still holds packets of the owner's from another block.
+pub fn claim(chunks: &mut [Records], dir: &[u32], owner: u64, block: u64) -> bool {
+    if find(&*chunks, dir, owner, block).is_some() {
+        return true;
+    }
+    let d = place(dir.len(), block);
+    if d >= dir.len() {
+        return false;
+    }
+    let c = dir[d] as usize;
+    if c >= chunks.len() || (chunks[c].owner == owner && !chunks[c].is_empty()) {
+        return false;
+    }
+    let k = &mut chunks[c];
+    k.owner = owner;
+    k.block = block;
+    k.live = 0;
+    k.acked = 0;
+    k.lost = 0;
+    true
+}
+
+/// The next settled packet of `block`, acknowledged or lost, lowest number first; taken out of its chunk.
+pub fn pop(held: &mut Held, block: u64, acked: bool) -> Option<Record> {
+    let c = find(&*held.chunks, held.dir, held.owner, block)?;
+    if c >= held.chunks.len() {
+        return None;
+    }
+    let k = &mut held.chunks[c];
+    let bits = if acked { k.acked } else { k.lost };
+    if bits == 0 {
+        return None;
+    }
+    let i = bits.trailing_zeros() as usize;
+    let rest = bits & bits.wrapping_sub(1);
+    if acked {
+        k.acked = rest;
+    } else {
+        k.lost = rest;
+    }
+    if i < CHUNK { Some(k.recs[i]) } else { None }
+}
+
+/// The block with packet `pn`'s record.
+pub fn block_of(pn: u64) -> u64 {
+    pn / CHUNK as u64
+}
+
+/// The bits of `block`'s packets numbered `low` to `high`.
+fn bits_of(block: u64, low: u64, high: u64) -> u64 {
+    let base = block.wrapping_mul(16);
+    let last = base.wrapping_add(15);
+    if high < base || low > last || low > high {
+        return 0;
+    }
+    let a = low.saturating_sub(base);
+    let z = last.saturating_sub(high);
+    if a > 15 || z > 15 { 0 } else { (0xffffu64 << a) & (0xffffu64 >> z) }
+}
+
+/// The blocks a call settled packets in: from `first` up to `end`, not included.
+#[derive(Clone, Copy, Drop)]
+pub struct Settled {
+    pub first: u64,
+    pub end: u64,
+}
+
+pub const NONE_SETTLED: Settled = Settled { first: 0, end: 0 };
+
+/// One packet number space's packets and timers.
+#[derive(Clone, Copy, Drop)]
+pub struct Space {
+    /// How many packets are outstanding, how many of them ack-eliciting and in flight, and the oldest's number (any
+    /// number up to `next_pn` when there are none).
+    pub count: u64,
+    pub eliciting_n: u64,
+    pub oldest: u64,
+    pub any_sent: bool,
+    pub next_pn: u64,
+    pub any_acked: bool,
+    pub largest_acked: u64,
+    pub has_loss_time: bool,
+    pub loss_time: u64,
+    pub last_eliciting: u64,
+}
+
+impl Space {
+    fn new() -> Space {
+        Space {
+            count: 0,
+            eliciting_n: 0,
+            oldest: 0,
+            any_sent: false,
+            next_pn: 0,
+            any_acked: false,
+            largest_acked: 0,
+            has_loss_time: false,
+            loss_time: 0,
+            last_eliciting: 0,
+        }
+    }
+
+    /// Whether any ack-eliciting packet is in flight.
+    fn eliciting_in_flight(&self) -> bool {
+        self.eliciting_n > 0
+    }
+}
+
+/// What a timeout asks for.
+#[derive(Clone, Copy, Drop)]
+pub struct Timeout {
+    /// 0: nothing (not yet due); 1: packets of `space` are to be declared lost (`on_loss_time`); 2: send one or two
+    /// ack-eliciting probes in `space`.
+    pub kind: u8,
+    pub space: usize,
+}
+
+/// The loss detection and congestion control state of one connection.
+#[derive(Clone, Copy, Drop)]
+pub struct Recovery {
+    pub spaces: [Space; 3],
+    /// The most packets Application Data may have in flight, at most SENT_MOST.
+    pub app_most: u64,
+    pub latest_rtt: u64,
+    pub smoothed_rtt: u64,
+    pub rttvar: u64,
+    pub min_rtt: u64,
+    pub has_rtt_sample: bool,
+    pub first_rtt_sample: u64,
+    pub pto_count: u32,
+    pub handshake_confirmed: bool,
+    pub max_ack_delay: u64,
+    pub max_datagram: u64,
+    pub bbr: Bbr,
+    pub bytes_in_flight: u64,
+    /// Whether a recovery period is on, and when the last one began (0: none yet).
+    pub in_recovery: bool,
+    pub recovery_start: u64,
+}
+
+impl Recovery {
+    /// A connection's state, for datagrams of at most `max_datagram` bytes and the peer's max_ack_delay.
+    pub fn new(max_datagram: u64, max_ack_delay: u64) -> Recovery {
+        let d = if max_datagram < 1200 { 1200 } else if max_datagram > 65527 { 65527 } else { max_datagram };
+        let ten = d * 10;
+        let two = d * 2;
+        let floor = if two > 14720 { two } else { 14720 };
+        Recovery {
+            spaces: [Space::new(), Space::new(), Space::new()],
+            app_most: APP_MOST,
+            latest_rtt: 0,
+            smoothed_rtt: INITIAL_RTT,
+            rttvar: INITIAL_RTT / 2,
+            min_rtt: 0,
+            has_rtt_sample: false,
+            first_rtt_sample: 0,
+            pto_count: 0,
+            handshake_confirmed: false,
+            max_ack_delay: if max_ack_delay < (1 << 14) * 1000 { max_ack_delay } else { (1 << 14) * 1000 },
+            max_datagram: d,
+            bbr: Bbr::new(d, if ten < floor { ten } else { floor }, 0),
+            bytes_in_flight: 0,
+            in_recovery: false,
+            recovery_start: 0,
+        }
+    }
+
+    /// A number other connections don't have, for the times BBR draws. Before anything is sent.
+    pub fn seed(&mut self, seed: u64) {
+        self.bbr = Bbr::new(self.max_datagram, self.bbr.cwnd, seed);
+    }
+
+    /// Datagrams are now of at most `max_datagram` bytes: the path was found to take them, or not to.
+    pub fn set_datagram(&mut self, max_datagram: u64) {
+        let d = if max_datagram < 1200 { 1200 } else if max_datagram > 65527 { 65527 } else { max_datagram };
+        self.max_datagram = d;
+        self.bbr.set_smss(d);
+    }
+
+    /// Whether `size` more bytes fit the congestion window.
+    pub fn can_send(&self, size: u64) -> bool {
+        self.bytes_in_flight.saturating_add(size) <= self.bbr.cwnd
+    }
+
+    /// How many packets `space` may have in flight.
+    fn most(&self, space: usize) -> u64 {
+        if space != APPLICATION { HANDSHAKE_SENT_MOST } else if self.app_most < SENT_MOST { self.app_most } else { SENT_MOST }
+    }
+
+    /// Whether `space` can track packet `pn` too: it has room, and the oldest outstanding is near enough.
+    pub fn room(&self, space: usize, pn: u64) -> bool {
+        if space >= 3 {
+            return false;
+        }
+        let s = &self.spaces[space];
+        s.count == 0 || (s.count < self.most(space) && pn.saturating_sub(s.oldest) < self.most(space))
+    }
+
+    /// How many more packets `space` can track, the next being `pn`.
+    pub fn left(&self, space: usize, pn: u64) -> u64 {
+        if space >= 3 {
+            return 0;
+        }
+        let s = &self.spaces[space];
+        let by_count = self.most(space).saturating_sub(s.count);
+        let by_number = if s.count == 0 { by_count } else { self.most(space).saturating_sub(pn.saturating_sub(s.oldest)) };
+        if by_count < by_number { by_count } else { by_number }
+    }
+
+    /// The blocks from the oldest packet outstanding in `space` to the one with `high`, or the last sent.
+    fn blocks(&self, space: usize, high: u64) -> Settled {
+        if space >= 3 || self.spaces[space].count == 0 {
+            return NONE_SETTLED;
+        }
+        let s = &self.spaces[space];
+        let last = s.next_pn.saturating_sub(1);
+        let high = if high < last { high } else { last };
+        let first = block_of(s.oldest);
+        let end = block_of(high).saturating_add(1);
+        let most = first.saturating_add(DIR as u64);
+        Settled { first, end: if end < most { end } else { most } }
+    }
+
+    /// The handshake is confirmed: max_ack_delay applies and Application Data gets PTOs.
+    pub fn confirm_handshake(&mut self) {
+        self.handshake_confirmed = true;
+    }
+
+    /// A packet went out (OnPacketSent): `rec` says what it carried. False if there is no room or no chunk for it, or
+    /// the number isn't above the last.
+    pub fn on_sent(&mut self, space: usize, pn: u64, now: u64, size: u64, eliciting: bool, in_flight: bool, rec: &Record, held: &mut Held) -> bool {
+        if space >= 3 || !self.room(space, pn) {
+            return false;
+        }
+        let s = &mut self.spaces[space];
+        if s.any_sent && pn < s.next_pn {
+            return false;
+        }
+        let c = match find(&*held.chunks, held.dir, held.owner, block_of(pn)) {
+            Some(c) => c,
+            None => return false,
+        };
+        let i = (pn % 16) as usize;
+        if c >= held.chunks.len() || i >= CHUNK {
+            return false;
+        }
+        let k = &mut held.chunks[c];
+        let mut p = *rec;
+        p.time = now;
+        p.size = if size < 0x1_0000 { size as u16 } else { 0xffff };
+        p.flags = (rec.flags & (FIN | SIZE_PROBE)) | if eliciting { ELICITING } else { 0 } | if in_flight { IN_FLIGHT } else { 0 };
+        p.snap = if in_flight { self.bbr.on_sent(now, p.size as u64, self.bytes_in_flight) } else { NO_SNAP };
+        k.recs[i] = p;
+        k.live = k.live | (1u64 << (pn % 16));
+        if s.count == 0 {
+            s.oldest = pn;
+        }
+        s.count = s.count.saturating_add(1);
+        if eliciting && in_flight {
+            s.eliciting_n = s.eliciting_n.saturating_add(1);
+        }
+        s.any_sent = true;
+        s.next_pn = pn.saturating_add(1);
+        if in_flight {
+            if eliciting {
+                s.last_eliciting = now;
+            }
+            self.bytes_in_flight = self.bytes_in_flight.saturating_add(p.size as u64);
+        }
+        true
+    }
+
+    fn update_rtt(&mut self, ack_delay: u64) {
+        if !self.has_rtt_sample {
+            self.min_rtt = self.latest_rtt;
+            self.smoothed_rtt = self.latest_rtt;
+            self.rttvar = self.latest_rtt / 2;
+            self.has_rtt_sample = true;
+            return;
+        }
+        if self.latest_rtt < self.min_rtt {
+            self.min_rtt = self.latest_rtt;
+        }
+        let delay = if self.handshake_confirmed && ack_delay > self.max_ack_delay { self.max_ack_delay } else { ack_delay };
+        let adjusted = if self.latest_rtt >= self.min_rtt.saturating_add(delay) { self.latest_rtt - delay } else { self.latest_rtt };
+        let diff = if self.smoothed_rtt > adjusted { self.smoothed_rtt - adjusted } else { adjusted - self.smoothed_rtt };
+        self.rttvar = (self.rttvar.saturating_mul(3).saturating_add(diff)) / 4;
+        self.smoothed_rtt = (self.smoothed_rtt.saturating_mul(7).saturating_add(adjusted)) / 8;
+    }
+
+    /// The time threshold: 9/8 of the larger of the latest and smoothed RTT, at least the granularity.
+    fn loss_delay(&self) -> u64 {
+        let r = if self.latest_rtt > self.smoothed_rtt { self.latest_rtt } else { self.smoothed_rtt };
+        let d = r.saturating_mul(9) / 8;
+        if d < GRANULARITY { GRANULARITY } else { d }
+    }
+
+    /// DetectAndRemoveLostPackets and OnPacketsLost: of the packets still outstanding in `space` at or below the
+    /// largest acknowledged, those sent long enough ago or three numbers below it are marked lost; the loss time is set
+    /// for the others. Those are at most three, so this costs what is newly lost.
+    fn detect_lost(&mut self, space: usize, now: u64, held: &mut Held) {
+        if space >= 3 {
+            return;
+        }
+        let delay = self.loss_delay();
+        let lost_send_time = now.saturating_sub(delay);
+        self.spaces[space].has_loss_time = false;
+        self.spaces[space].loss_time = 0;
+        if !self.spaces[space].any_acked {
+            return;
+        }
+        let top = self.spaces[space].largest_acked;
+        let duration = self.persistent_duration();
+        let mut any_loss = false;
+        let mut last_loss: u64 = 0;
+        // Runs of consecutive lost packet numbers, after the first RTT sample.
+        let mut persistent = false;
+        let mut in_run = false;
+        let mut prev_pn: u64 = 0;
+        let mut has_first = false;
+        let mut first: u64 = 0;
+        let span = self.blocks(space, top);
+        for b in span.first..span.end {
+            let c = match find(&*held.chunks, held.dir, held.owner, b) {
+                Some(c) => c,
+                None => continue,
+            };
+            if c >= held.chunks.len() {
+                continue;
+            }
+            let k = &mut held.chunks[c];
+            let s = &mut self.spaces[space];
+            let mut left = k.live & bits_of(b, 0, top);
+            for _ in 0..CHUNK {
+                if left == 0 {
+                    break;
+                }
+                let i = left.trailing_zeros() as usize;
+                let bit = left & left.wrapping_neg();
+                left = left & !bit;
+                if i >= CHUNK {
+                    break;
+                }
+                let p = k.recs[i];
+                let pn = b.wrapping_mul(16).wrapping_add(i as u64);
+                if p.time > lost_send_time && top < pn.saturating_add(PACKET_THRESHOLD) {
+                    let t = p.time.saturating_add(delay);
+                    if !s.has_loss_time || t < s.loss_time {
+                        s.has_loss_time = true;
+                        s.loss_time = t;
+                    }
+                    continue;
+                }
+                k.live = k.live & !bit;
+                k.lost = k.lost | bit;
+                s.count = s.count.saturating_sub(1);
+                let eliciting = p.flags & ELICITING != 0;
+                if p.flags & IN_FLIGHT != 0 {
+                    if eliciting {
+                        s.eliciting_n = s.eliciting_n.saturating_sub(1);
+                    }
+                    self.bytes_in_flight = self.bytes_in_flight.saturating_sub(p.size as u64);
+                }
+                if p.flags & SIZE_PROBE != 0 {
+                    continue;
+                }
+                if p.flags & IN_FLIGHT != 0 {
+                    self.bbr.on_lost(now, p.time, p.size as u64, &p.snap);
+                    if !any_loss || p.time > last_loss {
+                        last_loss = p.time;
+                    }
+                    any_loss = true;
+                }
+                if self.has_rtt_sample && p.time > self.first_rtt_sample {
+                    if !in_run || pn != prev_pn.saturating_add(1) {
+                        has_first = false;
+                    }
+                    in_run = true;
+                    prev_pn = pn;
+                    if eliciting {
+                        if !has_first {
+                            has_first = true;
+                            first = p.time;
+                        } else if p.time.saturating_sub(first) >= duration {
+                            persistent = true;
+                        }
+                    }
+                }
+            }
+        }
+        if any_loss {
+            self.congestion_event(last_loss, now);
+        }
+        if persistent {
+            self.bbr.collapse(self.bytes_in_flight);
+        }
+    }
+
+    /// Moves `oldest` up to the oldest packet still outstanding.
+    fn advance(&mut self, space: usize, held: &Held) {
+        if space >= 3 {
+            return;
+        }
+        let span = self.blocks(space, u64::MAX);
+        for b in span.first..span.end {
+            if let Some(c) = find(&*held.chunks, held.dir, held.owner, b) {
+                if c < held.chunks.len() && held.chunks[c].live != 0 {
+                    self.spaces[space].oldest = b.wrapping_mul(16).wrapping_add(held.chunks[c].live.trailing_zeros() as u64);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The persistent congestion duration (section 7.6.1).
+    fn persistent_duration(&self) -> u64 {
+        let v = self.rttvar.saturating_mul(4);
+        let v = if v < GRANULARITY { GRANULARITY } else { v };
+        self.smoothed_rtt.saturating_add(v).saturating_add(self.max_ack_delay).saturating_mul(PERSISTENT_CONGESTION_THRESHOLD)
+    }
+
+    /// OnCongestionEvent: a recovery period begins, unless the packet left before the last one did.
+    fn congestion_event(&mut self, sent_time: u64, now: u64) {
+        if sent_time <= self.recovery_start {
+            return;
+        }
+        self.in_recovery = true;
+        self.recovery_start = now;
+        self.bbr.enter_recovery();
+    }
+
+    /// An ACK frame for `space`, its ranges highest first and apart, as (smallest, largest) in the first `n` of the two
+    /// arrays, with its ACK delay in microseconds (OnAckReceived). Marks the newly acknowledged packets and the newly
+    /// lost in their chunks, and returns the blocks they are in.
+    pub fn on_ack(&mut self, space: usize, smallest: &[u64], largest: &[u64], n: usize, ack_delay: u64, now: u64, held: &mut Held) -> Settled {
+        if space >= 3 || n == 0 || n > smallest.len() || n > largest.len() {
+            return NONE_SETTLED;
+        }
+        let top = largest[0];
+        {
+            let s = &mut self.spaces[space];
+            if !s.any_acked || top > s.largest_acked {
+                s.largest_acked = top;
+            }
+            s.any_acked = true;
+        }
+        let span = self.blocks(space, self.spaces[space].largest_acked);
+        let mut any = false;
+        let mut largest_new: u64 = 0;
+        let mut largest_new_time: u64 = 0;
+        let mut eliciting = false;
+        // The ranges still ahead, as the blocks go up: those before `r`.
+        let mut r = n;
+        for b in span.first..span.end {
+            let base = b.wrapping_mul(16);
+            for _ in 0..n {
+                if r == 0 || r > n || largest[r - 1] >= base {
+                    break;
+                }
+                r -= 1;
+            }
+            if r == 0 {
+                break;
+            }
+            let c = match find(&*held.chunks, held.dir, held.owner, b) {
+                Some(c) => c,
+                None => continue,
+            };
+            if c >= held.chunks.len() {
+                continue;
+            }
+            let mut hit: u64 = 0;
+            let mut j = r;
+            for _ in 0..n {
+                if j == 0 || j > n || smallest[j - 1] > base.wrapping_add(15) {
+                    break;
+                }
+                j -= 1;
+                hit = hit | bits_of(b, smallest[j], largest[j]);
+            }
+            let k = &mut held.chunks[c];
+            hit = hit & k.live;
+            if hit == 0 {
+                continue;
+            }
+            k.live = k.live & !hit;
+            k.acked = k.acked | hit;
+            any = true;
+            let s = &mut self.spaces[space];
+            s.count = s.count.saturating_sub(hit.count_ones() as u64);
+            for i in 0..CHUNK {
+                if (hit >> (i as u64)) & 1 != 0 {
+                    let flags = k.recs[i].flags;
+                    largest_new = base.wrapping_add(i as u64);
+                    largest_new_time = k.recs[i].time;
+                    if flags & ELICITING != 0 {
+                        eliciting = true;
+                        if flags & IN_FLIGHT != 0 {
+                            s.eliciting_n = s.eliciting_n.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        if !any {
+            return NONE_SETTLED;
+        }
+        if largest_new == top && eliciting {
+            self.latest_rtt = now.saturating_sub(largest_new_time);
+            if !self.has_rtt_sample {
+                self.first_rtt_sample = now;
+                self.bbr.init_pacing_rate(self.latest_rtt);
+            }
+            self.update_rtt(ack_delay);
+        }
+        let mut rs = NO_SAMPLE;
+        let newest = self.packets_acked(&span, now, &mut rs, held);
+        let start = self.recovery_start;
+        self.detect_lost(space, now, held);
+        // The period is over once a packet sent in it arrives, unless this ACK began another.
+        let leaving = self.in_recovery && newest > start && self.recovery_start == start;
+        if leaving {
+            self.in_recovery = false;
+        }
+        self.bbr.on_ack(&mut rs, now, self.bytes_in_flight, leaving);
+        self.advance(space, held);
+        self.pto_count = 0;
+        span
+    }
+
+    /// OnPacketsAcked, for the packets marked so in these blocks. Returns when the last of them left.
+    fn packets_acked(&mut self, span: &Settled, now: u64, rs: &mut Sample, held: &Held) -> u64 {
+        let mut newest: u64 = 0;
+        for b in span.first..span.end {
+            let c = match find(&*held.chunks, held.dir, held.owner, b) {
+                Some(c) => c,
+                None => continue,
+            };
+            if c >= held.chunks.len() {
+                continue;
+            }
+            let k = &held.chunks[c];
+            let mut left = k.acked;
+            for _ in 0..CHUNK {
+                if left == 0 {
+                    break;
+                }
+                let i = left.trailing_zeros() as usize;
+                left = left & left.wrapping_sub(1);
+                if i < CHUNK && k.recs[i].flags & IN_FLIGHT != 0 {
+                    let p = &k.recs[i];
+                    self.bytes_in_flight = self.bytes_in_flight.saturating_sub(p.size as u64);
+                    self.bbr.on_acked(rs, now, p.time, p.size as u64, &p.snap);
+                    newest = p.time;
+                }
+            }
+        }
+        newest
+    }
+
+    /// The earliest loss time and its space (GetLossTimeAndSpace).
+    fn loss_time(&self) -> Option<(u64, usize)> {
+        let mut best: Option<(u64, usize)> = None;
+        for space in 0..3usize {
+            let s = &self.spaces[space];
+            if s.has_loss_time {
+                best = match best {
+                    Some((t, b)) => {
+                        if s.loss_time < t { Some((s.loss_time, space)) } else { Some((t, b)) }
+                    }
+                    None => Some((s.loss_time, space)),
+                };
+            }
+        }
+        best
+    }
+
+    /// The PTO's time and space (GetPtoTimeAndSpace), if any ack-eliciting packet is in flight.
+    fn pto_time(&self) -> Option<(u64, usize)> {
+        let back = if self.pto_count > BACKOFF_MOST { BACKOFF_MOST } else { self.pto_count };
+        let v = self.rttvar.saturating_mul(4);
+        let v = if v < GRANULARITY { GRANULARITY } else { v };
+        let base = self.smoothed_rtt.saturating_add(v).saturating_mul(1u64 << back);
+        let mut best: Option<(u64, usize)> = None;
+        for space in 0..3usize {
+            let s = &self.spaces[space];
+            if s.eliciting_in_flight() {
+                if space == APPLICATION && !self.handshake_confirmed {
+                    return best;
+                }
+                let d = if space == APPLICATION {
+                    base.saturating_add(self.max_ack_delay.saturating_mul(1u64 << back))
+                } else {
+                    base
+                };
+                let t = s.last_eliciting.saturating_add(d);
+                best = match best {
+                    Some((bt, bs)) => {
+                        if t < bt { Some((t, space)) } else { Some((bt, bs)) }
+                    }
+                    None => Some((t, space)),
+                };
+            }
+        }
+        best
+    }
+
+    /// When the loss detection timer fires (SetLossDetectionTimer): the earliest loss time, else the PTO; None
+    /// when nothing ack-eliciting is in flight.
+    pub fn deadline(&self) -> Option<u64> {
+        match self.loss_time() {
+            Some((t, _)) => Some(t),
+            None => match self.pto_time() {
+                Some((t, _)) => Some(t),
+                None => None,
+            },
+        }
+    }
+
+    /// The timer at `now` (OnLossDetectionTimeout): packets to declare lost by time, or a probe due.
+    pub fn on_timeout(&mut self, now: u64) -> Timeout {
+        let nothing = Timeout { kind: 0, space: 0 };
+        match self.deadline() {
+            Some(t) => {
+                if now < t {
+                    return nothing;
+                }
+            }
+            None => return nothing,
+        }
+        match self.loss_time() {
+            Some((_, space)) => Timeout { kind: 1, space },
+            None => match self.pto_time() {
+                Some((_, space)) => {
+                    if self.pto_count < BACKOFF_MOST {
+                        self.pto_count += 1;
+                    }
+                    Timeout { kind: 2, space }
+                }
+                None => nothing,
+            },
+        }
+    }
+
+    /// The loss time of `space` has come: marks the packets lost by it, and returns the blocks they are in.
+    pub fn on_loss_time(&mut self, space: usize, now: u64, held: &mut Held) -> Settled {
+        if space >= 3 {
+            return NONE_SETTLED;
+        }
+        let span = self.blocks(space, self.spaces[space].largest_acked);
+        self.detect_lost(space, now, held);
+        self.advance(space, held);
+        span
+    }
+
+    /// The client moved to another address (RFC 9000 section 9.4): the RTT estimate and the congestion window start
+    /// afresh; the packets in flight stay tracked.
+    pub fn reset_path(&mut self, now: u64) {
+        let fresh = Recovery::new(self.max_datagram, self.max_ack_delay);
+        self.latest_rtt = fresh.latest_rtt;
+        self.smoothed_rtt = fresh.smoothed_rtt;
+        self.rttvar = fresh.rttvar;
+        self.min_rtt = fresh.min_rtt;
+        self.has_rtt_sample = false;
+        self.bbr.reset(now);
+        self.in_recovery = false;
+        self.recovery_start = 0;
+        self.pto_count = 0;
+    }
+
+    /// Initial or Handshake keys are discarded (OnPacketNumberSpaceDiscarded): their packets leave the window.
+    pub fn discard(&mut self, space: usize, held: &mut Held) {
+        if space >= 3 {
+            return;
+        }
+        let span = self.blocks(space, u64::MAX);
+        for b in span.first..span.end {
+            if let Some(c) = find(&*held.chunks, held.dir, held.owner, b) {
+                if c < held.chunks.len() {
+                    let k = &mut held.chunks[c];
+                    for i in 0..CHUNK {
+                        if (k.live >> (i as u64)) & 1 != 0 && k.recs[i].flags & IN_FLIGHT != 0 {
+                            self.bytes_in_flight = self.bytes_in_flight.saturating_sub(k.recs[i].size as u64);
+                        }
+                    }
+                    k.live = 0;
+                }
+            }
+        }
+        let s = self.spaces[space];
+        let next = s.next_pn;
+        let any = s.any_sent;
+        self.spaces[space] = Space::new();
+        self.spaces[space].next_pn = next;
+        self.spaces[space].any_sent = any;
+        self.pto_count = 0;
+    }
+}
