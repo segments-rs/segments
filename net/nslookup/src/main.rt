@@ -1,0 +1,486 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `nslookup`, in Rattle, non-interactive: `nslookup [-option ...] NAME [SERVER]` asks a DNS server about a name
+//! and prints the answer as BIND's nslookup prints it (`//net/dnswire`), from options read by `//cli/args`.
+//!
+//! With no `-type`, it asks for A and then AAAA. A NAME that is an IPv4 or IPv6 address asks for its PTR record.
+//! The server is SERVER (an address, or a name looked up first), or else the first `nameserver` in
+//! /etc/resolv.conf. The name is asked as it is: the search list isn't applied.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): it may not panic, spawn, map pages for itself, or
+//! make a call the list leaves out.
+//!
+//! Exit codes, as BIND's: 0 an answer, 1 anything else.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use args::{Check, Command, Matches, Opt, Positional, Problem, Reason, Takes, Validate};
+use dnsclient::{address_of, over_tcp, over_udp, print_number, resolver, say, write_all, Address, Ask, Failure, Trouble, MESSAGE_MOST, STDOUT};
+use dnswire::{Edns, Part, Query};
+
+const TEXT_MOST: usize = 262144;
+
+// The options, by index into `OPTIONS`.
+const HELP: usize = 0;
+const TYPE: usize = 1;
+const CLASS: usize = 2;
+const PORT: usize = 3;
+const TIMEOUT: usize = 4;
+const RETRY: usize = 5;
+const VC: usize = 6;
+const NOVC: usize = 7;
+const RECURSE: usize = 8;
+const NORECURSE: usize = 9;
+
+// The program's own checks, by tag.
+const CHECK_TYPE: u16 = 1;
+const CHECK_CLASS: u16 = 2;
+const CHECK_NAME: u16 = 3;
+const CHECK_SERVER: u16 = 4;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-type", b"-query", b"-querytype", b"-q"], takes: Takes::Value(b"TYPE"), check: Check::Custom(CHECK_TYPE), required: false, repeats: true, stops: false, help: b"the record type, such as A, MX or TYPE65280 (default: A, then AAAA)" },
+    Opt { names: &[b"-class"], takes: Takes::Value(b"CLASS"), check: Check::Custom(CHECK_CLASS), required: false, repeats: true, stops: false, help: b"the class: IN, CH, HS or CLASSn (default IN)" },
+    Opt { names: &[b"-port"], takes: Takes::Value(b"PORT"), check: Check::Number { least: 1, most: 65535 }, required: false, repeats: true, stops: false, help: b"the server's port (default 53)" },
+    Opt { names: &[b"-timeout"], takes: Takes::Value(b"SECONDS"), check: Check::Number { least: 1, most: 300 }, required: false, repeats: true, stops: false, help: b"how long to wait for each answer (default 5)" },
+    Opt { names: &[b"-retry"], takes: Takes::Value(b"N"), check: Check::Number { least: 1, most: 10 }, required: false, repeats: true, stops: false, help: b"how many times to ask (default 3)" },
+    Opt { names: &[b"-vc"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"ask over TCP" },
+    Opt { names: &[b"-novc"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"ask over UDP, then TCP if truncated (default)" },
+    Opt { names: &[b"-recurse"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"ask the server to recurse (default)" },
+    Opt { names: &[b"-norecurse"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"don't ask the server to recurse" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"NAME", check: Check::Custom(CHECK_NAME), required: true, repeats: false, help: b"the name to look up, or an address to look up the name of" },
+    Positional { name: b"SERVER", check: Check::Custom(CHECK_SERVER), required: false, repeats: false, help: b"the server to ask: an address or a host name (default: /etc/resolv.conf)" },
+];
+
+const NSLOOKUP: Command = Command {
+    program: b"nslookup",
+    summary: b"Asks a DNS server about a name and prints its answer, as BIND's nslookup does. There is no interactive mode.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"nslookup --help",
+};
+
+/// nslookup's own checks.
+#[derive(Clone, Copy, Drop)]
+struct Checks;
+
+impl Validate for Checks {
+    fn check(&self, tag: u16, value: &[u8]) -> Result<(), Reason> {
+        match tag {
+            CHECK_TYPE => {
+                if dnswire::type_number(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be a record type, such as A, AAAA, MX, TXT or TYPE65280"))
+                }
+            }
+            CHECK_CLASS => {
+                if dnswire::class_number(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be a class: IN, CH, HS, or CLASS and a number"))
+                }
+            }
+            CHECK_NAME => {
+                let mut wire = [0u8; dnswire::NAME_MOST];
+                if args::ipv4(value).is_some() || args::ipv6(value).is_some() || dnswire::encode_name(value, &mut wire).is_some() {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be a domain name (labels of 1 to 63 bytes split by '.') or an IP address"))
+                }
+            }
+            CHECK_SERVER => {
+                if args::ipv4(value).is_some() || args::ipv6(value).is_some() || args::host_name(value) {
+                    Ok(())
+                } else {
+                    Err(Reason::Says(b"it must be an IP address or a host name"))
+                }
+            }
+            _ => Err(Reason::Says(b"nslookup has no such check")),
+        }
+    }
+}
+
+fn number_of(m: &Matches<'_>, option: usize, default: u64, most: u64) -> u64 {
+    match m.value(option) {
+        Some(v) => match args::number(v) {
+            Some(n) => {
+                if n == 0 || n > most { default } else { n }
+            }
+            None => default,
+        },
+        None => default,
+    }
+}
+
+/// Whether the last of two opposite flags given was the first, or `default` if neither was.
+fn last_of(m: &Matches<'_>, yes: usize, no: usize, default: bool) -> bool {
+    let mut on = default;
+    for k in 0..args::ARGS_MOST {
+        let Some(found) = m.get(k) else { break };
+        if let args::Slot::Option(o) = found.slot {
+            if o == yes {
+                on = true;
+            } else if o == no {
+                on = false;
+            }
+        }
+    }
+    on
+}
+
+/// `name` without a final dot, unless it is the root.
+fn plain(name: &[u8]) -> &[u8] {
+    if name.len() > 1 {
+        if let Some(c) = name.last() {
+            if *c == b'.' {
+                return match name.get(..name.len() - 1) {
+                    Some(n) => n,
+                    None => name,
+                };
+            }
+        }
+    }
+    name
+}
+
+/// One question to the server, over UDP and then TCP if the answer was truncated, or over TCP from the start.
+fn exchange(
+    server: &Address,
+    ask: &Ask,
+    tcp: bool,
+    q: &[u8],
+    answer: &mut [u8; MESSAGE_MOST],
+    shown: &[u8],
+    name: &[u8],
+) -> Result<usize, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if tcp {
+        return over_tcp(server, ask, q, answer, shown, shown, name);
+    }
+    let got = over_udp(server, ask, q, answer, shown, shown, name)?;
+    let truncated = match answer.get(..got) {
+        Some(a) => match dnswire::header(a) {
+            Some(h) => h.truncated(),
+            None => false,
+        },
+        None => false,
+    };
+    if !truncated {
+        return Ok(got);
+    }
+    let _ = write_all(STDOUT, b";; Truncated, retrying in TCP mode.\n");
+    over_tcp(server, ask, q, answer, shown, shown, name)
+}
+
+/// The response code, with the extended bits from an OPT record left out, as nslookup shows it.
+fn rcode_of(msg: &[u8]) -> Option<(u16, bool, usize)> {
+    let h = dnswire::header(msg)?;
+    // AA: the server is authoritative for the name.
+    Some((h.rcode(), h.flags & 0x0400 != 0, h.answers))
+}
+
+fn print_rcode(rcode: u16) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    match dnswire::rcode_name(rcode) {
+        Some(name) => write_all(STDOUT, name),
+        None => print_number(STDOUT, rcode as u64),
+    }
+}
+
+/// The records of one part of an answer, written out.
+fn print_records(msg: &[u8], part: Part, text: &mut [u8; TEXT_MOST]) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    match dnswire::nslookup_records(msg, part, text) {
+        Some(n) => match text.get(..n) {
+            Some(t) => write_all(STDOUT, t),
+            None => false,
+        },
+        None => {
+            say(b"nslookup: the answer isn't a well-formed DNS message\n");
+            false
+        }
+    }
+}
+
+/// Asks the question and prints the answer.
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // The arguments, after the program's name.
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; TEXT_MOST];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&NSLOOKUP, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 1 };
+    let m = match args::parse(&NSLOOKUP, given, &Checks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&NSLOOKUP, problem, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&NSLOOKUP, &mut text);
+        let _ = write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let Some(name_given) = m.positional(0) else { return 1 };
+    let port_number = number_of(&m, PORT, 53, 65535);
+    let port: u16 = if port_number > 65535 { 53 } else { port_number as u16 };
+    let ask = Ask { port, seconds: number_of(&m, TIMEOUT, 5, 300), tries: number_of(&m, RETRY, 3, 10) };
+    let tcp = last_of(&m, VC, NOVC, false);
+    let recurse = last_of(&m, RECURSE, NORECURSE, true);
+    let class = match m.value(CLASS) {
+        Some(c) => dnswire::class_number(c).unwrap_or(dnswire::CLASS_IN),
+        None => dnswire::CLASS_IN,
+    };
+    let explicit_type: Option<u16> = match m.value(TYPE) {
+        Some(t) => dnswire::type_number(t),
+        None => None,
+    };
+
+    // An address asks for its PTR record, and nslookup then writes no header.
+    let mut reversed = [0u8; 80];
+    let reverse_len = match (args::ipv4(name_given), args::ipv6(name_given)) {
+        (Some(a), _) => dnswire::reverse_name(&a, &mut reversed),
+        (None, Some(a)) => dnswire::reverse_name(&a, &mut reversed),
+        _ => None,
+    };
+    let reverse = reverse_len.is_some();
+    let name: &[u8] = match reverse_len {
+        Some(n) => match reversed.get(..n) {
+            Some(r) => r,
+            None => return 1,
+        },
+        None => name_given,
+    };
+    let first_type = match explicit_type {
+        Some(t) => t,
+        None => {
+            if reverse { dnswire::TYPE_PTR } else { dnswire::TYPE_A }
+        }
+    };
+    // With no type and no address, A and then AAAA.
+    let both = explicit_type.is_none() && !reverse;
+
+    let mut random = [0u8; 6];
+    if sys::getrandom(&mut random, 0) != 6 {
+        say(b"nslookup: no random bytes for the query id\n");
+        return 1;
+    }
+
+    // The server: as given, looked up, or from resolv.conf; and its address in text.
+    let mut shown_text = [0u8; 256];
+    let mut shown_len: usize = 0;
+    let server = match m.positional(1) {
+        Some(s) => {
+            if s.len() > shown_text.len() {
+                return 1;
+            }
+            for k in 0..s.len() {
+                shown_text[k] = s[k];
+            }
+            shown_len = s.len();
+            match address_of(s) {
+                Some(a) => Some(a),
+                None => dnsclient::look_up(s, false, ask.seconds, ((random[4] as u16) << 8) | (random[5] as u16)),
+            }
+        }
+        None => {
+            let mut found = [0u8; 64];
+            match resolver(0, &mut found) {
+                Some(n) => {
+                    if n <= 64 {
+                        for k in 0..n {
+                            shown_text[k] = found[k];
+                        }
+                        shown_len = n;
+                    }
+                    match found.get(..n) {
+                        Some(t) => address_of(t),
+                        None => None,
+                    }
+                }
+                None => None,
+            }
+        }
+    };
+    let Some(server) = server else {
+        say(b"nslookup: couldn't get the server's address\n");
+        return 1;
+    };
+    let Some(shown) = shown_text.get(..shown_len) else { return 1 };
+    let mut address_buf = [0u8; 64];
+    let address_len = dnswire::address_text(if server.v6 { &server.bytes[..] } else { &server.bytes[..4] }, &mut address_buf);
+    let Some(address) = address_buf.get(..address_len) else { return 1 };
+
+    let mut wire = [0u8; 512];
+    let q = Query {
+        id: ((random[0] as u16) << 8) | (random[1] as u16),
+        name,
+        kind: first_type,
+        class,
+        recurse,
+        authentic: true,
+        checking_disabled: false,
+        edns: Some(Edns { udp_size: 1232, dnssec_ok: false }),
+        have: None,
+    };
+    let Some(len) = dnswire::query(&mut wire, &q) else {
+        say(b"nslookup: couldn't make the query\n");
+        return 1;
+    };
+    let asked = &wire[..len];
+    let mut answer = [0u8; MESSAGE_MOST];
+    let got = match exchange(&server, &ask, tcp, asked, &mut answer, address, plain(name)) {
+        Ok(got) => got,
+        Err(trouble) => {
+            // An answer to something else has been reported already.
+            if let Failure::Unfit = trouble.failure {
+                let _ = write_all(STDOUT, b"\n");
+                return 1;
+            }
+            let _ = write_all(STDOUT, b";; no servers could be reached\n\n");
+            return 1;
+        }
+    };
+    let Some(a) = answer.get(..got) else { return 1 };
+    let Some((rcode, authoritative, answers)) = rcode_of(a) else {
+        say(b"nslookup: the answer isn't a well-formed DNS message\n");
+        return 1;
+    };
+
+    // As in BIND, a server that failed is named twice.
+    if rcode == 2 {
+        let _ = write_all(STDOUT, b";; Got SERVFAIL reply from ") && write_all(STDOUT, address) && write_all(STDOUT, b"\n");
+    }
+    if !reverse {
+        let ok = write_all(STDOUT, b"Server:\t\t")
+            && write_all(STDOUT, shown)
+            && write_all(STDOUT, b"\nAddress:\t")
+            && write_all(STDOUT, address)
+            && write_all(STDOUT, b"#")
+            && print_number(STDOUT, port as u64)
+            && write_all(STDOUT, b"\n\n");
+        if !ok {
+            return 1;
+        }
+    }
+    if rcode != 0 {
+        let _ = write_all(STDOUT, b"** server can't find ")
+            && write_all(STDOUT, plain(name))
+            && write_all(STDOUT, b": ")
+            && print_rcode(rcode)
+            && write_all(STDOUT, b"\n\n");
+        return 1;
+    }
+    if !authoritative && !reverse && !write_all(STDOUT, b"Non-authoritative answer:\n") {
+        return 1;
+    }
+    if answers > 0 && !print_records(a, Part::Answers { only: None }, &mut text) {
+        return 1;
+    }
+
+    let mut status: u8 = 0;
+    let mut found_any = answers > 0;
+    if both {
+        // Then AAAA, of which only the addresses are written.
+        let q6 = Query {
+            id: ((random[2] as u16) << 8) | (random[3] as u16),
+            name,
+            kind: dnswire::TYPE_AAAA,
+            class,
+            recurse,
+            authentic: true,
+            checking_disabled: false,
+            edns: Some(Edns { udp_size: 1232, dnssec_ok: false }),
+            have: None,
+        };
+        let mut wire6 = [0u8; 512];
+        let mut answer6 = [0u8; MESSAGE_MOST];
+        match dnswire::query(&mut wire6, &q6) {
+            Some(len6) => {
+                let asked6 = &wire6[..len6];
+                match exchange(&server, &ask, tcp, asked6, &mut answer6, address, plain(name)) {
+                    Ok(got6) => match answer6.get(..got6) {
+                        Some(a6) => match rcode_of(a6) {
+                            Some((0, _, answers6)) => {
+                                if answers6 > 0 {
+                                    found_any = true;
+                                    if !print_records(a6, Part::Answers { only: Some(dnswire::TYPE_AAAA) }, &mut text) {
+                                        return 1;
+                                    }
+                                }
+                            }
+                            Some((rcode6, _, _)) => {
+                                let _ = write_all(STDOUT, b";; Got ")
+                                    && print_rcode(rcode6)
+                                    && write_all(STDOUT, b" reply from ")
+                                    && write_all(STDOUT, address)
+                                    && write_all(STDOUT, b"\n** server can't find ")
+                                    && write_all(STDOUT, plain(name))
+                                    && write_all(STDOUT, b": ")
+                                    && print_rcode(rcode6)
+                                    && write_all(STDOUT, b"\n");
+                                status = 1;
+                            }
+                            None => status = 1,
+                        },
+                        None => status = 1,
+                    },
+                    Err(trouble) => {
+                        let reported = if let Failure::Unfit = trouble.failure { true } else { false };
+                        let _ = reported || write_all(STDOUT, b";; no servers could be reached\n");
+                        status = 1;
+                    }
+                }
+            }
+            None => status = 1,
+        }
+    }
+    if !found_any && status == 0 {
+        // This one message keeps the name as it was typed, as BIND's does.
+        let shown_name = if reverse { plain(name) } else { name_given };
+        let ok = write_all(STDOUT, b"*** Can't find ") && write_all(STDOUT, shown_name) && write_all(STDOUT, b": No answer\n");
+        if !ok {
+            return 1;
+        }
+    }
+    // The authority and additional sections, unless the answer is authoritative or the type is A or AAAA.
+    if !authoritative && !both && first_type != dnswire::TYPE_A && first_type != dnswire::TYPE_AAAA {
+        if !write_all(STDOUT, b"\nAuthoritative answers can be found from:\n") || !print_records(a, Part::Authority, &mut text) {
+            return 1;
+        }
+    }
+    if !write_all(STDOUT, b"\n") {
+        return 1;
+    }
+    status
+}
