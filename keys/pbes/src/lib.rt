@@ -1,0 +1,729 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What a password does in key files: it encrypts keys, and it makes a MAC that shows whether a file was changed.
+//!
+//! A file names the way with an AlgorithmIdentifier, which `read` takes apart. These are known:
+//!
+//! | Way | Where | Ciphers |
+//! |---|---|---|
+//! | PBES2 with PBKDF2 (RFC 8018) | Today's files | AES-128, AES-192 and AES-256 in CBC, Triple DES, RC2 |
+//! | PBES2 with Ukraine's algorithms | Ukraine's files | GOST 28147 in CFB or CTR, Kalyna-256 in CBC |
+//! | PBES2 with East Asia's ciphers | Key files from there | SEED, ARIA, SM4 and Camellia in CBC |
+//! | PBES1 with SEED (KCAC.TS.ENC) | South Korea's `signPri.key` | SEED in CBC |
+//! | PKCS#12's own (RFC 7292, appendix C) | Files from before about 2022 | Triple DES, RC2 with 128 or 40 bits |
+//!
+//! PBKDF2 works with HMAC over SHA-1, SHA-2, SHA-3 and SM3, HMAC over GOST 34.311, and Kupyna's own MAC.
+//!
+//! **A file says how much work it wants done,** and a hostile one may ask for hours of it. So `open` takes a budget of
+//! rounds, which all parts of a file share, and refuses what would overrun it before it starts.
+//!
+//! **New files are written in two ways only:** AES-256 with HMAC over SHA-256, which every program reads, and Kalyna-256
+//! with Kupyna for Ukraine.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use aes::Aes;
+use ciphers::Kind;
+use der::Tag;
+use des::Des3;
+use gost28147::{Gost28147, Sbox};
+use hashes::{Hash, Hmac};
+use kalyna::Kalyna;
+use pbkdf::Purpose;
+use rc2::Rc2;
+use refusals::{one, only, Id, Refusal};
+
+ghost { from Rattle.refusals.types use LongPassword, TooManyRounds, WrongPassword };
+
+/// The longest password in bytes.
+pub const PASSWORD: usize = 1024;
+/// A budget that lets every honest file through: the largest counts in use are about 1,000,000, and one file has a few
+/// parts. It takes some seconds to spend.
+pub const ROUNDS: u64 = 10000000;
+/// How many random bytes `seal` takes.
+pub const RANDOM: usize = 64;
+
+/// The longest password in UTF-16 with two zeros after it.
+pub const WIDE: usize = 2 * PASSWORD + 2;
+/// The longest key of a cipher and of PBMAC1, in bytes.
+const KEY: usize = 64;
+
+const PKCS5: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x05";
+const PKCS12: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x01";
+const RSA_HASHES: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x02";
+const RSA_CIPHERS: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x03";
+const NIST_CIPHERS: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x01";
+const NIST_HASHES: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02";
+const HMAC_GOST: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x02";
+const GOST_MODES: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x01";
+const KMAC_256: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x02\x02\x04";
+const KALYNA_CBC: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x03\x05\x02";
+
+const SEED_CBC: &[u8] = b"\x2a\x83\x1a\x8c\x9a\x44\x01\x04";
+const SEED_CBC_SHA1: &[u8] = b"\x2a\x83\x1a\x8c\x9a\x44\x01\x0f";
+const ARIA_CIPHERS: &[u8] = b"\x2a\x83\x1a\x8c\x9a\x6e\x01\x01";
+const CAMELLIA_CIPHERS: &[u8] = b"\x2a\x83\x08\x8c\x9a\x4b\x3d\x01\x01\x01";
+const SM4_CBC: &[u8] = b"\x2a\x81\x1c\xcf\x55\x01\x68\x02";
+/// GmSSL and China's standards write the first of these for HMAC with SM3, OpenSSL the second.
+const HMAC_SM3: &[u8] = b"\x2a\x81\x1c\xcf\x55\x01\x83\x11\x02";
+const HMAC_SM3_OPENSSL: &[u8] = b"\x2a\x81\x1c\xcf\x55\x01\x83\x11\x03\x01";
+/// The first block that South Korea's older scheme always has (KCAC.TS.ENC v1.21, section 6.3).
+const DIGITS: &[u8] = b"0123456789012345";
+
+const PBKDF2: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x05\x0c";
+const PBES2: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x05\x0d";
+const HMAC_SHA256: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x02\x09";
+const AES_256_CBC: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x01\x2a";
+
+/// How the key is made from the password.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Derivation {
+    /// PBKDF2 with HMAC over this hash.
+    Pbkdf2(Hash),
+    /// PBKDF2 with HMAC over GOST 34.311.
+    Gost34311,
+    /// PBKDF2 with Kupyna-256's MAC. Only the password's first 32 bytes count.
+    Kupyna,
+    /// PBKDF2 with HMAC over SM3.
+    Sm3,
+    /// PBKDF1 with SHA-1.
+    Pbkdf1,
+    /// PKCS#12's older way, with SHA-1.
+    Pkcs12,
+}
+
+impl Derivation {
+    pub fn name(&self) -> &'static [u8] {
+        match self {
+            Derivation::Pbkdf2(hash) => match hash {
+                Hash::Sha1 => b"PBKDF2 with HMAC-SHA-1",
+                Hash::Sha224 => b"PBKDF2 with HMAC-SHA-224",
+                Hash::Sha256 => b"PBKDF2 with HMAC-SHA-256",
+                Hash::Sha384 => b"PBKDF2 with HMAC-SHA-384",
+                Hash::Sha512 => b"PBKDF2 with HMAC-SHA-512",
+                Hash::Sha512_256 => b"PBKDF2 with HMAC-SHA-512/256",
+                Hash::Sha3_224 => b"PBKDF2 with HMAC-SHA3-224",
+                Hash::Sha3_256 => b"PBKDF2 with HMAC-SHA3-256",
+                Hash::Sha3_384 => b"PBKDF2 with HMAC-SHA3-384",
+                Hash::Sha3_512 => b"PBKDF2 with HMAC-SHA3-512",
+            },
+            Derivation::Gost34311 => b"PBKDF2 with HMAC-GOST 34.311",
+            Derivation::Kupyna => b"PBKDF2 with the MAC of Kupyna-256",
+            Derivation::Sm3 => b"PBKDF2 with HMAC-SM3",
+            Derivation::Pbkdf1 => b"PBKDF1 with SHA-1",
+            Derivation::Pkcs12 => b"PKCS#12's old derivation with SHA-1",
+        }
+    }
+
+    /// The MAC that PBKDF2 has with this hash, by itself.
+    pub fn mac_name(&self) -> &'static [u8] {
+        let name = self.name();
+        let before = b"PBKDF2 with ".len();
+        if name.len() > before && *self != Derivation::Pkcs12 && *self != Derivation::Pbkdf1 { &name[before..] } else { name }
+    }
+
+    /// How many bytes one run of all rounds makes.
+    fn size(&self) -> usize
+        ensures { (20 ≤ result) × (result ≤ 64) }
+        ensures exact { result ≡ specs.part self.now }
+    {
+        match self {
+            Derivation::Pbkdf2(hash) => hash.size(),
+            Derivation::Gost34311 => 32,
+            Derivation::Kupyna => 32,
+            Derivation::Sm3 => 32,
+            Derivation::Pbkdf1 => 20,
+            Derivation::Pkcs12 => 20,
+        }
+    }
+}
+
+/// What the data is encrypted with.
+#[derive(Clone, Copy, Drop)]
+pub enum Cipher {
+    /// AES in CBC, with a key of 16, 24 or 32 bytes.
+    Aes,
+    /// Triple DES in CBC, with a key of 24 bytes, or of 16.
+    Des3,
+    /// RC2 in CBC, with a key of which so many bits count.
+    Rc2(usize),
+    /// GOST 28147 in its CFB mode.
+    GostCfb(Sbox),
+    /// GOST 28147 in its counter mode.
+    GostCtr(Sbox),
+    /// Kalyna-256 in CBC.
+    Kalyna,
+    /// Another block cipher in CBC: SEED, ARIA, SM4 or Camellia.
+    Other(Kind),
+}
+
+/// An encryption with a password, as an AlgorithmIdentifier describes it.
+#[derive(Clone, Copy, Drop)]
+pub struct Scheme<'a> {
+    derivation: Derivation,
+    salt: &'a [u8],
+    rounds: u32,
+    cipher: Cipher,
+    // The key's length.
+    size: usize,
+    // CBC's first block, or its like. The older way makes it from the password, and has nothing here.
+    start: &'a [u8],
+}
+
+/// The last byte of `id`, if the ones before it are `arc`.
+fn under(id: &[u8], arc: &[u8]) -> Option<u8> {
+    let (last, before) = id.split_last()?;
+    if before == arc { Some(*last) } else { None }
+}
+
+/// A count of rounds from an INTEGER's contents: 1 to 2^32 - 1.
+pub fn count(contents: &[u8]) -> Result<u32, Refusal>
+    ensures { elim result [ Ok n ↦ 0 < n | Err _ ↦ ⊤ ] }
+{
+    if der::unsigned(contents).is_none() {
+        return Err(Refusal::Malformed);
+    }
+    match der::small(contents) {
+        Some(n) => {
+            if n == 0 {
+                return Err(Refusal::Malformed);
+            }
+            if n > 4294967295 {
+                return Err(Refusal::TooManyRounds);
+            }
+            Ok(n as u32)
+        }
+        None => Err(Refusal::TooManyRounds),
+    }
+}
+
+/// PBKDF2 as an AlgorithmIdentifier's contents describe it: the hash, the salt, the rounds, and the key's length if it is
+/// said.
+fn pbkdf2<'a>(algorithm: &'a [u8]) -> Result<(Derivation, &'a [u8], u32, Option<u64>), Refusal>
+    ensures { elim result [ Ok v ↦ 0 < v.2 | Err _ ↦ ⊤ ] }
+{
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    if id != PBKDF2 {
+        return Err(Refusal::Unsupported(Id::new(id)));
+    }
+    let inside = only(parameters, der::SEQUENCE)?;
+    // The salt could also be an algorithm that makes one, but nobody has defined any.
+    let (salt, rest) = one(inside, der::OCTET_STRING)?;
+    let (rounds, rest) = one(rest, der::INTEGER)?;
+    let rounds = count(rounds)?;
+    let mut rest = rest;
+    let mut length = None;
+    if let Some((n, after)) = der::expect(rest, der::INTEGER) {
+        length = der::small(n);
+        if length.is_none() {
+            return Err(Refusal::Malformed);
+        }
+        rest = after;
+    }
+    if rest.is_empty() {
+        return Ok((Derivation::Pbkdf2(Hash::Sha1), salt, rounds, length));
+    }
+    Ok((hmac(only(rest, der::SEQUENCE)?)?, salt, rounds, length))
+}
+
+/// The MAC that an AlgorithmIdentifier's contents name.
+fn hmac(algorithm: &[u8]) -> Result<Derivation, Refusal> {
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    // Some files leave the NULL out.
+    if !parameters.is_empty() && parameters != b"\x05\x00" {
+        return Err(Refusal::Malformed);
+    }
+    if id == HMAC_GOST {
+        return Ok(Derivation::Gost34311);
+    }
+    if id == KMAC_256 {
+        return Ok(Derivation::Kupyna);
+    }
+    if id == HMAC_SM3 || id == HMAC_SM3_OPENSSL {
+        return Ok(Derivation::Sm3);
+    }
+    let hash = match under(id, RSA_HASHES) {
+        Some(7) => Some(Hash::Sha1),
+        Some(8) => Some(Hash::Sha224),
+        Some(9) => Some(Hash::Sha256),
+        Some(10) => Some(Hash::Sha384),
+        Some(11) => Some(Hash::Sha512),
+        Some(13) => Some(Hash::Sha512_256),
+        _ => match under(id, NIST_HASHES) {
+            Some(13) => Some(Hash::Sha3_224),
+            Some(14) => Some(Hash::Sha3_256),
+            Some(15) => Some(Hash::Sha3_384),
+            Some(16) => Some(Hash::Sha3_512),
+            _ => None,
+        },
+    };
+    match hash {
+        Some(h) => Ok(Derivation::Pbkdf2(h)),
+        None => Err(Refusal::Unsupported(Id::new(id))),
+    }
+}
+
+/// How many bits of an RC2 key count, from the number that stands for them (RFC 8018 appendix B.2.3).
+fn rc2_bits(version: u64) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ 128 | None ↦ ⊤ ] }
+{
+    match version {
+        160 => Some(40),
+        120 => Some(64),
+        58 => Some(128),
+        _ => None,
+    }
+}
+
+/// A cipher of East Asia and its key's length, from its identifier. All of them are in CBC.
+fn other(id: &[u8]) -> Option<(Kind, usize)>
+    ensures { elim result [ Some v ↦ v.1 ≤ 32 | None ↦ ⊤ ] }
+{
+    if id == SEED_CBC {
+        return Some((Kind::Seed, 16));
+    }
+    if id == SM4_CBC {
+        return Some((Kind::Sm4, 16));
+    }
+    match under(id, ARIA_CIPHERS) {
+        Some(2) => return Some((Kind::Aria, 16)),
+        Some(7) => return Some((Kind::Aria, 24)),
+        Some(12) => return Some((Kind::Aria, 32)),
+        _ => {}
+    }
+    match under(id, CAMELLIA_CIPHERS) {
+        Some(2) => Some((Kind::Camellia, 16)),
+        Some(3) => Some((Kind::Camellia, 24)),
+        Some(4) => Some((Kind::Camellia, 32)),
+        _ => None,
+    }
+}
+
+/// PBES2's cipher from an AlgorithmIdentifier's contents: the cipher, its key's length, and its first block.
+fn cipher<'a>(algorithm: &'a [u8]) -> Result<(Cipher, usize, &'a [u8]), Refusal>
+    ensures { elim result [ Ok v ↦ v.1 ≤ 32 | Err _ ↦ ⊤ ] }
+{
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    let (cipher, size, start, block): (Cipher, usize, &'a [u8], usize) = if let Some(n) = under(id, NIST_CIPHERS) {
+        let size = match n {
+            2 => 16usize,
+            22 => 24,
+            42 => 32,
+            _ => return Err(Refusal::Unsupported(Id::new(id))),
+        };
+        (Cipher::Aes, size, only(parameters, der::OCTET_STRING)?, 16)
+    } else if under(id, RSA_CIPHERS) == Some(7) {
+        (Cipher::Des3, 24, only(parameters, der::OCTET_STRING)?, 8)
+    } else if under(id, RSA_CIPHERS) == Some(2) {
+        let (version, rest) = one(only(parameters, der::SEQUENCE)?, der::INTEGER)?;
+        let Some(version) = der::small(version) else { return Err(Refusal::Malformed) };
+        let Some(bits) = rc2_bits(version) else { return Err(Refusal::Unsupported(Id::new(id))) };
+        (Cipher::Rc2(bits), bits / 8, only(rest, der::OCTET_STRING)?, 8)
+    } else if id == KALYNA_CBC {
+        (Cipher::Kalyna, 32, only(only(parameters, der::SEQUENCE)?, der::OCTET_STRING)?, 32)
+    } else if let Some((kind, size)) = other(id) {
+        (Cipher::Other(kind), size, only(parameters, der::OCTET_STRING)?, 16)
+    } else {
+        let mode = under(id, GOST_MODES);
+        if mode != Some(2) && mode != Some(3) {
+            return Err(Refusal::Unsupported(Id::new(id)));
+        }
+        let (start, rest) = one(only(parameters, der::SEQUENCE)?, der::OCTET_STRING)?;
+        let mut sbox = Sbox::ukraine();
+        if !rest.is_empty() {
+            let bytes = only(rest, der::OCTET_STRING)?;
+            if bytes.len() != 64 {
+                return Err(Refusal::Malformed);
+            }
+            let Some(s) = Sbox::from_bytes(&array::<64>(bytes)) else { return Err(Refusal::Malformed) };
+            sbox = s;
+        }
+        (if mode == Some(3) { Cipher::GostCfb(sbox) } else { Cipher::GostCtr(sbox) }, 32, start, 8)
+    };
+    if start.len() != block {
+        return Err(Refusal::Malformed);
+    }
+    Ok((cipher, size, start))
+}
+
+/// The first N bytes, with zeros after them if there are fewer.
+fn array<const N: usize>(b: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        if i < b.len() {
+            out[i] = b[i];
+        }
+    }
+    out
+}
+
+/// What the contents of an AlgorithmIdentifier say about encryption with a password.
+pub fn read<'a>(algorithm: &'a [u8]) -> Result<Scheme<'a>, Refusal> {
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    if id == PBES2 {
+        let (first, second) = one(only(parameters, der::SEQUENCE)?, der::SEQUENCE)?;
+        let (derivation, salt, rounds, length) = pbkdf2(first)?;
+        let (cipher, size, start) = cipher(only(second, der::SEQUENCE)?)?;
+        // The file may say how long the key is, but the cipher knows it.
+        if let Some(n) = length {
+            if n != size as u64 {
+                return Err(Refusal::Malformed);
+            }
+        }
+        return Ok(Scheme { derivation, salt, rounds, cipher, size, start });
+    }
+    if id == SEED_CBC || id == SEED_CBC_SHA1 {
+        let (salt, rest) = one(only(parameters, der::SEQUENCE)?, der::OCTET_STRING)?;
+        let rounds = count(only(rest, der::INTEGER)?)?;
+        let start = if id == SEED_CBC { DIGITS } else { b"" };
+        return Ok(Scheme { derivation: Derivation::Pbkdf1, salt, rounds, cipher: Cipher::Other(Kind::Seed), size: 16, start });
+    }
+    let (cipher, size) = match under(id, PKCS12) {
+        Some(3) => (Cipher::Des3, 24usize),
+        Some(4) => (Cipher::Des3, 16),
+        Some(5) => (Cipher::Rc2(128), 16),
+        Some(6) => (Cipher::Rc2(40), 5),
+        _ => return Err(Refusal::Unsupported(Id::new(id))),
+    };
+    let (salt, rest) = one(only(parameters, der::SEQUENCE)?, der::OCTET_STRING)?;
+    let rounds = count(only(rest, der::INTEGER)?)?;
+    Ok(Scheme { derivation: Derivation::Pkcs12, salt, rounds, cipher, size, start: &[] })
+}
+
+/// The password as PKCS#12's older way takes it, in UTF-16, and its length. Without any password it is empty.
+pub fn wide(password: Option<&str>) -> Result<([u8; WIDE], usize), Refusal>
+    ensures { elim result [ Ok v ↦ v.1 ≤ 2050 | Err why ↦ why ≡ LongPassword ] }
+{
+    let mut out = [0u8; WIDE];
+    let Some(text) = password else { return Ok((out, 0)) };
+    match pbkdf::text(text, &mut out) {
+        Some(n) => Ok((out, n)),
+        None => Err(Refusal::LongPassword),
+    }
+}
+
+/// How many times all rounds are run to make `len` bytes in parts of `size`.
+fn runs(len: usize, size: usize) -> u64
+    requires { (len ≤ 64) × (20 ≤ size) }
+    ensures { result ≤ 4 }
+    ensures exact { result ≡ specs.runs len size }
+{
+    let whole = (len / size) as u64;
+    if len % size == 0 { whole } else { whole + 1 }
+}
+
+/// Takes `rounds` for each of `runs` from the budget `left`, or refuses.
+pub fn spend(rounds: u32, runs: u64, left: &mut u64) -> Result<(), Refusal>
+    requires { runs ≤ 8 }
+    ensures spent { result ≡ Ok tt → left.new + rounds * runs ≡ left.old }
+    ensures refused { result ≢ Ok tt → (result ≡ Err TooManyRounds) × (left.new ≡ left.old) × (left.old < rounds * runs) }
+{
+    let cost = rounds as u64 * runs;
+    if cost > *left {
+        return Err(Refusal::TooManyRounds);
+    }
+    *left -= cost;
+    Ok(())
+}
+
+/// Fills `out` with a key by PBKDF2.
+fn stretch(derivation: Derivation, password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) {
+    match derivation {
+        Derivation::Pbkdf2(hash) => {
+            let _ = pbkdf::pbkdf2(hash, password, salt, rounds, out);
+        }
+        Derivation::Gost34311 => gost34311::pbkdf2(password, salt, rounds, out),
+        Derivation::Kupyna => kupyna::pbkdf2(password, salt, rounds, out),
+        Derivation::Sm3 => {
+            let _ = pbkdf::pbkdf2_sm3(password, salt, rounds, out);
+        }
+        Derivation::Pbkdf1 => {}
+        Derivation::Pkcs12 => {}
+    }
+}
+
+impl<'a> Scheme<'a> {
+    pub fn derivation(&self) -> Derivation {
+        self.derivation
+    }
+
+    pub fn cipher(&self) -> Cipher {
+        self.cipher
+    }
+
+    pub fn rounds(&self) -> u32 {
+        self.rounds
+    }
+
+    /// The cipher's name with its strength.
+    pub fn cipher_name(&self) -> &'static [u8] {
+        match self.cipher {
+            Cipher::Aes => if self.size == 16 {
+                b"AES-128-CBC"
+            } else if self.size == 24 {
+                b"AES-192-CBC"
+            } else {
+                b"AES-256-CBC"
+            },
+            Cipher::Des3 => if self.size == 16 { b"Triple DES with two keys" } else { b"Triple DES" },
+            Cipher::Rc2(bits) => if bits == 40 {
+                b"RC2 with 40 bits"
+            } else if bits == 64 {
+                b"RC2 with 64 bits"
+            } else {
+                b"RC2 with 128 bits"
+            },
+            Cipher::GostCfb(_) => b"GOST 28147 CFB",
+            Cipher::GostCtr(_) => b"GOST 28147 CTR",
+            Cipher::Kalyna => b"Kalyna-256-CBC",
+            Cipher::Other(kind) => match kind {
+                Kind::Seed => b"SEED-CBC",
+                Kind::Sm4 => b"SM4-CBC",
+                Kind::Aria => if self.size == 16 {
+                    b"ARIA-128-CBC"
+                } else if self.size == 24 {
+                    b"ARIA-192-CBC"
+                } else {
+                    b"ARIA-256-CBC"
+                },
+                _ => if self.size == 16 {
+                    b"Camellia-128-CBC"
+                } else if self.size == 24 {
+                    b"Camellia-192-CBC"
+                } else {
+                    b"Camellia-256-CBC"
+                },
+            },
+        }
+    }
+
+    /// Whether only the start of this password counts. Then the scheme opens with others that start alike.
+    pub fn cuts(&self, password: Option<&str>) -> bool {
+        self.derivation == Derivation::Kupyna && password.unwrap_or("").len() > 32
+    }
+
+    /// Whether the cipher itself can be broken today, whatever the password: RC2 with 40 or 64 bits.
+    pub fn is_broken(&self) -> bool {
+        match self.cipher {
+            Cipher::Rc2(bits) => bits < 128,
+            _ => false,
+        }
+    }
+
+    /// Decrypts `data` in place, and returns how long the message in it is. It takes the rounds from the budget `left`
+    /// before it makes them.
+    ///
+    /// A wrong password gives `WrongPassword` most of the time: the padding is right by chance in one of 250 cases, and
+    /// GOST 28147's modes have none. So the caller looks at whether the message makes sense, too.
+    ///
+    /// `None` is a file without a password, which isn't the same as an empty one in PKCS#12's older way.
+    pub fn open(&self, password: Option<&str>, left: &mut u64, data: &mut [u8]) -> Result<usize, Refusal>
+        ensures { elim result [ Ok len ↦ len ≤ length data.new | Err _ ↦ ⊤ ] }
+        ensures paid { elim result [ Ok _ ↦ left.new + specs.cost self.now ≡ left.old | Err _ ↦ ⊤ ] }
+        ensures tried { result ≡ Err WrongPassword → left.new + specs.cost self.now ≡ left.old }
+        ensures refused { result ≡ Err TooManyRounds → (left.new ≡ left.old) × (left.old < specs.cost self.now) }
+        ensures never_more { left.new ≤ left.old }
+    {
+        let text = password.unwrap_or("").as_bytes();
+        if text.len() > PASSWORD {
+            return Err(Refusal::LongPassword);
+        }
+        let mut key = [0u8; KEY];
+        let mut start = array::<32>(self.start);
+        let size = self.size;
+        if size > 32 {
+            return Err(Refusal::Malformed);
+        }
+        if self.derivation == Derivation::Pkcs12 {
+            spend(self.rounds, runs(size, 20) + 1, left)?;
+            let (text, len) = wide(password)?;
+            let _ = pbkdf::pkcs12(Hash::Sha1, Purpose::Key, &text[..len], self.salt, self.rounds, &mut key[..size]);
+            let _ = pbkdf::pkcs12(Hash::Sha1, Purpose::Start, &text[..len], self.salt, self.rounds, &mut start[..8]);
+        } else if self.derivation == Derivation::Pbkdf1 {
+            spend(self.rounds, runs(size, 20), left)?;
+            let made = pbkdf::pbkdf1(text, self.salt, self.rounds);
+            key[..20].copy_from_slice(&made);
+            // Unless the first block is always the same, it is the hash of the bytes that the key leaves over.
+            if self.start.is_empty() {
+                start = array::<32>(Hash::Sha1.digest(&made[16..]).bytes());
+            }
+        } else {
+            spend(self.rounds, runs(size, self.derivation.size()), left)?;
+            stretch(self.derivation, text, self.salt, self.rounds, &mut key[..size]);
+        }
+        let opened = match self.cipher {
+            Cipher::Aes => match Aes::new(&key[..size]) {
+                Some(c) => c.decrypt_cbc_padded(&array::<16>(&start), data),
+                None => None,
+            },
+            Cipher::Des3 => match Des3::new(&key[..size]) {
+                Some(c) => c.decrypt_cbc_padded(&array::<8>(&start), data),
+                None => None,
+            },
+            Cipher::Rc2(bits) => match Rc2::new(&key[..size], bits) {
+                Some(c) => c.decrypt_cbc_padded(&array::<8>(&start), data),
+                None => None,
+            },
+            Cipher::GostCfb(sbox) => {
+                Gost28147::new(&array::<32>(&key), &sbox).decrypt_cfb(&array::<8>(&start), data);
+                Some(data.len())
+            }
+            Cipher::GostCtr(sbox) => {
+                Gost28147::new(&array::<32>(&key), &sbox).ctr(&array::<8>(&start), data);
+                Some(data.len())
+            }
+            Cipher::Kalyna => if Kalyna::new_256_256(&array::<32>(&key)).decrypt_cbc(&start, data) {
+                padding::message(data, 32)
+            } else {
+                None
+            },
+            Cipher::Other(kind) => match kind.key(&key[..size]) {
+                Some(c) => c.decrypt_cbc_padded(&array::<16>(&start), data),
+                None => None,
+            },
+        };
+        match opened {
+            Some(len) => Ok(len),
+            None => Err(Refusal::WrongPassword),
+        }
+    }
+}
+
+/// How PBMAC1's key is made, over which hash its MAC is, and how many rounds it has.
+pub fn mac_scheme(parameters: &[u8]) -> Result<(Derivation, Derivation, u32), Refusal> {
+    let (first, second) = one(only(parameters, der::SEQUENCE)?, der::SEQUENCE)?;
+    let (derivation, _, rounds, _) = pbkdf2(first)?;
+    Ok((derivation, hmac(only(second, der::SEQUENCE)?)?, rounds))
+}
+
+/// Whether `mac` is the MAC of `data` with this password, by PBMAC1 (RFC 8018 section 7.1, RFC 9579). `algorithm` is what
+/// follows PBMAC1's own identifier in its AlgorithmIdentifier. The rounds come from the budget `left`.
+pub fn is_mac(parameters: &[u8], password: Option<&str>, left: &mut u64, data: &[u8], mac: &[u8]) -> Result<bool, Refusal> {
+    let (first, second) = one(only(parameters, der::SEQUENCE)?, der::SEQUENCE)?;
+    let (derivation, salt, rounds, length) = pbkdf2(first)?;
+    let scheme = hmac(only(second, der::SEQUENCE)?)?;
+    let text = password.unwrap_or("").as_bytes();
+    if text.len() > PASSWORD {
+        return Err(Refusal::LongPassword);
+    }
+    // RFC 9579 demands the length, and a short key would be easy to guess.
+    let Some(size) = length else { return Err(Refusal::Malformed) };
+    if size < 20 || size > KEY as u64 {
+        return Err(Refusal::Malformed);
+    }
+    let size = size as usize;
+    spend(rounds, runs(size, derivation.size()), left)?;
+    let mut key = [0u8; KEY];
+    stretch(derivation, text, salt, rounds, &mut key[..size]);
+    match scheme {
+        Derivation::Pbkdf2(hash) => {
+            let mut h = Hmac::new(hash, &key[..size]);
+            h.update(data);
+            Ok(hashes::same(h.finish().bytes(), mac))
+        }
+        Derivation::Gost34311 => Ok(hashes::same(&gost34311::hmac(&key[..size], data), mac)),
+        Derivation::Sm3 => Ok(hashes::same(&pbkdf::hmac_sm3(&key[..size], data), mac)),
+        _ => Ok(size == 32 && hashes::same(&kupyna::kmac256(&array::<32>(&key), data), mac)),
+    }
+}
+
+/// How a new file is encrypted.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Way {
+    /// AES-256 in CBC, and PBKDF2 with HMAC over SHA-256.
+    Aes,
+    /// Kalyna-256 in CBC, and PBKDF2 with Kupyna's MAC, as Ukraine's programs do. The password has 32 bytes at most,
+    /// since no more of it would count.
+    Ukraine,
+}
+
+/// Adds the AlgorithmIdentifier and the encrypted `message` to `out`, the second as an element with `tag`. `random` is
+/// new random bytes from the system for each call: the same ones twice would show which files hold the same key.
+pub fn seal(way: Way, password: &str, rounds: u32, random: &[u8; RANDOM], tag: Tag, message: &[u8], out: &mut Vec<u8>) -> Result<(), Refusal> {
+    let text = password.as_bytes();
+    if text.len() > if way == Way::Ukraine { 32 } else { PASSWORD } {
+        return Err(Refusal::LongPassword);
+    }
+    let salt = array::<32>(&random[..32]);
+    let start = array::<32>(&random[32..]);
+    let mut key = [0u8; 32];
+    let whole = out.len();
+    let block = if way == Way::Ukraine { 32usize } else { 16 };
+    let written = match way {
+        Way::Aes => {
+            stretch(Derivation::Pbkdf2(Hash::Sha256), text, &salt, rounds, &mut key);
+            write_pbkdf2(&salt, rounds, HMAC_SHA256, out) && write_aes(&start, out)
+        }
+        Way::Ukraine => {
+            stretch(Derivation::Kupyna, text, &salt, rounds, &mut key);
+            write_pbkdf2(&salt, rounds, KMAC_256, out) && write_kalyna(&start, out)
+        }
+    };
+    if !(written && der::enclose(out, whole, der::SEQUENCE) && put_before(out, whole, PBES2) && der::enclose(out, whole, der::SEQUENCE)) {
+        return Err(Refusal::NoMemory);
+    }
+    let at = out.len();
+    let Some(end) = padding::padded(message.len(), block) else { return Err(Refusal::NoMemory) };
+    if !der::append(out, message) {
+        return Err(Refusal::NoMemory);
+    }
+    for _ in message.len()..end {
+        if !der::append(out, &[((end - message.len()) % 256) as u8]) {
+            return Err(Refusal::NoMemory);
+        }
+    }
+    let Some(data) = out.get_mut(at..) else { return Err(Refusal::NoMemory) };
+    let done = match way {
+        Way::Aes => Aes::new256(&key).encrypt_cbc(&array::<16>(&start), data),
+        Way::Ukraine => Kalyna::new_256_256(&key).encrypt_cbc(&start, data),
+    };
+    if done && der::enclose(out, at, tag) { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// Puts an OBJECT IDENTIFIER into `out` before everything from `at` on.
+fn put_before(out: &mut Vec<u8>, at: usize, id: &[u8]) -> bool {
+    if id.len() > 127 {
+        return false;
+    }
+    for i in 0..id.len() {
+        if at > out.len() || !der::insert(out, at, id[id.len() - 1 - i]) {
+            return false;
+        }
+    }
+    at <= out.len() && der::insert(out, at, id.len() as u8) && at <= out.len() && der::insert(out, at, 6)
+}
+
+/// PBKDF2's AlgorithmIdentifier.
+fn write_pbkdf2(salt: &[u8], rounds: u32, mac: &[u8], out: &mut Vec<u8>) -> bool {
+    let whole = out.len();
+    if !der::write(out, der::OBJECT_IDENTIFIER, PBKDF2) {
+        return false;
+    }
+    let parameters = out.len();
+    if !(der::write(out, der::OCTET_STRING, salt) && der::write_small(out, rounds as u64)) {
+        return false;
+    }
+    let scheme = out.len();
+    der::write(out, der::OBJECT_IDENTIFIER, mac) && der::write(out, der::NULL, b"") && der::enclose(out, scheme, der::SEQUENCE)
+        && der::enclose(out, parameters, der::SEQUENCE) && der::enclose(out, whole, der::SEQUENCE)
+}
+
+fn write_aes(start: &[u8; 32], out: &mut Vec<u8>) -> bool {
+    let whole = out.len();
+    der::write(out, der::OBJECT_IDENTIFIER, AES_256_CBC) && der::write(out, der::OCTET_STRING, &start[..16])
+        && der::enclose(out, whole, der::SEQUENCE)
+}
+
+fn write_kalyna(start: &[u8; 32], out: &mut Vec<u8>) -> bool {
+    let whole = out.len();
+    if !der::write(out, der::OBJECT_IDENTIFIER, KALYNA_CBC) {
+        return false;
+    }
+    let parameters = out.len();
+    der::write(out, der::OCTET_STRING, start) && der::enclose(out, parameters, der::SEQUENCE) && der::enclose(out, whole, der::SEQUENCE)
+}
