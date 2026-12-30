@@ -1,0 +1,502 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Paths to a field, such as `server.timeout.seconds`, `backend[name="eu"].port` or `labels["tier"]`, and where they lead.
+
+use super::Fault;
+use super::lex::{NONE, Span, append, byte, is_digit, is_quote, part, push, string_end, word_end};
+use super::merge::{index, same_key};
+use super::render::quote;
+use super::splice::Changes;
+use super::tree::{Doc, RESERVED, URL, brackets};
+use crate::{FieldType, Kind, Message, Schema, read};
+
+/// What the brackets after a name pick.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Pick {
+    /// There are no brackets.
+    All,
+    /// `[+]`: a new value.
+    New,
+    /// `[2]`, `["eu"]` or `[true]`: a place in a list, or a key of a map.
+    Key,
+    /// `[name="eu"]`: the message of a list in which a field says this.
+    Field,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    /// With its brackets, if it is an extension's.
+    name: Span,
+    pick: Pick,
+    /// The name in `[name="eu"]`.
+    by: Span,
+    key: Span,
+}
+
+const NO_STEP: Step = Step { name: super::lex::EMPTY, pick: Pick::All, by: super::lex::EMPTY, key: super::lex::EMPTY };
+
+/// Where a path leads in a text.
+#[derive(Drop)]
+pub(crate) struct Target {
+    /// The innermost message on the way that is there.
+    pub body: usize,
+    /// The entries of the next field in it.
+    pub entries: Vec<usize>,
+    /// The value that the path picks, if it is there.
+    pub value: usize,
+    /// Whether the rest of the path is not there yet, or asks for a new value.
+    pub is_missing: bool,
+    /// What the rest of the path is, with a value, as a text of the type of `body`.
+    pub fragment: Vec<u8>,
+    /// Where the value starts in it.
+    pub value_at: usize,
+}
+
+/// Goes along a path. `value` is what is to stand there, or none.
+pub(crate) fn find(doc: &Doc, path: &[u8], value: Option<&[u8]>) -> Result<Target, Fault> {
+    let steps = steps(path)?;
+    let mut body = 0;
+    for i in 0..steps.len() {
+        let step = step_at(&steps, i);
+        let is_last = i.saturating_add(1) == steps.len();
+        let Some(of) = doc.item(body).message else {
+            return Err(Fault::Path(step.name.from));
+        };
+        let (id, field) = named(doc.schema, of, path, step)?;
+        let mut entries = Vec::new();
+        let mut values = Vec::new();
+        for child in doc.children(body)? {
+            let is_it = doc.id(child) == id && (id != URL || part(doc.text, doc.entry(child).name.from, doc.entry(child).name.to) == part(path, step.name.from, step.name.to));
+            if is_it {
+                push(&mut entries, child)?;
+                doc.values(child, &mut values)?;
+            }
+        }
+        let is_map = match field {
+            Some(it) => it.is_map,
+            None => false,
+        };
+        let is_repeated = match field {
+            Some(it) => it.is_repeated,
+            None => false,
+        };
+        if step.pick != Pick::All && !is_repeated {
+            return Err(Fault::Path(step.key.from));
+        }
+        let mut found = NONE;
+        match step.pick {
+            Pick::All => {
+                if is_last {
+                    let (fragment, value_at) = fragment(doc.schema, of, path, &steps, i, value)?;
+                    return Ok(Target { body, is_missing: entries.is_empty(), entries, value: NONE, fragment, value_at });
+                }
+                if is_repeated {
+                    return Err(Fault::Path(step.name.to));
+                }
+                found = index(&values, values.len().saturating_sub(1));
+            }
+            Pick::New => {}
+            Pick::Key if !is_map => {
+                found = index(&values, number(path, step.key));
+                if found == NONE {
+                    return Err(Fault::Path(step.key.from));
+                }
+            }
+            Pick::Key | Pick::Field => {
+                let held = match field {
+                    Some(it) => it.message(),
+                    None => None,
+                };
+                let Some(held) = held else {
+                    return Err(Fault::Path(step.key.from));
+                };
+                let name: &[u8] = if step.pick == Pick::Key { b"key" } else { part(path, step.by.from, step.by.to) };
+                let Some(by) = doc.schema.field_in_text(held, name) else {
+                    return Err(Fault::Path(step.by.from));
+                };
+                let mut sample = Vec::new();
+                append(&mut sample, name)?;
+                append(&mut sample, b": ")?;
+                append(&mut sample, &spelled(&by, part(path, step.key.from, step.key.to))?)?;
+                if check(doc.schema, held, &sample).is_err() {
+                    return Err(Fault::Path(step.key.from));
+                }
+                let sample = Doc::new(doc.schema, held, &sample)?;
+                for &it in &values {
+                    if super::merge::same_field(doc, it, &sample, 0, by.number)? {
+                        found = it;
+                    }
+                }
+                if found == NONE && step.pick == Pick::Field {
+                    return Err(Fault::Path(step.key.from));
+                }
+            }
+        }
+        if found == NONE {
+            let (fragment, value_at) = fragment(doc.schema, of, path, &steps, i, value)?;
+            return Ok(Target { body, entries, value: NONE, is_missing: true, fragment, value_at });
+        }
+        if is_last {
+            let mut out = Vec::new();
+            append(&mut out, part(path, step.name.from, step.name.to))?;
+            append(&mut out, b": ")?;
+            let mut value_at = out.len();
+            if let (true, Some(value)) = (is_map, value) {
+                // Of an entry of a map, the value.
+                let held = field.and_then(|it| it.message());
+                let Some(held) = held else {
+                    return Err(Fault::Unfaithful);
+                };
+                let mut inner = Vec::new();
+                for child in doc.children(found)? {
+                    if doc.id(child) == 2 {
+                        push(&mut inner, child)?;
+                    }
+                }
+                out.clear();
+                append(&mut out, b"value: ")?;
+                value_at = out.len();
+                let Some(it) = doc.schema.field_in_text(held, b"value") else {
+                    return Err(Fault::Unfaithful);
+                };
+                append(&mut out, &spelled(&it, value)?)?;
+                append(&mut out, b"\n")?;
+                fits(doc.schema, held, &out, value_at)?;
+                return Ok(Target { body: found, is_missing: inner.is_empty(), entries: inner, value: NONE, fragment: out, value_at });
+            }
+            if let (Some(field), Some(value)) = (field, value) {
+                append(&mut out, &spelled(&field, value)?)?;
+                append(&mut out, b"\n")?;
+                fits(doc.schema, of, &out, value_at)?;
+            } else {
+                out.clear();
+            }
+            return Ok(Target { body, entries, value: found, is_missing: false, fragment: out, value_at });
+        }
+        if !doc.item(found).is_message {
+            return Err(Fault::Path(step.name.from));
+        }
+        body = found;
+        if is_map {
+            // On into the value of the entry.
+            let mut inner = NONE;
+            for child in doc.children(found)? {
+                if doc.id(child) == 2 {
+                    inner = doc.entry(child).first;
+                }
+            }
+            if inner == NONE || !doc.item(inner).is_message {
+                return Err(Fault::Path(step.key.from));
+            }
+            body = inner;
+        }
+    }
+    Err(Fault::Path(0))
+}
+
+/// The steps of a path from `from` on, with a value at the end, as a text.
+fn fragment(
+    schema: &Schema,
+    of: Message,
+    path: &[u8],
+    steps: &[Step],
+    from: usize,
+    value: Option<&[u8]>,
+) -> Result<(Vec<u8>, usize), Fault> {
+    let mut out = Vec::new();
+    let Some(value) = value else {
+        return Ok((out, 0));
+    };
+    let mut of = of;
+    let mut depth: usize = 0;
+    for i in from..steps.len() {
+        let step = step_at(steps, i);
+        let (_, field) = named(schema, of, path, step)?;
+        append(&mut out, part(path, step.name.from, step.name.to))?;
+        let mut last = field;
+        if step.pick == Pick::Key || step.pick == Pick::Field {
+            let held = field.and_then(|it| it.message());
+            let (true, Some(held)) = (step.pick == Pick::Key && field.map_or(false, |it| it.is_map), held) else {
+                return Err(Fault::Path(step.key.from));
+            };
+            let (Some(key), Some(its)) = (schema.field_in_text(held, b"key"), schema.field_in_text(held, b"value")) else {
+                return Err(Fault::Unfaithful);
+            };
+            append(&mut out, b" { key: ")?;
+            append(&mut out, &spelled(&key, part(path, step.key.from, step.key.to))?)?;
+            append(&mut out, b" value")?;
+            depth = depth.saturating_add(1);
+            last = Some(its);
+        }
+        if i.saturating_add(1) == steps.len() {
+            append(&mut out, b": ")?;
+            let value_at = out.len();
+            match last {
+                Some(last) => append(&mut out, &spelled(&last, value)?)?,
+                None => append(&mut out, value)?,
+            }
+            // What the value is alone, so that it can't end the messages around it.
+            let mut alone = Vec::new();
+            append(&mut alone, part(path, step.name.from, step.name.to))?;
+            append(&mut alone, b": ")?;
+            let its_at = alone.len();
+            append(&mut alone, part(&out, value_at, out.len()))?;
+            append(&mut alone, b"\n")?;
+            if step.pick != Pick::Key {
+                fits(schema, of, &alone, its_at)?;
+            } else if let Some(held) = field.and_then(|it| it.message()) {
+                alone.clear();
+                append(&mut alone, b"value: ")?;
+                append(&mut alone, part(&out, value_at, out.len()))?;
+                append(&mut alone, b"\n")?;
+                fits(schema, held, &alone, 7)?;
+            }
+            append(&mut out, b"\n")?;
+            for _ in 0..depth {
+                append(&mut out, b"}")?;
+            }
+            return Ok((out, value_at));
+        }
+        let next = match last {
+            Some(it) => it.message(),
+            None => {
+                match brackets(path, step.name.from)? {
+                    Some(it) => schema.message_by_name(part(&it.name, it.type_name.unwrap_or(0), it.name.len())),
+                    None => None,
+                }
+            }
+        };
+        let Some(next) = next else {
+            return Err(Fault::Path(step.name.from));
+        };
+        if i > from && step.pick == Pick::All && last.map_or(false, |it| it.is_repeated) {
+            return Err(Fault::Path(step.name.to));
+        }
+        append(&mut out, b" { ")?;
+        depth = depth.saturating_add(1);
+        of = next;
+    }
+    Err(Fault::Path(0))
+}
+
+/// Checks that a text of one field is one, and takes the place of a fault from where the value starts.
+fn fits(schema: &Schema, of: Message, text: &[u8], value_at: usize) -> Result<(), Fault> {
+    if let Err(fault) = check(schema, of, text) {
+        return Err(match fault {
+            crate::Fault::Memory => Fault::Memory,
+            other => Fault::Value(moved(other, value_at)),
+        });
+    }
+    let doc = Doc::new(schema, of, text)?;
+    if doc.children(0)?.len() != 1 {
+        return Err(Fault::Value(crate::Fault::Syntax(text.len().saturating_sub(value_at))));
+    }
+    Ok(())
+}
+
+/// Reads a text of which the outermost message may lack required fields.
+fn check(schema: &Schema, of: Message, text: &[u8]) -> Result<(), crate::Fault> {
+    match read(schema, of, text) {
+        Ok(_) | Err(crate::Fault::Missing(0)) => Ok(()),
+        Err(fault) => Err(fault),
+    }
+}
+
+fn moved(fault: crate::Fault, by: usize) -> crate::Fault {
+    use crate::Fault as F;
+    match fault {
+        F::Memory => F::Memory,
+        F::Encoding(at) => F::Encoding(at.saturating_sub(by)),
+        F::Syntax(at) => F::Syntax(at.saturating_sub(by)),
+        F::Unknown(at) => F::Unknown(at.saturating_sub(by)),
+        F::Repeated(at) => F::Repeated(at.saturating_sub(by)),
+        F::Value(at) => F::Value(at.saturating_sub(by)),
+        F::Missing(at) => F::Missing(at.saturating_sub(by)),
+        F::TooDeep(at) => F::TooDeep(at.saturating_sub(by)),
+        F::NotUtf8(at) => F::NotUtf8(at.saturating_sub(by)),
+    }
+}
+
+/// A value as the text has it. A string may come without its quotes.
+fn spelled(field: &FieldType, value: &[u8]) -> Result<Vec<u8>, Fault> {
+    let mut out = Vec::new();
+    let start = byte(value, super::lex::skip(value, 0));
+    let is_text = field.kind == Kind::String;
+    let is_bare = (is_text || field.kind == Kind::Bytes) && !is_quote(start) && !(field.is_repeated && start == b'[');
+    if is_bare { quote(&mut out, value, b'"', is_text)? } else { append(&mut out, value)? }
+    Ok(out)
+}
+
+/// The id and the type of the field that a step names.
+fn named(schema: &Schema, of: Message, path: &[u8], step: Step) -> Result<(u64, Option<FieldType>), Fault> {
+    if byte(path, step.name.from) != b'[' {
+        return match schema.field_in_text(of, part(path, step.name.from, step.name.to)) {
+            Some(it) => Ok((it.number as u64, Some(it))),
+            None => Err(Fault::Path(step.name.from)),
+        };
+    }
+    let Some(it) = brackets(path, step.name.from)? else {
+        return Err(Fault::Path(step.name.from));
+    };
+    if it.type_name.is_some() {
+        return Ok((URL, None));
+    }
+    match schema.extension(of, &it.name) {
+        Some(it) => Ok((it.number as u64, Some(it))),
+        None => Err(Fault::Path(step.name.from)),
+    }
+}
+
+fn step_at(steps: &[Step], i: usize) -> Step {
+    match steps.get(i) {
+        Some(&it) => it,
+        None => NO_STEP,
+    }
+}
+
+/// The number at a place of a path, or none.
+fn number(path: &[u8], at: Span) -> usize {
+    let text = part(path, at.from, at.to);
+    let mut n: usize = 0;
+    if text.is_empty() || text.len() > 9 {
+        return NONE;
+    }
+    for &c in text {
+        if !is_digit(c) {
+            return NONE;
+        }
+        n = n.wrapping_mul(10).wrapping_add((c - b'0') as usize);
+    }
+    n
+}
+
+fn steps(path: &[u8]) -> Result<Vec<Step>, Fault> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for _ in 0..path.len().saturating_add(1) {
+        let from = at;
+        at = if byte(path, at) == b'[' { closing(path, at)? } else { word_end(path, at) };
+        if at == from {
+            return Err(Fault::Path(at));
+        }
+        let mut step = Step { name: Span { from, to: at }, ..NO_STEP };
+        if byte(path, at) == b'[' {
+            let end = closing(path, at)?;
+            let inner = Span { from: at.saturating_add(1), to: end.saturating_sub(1) };
+            step.key = inner;
+            let first = byte(path, inner.from);
+            let word = word_end(path, inner.from);
+            if part(path, inner.from, inner.to) == b"+" {
+                step.pick = Pick::New;
+            } else if !is_quote(first) && word < inner.to && byte(path, word) == b'=' {
+                step.pick = Pick::Field;
+                step.by = Span { from: inner.from, to: word };
+                step.key.from = word.saturating_add(1);
+            } else {
+                step.pick = Pick::Key;
+            }
+            if step.key.from >= step.key.to {
+                return Err(Fault::Path(step.key.from));
+            }
+            at = end;
+        }
+        push(&mut out, step)?;
+        if at >= path.len() {
+            return Ok(out);
+        }
+        if byte(path, at) != b'.' {
+            return Err(Fault::Path(at));
+        }
+        at = at.saturating_add(1);
+    }
+    Err(Fault::Path(path.len()))
+}
+
+/// Past the bracket that closes the one at `at`.
+fn closing(path: &[u8], at: usize) -> Result<usize, Fault> {
+    let mut p = at.saturating_add(1);
+    for _ in at..path.len() {
+        let c = byte(path, p);
+        if c == b']' {
+            return Ok(p.saturating_add(1));
+        }
+        p = if is_quote(c) { string_end(path, p) } else { p.saturating_add(1) };
+    }
+    Err(Fault::Path(at))
+}
+
+impl Target {
+    /// The text after a change that is made in the plainest way, without any care for how it looks. What it says is what
+    /// the careful one has to say.
+    pub(crate) fn plain(&self, doc: &Doc, new: Option<&Doc>, is_adding: bool) -> Result<Vec<u8>, Fault> {
+        let text = doc.text;
+        let mut out = Changes::new();
+        if self.value != NONE {
+            let it = doc.item(self.value);
+            if let Some(new) = new {
+                let with = new.item(new.entry(0).first).at;
+                out.put(it.at.from, it.at.to, part(new.text, with.from, with.to))?;
+            } else {
+                cut_value(doc, self.value, &mut out)?;
+            }
+            return out.applied(text);
+        }
+        let Some(new) = new else {
+            for &entry in &self.entries {
+                out.cut(doc.entry(entry).name.from, doc.entry(entry).sep)?;
+            }
+            return out.applied(text);
+        };
+        let is_map = new.entry(0).field.map_or(false, |it| it.is_map);
+        for entry in doc.children(self.body)? {
+            let it = doc.entry(entry);
+            let is_other = match (it.field, new.entry(0).field) {
+                (Some(a), Some(b)) => a.number != b.number && a.shares_oneof(&b),
+                _ => false,
+            };
+            let is_same = doc.id(entry) == new.id(0) && doc.id(entry) != RESERVED;
+            if is_other || (is_same && !is_adding) {
+                out.cut(it.name.from, it.sep)?;
+            } else if is_same && is_map {
+                let mut values = Vec::new();
+                doc.values(entry, &mut values)?;
+                let mut added = Vec::new();
+                new.values(0, &mut added)?;
+                for &old in &values {
+                    for &with in &added {
+                        if same_key(doc, old, new, with)? {
+                            // One of the two is as good as gone, so an entry of a list may only be alone in it.
+                            cut_value(doc, old, &mut out)?;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let end = doc.item(self.body).inner.to;
+        let mut with = Vec::new();
+        append(&mut with, b"\n")?;
+        append(&mut with, &self.fragment)?;
+        append(&mut with, b"\n")?;
+        out.put(end, end, &with)?;
+        out.applied(text)
+    }
+}
+
+/// Cuts one value of a list, with its comma or the one before it.
+fn cut_value(doc: &Doc, value: usize, out: &mut Changes) -> Result<(), Fault> {
+    let it = doc.item(value);
+    let entry = doc.entry(it.entry);
+    if !entry.is_list || entry.count <= 1 {
+        return out.cut(entry.name.from, entry.sep);
+    }
+    if it.comma != NONE {
+        return out.cut(it.at.from, it.comma.saturating_add(1));
+    }
+    let mut values = Vec::new();
+    doc.values(it.entry, &mut values)?;
+    let before = doc.item(index(&values, values.len().saturating_sub(2)));
+    out.cut(before.comma, before.comma.saturating_add(1))?;
+    out.cut(it.at.from, it.at.to)
+}

@@ -1,0 +1,822 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Two texts side by side: how the old one differs from what the new one says, message by message, and the changes that
+//! make it say the same.
+
+use super::Fault;
+use super::lex::{NONE, Span, has_comment, is_blank_line, line_start, next_line, order, push, starts_line};
+use super::rules::{Book, Order, Settings};
+use super::splice::Changes;
+use super::tree::{Doc, RESERVED, URL};
+use super::value::{Shared, back_from};
+use crate::Kind;
+use std::cmp::Ordering;
+
+/// What one passage through the texts does. The text is read again after each.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// Brings back fields that are commented out.
+    Revive,
+    /// Moves the messages and values of lists.
+    Move,
+    /// All else.
+    Change,
+}
+
+/// Two messages of which the old one has to say the same as the new one.
+#[derive(Clone, Copy)]
+pub(crate) struct Pair {
+    pub old: usize,
+    pub new: usize,
+    /// Whether what the new one lacks stays in the old one.
+    pub is_partial: bool,
+}
+
+/// A field of a message: its id, and its place among the entries there.
+type Placed = (u64, usize);
+
+#[derive(Drop)]
+pub(crate) struct Merge<'a> {
+    pub old: &'a Doc<'a>,
+    pub new: &'a Doc<'a>,
+    pub book: &'a Book<'a>,
+    pub pass: Pass,
+    pub out: Changes,
+    pub work: Vec<Pair>,
+    /// Whole lines that go.
+    pub gone: Vec<Span>,
+    /// Entries that go or are commented out, and those of them that share their lines with others.
+    pub removed: Vec<usize>,
+    pub shared: Vec<Shared>,
+    /// Entries that got a comma or a semicolon.
+    pub marked: Vec<usize>,
+    /// Values in brackets that got others next to them.
+    pub filled: Vec<usize>,
+    /// Those that got others after them.
+    pub followed: Vec<usize>,
+    /// The values that stay of the list that is being looked at, if some go.
+    pub staying: Option<Vec<usize>>,
+    /// Lines that came out of their comment.
+    pub revived: Vec<usize>,
+    /// How the messages of the text are ordered, once that is known.
+    pub usual: Option<Order>,
+    /// Whether the new values of a list or a map come to those that are there.
+    pub is_adding: bool,
+}
+
+/// The entries of an old message that is being looked at.
+#[derive(Drop)]
+pub(crate) struct Body {
+    pub place: usize,
+    pub children: Vec<usize>,
+    /// Whether each is in a group of fields with a comment that says something.
+    pub noted: Vec<bool>,
+}
+
+impl Body {
+    pub(crate) fn child(&self, at: usize) -> usize {
+        match self.children.get(at) {
+            Some(&it) => it,
+            None => NONE,
+        }
+    }
+
+    pub(crate) fn before(&self, at: usize) -> Option<usize> {
+        if at == 0 { None } else { Some(self.child(at.saturating_sub(1))) }
+    }
+
+    /// The place of an entry among those of the message.
+    pub(crate) fn position(&self, entry: usize) -> usize {
+        let mut low = 0;
+        let mut high = self.children.len();
+        for _ in 0..64 {
+            if low >= high {
+                break;
+            }
+            let middle = low.saturating_add(high.saturating_sub(low) / 2);
+            if self.child(middle) < entry { low = middle.saturating_add(1) } else { high = middle }
+        }
+        low
+    }
+}
+
+impl<'a> Merge<'a> {
+    pub(crate) fn new(old: &'a Doc<'a>, new: &'a Doc<'a>, book: &'a Book<'a>, pass: Pass) -> Merge<'a> {
+        Merge {
+            old,
+            new,
+            book,
+            pass,
+            out: Changes::new(),
+            work: Vec::new(),
+            gone: Vec::new(),
+            removed: Vec::new(),
+            shared: Vec::new(),
+            marked: Vec::new(),
+            filled: Vec::new(),
+            followed: Vec::new(),
+            staying: None,
+            revived: Vec::new(),
+            usual: None,
+            is_adding: false,
+        }
+    }
+
+    /// Goes through all pairs, and gives the new text if anything changed.
+    pub(crate) fn run(&mut self) -> Result<Option<Vec<u8>>, Fault> {
+        // Each message of the new text comes up at most once.
+        for _ in 0..self.new.items.len().saturating_add(1) {
+            let Some(pair) = self.work.pop() else {
+                break;
+            };
+            self.message(pair)?;
+        }
+        self.finished()
+    }
+
+    /// The text with the changes in it, if there are any.
+    pub(crate) fn finished(&mut self) -> Result<Option<Vec<u8>>, Fault> {
+        self.clear_shared()?;
+        self.clear_lines()?;
+        if self.out.list.is_empty() {
+            return Ok(None);
+        }
+        let mut out = self.out.applied(self.old.text)?;
+        // Without a line end at the end if there was none.
+        if !self.old.text.ends_with(b"\n") && out.ends_with(b"\n") && !self.old.text.is_empty() {
+            let end = back_from(&out, back_from(&out, out.len(), b'\n'), b'\r');
+            out.truncate(end);
+        }
+        Ok(Some(out))
+    }
+
+    pub(crate) fn body(&self, place: usize) -> Result<Body, Fault> {
+        let children = self.old.children(place)?;
+        let mut noted = Vec::new();
+        let mut is_noted = false;
+        for i in 0..children.len() {
+            let (is_first, says) = self.starts_group(place, &children, i)?;
+            if is_first {
+                is_noted = says;
+            }
+            push(&mut noted, is_noted)?;
+        }
+        Ok(Body { place, children, noted })
+    }
+
+    /// Whether a group of fields starts here, and if so whether with a comment that says something.
+    fn starts_group(&self, body: usize, children: &[usize], at: usize) -> Result<(bool, bool), Fault> {
+        let text = self.old.text;
+        let place = index(children, at);
+        let before = match children.get(at.wrapping_sub(1)) {
+            Some(&it) => Some(it),
+            None => None,
+        };
+        let from = self.old.entry(place).name.from;
+        if !starts_line(text, from) {
+            return Ok((before.is_none(), false));
+        }
+        let lead = self.old.lead(place, before)?;
+        let start = line_start(text, from);
+        if lead < start {
+            return Ok((true, has_comment(text, lead, start, true)));
+        }
+        match before {
+            Some(before) => Ok((!self.goes_on(body, before, start)?, false)),
+            None => Ok((true, false)),
+        }
+    }
+
+    /// Whether nothing but fields that are commented out is between an entry and a line.
+    pub(crate) fn goes_on(&self, body: usize, before: usize, start: usize) -> Result<bool, Fault> {
+        let mut at = next_line(self.old.text, self.old.entry(before).sep);
+        for _ in at..start {
+            let end = self.old.past_dead(body, at, start)?;
+            if end <= at {
+                break;
+            }
+            at = end;
+        }
+        Ok(at >= start)
+    }
+
+    pub(crate) fn settings(&self, body: usize, place: Option<usize>, name: &[u8]) -> Result<Settings, Fault> {
+        self.book.settings(self.old, body, place, name)
+    }
+
+    /// What holds for a field that is about to change.
+    pub(crate) fn unfrozen(&self, body: usize, place: usize) -> Result<Settings, Fault> {
+        let it = self.settings(body, Some(place), b"")?;
+        if it.is_frozen { Err(Fault::Frozen(self.old.entry(place).name.from)) } else { Ok(it) }
+    }
+
+    fn message(&mut self, pair: Pair) -> Result<(), Fault> {
+        let body = self.body(pair.old)?;
+        let theirs = self.new.children(pair.new)?;
+        let olds = placed(self.old, &body.children)?;
+        let news = placed(self.new, &theirs)?;
+        // Of each field that is new, its name and where its entries are.
+        let mut added = Vec::new();
+        let (mut i, mut k) = (0, 0);
+        for _ in 0..olds.len().saturating_add(news.len()) {
+            let id = match (olds.get(i), news.get(k)) {
+                (Some(a), Some(b)) => if a.0 < b.0 { a.0 } else { b.0 },
+                (Some(a), None) => a.0,
+                (None, Some(b)) => b.0,
+                (None, None) => break,
+            };
+            let old_end = run_end(&olds, i, id);
+            let new_end = run_end(&news, k, id);
+            let mut ours = Vec::new();
+            for at in i..old_end {
+                push(&mut ours, body.child(at_of(&olds, at)))?;
+            }
+            let mut wanted = Vec::new();
+            for at in k..new_end {
+                if let Some(&it) = theirs.get(at_of(&news, at)) {
+                    push(&mut wanted, it)?;
+                }
+            }
+            (i, k) = (old_end, new_end);
+            if id == RESERVED {
+                continue;
+            }
+            if wanted.is_empty() {
+                if self.pass == Pass::Change && (!pair.is_partial || self.gives_way(&ours, &theirs)) {
+                    self.remove_all(&body, &ours)?;
+                }
+            } else if ours.is_empty() {
+                let mut values = Vec::new();
+                for it in &wanted {
+                    self.new.values(*it, &mut values)?;
+                }
+                if !values.is_empty() {
+                    push(&mut added, values)?;
+                }
+            } else {
+                self.field(&body, &ours, &wanted)?;
+            }
+        }
+        match self.pass {
+            Pass::Revive => {
+                for values in &added {
+                    for &value in values {
+                        self.revive(&body, value)?;
+                    }
+                }
+                Ok(())
+            }
+            Pass::Move => Ok(()),
+            Pass::Change => self.add_all(&body, added),
+        }
+    }
+
+    /// Whether a field is in a oneof with one that is new.
+    fn gives_way(&self, ours: &[usize], theirs: &[usize]) -> bool {
+        let Some(field) = self.old.entry(index(ours, 0)).field else {
+            return false;
+        };
+        for &it in theirs {
+            if let Some(other) = self.new.entry(it).field {
+                if field.shares_oneof(&other) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A field that both messages have.
+    fn field(&mut self, body: &Body, ours: &[usize], wanted: &[usize]) -> Result<(), Fault> {
+        let mut old = Vec::new();
+        for &it in ours {
+            self.old.values(it, &mut old)?;
+        }
+        let mut new = Vec::new();
+        for &it in wanted {
+            self.new.values(it, &mut new)?;
+        }
+        let (Some(&first), Some(&with)) = (ours.first(), wanted.first()) else {
+            return Ok(());
+        };
+        if self.new.id(with) != URL {
+            if let Some(field) = self.old.entry(first).field {
+                if field.is_map {
+                    return self.map(body, &old, &new);
+                }
+                if field.is_repeated {
+                    return self.list(body, ours, &old, &new);
+                }
+            }
+        }
+        let (Some(&value), Some(&is)) = (old.last(), new.last()) else {
+            return Ok(());
+        };
+        if self.new.id(with) == URL && self.old.name(first)? != self.new.name(with)? {
+            if self.pass == Pass::Change {
+                self.unfrozen(body.place, first)?;
+                let style = self.old.style(body.place, Some(first), !self.old.owns_lines(first))?;
+                let mut out = Vec::new();
+                self.new.render(&mut out, is, &style, false)?;
+                let it = self.old.entry(first);
+                self.out.put(it.name.from, it.end, &out)?;
+            }
+            return Ok(());
+        }
+        self.pair(body, value, is)
+    }
+
+    /// Makes one value say the same as another.
+    pub(crate) fn pair(&mut self, body: &Body, old: usize, new: usize) -> Result<(), Fault> {
+        match self.old.meaning(old) {
+            Ok(it) if it == self.new.meaning(new)? => return Ok(()),
+            // Where a field came out of its comment, two of a oneof may be there for now.
+            Ok(_) | Err(Fault::Unfaithful) => {}
+            Err(fault) => return Err(fault),
+        }
+        if self.old.item(old).is_message {
+            return push(&mut self.work, Pair { old, new, is_partial: false });
+        }
+        if self.pass == Pass::Change { self.change(body, old, new) } else { Ok(()) }
+    }
+
+    /// The entries of a map, by their keys.
+    fn map(&mut self, body: &Body, old: &[usize], new: &[usize]) -> Result<(), Fault> {
+        let was = keyed(self.old, old, 1)?;
+        let is = keyed(self.new, new, 1)?;
+        let mut order_was = Vec::new();
+        let mut is_sorted = true;
+        for i in 0..was.len() {
+            push(&mut order_was, i)?;
+            if i > 0 && order(key_at(&was, i.saturating_sub(1)), key_at(&was, i)) == Ordering::Greater {
+                is_sorted = false;
+            }
+        }
+        sort_by_key(&was, &mut order_was);
+        let mut order_is = Vec::new();
+        for i in 0..is.len() {
+            push(&mut order_is, i)?;
+        }
+        sort_by_key(&is, &mut order_is);
+        // New entries, and after which old one they go.
+        let mut run = Vec::new();
+        let mut anchor = NONE;
+        let (mut i, mut k) = (0, 0);
+        for _ in 0..was.len().saturating_add(is.len()) {
+            let which = match (order_was.get(i), order_is.get(k)) {
+                (Some(&a), Some(&b)) => order(key_at(&was, a), key_at(&is, b)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            // Where an old text has a key twice, the last one counts.
+            let a = index(&order_was, i);
+            let b = index(&order_is, k);
+            let is_again = i.saturating_add(1) < order_was.len()
+                && key_at(&was, a) == key_at(&was, index(&order_was, i.saturating_add(1)));
+            match which {
+                Ordering::Greater => {
+                    let after = if is_sorted { if i == 0 { NONE } else { index(old, index(&order_was, i.saturating_sub(1))) } } else { index(old, old.len().saturating_sub(1)) };
+                    if self.pass == Pass::Revive {
+                        self.revive(body, index(new, b))?;
+                    }
+                    if !run.is_empty() && after != anchor {
+                        self.insert(body, anchor, index(old, 0), &run, true)?;
+                        run.clear();
+                    }
+                    anchor = after;
+                    push(&mut run, index(new, b))?;
+                    k = k.saturating_add(1);
+                }
+                Ordering::Less => {
+                    if self.pass == Pass::Change && !self.is_adding {
+                        self.remove_value(body, index(old, a))?;
+                    }
+                    i = i.saturating_add(1);
+                }
+                Ordering::Equal => {
+                    let is_twice = k.saturating_add(1) < order_is.len()
+                        && key_at(&is, b) == key_at(&is, index(&order_is, k.saturating_add(1)));
+                    if !is_again || is_twice {
+                        self.pair(body, index(old, a), index(new, b))?;
+                        k = k.saturating_add(1);
+                    } else if self.pass == Pass::Change {
+                        self.remove_value(body, index(old, a))?;
+                    }
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+        if !run.is_empty() { self.insert(body, anchor, index(old, 0), &run, true) } else { Ok(()) }
+    }
+
+    /// The values of a list.
+    fn list(&mut self, body: &Body, ours: &[usize], old: &[usize], new: &[usize]) -> Result<(), Fault> {
+        if self.is_adding {
+            if self.pass == Pass::Revive {
+                for &it in new {
+                    self.revive(body, it)?;
+                }
+                return Ok(());
+            }
+            return self.insert(body, index(old, old.len().saturating_sub(1)), index(old, 0), new, false);
+        }
+        let mut found = self.matched(body, old, new)?;
+        if self.pass == Pass::Revive {
+            for i in 0..new.len() {
+                match index(&found, i) {
+                    NONE => self.revive(body, index(new, i))?,
+                    at => self.pair(body, index(old, at), index(new, i))?,
+                }
+            }
+            return Ok(());
+        }
+        let stays = longest_rise(&found)?;
+        if self.pass == Pass::Move {
+            self.move_values(body, old, &found, &stays)?;
+            for i in 0..new.len() {
+                let at = index(&found, i);
+                // What moves now is looked into afterwards.
+                if at != NONE && is_true(&stays, i) {
+                    self.pair(body, index(old, at), index(new, i))?;
+                }
+            }
+            return Ok(());
+        }
+        for i in 0..found.len() {
+            if !is_true(&stays, i) {
+                if let Some(it) = found.get_mut(i) {
+                    *it = NONE;
+                }
+            }
+        }
+        self.pair_rest(old, new, &mut found)?;
+        let mut is_kept = Vec::new();
+        for _ in 0..old.len() {
+            push(&mut is_kept, false)?;
+        }
+        for &at in &found {
+            if let Some(it) = is_kept.get_mut(at) {
+                *it = true;
+            }
+        }
+        // What goes, then what comes between two that stay, since both may need the comma of the one before.
+        if new.is_empty() {
+            return self.remove_all(body, ours);
+        }
+        let mut staying = Vec::new();
+        for i in 0..old.len() {
+            if is_true(&is_kept, i) {
+                push(&mut staying, index(old, i))?;
+            }
+        }
+        self.staying = Some(staying);
+        let mut run = Vec::new();
+        let mut anchor = NONE;
+        for i in 0..new.len() {
+            let at = index(&found, i);
+            if at == NONE {
+                push(&mut run, index(new, i))?;
+                continue;
+            }
+            if !run.is_empty() {
+                self.insert(body, anchor, index(old, 0), &run, false)?;
+                run.clear();
+            }
+            anchor = index(old, at);
+            self.pair(body, anchor, index(new, i))?;
+        }
+        if !run.is_empty() {
+            self.insert(body, anchor, index(old, 0), &run, false)?;
+        }
+        // In brackets the values depend on each other, so they go together.
+        let mut done = 0;
+        for &entry in ours {
+            let count = self.old.entry(entry).count;
+            if self.old.entry(entry).is_list {
+                self.thin_out(body, entry, &is_kept, done)?;
+            } else {
+                for i in done..done.saturating_add(count) {
+                    if !is_true(&is_kept, i) {
+                        self.remove_value(body, index(old, i))?;
+                    }
+                }
+            }
+            done = done.saturating_add(count);
+        }
+        self.staying = None;
+        Ok(())
+    }
+
+    /// For each new value the old one that it is, by what it says or else by its key.
+    fn matched(&self, body: &Body, old: &[usize], new: &[usize]) -> Result<Vec<usize>, Fault> {
+        let mut found = Vec::new();
+        for _ in 0..new.len() {
+            push(&mut found, NONE)?;
+        }
+        let mut is_taken = Vec::new();
+        for _ in 0..old.len() {
+            push(&mut is_taken, false)?;
+        }
+        let was = meanings(self.old, old)?;
+        let is = meanings(self.new, new)?;
+        match_up(&was, &is, &mut found, &mut is_taken)?;
+        let (Some(&first), false) = (old.first(), new.is_empty()) else {
+            return Ok(found);
+        };
+        let it = self.old.item(first);
+        let Some(message) = it.message else {
+            return Ok(found);
+        };
+        let name = self.old.name(it.entry)?;
+        let given = self.book.key(self.old, body.place, &name)?;
+        let schema = self.old.schema;
+        if !given.is_empty() {
+            if let Some(field) = schema.field_in_text(message, &given) {
+                let was = keyed(self.old, old, field.number)?;
+                let is = keyed(self.new, new, field.number)?;
+                if !field.is_repeated {
+                    match_up(&was, &is, &mut found, &mut is_taken)?;
+                }
+            }
+            return Ok(found);
+        }
+        let candidates: [&[u8]; 3] = [b"name", b"id", b"key"];
+        for candidate in candidates {
+            if let Some(field) = schema.field_in_text(message, candidate) {
+                if field.is_repeated || field.kind == Kind::Message {
+                    continue;
+                }
+                let was = keyed(self.old, old, field.number)?;
+                let is = keyed(self.new, new, field.number)?;
+                if are_apart(&was)? && are_apart(&is)? {
+                    match_up(&was, &is, &mut found, &mut is_taken)?;
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Pairs values that nothing has matched, if they stand between the same two.
+    fn pair_rest(&self, old: &[usize], new: &[usize], found: &mut Vec<usize>) -> Result<(), Fault> {
+        // The next old value that may be taken.
+        let mut free = 0;
+        for i in 0..new.len() {
+            let at = index(found, i);
+            if at != NONE {
+                free = at.saturating_add(1);
+                continue;
+            }
+            // The next one that is matched ends the run.
+            let mut end = old.len();
+            for k in i..new.len() {
+                if index(found, k) != NONE {
+                    end = index(found, k);
+                    break;
+                }
+            }
+            for k in free..end {
+                if self.are_alike(index(old, k), index(new, i))? {
+                    if let Some(it) = found.get_mut(i) {
+                        *it = k;
+                    }
+                    free = k.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether one value may become another where it stands: any that are no messages, and messages of which at least half
+    /// of the fields say the same.
+    fn are_alike(&self, old: usize, new: usize) -> Result<bool, Fault> {
+        if !self.old.item(old).is_message {
+            return Ok(true);
+        }
+        let ours = self.old.children(old)?;
+        let theirs = self.new.children(new)?;
+        let mut same: usize = 0;
+        for &a in &ours {
+            for &b in &theirs {
+                let (x, y) = (self.old.entry(a), self.new.entry(b));
+                if self.old.id(a) == self.new.id(b) && x.count == 1 && y.count == 1 && x.field.is_some()
+                    && self.old.meaning(x.first)? == self.new.meaning(y.first)?
+                {
+                    same = same.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        let most = if ours.len() > theirs.len() { ours.len() } else { theirs.len() };
+        Ok(same.saturating_mul(2) >= most)
+    }
+}
+
+fn is_true(list: &[bool], i: usize) -> bool {
+    match list.get(i) {
+        Some(&it) => it,
+        None => false,
+    }
+}
+
+/// The number at a place, or none.
+pub(crate) fn index(list: &[usize], i: usize) -> usize {
+    match list.get(i) {
+        Some(&it) => it,
+        None => NONE,
+    }
+}
+
+fn at_of(list: &[Placed], i: usize) -> usize {
+    match list.get(i) {
+        Some(it) => it.1,
+        None => NONE,
+    }
+}
+
+/// The fields of a message in the order of their ids, and each field's entries in the order of the text.
+fn placed(doc: &Doc, children: &[usize]) -> Result<Vec<Placed>, Fault> {
+    let mut out = Vec::new();
+    for i in 0..children.len() {
+        push(&mut out, (doc.id(index(children, i)), i))?;
+    }
+    out.sort_unstable_by(|a: &Placed, b: &Placed| -> Ordering {
+        match a.0.cmp(&b.0) {
+            Ordering::Equal => a.1.cmp(&b.1),
+            other => other,
+        }
+    });
+    Ok(out)
+}
+
+fn run_end(list: &[Placed], from: usize, id: u64) -> usize {
+    for i in from..list.len() {
+        match list.get(i) {
+            Some(it) if it.0 == id => {}
+            _ => return i,
+        }
+    }
+    list.len()
+}
+
+fn meanings(doc: &Doc, values: &[usize]) -> Result<Vec<Vec<u8>>, Fault> {
+    let mut out = Vec::new();
+    for &it in values {
+        match doc.meaning(it) {
+            Ok(said) => push(&mut out, said)?,
+            // See `pair`.
+            Err(Fault::Unfaithful) => push(&mut out, Vec::new())?,
+            Err(fault) => return Err(fault),
+        }
+    }
+    Ok(out)
+}
+
+/// What the field with this number says in each of some messages. A missing one says nothing, which for a key is the
+/// same as 0 or an empty string.
+fn keyed(doc: &Doc, values: &[usize], number: u32) -> Result<Vec<Vec<u8>>, Fault> {
+    let mut out = Vec::new();
+    for &it in values {
+        let mut key = Vec::new();
+        let mut is_there = false;
+        for child in doc.children(it)? {
+            if doc.id(child) == number as u64 && doc.entry(child).count > 0 {
+                key = doc.meaning(doc.entry(child).first)?;
+                is_there = true;
+            }
+        }
+        if !is_there {
+            key = doc.nothing(it, number)?;
+        }
+        push(&mut out, key)?;
+    }
+    Ok(out)
+}
+
+/// Whether two entries of maps have the same key.
+pub(crate) fn same_key(a: &Doc, x: usize, b: &Doc, y: usize) -> Result<bool, Fault> {
+    same_field(a, x, b, y, 1)
+}
+
+/// Whether the field with this number says the same in two messages.
+pub(crate) fn same_field(a: &Doc, x: usize, b: &Doc, y: usize, number: u32) -> Result<bool, Fault> {
+    let one = keyed(a, &[x], number)?;
+    let other = keyed(b, &[y], number)?;
+    Ok(key_at(&one, 0) == key_at(&other, 0))
+}
+
+fn key_at(keys: &[Vec<u8>], i: usize) -> &[u8] {
+    match keys.get(i) {
+        Some(it) => it,
+        None => b"",
+    }
+}
+
+fn sort_by_key(keys: &[Vec<u8>], list: &mut Vec<usize>) {
+    list.sort_unstable_by(|a: &usize, b: &usize| -> Ordering {
+        match order(key_at(keys, *a), key_at(keys, *b)) {
+            Ordering::Equal => a.cmp(b),
+            other => other,
+        }
+    });
+}
+
+/// Whether no two are the same.
+fn are_apart(keys: &[Vec<u8>]) -> Result<bool, Fault> {
+    let mut list = Vec::new();
+    for i in 0..keys.len() {
+        push(&mut list, i)?;
+    }
+    sort_by_key(keys, &mut list);
+    for i in 1..list.len() {
+        if key_at(keys, index(&list, i)) == key_at(keys, index(&list, i.saturating_sub(1))) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Finds for each new key that has no old one yet the first old one that is the same and free.
+fn match_up(was: &[Vec<u8>], is: &[Vec<u8>], found: &mut Vec<usize>, is_taken: &mut Vec<bool>) -> Result<(), Fault> {
+    let mut olds = Vec::new();
+    for i in 0..was.len() {
+        if !is_true(is_taken, i) {
+            push(&mut olds, i)?;
+        }
+    }
+    let mut news = Vec::new();
+    for i in 0..is.len() {
+        if index(found, i) == NONE {
+            push(&mut news, i)?;
+        }
+    }
+    sort_by_key(was, &mut olds);
+    sort_by_key(is, &mut news);
+    let (mut i, mut k) = (0, 0);
+    for _ in 0..olds.len().saturating_add(news.len()) {
+        if i >= olds.len() || k >= news.len() {
+            break;
+        }
+        let (a, b) = (index(&olds, i), index(&news, k));
+        match order(key_at(was, a), key_at(is, b)) {
+            Ordering::Less => i = i.saturating_add(1),
+            Ordering::Greater => k = k.saturating_add(1),
+            Ordering::Equal => {
+                if let (Some(it), Some(taken)) = (found.get_mut(b), is_taken.get_mut(a)) {
+                    *it = a;
+                    *taken = true;
+                }
+                i = i.saturating_add(1);
+                k = k.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Marks as many places as can be whose numbers rise from one to the next. `NONE` is no number.
+fn longest_rise(list: &[usize]) -> Result<Vec<bool>, Fault> {
+    // For each length the place of the smallest number that ends such a row, and before each place the one that it follows.
+    let mut ends = Vec::new();
+    let mut before = Vec::new();
+    let mut out = Vec::new();
+    for i in 0..list.len() {
+        push(&mut out, false)?;
+        let now = index(list, i);
+        if now == NONE {
+            push(&mut before, NONE)?;
+            continue;
+        }
+        let mut low = 0;
+        let mut high = ends.len();
+        for _ in 0..64 {
+            if low >= high {
+                break;
+            }
+            let middle: usize = low.saturating_add(high.saturating_sub(low) / 2);
+            if index(list, index(&ends, middle)) < now { low = middle.saturating_add(1) } else { high = middle }
+        }
+        push(&mut before, if low == 0 { NONE } else { index(&ends, low.saturating_sub(1)) })?;
+        match ends.get_mut(low) {
+            Some(it) => *it = i,
+            None => push(&mut ends, i)?,
+        }
+    }
+    let mut at = index(&ends, ends.len().saturating_sub(1));
+    for _ in 0..list.len() {
+        match out.get_mut(at) {
+            Some(it) => *it = true,
+            None => break,
+        }
+        at = index(&before, at);
+    }
+    Ok(out)
+}
+
+/// Whether the line above `from` is blank.
+pub(crate) fn is_blank_above(text: &[u8], from: usize) -> bool {
+    from > 0 && is_blank_line(text, line_start(text, from.saturating_sub(1)))
+}
