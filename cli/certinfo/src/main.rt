@@ -1,0 +1,770 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `certinfo`: says what is in certificates, revocation lists, status answers (OCSP) and time stamps. With `--root` it also
+//! says whether the first certificate is good: signed by a trusted authority, valid, and not taken back. It says the same about
+//! time stamps. The other certificates, lists and answers are what it judges by.
+//!
+//! It never uses the network. `--ask-status`, `--ask-stamp` and `--ask-certificate` write the question for a server, and any
+//! program can send it. The answer is one more file to give to `certinfo`.
+//!
+//! **With `--root` it exits with 0 only if everything is known to be good.** If nothing says whether a certificate was taken
+//! back, that is 1, as for a certificate that was. A wrong command line is 2.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): ask for the time, open and read files and standard input, write
+//! to descriptors 1 and 2, and grow the heap. It never panics, whatever is in the files.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod show;
+
+use args::{Check, Command, NoCustom, Opt, Positional, Problem, Slot, Takes};
+use certificate::Certificate;
+use certpath::{Anchor, Fault, Path, Place, Reason, Rules};
+use crl::List;
+use files::{read_input, write_all};
+use gost28147::Sbox;
+use ocsp::{Answer, Naming, Reply};
+use refusals::Refusal;
+use revocation::{Evidence, Status, When};
+use std::os::linux as sys;
+use text::{read_time, Text};
+use tsp::Stamp;
+
+const HELP: usize = 0;
+const ROOT: usize = 1;
+const TIME: usize = 2;
+const STAMPED: usize = 3;
+const PROVIDERS: usize = 4;
+const ASK_STATUS: usize = 5;
+const ASK_STAMP: usize = 6;
+const ASK_CERTIFICATE: usize = 7;
+const UKRAINE: usize = 8;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-r", b"--root"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"certificates of authorities that you trust" },
+    Opt { names: &[b"-t", b"--time"], takes: Takes::Value(b"TIME"), check: Check::Any, required: false, repeats: false, stops: false, help: b"when it has to be good, as 2026-12-31T12:00:00Z (now)" },
+    Opt { names: &[b"-s", b"--stamped"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the file that the time stamps are for" },
+    Opt { names: &[b"-l", b"--providers"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"the CZO's list of Ukraine's providers, CAs.json, to show where the issuer answers" },
+    Opt { names: &[b"--ask-status"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"write the question whether the first certificate was taken back (OCSP) to standard output" },
+    Opt { names: &[b"--ask-stamp"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"write the question for a time stamp over FILE" },
+    Opt { names: &[b"--ask-certificate"], takes: Takes::Value(b"KEY"), check: Check::Any, required: false, repeats: false, stops: false, help: b"write the question for the certificate of the key with this identifier, 64 hexadecimal digits from keyinfo" },
+    Opt { names: &[b"-u", b"--ukraine"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"with --ask-status and --ask-stamp: hash with GOST 34.311" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"FILE", check: Check::Any, required: false, repeats: true, help: b"certificates, lists, answers, time stamps or .p7b, in PEM or DER. - is standard input. With --root, the first certificate and all time stamps are judged by the others" },
+];
+
+const COMMAND: Command = Command {
+    program: b"certinfo",
+    summary: b"Says what is in certificates, revocation lists, status answers and time stamps, and whether a certificate is good.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"certinfo --help",
+};
+
+/// A line on standard error. `detail` is something that somebody else chose.
+fn complain(what: &[u8], detail: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Text::new();
+    text.add(b"certinfo: ");
+    text.add(what);
+    text.visible(detail);
+    text.add(b"\n");
+    let _ = write_all(2, &text.bytes);
+}
+
+/// Seconds since 1970 by the real-time clock.
+fn now() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+/// Finds a certificate's way to a trusted root among the others, and what the lists and answers say about each certificate on
+/// it, from the one in question up.
+fn check<'a>(c: &Certificate<'a>, others: &[Certificate<'a>], anchors: &[Anchor<'a>], rules: &Rules, lists: &[List<'a>], answers: &[Answer<'a>], now: u64) -> Result<(Path<'a>, Vec<Status>), Fault> {
+    let path = certpath::find(c, others, anchors, rules)?;
+    let when = When { time: rules.time, now, fresh: 86400 };
+    match revocation::of_path(c, others, anchors, &path, &Evidence { lists, answers, others }, &when) {
+        Ok(all) => Ok((path, all)),
+        Err(_) => Err(Fault { reason: Reason::NoMemory, place: Place::First, anchor: None }),
+    }
+}
+
+/// The answer to whether something is good.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Verdict {
+    Yes,
+    No,
+    /// Nothing says that it is bad, but something that would say that it is good is missing.
+    Open,
+}
+
+impl Verdict {
+    /// Both: `No` counts most, and then `Open`.
+    fn and(self, other: Verdict) -> Verdict {
+        if self == Verdict::No || other == Verdict::No {
+            Verdict::No
+        } else if self == Verdict::Open || other == Verdict::Open {
+            Verdict::Open
+        } else {
+            Verdict::Yes
+        }
+    }
+
+    fn text(self) -> &'static [u8] {
+        match self {
+            Verdict::Yes => b"  yes\n",
+            Verdict::No => b"  NO\n",
+            Verdict::Open => b"  NOT KNOWN: something is missing\n",
+        }
+    }
+}
+
+/// Everything in the files.
+#[derive(Drop)]
+struct Things<'a> {
+    certificates: Vec<Certificate<'a>>,
+    lists: Vec<List<'a>>,
+    answers: Vec<Answer<'a>>,
+    stamps: Vec<Stamp<'a>>,
+    /// How many certificates can't be read, in messages that have others too.
+    unread: usize,
+}
+
+impl<'a> Things<'a> {
+    fn new() -> Things<'a> {
+        Things { certificates: Vec::new(), lists: Vec::new(), answers: Vec::new(), stamps: Vec::new(), unread: 0 }
+    }
+
+    /// Adds what one element is. If it is nothing that is known here, the reason is that of what it looks most like. A server may
+    /// have sent a reason instead of an answer, which is returned.
+    fn add(&mut self, der: &'a [u8]) -> Result<Option<&'static [u8]>, Refusal> {
+        // Each kind begins in its own way: an answer with a number, a message with an identifier, and the other two with what
+        // is signed, in which a certificate has an authority's name where a list has its first date.
+        let Some((inside, _)) = der::expect(der, der::SEQUENCE) else { return Err(Refusal::Unknown) };
+        if der::expect(inside, der::ENUMERATED).is_some() {
+            return match ocsp::read(der)? {
+                Reply::Answer(a) => {
+                    push(&mut self.answers, a)?;
+                    Ok(None)
+                }
+                Reply::Refused(why) => Ok(Some(why.text())),
+            };
+        }
+        if let Some((id, _)) = der::expect(inside, der::OBJECT_IDENTIFIER) {
+            if id == cms::DATA {
+                // A provider's answer with the certificates of a key.
+                return match cmp::read(der)? {
+                    Some(m) => {
+                        self.message(&m)?;
+                        Ok(None)
+                    }
+                    None => Ok(Some(b"the provider has no certificate for this key")),
+                };
+            }
+            let m = cms::read(der)?;
+            if m.kind == tsp::STAMP {
+                push(&mut self.stamps, tsp::read(der)?)?;
+            } else {
+                self.message(&m)?;
+            }
+            return Ok(None);
+        }
+        let why = match certificate::read(der) {
+            Ok(c) => {
+                push(&mut self.certificates, c)?;
+                return Ok(None);
+            }
+            Err(why) => why,
+        };
+        if let Ok(l) = crl::read(der) {
+            push(&mut self.lists, l)?;
+            return Ok(None);
+        }
+        // Signed documents keep answers without their status.
+        if let Ok(a) = ocsp::basic_answer(der) {
+            push(&mut self.answers, a)?;
+            return Ok(None);
+        }
+        match tsp::reply(der) {
+            Ok(tsp::Reply::Token(t)) => {
+                push(&mut self.stamps, tsp::read(t)?)?;
+                Ok(None)
+            }
+            Ok(tsp::Reply::Refused(why, _)) => Ok(Some(why.text())),
+            Err(_) => Err(why),
+        }
+    }
+
+    fn has(&self, c: &Certificate) -> bool {
+        for other in &self.certificates {
+            if other.der == c.der {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds the certificates and lists that a message carries, without those that are there already.
+    fn message(&mut self, m: &cms::Signed<'a>) -> Result<(), Refusal> {
+        let own = m.all_certificates()?;
+        for c in &own {
+            if !self.has(c) {
+                push(&mut self.certificates, *c)?;
+            }
+        }
+        // Other kinds of certificates have other tags.
+        let mut count = 0usize;
+        let mut rest = m.certificates;
+        for _ in 0..rest.len() {
+            let Some(e) = der::read(rest) else { break };
+            if e.tag == der::SEQUENCE {
+                count = count.saturating_add(1);
+            }
+            rest = e.rest;
+        }
+        self.unread = self.unread.saturating_add(count.saturating_sub(own.len()));
+        let mut rest = m.lists;
+        for _ in 0..certificate::MOST {
+            let Some(e) = der::read(rest) else { return Ok(()) };
+            if e.rest.len() > rest.len() {
+                return Ok(());
+            }
+            if let Ok(l) = crl::read(&rest[..rest.len() - e.rest.len()]) {
+                push(&mut self.lists, l)?;
+            }
+            rest = e.rest;
+        }
+        Ok(())
+    }
+
+    /// Adds what the time stamps carry, after everything else: their authority may have others above it.
+    fn unpack(&mut self) -> Result<(), Refusal> {
+        for i in 0..self.stamps.len() {
+            let Some(s) = self.stamps.get(i) else { break };
+            let m = s.signed;
+            self.message(&m)?;
+        }
+        Ok(())
+    }
+
+    fn show(&self, text: &mut Text) {
+        for i in 0..self.certificates.len() {
+            text.add(b"certificate ");
+            text.place(i);
+            text.add(b": ");
+            show::certificate(&self.certificates[i], text);
+            text.add(b"\n");
+        }
+        for i in 0..self.lists.len() {
+            text.add(b"revocation list ");
+            text.place(i);
+            text.add(b": ");
+            show::list(&self.lists[i], text);
+            text.add(b"\n");
+        }
+        for i in 0..self.answers.len() {
+            text.add(b"answer ");
+            text.place(i);
+            text.add(b": ");
+            show::answer(&self.answers[i], self.certificates.as_slice(), text);
+            text.add(b"\n");
+        }
+        for i in 0..self.stamps.len() {
+            text.add(b"time stamp ");
+            text.place(i);
+            text.add(b": ");
+            show::stamp(&self.stamps[i], text);
+            text.add(b"\n");
+        }
+        if self.unread > 0 {
+            text.add(b"certificates that can't be read, and are left out: ");
+            text.number(self.unread as u64);
+            text.add(b"\n\n");
+        }
+    }
+
+    /// A certificate by its number and by what people call its holder.
+    fn call(&self, c: &Certificate, text: &mut Text) {
+        let certificates = self.certificates.as_slice();
+        for i in 0..certificates.len() {
+            if certificates[i].der == c.der {
+                text.add(b"certificate ");
+                text.place(i);
+                text.add(b", ");
+                text.called(c.subject);
+                return;
+            }
+        }
+        // Its name alone could be one that looks like the above.
+        text.add(b"a certificate that isn't shown here, ");
+        text.called(c.subject);
+    }
+
+    /// Finds a certificate's way to a root, and whether anything on it was taken back. `is_dated` says whether the time in question
+    /// is only what the certificate's own key claims, as for a time stamp.
+    fn judge(&self, c: &Certificate<'a>, is_dated: bool, anchors: &[Anchor<'a>], rules: &Rules, now: u64, text: &mut Text) -> Verdict {
+        let others = self.certificates.as_slice();
+        let (path, all) = match check(c, others, anchors, rules, self.lists.as_slice(), self.answers.as_slice(), now) {
+            Ok(both) => both,
+            Err(fault) => {
+                text.add(b"  ");
+                match fault.place {
+                    Place::First => self.call(c, text),
+                    Place::Other(n) => match others.get(n) {
+                        Some(o) => self.call(o, text),
+                        None => {}
+                    },
+                    Place::Anchor(n) => match anchors.get(n) {
+                        Some(a) => {
+                            text.add(b"the root ");
+                            text.called(a.name);
+                        }
+                        None => {}
+                    },
+                }
+                text.add(b"\n    ");
+                if let Reason::Signature(why) = fault.reason {
+                    text.add(b"isn't signed as it should be: ");
+                    text.reason(&why);
+                } else {
+                    text.add(fault.reason.text());
+                }
+                if let Reason::Critical(id) = fault.reason {
+                    text.add(b": ");
+                    text.id(id.bytes());
+                }
+                text.add(b"\n");
+                return if fault.reason == Reason::NoIssuer { Verdict::Open } else { Verdict::No };
+            }
+        };
+        let mut verdict = Verdict::Yes;
+        for i in 0..all.len() {
+            text.add(b"  ");
+            let place = if i == 0 { None } else { path.others().get(i - 1) };
+            match place {
+                Some(n) => match others.get(*n) {
+                    Some(o) => self.call(o, text),
+                    None => {}
+                },
+                None => self.call(c, text),
+            }
+            text.add(b"\n    ");
+            text.status(&all[i], true);
+            text.add(b"\n");
+            verdict = verdict.and(match all[i] {
+                // An authority above may have signed the one below after that, with an earlier date in it.
+                Status::Good(_, Some(t)) => if (is_dated || i > 0) && !t.spares_older() {
+                    text.add(b"    so nothing shows that what it signed is from before that\n");
+                    Verdict::No
+                } else {
+                    Verdict::Yes
+                },
+                Status::Good(_, None) | Status::Exempt => Verdict::Yes,
+                Status::Revoked(_, _) => Verdict::No,
+                Status::Unknown(_) => Verdict::Open,
+            });
+        }
+        if let Some(a) = anchors.get(path.anchor()) {
+            text.add(b"  ");
+            text.called(a.name);
+            text.add(b"\n    a root that you trust\n");
+        }
+        verdict
+    }
+
+    /// Whether a stamp is over the file, and by an authority that is good.
+    fn judge_stamp(&self, s: &Stamp<'a>, stamped: Option<&[u8]>, anchors: &[Anchor<'a>], now: u64, text: &mut Text) -> Result<Verdict, Refusal> {
+        let mut verdict = Verdict::Yes;
+        if let Some(file) = stamped {
+            if s.is_of(file, &Sbox::ukraine())? {
+                text.add(b"  it is over this file\n");
+            } else {
+                text.add(b"  it is NOT over this file\n");
+                verdict = Verdict::No;
+            }
+        }
+        let by = match s.signer(self.certificates.as_slice()) {
+            Ok(by) => by,
+            Err(why) => {
+                text.add(b"  ");
+                text.add(why.text());
+                text.add(b"\n");
+                return Ok(verdict.and(if why == tsp::Fault::NoCertificate { Verdict::Open } else { Verdict::No }));
+            }
+        };
+        text.add(b"  signed by ");
+        self.call(&by, text);
+        text.add(b"\n");
+        if s.unknown.is_some() {
+            return Ok(Verdict::No);
+        }
+        if s.time > now.saturating_add(revocation::SKEW) {
+            text.add(b"  its time is still to come\n");
+            return Ok(Verdict::No);
+        }
+        if anchors.is_empty() {
+            return Ok(verdict);
+        }
+        let mut rules = Rules::at(s.time);
+        rules.purpose = Some(certificate::TIME_STAMPS);
+        Ok(self.judge(&by, true, anchors, &rules, now, text).and(verdict))
+    }
+}
+
+/// The 32 bytes that 64 hexadecimal digits are.
+fn read_id(b: &[u8]) -> Option<[u8; 32]> {
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..64usize {
+        let c = b[i];
+        let digit = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else if c >= b'A' && c <= b'F' {
+            c - b'A' + 10
+        } else {
+            return None;
+        };
+        out[i / 2] = out[i / 2] << 4 | digit;
+    }
+    Some(out)
+}
+
+/// Reads a file and splits it. False after a complaint.
+fn take(path: &[u8], out: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Ok(file) = read_input(path) else {
+        complain(b"can't read ", path);
+        return false;
+    };
+    match parts::split(&file, out) {
+        Ok(()) => true,
+        Err(why) => {
+            refuse(path, &why);
+            false
+        }
+    }
+}
+
+fn refuse(path: &[u8], why: &Refusal)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut text = Text::new();
+    text.visible(path);
+    text.add(b": ");
+    text.reason(why);
+    complain(b"", &text.bytes);
+}
+
+/// Writes a question for a server to standard output, or says why there is none.
+fn send(question: Result<Vec<u8>, Refusal>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    match question {
+        Ok(q) => if write_all(1, &q) { 0 } else { 1 },
+        Err(why) => {
+            refuse(b"the question", &why);
+            1
+        }
+    }
+}
+
+/// The question whether the first certificate was taken back. Its issuer has to be among the others or the roots, since the
+/// question has the hash of its key: `None` if it isn't.
+fn status_question(things: &Things, roots: &Things, ukraine: bool) -> Result<Option<Vec<u8>>, Refusal> {
+    let Some(c) = things.certificates.first() else { return Ok(None) };
+    let naming = if ukraine { Naming::Gost34311 } else { Naming::Sha1 };
+    for list in [things.certificates.as_slice(), roots.certificates.as_slice()] {
+        for issuer in list {
+            if certificate::name::same(issuer.subject, c.issuer) && certpath::check(c, issuer.key).is_ok() {
+                return Ok(Some(ocsp::request(c, issuer.key, naming, None)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn stamp_question(file: &[u8], ukraine: bool) -> Result<Vec<u8>, Refusal> {
+    if ukraine {
+        return tsp::request(tsp::GOST34311, &gost34311::digest(file), None, None, true);
+    }
+    tsp::request(tsp::SHA256, hashes::Hash::Sha256.digest(file).bytes(), None, None, true)
+}
+
+/// Where the issuer's services are, by the CZO's list.
+fn show_provider(list: &[u8], c: &Certificate, text: &mut Text) -> Result<(), Refusal> {
+    let mut issuer = Vec::new();
+    if let Some(p) = certificate::name::part(c.issuer, b"\x55\x04\x03") {
+        if !certificate::name::write_text(p.tag, p.value, &mut issuer) {
+            return Err(Refusal::NoMemory);
+        }
+    }
+    let Some(p) = providers::find(list, &issuer)? else {
+        text.add(b"The list of providers doesn't have the first certificate's issuer.\n\n");
+        return Ok(());
+    };
+    text.add(b"By the list of providers, the first certificate's issuer answers at:\n");
+    let services: [(providers::Service, &[u8]); 3] = [
+        (providers::Service::Ocsp, b"  whether it was taken back: "), (providers::Service::Certificates, b"  certificates of a key: "),
+        (providers::Service::TimeStamps, b"  time stamps: "),
+    ];
+    for (service, label) in services {
+        if let Some(address) = p.address(service)? {
+            text.add(label);
+            text.visible(&address);
+            text.add(b"\n");
+        }
+    }
+    text.add(b"\n");
+    Ok(())
+}
+
+/// What the user asks about.
+#[derive(Clone, Copy, Drop)]
+struct Asked {
+    /// The first certificate, which isn't only there to judge a time stamp.
+    first: bool,
+    /// The first file with certificates has some that can't be read, so that it isn't sure which one is meant.
+    unsure: bool,
+}
+
+/// Everything about the files, and the verdict on all of it. With roots it is `Yes` only if something was judged.
+fn report(things: &Things, asked: Asked, roots: &Things, has_roots: bool, time: u64, now: u64, stamped: Option<&[u8]>, list: Option<&[u8]>, text: &mut Text) -> Result<Verdict, Refusal> {
+    things.show(text);
+    if let (Some(list), Some(c)) = (list, things.certificates.first()) {
+        show_provider(list, c, text)?;
+    }
+    let mut anchors = Vec::new();
+    for c in &roots.certificates {
+        push(&mut anchors, Anchor::new(*c))?;
+    }
+    let mut good = Verdict::Yes;
+    let mut judged = !has_roots;
+    if has_roots && asked.first {
+        if let Some(c) = things.certificates.first() {
+            text.add(b"Is certificate 1 good at ");
+            text.time(time);
+            text.add(b"?\n");
+            if asked.unsure {
+                text.add(b"  the first file has others that can't be read, and you may mean one of those\n");
+                good = Verdict::Open;
+            }
+            good = good.and(things.judge(c, false, anchors.as_slice(), &Rules::at(time), now, text));
+            text.add(good.text());
+            judged = true;
+        }
+    }
+    for i in 0..things.stamps.len() {
+        text.add(b"Is time stamp ");
+        text.place(i);
+        text.add(b" good?\n");
+        let fine = things.judge_stamp(&things.stamps[i], stamped, anchors.as_slice(), now, text)?;
+        if has_roots {
+            text.add(fine.text());
+        } else if fine != Verdict::Yes {
+            text.add(fine.text());
+        } else {
+            text.add(b"  its own signature is right. Whether its signer is, shows with --root\n");
+        }
+        good = good.and(fine);
+        judged = true;
+    }
+    if !judged {
+        text.add(b"There is no certificate and no time stamp to judge.\n");
+        return Ok(Verdict::Open);
+    }
+    if stamped.is_some() && things.stamps.is_empty() {
+        text.add(b"There is no time stamp for the file that was given with --stamped.\n");
+        return Ok(good.and(Verdict::Open));
+    }
+    Ok(good)
+}
+
+/// The contents of an option's file. The outer `None` is after a complaint.
+fn optional(path: Option<&[u8]>) -> Option<Option<Vec<u8>>>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(path) = path else { return Some(None) };
+    match read_input(path) {
+        Ok(file) => Some(Some(file)),
+        Err(_) => {
+            complain(b"can't read ", path);
+            None
+        }
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let m = match args::parse(&COMMAND, given, &NoCustom) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            let _ = write_all(2, &text[..n]);
+            return 2;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return 0;
+    }
+    if let Some(path) = m.value(ASK_STAMP) {
+        let Some(Some(file)) = optional(Some(path)) else { return 1 };
+        return send(stamp_question(&file, m.has(UKRAINE)));
+    }
+    if let Some(digits) = m.value(ASK_CERTIFICATE) {
+        let Some(id) = read_id(digits) else {
+            complain(b"a key's identifier has 64 hexadecimal digits, and this isn't one: ", digits);
+            return 2;
+        };
+        return send(cmp::request(&id, &id));
+    }
+    let now = now();
+    let mut time = now;
+    if let Some(t) = m.value(TIME) {
+        let Some(t) = read_time(t) else {
+            complain(b"a time is written as 2026-12-31 or 2026-12-31T12:00:00Z, and not as ", t);
+            return 2;
+        };
+        time = t;
+    }
+    if m.positional(0).is_none() {
+        complain(b"which files? See certinfo --help", b"");
+        return 2;
+    }
+    let Some(stamped) = optional(m.value(STAMPED)) else { return 1 };
+    let Some(providers) = optional(m.value(PROVIDERS)) else { return 1 };
+
+    // The bytes of all files first: what is in them is read from there.
+    let mut parts = Vec::new();
+    let mut trusted = Vec::new();
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        let fine = match found.slot {
+            Slot::Positional(_) => take(found.value, &mut parts),
+            Slot::Option(n) => n != ROOT || take(found.value, &mut trusted),
+        };
+        if !fine {
+            return 1;
+        }
+    }
+    let mut things = Things::new();
+    let mut asked = Asked { first: false, unsure: false };
+    let mut seen = false;
+    for i in 0..parts.len() {
+        match things.add(&parts[i]) {
+            Ok(None) => {}
+            Ok(Some(said)) => {
+                complain(b"one of the files says no: ", said);
+                return 1;
+            }
+            Err(why) => {
+                refuse(b"a part of the files", &why);
+                return 1;
+            }
+        }
+        if !seen && (things.unread > 0 || !things.certificates.is_empty()) {
+            asked = Asked { first: i == 0, unsure: things.unread > 0 };
+            seen = true;
+        }
+    }
+    // Without a time stamp there is nothing else that could be meant, wherever the certificate is among the files.
+    asked.first = asked.first || things.stamps.is_empty();
+    if let Err(why) = things.unpack() {
+        refuse(b"a time stamp", &why);
+        return 1;
+    }
+    let mut roots = Things::new();
+    for part in &trusted {
+        if let Err(why) = roots.add(part) {
+            refuse(b"a part of the roots", &why);
+            return 1;
+        }
+    }
+    if m.value(ROOT).is_some() && roots.certificates.is_empty() {
+        complain(b"there is no certificate among the roots that can be read", b"");
+        return 1;
+    }
+    if m.has(ASK_STATUS) {
+        return match status_question(&things, &roots, m.has(UKRAINE)) {
+            Ok(Some(question)) => send(Ok(question)),
+            Ok(None) => {
+                complain(b"the question needs a certificate, and its issuer's among the files or the roots", b"");
+                1
+            }
+            Err(why) => send(Err(why)),
+        };
+    }
+    let stamped = match &stamped {
+        Some(file) => Some(file.as_slice()),
+        None => None,
+    };
+    let providers = match &providers {
+        Some(file) => Some(file.as_slice()),
+        None => None,
+    };
+    let mut shown = Text::new();
+    let good = report(&things, asked, &roots, m.value(ROOT).is_some(), time, now, stamped, providers, &mut shown);
+    if !write_all(1, &shown.bytes) {
+        return 1;
+    }
+    match good {
+        Ok(good) => {
+            if !shown.is_whole {
+                complain(b"out of memory", b"");
+                return 1;
+            }
+            if good == Verdict::Yes { 0 } else { 1 }
+        }
+        Err(why) => {
+            refuse(b"the check", &why);
+            1
+        }
+    }
+}
