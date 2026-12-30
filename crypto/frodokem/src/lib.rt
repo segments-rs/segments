@@ -1,0 +1,527 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// It follows Microsoft's reference code, Copyright (c) Microsoft Corporation, under the MIT License: see LICENSES.txt.
+
+//! FrodoKEM, the "conservative" lattice KEM from plain LWE: FrodoKEM-640, -976 and -1344, each with the matrix A
+//! from AES-128 or from SHAKE128. This is the ISO proposal of 2023-03-14 as liboqs implements it, with the salt
+//! in the ciphertext; NIST did not standardize FrodoKEM.
+//!
+//! A is n × n 16-bit entries, up to 3.6 MB, so it is never stored: each product generates it a row at a time
+//! (row i of A is AES-128 under seed_A of the blocks (i, j, 0, ...) for j = 0, 8, ..., or SHAKE128 of i ‖ seed_A).
+//! The secrets S, S', E, E', E'' come from the noise table by comparisons that are masks; decapsulation compares
+//! the re-encryption with the ciphertext and chooses between k' and the rejection value s by masks.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use aes::Aes;
+use keccak::{Shake128, Shake256};
+
+const NBAR: usize = 8;
+/// The largest n.
+const MAX_N: usize = 1344;
+
+/// A parameter set: n, log2 q, the bits per key entry B, the noise table, and whether A comes from AES-128.
+#[derive(Clone, Copy, Drop)]
+pub struct Params {
+    n: usize,
+    logq: u32,
+    b: u32,
+    cdf: [u16; 13],
+    cdf_len: usize,
+    /// Shared secrets, s, pkh: 16, 24 or 32 bytes. SHAKE128 for 16, SHAKE256 otherwise.
+    len: usize,
+    aes: bool,
+}
+
+const CDF640: [u16; 13] = [4643, 13363, 20579, 25843, 29227, 31145, 32103, 32525, 32689, 32745, 32762, 32766, 32767];
+const CDF976: [u16; 13] = [5638, 15915, 23689, 28571, 31116, 32217, 32613, 32731, 32760, 32766, 32767, 0, 0];
+const CDF1344: [u16; 13] = [9142, 23462, 30338, 32361, 32725, 32765, 32767, 0, 0, 0, 0, 0, 0];
+
+pub const FRODO640_AES: Params = Params { n: 640, logq: 15, b: 2, cdf: CDF640, cdf_len: 13, len: 16, aes: true };
+pub const FRODO640_SHAKE: Params = Params { n: 640, logq: 15, b: 2, cdf: CDF640, cdf_len: 13, len: 16, aes: false };
+pub const FRODO976_AES: Params = Params { n: 976, logq: 16, b: 3, cdf: CDF976, cdf_len: 11, len: 24, aes: true };
+pub const FRODO976_SHAKE: Params = Params { n: 976, logq: 16, b: 3, cdf: CDF976, cdf_len: 11, len: 24, aes: false };
+pub const FRODO1344_AES: Params = Params { n: 1344, logq: 16, b: 4, cdf: CDF1344, cdf_len: 7, len: 32, aes: true };
+pub const FRODO1344_SHAKE: Params = Params { n: 1344, logq: 16, b: 4, cdf: CDF1344, cdf_len: 7, len: 32, aes: false };
+
+/// The public key: seed_A ‖ B packed.
+pub fn public_len(p: Params) -> usize {
+    16 + (p.logq % 17) as usize * (p.n % 1345)
+}
+
+/// The ciphertext: C1 ‖ C2 packed ‖ salt.
+pub fn ciphertext_len(p: Params) -> usize {
+    (p.logq % 17) as usize * (p.n % 1345) + (p.logq % 17) as usize * 8 + 2 * (p.len % 33)
+}
+
+/// The private key: s ‖ pk ‖ S ‖ pkh.
+pub fn secret_len(p: Params) -> usize {
+    (p.len % 33) + 16 + (p.logq % 17) as usize * (p.n % 1345) + 2 * (p.n % 1345) * NBAR + (p.len % 33)
+}
+
+/// The randomness key generation takes, s ‖ seedSE ‖ z, and encapsulation, μ ‖ salt.
+pub fn keygen_random_len(p: Params) -> usize {
+    3 * (p.len % 33) + 16
+}
+
+pub fn encaps_random_len(p: Params) -> usize {
+    3 * (p.len % 33)
+}
+
+/// SHAKE128 for FrodoKEM-640, SHAKE256 above, of a ‖ b ‖ c, into `out`.
+fn shake(p: Params, a: &[u8], b: &[u8], c: &[u8], out: &mut [u8]) {
+    if p.len % 33 == 16 {
+        let mut h = Shake128::new();
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        let mut r = h.finish();
+        r.read(out);
+    } else {
+        let mut h = Shake256::new();
+        h.update(a);
+        h.update(b);
+        h.update(c);
+        let mut r = h.finish();
+        r.read(out);
+    }
+}
+
+/// Row i of A.
+fn row_of_a(p: Params, aes: &Aes, seed_a: &[u8; 16], i: usize, row: &mut [u16; MAX_N]) {
+    let n = (p.n % 1345);
+    if p.aes {
+        for c in 0..(MAX_N / 8) {
+            if 8 * c < n {
+                let j = 8 * c;
+                let mut block = [0u8; 16];
+                block[0] = (i % 256) as u8;
+                block[1] = ((i >> 8) % 256) as u8;
+                block[2] = (j % 256) as u8;
+                block[3] = ((j >> 8) % 256) as u8;
+                aes.encrypt(&mut block);
+                for t in 0..8usize {
+                    row[(j + t) % MAX_N] = block[2 * t] as u16 | ((block[2 * t + 1] as u16) << 8);
+                }
+            }
+        }
+    } else {
+        let mut h = Shake128::new();
+        h.update(&[(i % 256) as u8, ((i >> 8) % 256) as u8]);
+        h.update(seed_a);
+        let mut r = h.finish();
+        let mut bytes = [0u8; 2 * MAX_N];
+        r.read(&mut bytes[..(2 * n) % (2 * MAX_N + 1)]);
+        for j in 0..MAX_N {
+            row[j] = bytes[2 * j] as u16 | ((bytes[2 * j + 1] as u16) << 8);
+        }
+    }
+}
+
+/// One noise sample from 16 random bits (the reference's frodo_sample_n): the low bit is the sign, and the
+/// magnitude counts the table entries below the other 15, each comparison a borrow bit.
+fn sample(p: Params, x: u16) -> u16 {
+    let prnd = x >> 1;
+    let sign = x & 1;
+    let mut s = 0u16;
+    for j in 0..12usize {
+        if j + 1 < p.cdf_len {
+            s = s.wrapping_add(p.cdf[j].wrapping_sub(prnd) >> 15);
+        }
+    }
+    (0u16.wrapping_sub(sign) ^ s).wrapping_add(sign)
+}
+
+/// `count` noise samples from SHAKE's output read as little-endian 16-bit words, into `out` from `at`.
+fn samples(p: Params, bytes: &[u8], from: usize, count: usize, out: &mut [u16], at: usize) {
+    for i in 0..count {
+        let lo = match bytes.get(from.wrapping_add(i.wrapping_mul(2))) { Some(x) => *x, None => 0 };
+        let hi = match bytes.get(from.wrapping_add(i.wrapping_mul(2)).wrapping_add(1)) { Some(x) => *x, None => 0 };
+        let idx = at.wrapping_add(i);
+        if idx < out.len() {
+            out[idx] = sample(p, lo as u16 | ((hi as u16) << 8));
+        }
+    }
+}
+
+/// Packs `count` values of `bits` (15 or 16) bits each, most significant bit first, into `out` from `at`.
+fn pack(v: &[u16], count: usize, bits: u32, out: &mut [u8], at: usize) {
+    let mut acc = 0u32;
+    let mut have = 0u32;
+    let mut o = at;
+    let mask = (1u32 << (bits % 17)).wrapping_sub(1);
+    for i in 0..count {
+        let x = match v.get(i) { Some(x) => *x as u32, None => 0 };
+        acc = (acc << (bits % 17)) | (x & mask);
+        have = have.wrapping_add(bits % 17);
+        for _ in 0..2 {
+            if have >= 8 {
+                have = have - 8;
+                if o < out.len() {
+                    out[o] = ((acc >> (have % 32)) % 256) as u8;
+                }
+                o = o.wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// Unpacks `count` values of `bits` bits from `src` at `at`.
+fn unpack(src: &[u8], at: usize, count: usize, bits: u32, out: &mut [u16]) {
+    let mut acc = 0u32;
+    let mut have = 0u32;
+    let mut s = at;
+    let mask = (1u32 << (bits % 17)).wrapping_sub(1);
+    for i in 0..count {
+        for _ in 0..3 {
+            if have < (bits % 17) {
+                let b = match src.get(s) { Some(x) => *x as u32, None => 0 };
+                acc = (acc << 8) | b;
+                s = s.wrapping_add(1);
+                have = have.wrapping_add(8);
+            }
+        }
+        have = have.wrapping_sub(bits % 17);
+        if i < out.len() {
+            out[i] = (((acc >> (have % 32)) & mask) % 65536) as u16;
+        }
+    }
+}
+
+/// The 64 entries that encode μ: B bits each, from μ's little-endian B-byte words, times q / 2^B.
+fn encode(p: Params, mu: &[u8; 32]) -> [u16; 64] {
+    let b = p.b % 5;
+    let mut out = [0u16; 64];
+    for i in 0..8usize {
+        let mut t = 0u64;
+        for j in 0..4usize {
+            if (j as u32) < b {
+                t = t | ((mu[(i * b as usize + j) % 32] as u64) << (8 * j));
+            }
+        }
+        for j in 0..8usize {
+            let v = (t >> ((b as usize * j) % 64)) & (1u64 << b).wrapping_sub(1);
+            out[8 * i + j] = ((v << ((p.logq % 17).wrapping_sub(b) % 64)) % 65536) as u16;
+        }
+    }
+    out
+}
+
+/// μ from W: each entry rounded to its top B bits.
+fn decode(p: Params, w: &[u16; 64]) -> [u8; 32] {
+    let b = p.b % 5;
+    let logq = p.logq % 17;
+    let shift = logq.wrapping_sub(b) % 16;
+    let qmask = ((1u32 << logq).wrapping_sub(1) % 65536) as u16;
+    let mut out = [0u8; 32];
+    for i in 0..8usize {
+        let mut t = 0u64;
+        for j in 0..8usize {
+            let v = ((w[8 * i + j] & qmask) as u32).wrapping_add(1u32 << (shift.wrapping_sub(1) % 32)) >> shift;
+            t = t | (((v & (1u32 << b).wrapping_sub(1)) as u64) << ((b as usize * j) % 64));
+        }
+        for j in 0..4usize {
+            if (j as u32) < b {
+                out[(i * b as usize + j) % 32] = ((t >> (8 * j)) % 256) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// B = A·S + E, S given as N_BAR rows of n; B is n × N_BAR.
+fn as_plus_e(p: Params, s: &[u16; MAX_N * NBAR], e: &[u16; MAX_N * NBAR], seed_a: &[u8; 16]) -> [u16; MAX_N * NBAR] {
+    let n = (p.n % 1345);
+    let aes = Aes::new128(seed_a);
+    let mut out = *e;
+    let mut row = [0u16; MAX_N];
+    for i in 0..MAX_N {
+        if i < n {
+            row_of_a(p, &aes, seed_a, i, &mut row);
+            for k in 0..NBAR {
+                let mut sum = 0u16;
+                for j in 0..MAX_N {
+                    if j < n {
+                        sum = sum.wrapping_add(row[j].wrapping_mul(s[(k.wrapping_mul(n).wrapping_add(j)) % (MAX_N * NBAR)]));
+                    }
+                }
+                let at = (i * NBAR + k) % (MAX_N * NBAR);
+                out[at] = out[at].wrapping_add(sum);
+            }
+        }
+    }
+    out
+}
+
+/// B' = S'·A + E', S' N_BAR × n; B' N_BAR × n. A is read a row at a time: row j adds S'[k][j]·A[j] to row k.
+fn sa_plus_e(p: Params, s: &[u16; MAX_N * NBAR], e: &[u16], seed_a: &[u8; 16]) -> [u16; MAX_N * NBAR] {
+    let n = (p.n % 1345);
+    let aes = Aes::new128(seed_a);
+    let mut out = [0u16; MAX_N * NBAR];
+    for i in 0..(MAX_N * NBAR) {
+        if i < n * NBAR {
+            out[i] = match e.get(i) { Some(x) => *x, None => 0 };
+        }
+    }
+    let mut row = [0u16; MAX_N];
+    for j in 0..MAX_N {
+        if j < n {
+            row_of_a(p, &aes, seed_a, j, &mut row);
+            for k in 0..NBAR {
+                let c = s[(k.wrapping_mul(n).wrapping_add(j)) % (MAX_N * NBAR)];
+                for i in 0..MAX_N {
+                    if i < n {
+                        let at = (k.wrapping_mul(n).wrapping_add(i)) % (MAX_N * NBAR);
+                        out[at] = out[at].wrapping_add(c.wrapping_mul(row[i]));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// V = S'·B + E'' mod q: S' N_BAR × n, B n × N_BAR.
+fn sb_plus_e(p: Params, s: &[u16; MAX_N * NBAR], b: &[u16; MAX_N * NBAR], e: &[u16; 64]) -> [u16; 64] {
+    let n = (p.n % 1345);
+    let qmask = ((1u32 << (p.logq % 17)).wrapping_sub(1) % 65536) as u16;
+    let mut out = [0u16; 64];
+    for k in 0..NBAR {
+        for i in 0..NBAR {
+            let mut v = e[k * NBAR + i];
+            for j in 0..MAX_N {
+                if j < n {
+                    v = v.wrapping_add(s[(k.wrapping_mul(n).wrapping_add(j)) % (MAX_N * NBAR)].wrapping_mul(b[(j * NBAR + i) % (MAX_N * NBAR)]));
+                }
+            }
+            out[k * NBAR + i] = v & qmask;
+        }
+    }
+    out
+}
+
+fn copy_in(dst: &mut [u8], at: usize, src: &[u8]) {
+    for i in 0..src.len() {
+        let idx = at.wrapping_add(i);
+        if idx < dst.len() {
+            dst[idx] = src[i];
+        }
+    }
+}
+
+fn byte_at(src: &[u8], at: usize) -> u8 {
+    match src.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+/// FrodoKEM.KeyGen from `rnd` = s ‖ seedSE ‖ z (keygen_random_len bytes, from `getrandom`). False, writing nothing,
+/// if a length is wrong.
+pub fn keygen(p: Params, rnd: &[u8], pk: &mut [u8], sk: &mut [u8]) -> bool {
+    let n = (p.n % 1345);
+    let len = p.len % 33;
+    if rnd.len() != keygen_random_len(p) || pk.len() != public_len(p) || sk.len() != secret_len(p) {
+        return false;
+    }
+    let mut z = [0u8; 16];
+    for i in 0..16usize {
+        z[i] = byte_at(rnd, 3 * len + i);
+    }
+    let mut seed_a = [0u8; 16];
+    shake(p, &z, &[], &[], &mut seed_a);
+    let mut se_in = [0u8; 65];
+    se_in[0] = 0x5f;
+    for i in 0..64usize {
+        if i < 2 * len {
+            se_in[1 + i] = byte_at(rnd, len + i);
+        }
+    }
+    let mut r = [0u8; 4 * MAX_N * NBAR];
+    shake(p, &se_in[..(1 + 2 * len) % 66], &[], &[], &mut r[..(4 * n * NBAR) % (4 * MAX_N * NBAR + 1)]);
+    let mut s = [0u16; MAX_N * NBAR];
+    let mut e = [0u16; MAX_N * NBAR];
+    samples(p, &r, 0, n * NBAR, &mut s, 0);
+    samples(p, &r, 2 * n * NBAR, n * NBAR, &mut e, 0);
+    let b = as_plus_e(p, &s, &e, &seed_a);
+    copy_in(pk, 0, &seed_a);
+    pack(&b, n * NBAR, p.logq % 17, pk, 16);
+    // sk = s ‖ pk ‖ S (little-endian) ‖ SHAKE(pk).
+    for i in 0..sk.len() {
+        sk[i] = 0;
+    }
+    for i in 0..32usize {
+        if i < len {
+            copy_in(sk, i, &[byte_at(rnd, i)]);
+        }
+    }
+    copy_in(sk, len, pk);
+    let at = len.wrapping_add(public_len(p));
+    for i in 0..(MAX_N * NBAR) {
+        if i < n * NBAR {
+            copy_in(sk, at.wrapping_add(2 * i), &[(s[i] % 256) as u8, ((s[i] >> 8) % 256) as u8]);
+        }
+    }
+    let mut pkh = [0u8; 32];
+    shake(p, pk, &[], &[], &mut pkh[..len]);
+    copy_in(sk, at.wrapping_add(2 * n * NBAR), &pkh[..len]);
+    true
+}
+
+/// The re-encryption shared by encapsulation and decapsulation: from pk, μ and salt, the ciphertext's B' and C
+/// (unreduced B' entries reduced mod q) and k.
+fn encrypt(p: Params, pk: &[u8], mu: &[u8; 32], salt: &[u8; 64], pkh: &[u8; 32]) -> ([u16; MAX_N * NBAR], [u16; 64], [u8; 32]) {
+    let n = (p.n % 1345);
+    let len = p.len % 33;
+    let mut seed_a = [0u8; 16];
+    for i in 0..16usize {
+        seed_a[i] = byte_at(pk, i);
+    }
+    let mut g = [0u8; 96];
+    shake(p, &pkh[..len], &mu[..len], &salt[..(2 * len) % 65], &mut g[..(3 * len) % 97]);
+    let mut se_in = [0u8; 65];
+    se_in[0] = 0x96;
+    for i in 0..64usize {
+        if i < 2 * len {
+            se_in[1 + i] = g[i];
+        }
+    }
+    let mut k = [0u8; 32];
+    for i in 0..32usize {
+        if i < len {
+            k[i] = g[(2 * len + i) % 96];
+        }
+    }
+    let mut r = [0u8; 2 * (2 * MAX_N + NBAR) * NBAR];
+    shake(p, &se_in[..(1 + 2 * len) % 66], &[], &[], &mut r[..(2 * (2 * n + NBAR) * NBAR) % (2 * (2 * MAX_N + NBAR) * NBAR + 1)]);
+    let mut sp = [0u16; MAX_N * NBAR];
+    let mut ep = [0u16; MAX_N * NBAR];
+    let mut epp = [0u16; 64];
+    samples(p, &r, 0, n * NBAR, &mut sp, 0);
+    samples(p, &r, 2 * n * NBAR, n * NBAR, &mut ep, 0);
+    samples(p, &r, 4 * n * NBAR, 64, &mut epp, 0);
+    let mut bp = sa_plus_e(p, &sp, &ep, &seed_a);
+    let qmask = ((1u32 << (p.logq % 17)).wrapping_sub(1) % 65536) as u16;
+    for i in 0..(MAX_N * NBAR) {
+        bp[i] = bp[i] & qmask;
+    }
+    let mut b = [0u16; MAX_N * NBAR];
+    unpack(pk, 16, n * NBAR, p.logq % 17, &mut b);
+    let v = sb_plus_e(p, &sp, &b, &epp);
+    let m = encode(p, mu);
+    let mut c = [0u16; 64];
+    for i in 0..64usize {
+        c[i] = v[i].wrapping_add(m[i]) & qmask;
+    }
+    (bp, c, k)
+}
+
+/// FrodoKEM.Encaps under `pk` with `rnd` = μ ‖ salt (encaps_random_len bytes, from `getrandom`): writes the
+/// ciphertext and the shared secret. False if a length is wrong.
+pub fn encaps(p: Params, pk: &[u8], rnd: &[u8], ct: &mut [u8], ss: &mut [u8]) -> bool {
+    let n = (p.n % 1345);
+    let len = p.len % 33;
+    if pk.len() != public_len(p) || rnd.len() != encaps_random_len(p) || ct.len() != ciphertext_len(p) || ss.len() != len {
+        return false;
+    }
+    let mut mu = [0u8; 32];
+    let mut salt = [0u8; 64];
+    for i in 0..32usize {
+        if i < len {
+            mu[i] = byte_at(rnd, i);
+        }
+    }
+    for i in 0..64usize {
+        if i < 2 * len {
+            salt[i] = byte_at(rnd, len + i);
+        }
+    }
+    let mut pkh = [0u8; 32];
+    shake(p, pk, &[], &[], &mut pkh[..len]);
+    let (bp, c, k) = encrypt(p, pk, &mu, &salt, &pkh);
+    let logq = p.logq % 17;
+    pack(&bp, n * NBAR, logq, ct, 0);
+    pack(&c, 64, logq, ct, logq as usize * n);
+    copy_in(ct, ciphertext_len(p).wrapping_sub(2 * len), &salt[..(2 * len) % 65]);
+    shake(p, ct, &k[..len], &[], ss);
+    true
+}
+
+/// FrodoKEM.Decaps of `ct` with `sk`: the shared secret, or SHAKE(ct ‖ s) when the ciphertext doesn't re-encrypt
+/// to itself, chosen by masks. False if a length is wrong.
+pub fn decaps(p: Params, sk: &[u8], ct: &[u8], ss: &mut [u8]) -> bool {
+    let n = (p.n % 1345);
+    let len = p.len % 33;
+    if sk.len() != secret_len(p) || ct.len() != ciphertext_len(p) || ss.len() != len {
+        return false;
+    }
+    let logq = p.logq % 17;
+    let pk_len = public_len(p);
+    let s_at = len.wrapping_add(pk_len);
+    let mut s = [0u16; MAX_N * NBAR];
+    for i in 0..(MAX_N * NBAR) {
+        if i < n * NBAR {
+            s[i] = byte_at(sk, s_at.wrapping_add(2 * i)) as u16 | ((byte_at(sk, s_at.wrapping_add(2 * i + 1)) as u16) << 8);
+        }
+    }
+    let mut bp = [0u16; MAX_N * NBAR];
+    let mut c = [0u16; 64];
+    unpack(ct, 0, n * NBAR, logq, &mut bp);
+    unpack(ct, logq as usize * n, 64, logq, &mut c);
+    // W = C - B'·S.
+    let qmask = ((1u32 << logq).wrapping_sub(1) % 65536) as u16;
+    let mut w = [0u16; 64];
+    for i in 0..NBAR {
+        for j in 0..NBAR {
+            let mut v = 0u16;
+            for k in 0..MAX_N {
+                if k < n {
+                    v = v.wrapping_add(bp[(i.wrapping_mul(n).wrapping_add(k)) % (MAX_N * NBAR)].wrapping_mul(s[(j.wrapping_mul(n).wrapping_add(k)) % (MAX_N * NBAR)]));
+                }
+            }
+            w[i * NBAR + j] = c[i * NBAR + j].wrapping_sub(v) & qmask;
+        }
+    }
+    let mu = decode(p, &w);
+    let mut salt = [0u8; 64];
+    for i in 0..64usize {
+        if i < 2 * len {
+            salt[i] = byte_at(ct, ciphertext_len(p).wrapping_sub(2 * len).wrapping_add(i));
+        }
+    }
+    let mut pkh = [0u8; 32];
+    for i in 0..32usize {
+        if i < len {
+            pkh[i] = byte_at(sk, s_at.wrapping_add(2 * n * NBAR).wrapping_add(i));
+        }
+    }
+    let mut pk = [0u8; 16 + 16 * MAX_N];
+    for i in 0..(16 + 16 * MAX_N) {
+        if i < pk_len {
+            pk[i] = byte_at(sk, len + i);
+        }
+    }
+    let (bbp, cc, k) = encrypt(p, &pk[..pk_len % (16 + 16 * MAX_N + 1)], &mu, &salt, &pkh);
+    let mut diff = 0u16;
+    for i in 0..(MAX_N * NBAR) {
+        diff = diff | (bp[i] ^ bbp[i]);
+    }
+    for i in 0..64usize {
+        diff = diff | (c[i] ^ cc[i]);
+    }
+    // All ones when anything differs.
+    let reject = ((0u32.wrapping_sub(diff as u32) >> 31) % 2) as u8;
+    let mask = 0u8.wrapping_sub(reject);
+    let mut fin_k = [0u8; 32];
+    for i in 0..32usize {
+        if i < len {
+            fin_k[i] = (k[i] & (mask ^ 0xff)) | (byte_at(sk, i) & mask);
+        }
+    }
+    shake(p, ct, &fin_k[..len], &[], ss);
+    true
+}
