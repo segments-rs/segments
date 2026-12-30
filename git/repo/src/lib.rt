@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Files in a git repository, by their paths: read from a commit, and changed, which makes a new commit.
+//!
+//! [`Objects`] holds what you have of a repository: packs, and objects one by one. Nothing here opens a file or a connection. If an
+//! object is needed that isn't there, the answer is [`Stop::Need`] with its id: get it, from `.git/objects` or from a server, give it
+//! with [`Objects::give`], and ask again. So the same code reads a repository on a disk, and one of which a server sent a part.
+//!
+//! ```
+//! let top = objects.top(&commit)?;                              // the commit's folder
+//! let found = objects.find(&top, b"docs/index.md")?;            // its mode and id
+//! let object = objects.get(&found.id)?;
+//!
+//! let blob = objects.add(Kind::Blob, new_text)?;
+//! let new = objects.change(Some(&top), b"docs/index.md", Some((Mode::File, blob)))?;
+//! let commit = objects.commit(&new_top, &[commit], &me, &me, b"Better words\n")?;
+//! let pack = objects.pack()?;                                   // what is new, to push or to keep
+//! ```
+//!
+//! What `get` gives is proved to have the id that you asked for, whoever sent the objects.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+
+use git_object::commit::{self, Person};
+use git_object::tree::{self, Entry, Mode};
+use git_object::{Hash, Id, Kind, tag};
+use git_store::build::{self, New};
+use git_store::pack::Pack;
+use git_store::Object;
+
+/// How many tags may lead to each other before there is something else.
+const TAGS: usize = 16;
+
+/// Why there is no answer.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Stop {
+    /// This object isn't here. Give it, and ask again.
+    Need(Id),
+    /// There is nothing at this path.
+    NotThere,
+    /// The path leads through something that is no folder, or has a part that no folder may have: nothing, `.`, `..` or `.git`.
+    BadPath,
+    /// An object isn't what it should be, or damaged.
+    Invalid,
+    /// An object has more bytes than you allowed.
+    TooLong,
+    NoMemory,
+    /// An object looks like part of a collision attack on SHA-1: it was made to have the id of another object.
+    Attacked,
+}
+
+/// What stands at a path.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Found {
+    pub mode: Mode,
+    pub id: Id,
+}
+
+#[derive(Drop)]
+struct Files {
+    pack: Vec<u8>,
+    index: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct Own {
+    id: Id,
+    object: Object,
+    /// Whether it was made here, and not given.
+    is_new: bool,
+}
+
+/// What is here of a repository.
+#[derive(Drop)]
+pub struct Objects {
+    hash: Hash,
+    most: usize,
+    packs: Vec<Files>,
+    own: Vec<Own>,
+}
+
+fn stop(error: git_store::Error) -> Stop {
+    match error {
+        git_store::Error::TooLong => Stop::TooLong,
+        git_store::Error::NoMemory => Stop::NoMemory,
+        git_store::Error::Attacked => Stop::Attacked,
+        _ => Stop::Invalid,
+    }
+}
+
+/// Why an object has no id.
+fn no_id(hash: Hash, object: &Object) -> Stop {
+    if git_object::is_attacked(hash, object.kind, &object.data) { Stop::Attacked } else { Stop::NoMemory }
+}
+
+fn no(error: git_object::Error) -> Stop {
+    match error {
+        git_object::Error::NoMemory => Stop::NoMemory,
+        _ => Stop::Invalid,
+    }
+}
+
+fn copy(bytes: &[u8]) -> Result<Vec<u8>, Stop>
+    ensures { (it : _) → result ≡ Ok it → it ≡ bytes.now }
+{
+    let mut out = Vec::new();
+    if out.try_extend_from_copies(bytes).is_ok() { Ok(out) } else { Err(Stop::NoMemory) }
+}
+
+fn push<T: Drop>(list: &mut Vec<T>, item: T) -> Result<(), Stop> {
+    if list.try_reserve(1).is_ok() && list.push_within_capacity(item).is_ok() { Ok(()) } else { Err(Stop::NoMemory) }
+}
+
+/// The first part of a path, and the others if there are any.
+fn first_part(path: &[u8]) -> (&[u8], Option<&[u8]>)
+    ensures { (rest : _) → result.1 ≡ Some rest → length rest.now < length path.now }
+{
+    for i in 0..path.len() {
+        if path[i] == b'/' {
+            return (path.split_at(i).0, Some(path.split_at(i + 1).1));
+        }
+    }
+    (path, None)
+}
+
+impl Objects {
+    /// None yet. No object may have more than `most` bytes.
+    pub fn new(hash: Hash, most: usize) -> Objects {
+        Objects { hash, most, packs: Vec::new(), own: Vec::new() }
+    }
+
+    /// Which hash the repository uses.
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+
+    /// Adds a pack that has an index, as on a disk. This reads little of them. `Invalid` if they don't belong together.
+    pub fn add_pack(&mut self, pack: Vec<u8>, index: Vec<u8>) -> Result<(), Stop> {
+        if let Err(e) = Pack::open(&pack, &index, self.hash) {
+            return Err(stop(e));
+        }
+        push(&mut self.packs, Files { pack, index })
+    }
+
+    /// Adds a pack without an index, as a server sends it, and gives its index. Every object in it is looked at.
+    pub fn add_sent(&mut self, pack: Vec<u8>) -> Result<Vec<u8>, Stop> {
+        let index = match build::index(&pack, self.hash, self.most) {
+            Ok(index) => index,
+            Err(e) => return Err(stop(e)),
+        };
+        let own = copy(&index)?;
+        push(&mut self.packs, Files { pack, index })?;
+        Ok(own)
+    }
+
+    /// Adds an object that was asked for with `Need`. `Invalid` if it is another one.
+    pub fn give(&mut self, id: &Id, object: Object) -> Result<(), Stop> {
+        match git_object::id(self.hash, object.kind, &object.data) {
+            Some(own) if own == *id => push(&mut self.own, Own { id: own, object, is_new: false }),
+            Some(_) => Err(Stop::Invalid),
+            None => Err(no_id(self.hash, &object)),
+        }
+    }
+
+    /// Makes an object, and gives its id.
+    pub fn add(&mut self, kind: Kind, data: Vec<u8>) -> Result<Id, Stop> {
+        let Some(id) = git_object::id(self.hash, kind, &data) else {
+            return Err(if git_object::is_attacked(self.hash, kind, &data) { Stop::Attacked } else { Stop::NoMemory });
+        };
+        for own in &self.own {
+            if own.id == id {
+                return Ok(id);
+            }
+        }
+        push(&mut self.own, Own { id, object: Object { kind, data }, is_new: true })?;
+        Ok(id)
+    }
+
+    /// The object with this id.
+    pub fn get(&self, id: &Id) -> Result<Object, Stop>
+        ensures { (it : _) → result ≡ Ok it → specs.has_id id.now it }
+    {
+        for own in &self.own {
+            if own.id == *id {
+                let data = copy(&own.object.data)?;
+                return self.checked(id, Object { kind: own.object.kind, data });
+            }
+        }
+        for files in &self.packs {
+            let pack = match Pack::open(&files.pack, &files.index, self.hash) {
+                Ok(pack) => pack,
+                Err(e) => return Err(stop(e)),
+            };
+            match pack.read(id, self.most) {
+                Ok(Some(object)) => return Ok(object),
+                Ok(None) => {}
+                Err(e) => return Err(stop(e)),
+            }
+        }
+        Err(Stop::Need(*id))
+    }
+
+    fn checked(&self, id: &Id, object: Object) -> Result<Object, Stop>
+        ensures { (it : _) → result ≡ Ok it → specs.has_id id.now it }
+    {
+        match git_object::id(id.hash(), object.kind, &object.data) {
+            Some(own) => if own == *id { Ok(object) } else { Err(Stop::Invalid) },
+            None => Err(no_id(id.hash(), &object)),
+        }
+    }
+
+    /// The object, which has to be of this kind.
+    fn of(&self, id: &Id, kind: Kind) -> Result<Vec<u8>, Stop> {
+        let object = self.get(id)?;
+        if object.kind == kind { Ok(object.data) } else { Err(Stop::Invalid) }
+    }
+
+    /// The commit that a commit or a tag stands for.
+    pub fn commit_of(&self, id: &Id) -> Result<Id, Stop> {
+        let mut at = *id;
+        for _ in 0..TAGS {
+            let object = self.get(&at)?;
+            match object.kind {
+                Kind::Commit => return Ok(at),
+                Kind::Tag => match tag::read(&object.data, self.hash) {
+                    Ok(tag) => at = tag.object,
+                    Err(e) => return Err(no(e)),
+                },
+                _ => return Err(Stop::Invalid),
+            }
+        }
+        Err(Stop::Invalid)
+    }
+
+    /// The folder at the top of a commit, or of the commit that a tag stands for.
+    pub fn top(&self, id: &Id) -> Result<Id, Stop> {
+        let data = self.of(&self.commit_of(id)?, Kind::Commit)?;
+        match commit::read(&data, self.hash) {
+            Ok(commit) => Ok(commit.tree),
+            Err(e) => Err(no(e)),
+        }
+    }
+
+    /// What stands at this path below the folder `top`: a file, a link, a folder or another repository's commit. An empty path is the
+    /// folder itself, and a slash at the end doesn't count. Links are not followed.
+    pub fn find(&self, top: &Id, path: &[u8]) -> Result<Found, Stop> {
+        let mut left = path.strip_suffix(b"/").unwrap_or(path);
+        let mut at = Found { mode: Mode::Folder, id: *top };
+        for _ in 0..path.len() {
+            if at.mode != Mode::Folder {
+                return Err(Stop::BadPath);
+            }
+            let (name, rest) = first_part(left);
+            if !tree::is_safe(name) {
+                return Err(Stop::BadPath);
+            }
+            let data = self.of(&at.id, Kind::Tree)?;
+            at = match tree::find(&data, self.hash, name) {
+                Ok(Some(entry)) => Found { mode: entry.mode, id: entry.id },
+                Ok(None) => return Err(Stop::NotThere),
+                Err(e) => return Err(no(e)),
+            };
+            let Some(rest) = rest else { return Ok(at) };
+            left = rest;
+        }
+        if left.is_empty() { Ok(at) } else { Err(Stop::BadPath) }
+    }
+
+    /// Puts something at this path below the folder `top`, or takes away what is there, and gives the new folder. Folders on the way are
+    /// made if they aren't there. Those that nothing is left in go, since git has no empty ones: None if nothing at all is left.
+    ///
+    /// Nothing changes if the answer is an error, so ask again after a `Need`.
+    pub fn change(&mut self, top: Option<&Id>, path: &[u8], new: Option<(Mode, Id)>) -> Result<Option<Id>, Stop> {
+        let (name, rest) = first_part(path);
+        if !tree::is_safe(name) {
+            return Err(Stop::BadPath);
+        }
+        let data = match top {
+            Some(id) => self.of(id, Kind::Tree)?,
+            None => Vec::new(),
+        };
+        let old = match tree::find(&data, self.hash, name) {
+            Ok(Some(entry)) => Some(Found { mode: entry.mode, id: entry.id }),
+            Ok(None) => None,
+            Err(e) => return Err(no(e)),
+        };
+        if old.is_none() && new.is_none() {
+            return Err(Stop::NotThere);
+        }
+        let new = match rest {
+            None => new,
+            Some(rest) => {
+                let below = match old {
+                    Some(Found { mode: Mode::Folder, id }) => Some(id),
+                    Some(_) => return Err(Stop::BadPath),
+                    None => None,
+                };
+                match self.change(below.as_ref(), rest, new)? {
+                    Some(id) => Some((Mode::Folder, id)),
+                    None => None,
+                }
+            }
+        };
+        let made = match new {
+            Some((mode, id)) => tree::put(&data, self.hash, &Entry { mode, name, id }),
+            None => tree::remove(&data, self.hash, name),
+        };
+        match made {
+            Ok(made) => if made.is_empty() { Ok(None) } else { Ok(Some(self.add(Kind::Tree, made)?)) },
+            Err(e) => Err(no(e)),
+        }
+    }
+
+    /// Makes a commit of this folder, and gives its id. `Invalid` if a name or an email has a line end or one of `<>` in it.
+    pub fn commit(&mut self, top: &Id, parents: &[Id], author: &Person, committer: &Person, message: &[u8]) -> Result<Id, Stop> {
+        match commit::write(top, parents, author, committer, message) {
+            Ok(data) => self.add(Kind::Commit, data),
+            Err(e) => Err(no(e)),
+        }
+    }
+
+    /// The objects that were made here, one after the other: the `i`th, until there is none.
+    pub fn new_one(&self, i: usize) -> Option<(&Id, &Object)> {
+        let mut left = i;
+        for own in &self.own {
+            if own.is_new {
+                if left == 0 {
+                    return Some((&own.id, &own.object));
+                }
+                left -= 1;
+            }
+        }
+        None
+    }
+
+    /// Forgets the objects that were given one by one, to save memory. They have to be given again if they are needed. Those that were made
+    /// here stay, until `settle`.
+    pub fn forget(&mut self) {
+        let mut i = self.own.len();
+        for _ in 0..self.own.len() {
+            i = i.saturating_sub(1);
+            let is_given = match self.own.get(i) {
+                Some(own) => !own.is_new,
+                None => false,
+            };
+            if is_given && i < self.own.len() {
+                let _ = self.own.swap_remove(i);
+            }
+        }
+    }
+
+    /// Counts the objects that were made here as old ones, once they are kept or pushed.
+    pub fn settle(&mut self) {
+        for own in &mut self.own {
+            own.is_new = false;
+        }
+    }
+
+    /// A pack of the objects that were made here, for a push. None if there is no memory for it.
+    pub fn pack(&self) -> Option<Vec<u8>> {
+        let mut new = Vec::new();
+        for own in &self.own {
+            if own.is_new && push(&mut new, New { kind: own.object.kind, data: &own.object.data }).is_err() {
+                return None;
+            }
+        }
+        build::pack(&new, self.hash, 6)
+    }
+}
