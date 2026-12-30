@@ -1,0 +1,1004 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Asks https: URLs, and sends DNS queries, from a program: the host's address by DNS, TLS 1.3 with the server's chain checked
+//! to one of the roots that the program gives, and a request over HTTP/1.1, whose response is given piece by piece as it
+//! arrives.
+//!
+//! ```
+//! let mut transfer = get(b"https://segments.rs/", &roots, b"my-program/1.0")?;
+//! loop {
+//!     match transfer.next() {
+//!         Piece::Head => {}                                 // transfer.status() and transfer.header(name) are known
+//!         Piece::Bytes(from, to) => put(transfer.bytes(from, to)),
+//!         Piece::End => break,
+//!         Piece::Failed(why) => return Err(why),
+//!     }
+//! }
+//! transfer.close();
+//! ```
+//!
+//! Redirects of a GET or HEAD are followed by the rules of `client_policy`, so never away from https. `ask` sends any DNS
+//! query, over UDP and then over TCP if the answer needs it. If something fails, one line that starts with `https:` says why
+//! on standard error, and the result is an `Outcome`.
+//!
+//! What it doesn't do: IPv6, ports other than 443, TLS 1.2, HTTP/2, and a second request over the same connection.
+//!
+//! Each function that does IO keeps within `specs.allowed`, and each of its calls to `specs.Keeps`: it opens no file to
+//! write, and connects only to port 53 or 443.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use client_dns::{judge, Reply};
+use client_input::{chunk, finish, last_chunk, put_field, start, Body, Field, Message, Secret};
+use client_output::Outcome;
+use client_policy::{Stop, Trail};
+use client_url::{parse, same, Host, Url};
+use dns::{answers, query, A};
+use http_reader::{Reader, Step as Found};
+use tls_client::{Client, Step, OUT_MOST, PLAIN, RANDOM_LEN, RECORD_MOST};
+
+#[cfg(test)]
+mod tests;
+
+const AT_FDCWD: u32 = 4294967196;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// Linux's answers when a socket's time limit is over: EAGAIN, and EINPROGRESS from connect.
+const EAGAIN: isize = -11;
+const EINPROGRESS: isize = -115;
+/// Linux's answer if the program was stopped and went on, as by Ctrl-Z and `fg`, while it waited for a socket that has a
+/// time limit. Nothing is lost then, and the call has to be made again.
+const EINTR: isize = -4;
+/// The most of a body that one chunk takes, so that a chunk fits into one TLS record.
+const CHUNK: usize = 16368;
+/// The longest URL asked for.
+const URL_MOST: usize = 8192;
+/// The longest request line and header fields sent.
+const HEAD_MOST: usize = 32768;
+/// The longest DNS query sent, and the longest answer to one for a host's address.
+pub const QUERY_MOST: usize = 512;
+const HOST_ANSWER_MOST: usize = 8192;
+/// How many messages may come that don't answer a query, before it is given up.
+const DATAGRAMS: u8 = 32;
+const NO_SERVER: &[u8] = b"https: no IPv4 nameserver in /etc/resolv.conf\n";
+/// The most redirects followed: as many as browsers do.
+const REDIRECTS: u8 = 20;
+
+fn say(message: &[u8])
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    sys::write(2, message);
+}
+
+/// The first IPv4 `nameserver` in resolv.conf text.
+fn nameserver(text: &[u8]) -> Option<[u8; 4]>
+{
+    let key = b"nameserver";
+    let mut line_start = 0;
+    for i in 0..text.len() + 1 {
+        if i == text.len() || text[i] == b'\n' {
+            if line_start <= i && i - line_start > key.len() {
+                let mut ok = true;
+                for k in 0..key.len() {
+                    if text[line_start + k] != key[k] {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    if let Some(a) = ipv4(&text[line_start + key.len()..i]) {
+                        return Some(a);
+                    }
+                }
+            }
+            line_start = i + 1;
+        }
+    }
+    None
+}
+
+/// A dotted IPv4 address after spaces or tabs, with nothing after it but spaces or tabs.
+fn ipv4(field: &[u8]) -> Option<[u8; 4]>
+{
+    let mut out = [0u8; 4];
+    let mut part: usize = 0;
+    let mut value: usize = 0;
+    let mut digits: usize = 0;
+    let mut started = false;
+    let mut ended = false;
+    for i in 0..field.len() {
+        let c = field[i];
+        if c == b' ' || c == b'\t' {
+            if started {
+                ended = true;
+            }
+        } else if ended {
+            return None;
+        } else if c >= b'0' && c <= b'9' {
+            started = true;
+            if digits >= 3 || value > 255 {
+                return None;
+            }
+            value = value * 10 + (c - b'0') as usize;
+            digits += 1;
+        } else if c == b'.' && digits > 0 && part < 3 && value <= 255 {
+            out[part] = value as u8;
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else {
+            return None;
+        }
+    }
+    if part != 3 || digits == 0 || value > 255 {
+        return None;
+    }
+    out[3] = value as u8;
+    Some(out)
+}
+
+/// Opens the file where the system keeps the root certificates that it trusts, wherever that is; negative if nowhere.
+fn open_bundle() -> isize
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let debian = sys::openat2(AT_FDCWD, b"/etc/ssl/certs/ca-certificates.crt\0".as_slice(), &how, 24);
+    if debian >= 0 {
+        return debian;
+    }
+    let fedora = sys::openat2(AT_FDCWD, b"/etc/pki/tls/certs/ca-bundle.crt\0".as_slice(), &how, 24);
+    if fedora >= 0 {
+        return fedora;
+    }
+    sys::openat2(AT_FDCWD, b"/etc/ssl/cert.pem\0".as_slice(), &how, 24)
+}
+
+/// The system's root certificates, in PEM, into `text`: how many bytes. None if there are none, or more than `text` holds.
+pub fn bundle(text: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let fd = open_bundle();
+    if fd < 0 || fd > 0x7fff_ffff {
+        return None;
+    }
+    let fd = fd as u32;
+    let mut got = 0;
+    let mut whole = false;
+    'reading: while got < text.len() {
+        let n = sys::pread64(fd, &mut text[got..], got);
+        if n <= 0 || n as usize > text.len() - got {
+            whole = n == 0;
+            break 'reading;
+        }
+        got += n as usize;
+    }
+    unsafe {
+        sys::close(fd);
+    }
+    if whole { Some(got) } else { None }
+}
+
+/// The root certificates in a PEM file's text, in DER, one after another. Whatever else is in it is left out.
+pub fn roots(text: &[u8], out: &mut Vec<u8>) -> bool {
+    let mut rest = text;
+    for _ in 0..4096 {
+        match pem::next(rest) {
+            pem::Next::Block(block) => {
+                if block.label == b"CERTIFICATE" && pem::decode(block.body, out).is_err() {
+                    return false;
+                }
+                rest = block.rest;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// The system's DNS server: the first one in /etc/resolv.conf with an IPv4 address.
+pub fn resolver() -> Result<[u8; 4], Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    // struct open_how: O_RDONLY | O_NOCTTY | O_CLOEXEC.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let fd = sys::openat2(AT_FDCWD, b"/etc/resolv.conf\0".as_slice(), &how, 24);
+    if fd < 0 || fd > 0x7fff_ffff {
+        say(NO_SERVER);
+        return Err(Outcome::Resolve);
+    }
+    let fd = fd as u32;
+    let mut text = [0u8; 4096];
+    let n = sys::pread64(fd, &mut text, 0);
+    unsafe {
+        sys::close(fd);
+    }
+    if n <= 0 || n as usize > text.len() {
+        say(NO_SERVER);
+        return Err(Outcome::Resolve);
+    }
+    match nameserver(&text[..n as usize]) {
+        Some(server) => Ok(server),
+        None => {
+            say(NO_SERVER);
+            Err(Outcome::Resolve)
+        }
+    }
+}
+
+/// What to connect to: a web server over TCP, or a DNS server.
+#[derive(Clone, Copy, Drop)]
+enum To {
+    Web,
+    Dns,
+    DnsStream,
+}
+
+/// A socket connected to an IPv4 address: over TCP to port 443 or 53, or over UDP to port 53, with a time limit of 10
+/// seconds, or 5 for DNS. The ports are fixed here, and the trace claim proves no other is ever used.
+fn connected(to: To, address: &[u8; 4]) -> Result<u32, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = if matches!(to, To::Dns) { sys::socket(2, 0x80002, 17) } else { sys::socket(2, 0x80001, 6) };
+    if fd < 0 || fd > 0x7fff_ffff {
+        return Err(Outcome::Connect);
+    }
+    let fd = fd as u32;
+    let timeout = [if matches!(to, To::Web) { 10u8 } else { 5 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(fd, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    sys::setsockopt_rcvtimeo(fd, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    // struct sockaddr_in: AF_INET, the port big-endian (443 = 0x01bb, 53 = 0x0035), the address.
+    let done = if matches!(to, To::Web) {
+        let sockaddr = [2u8, 0, 0x01, 0xbb, address[0], address[1], address[2], address[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        loop {
+            let done = sys::connect(fd, Some(&sockaddr), 16);
+            // The next call waits for the same connection.
+            if done != EINTR {
+                break done;
+            }
+        }
+    } else {
+        let sockaddr = [2u8, 0, 0x00, 0x35, address[0], address[1], address[2], address[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        loop {
+            let done = sys::connect(fd, Some(&sockaddr), 16);
+            if done != EINTR {
+                break done;
+            }
+        }
+    };
+    if done != 0 {
+        unsafe {
+            sys::close(fd);
+        }
+        return Err(if done == EINPROGRESS || done == EAGAIN { Outcome::Timeout } else { Outcome::Connect });
+    }
+    Ok(fd)
+}
+
+/// Asks a DNS server over a connected UDP socket, and puts its answer into `out`. Messages that don't answer the query are
+/// passed over. True if the answer is cut short.
+fn over_udp(fd: u32, query: &[u8], out: &mut [u8]) -> Result<(usize, bool), Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if sys::write(fd, query) != query.len() as isize {
+        return Err(Outcome::Connect);
+    }
+    for _ in 0..DATAGRAMS {
+        let got = loop {
+            let got = sys::read(fd, out);
+            if got != EINTR {
+                break got;
+            }
+        };
+        if got < 0 || got as usize > out.len() {
+            // No server is there, says the machine, or nothing says anything.
+            return Err(if got == EAGAIN { Outcome::Timeout } else { Outcome::Connect });
+        }
+        let Some(message) = out.get(..got as usize) else { return Err(Outcome::Malformed) };
+        match judge(query, message) {
+            Reply::Whole => return Ok((got as usize, false)),
+            Reply::Cut => return Ok((got as usize, true)),
+            Reply::Other => {}
+        }
+    }
+    Err(Outcome::Malformed)
+}
+
+/// Asks a DNS server over a connected TCP socket (RFC 1035 section 4.2.2).
+fn over_tcp(fd: u32, query: &[u8], out: &mut [u8]) -> Result<usize, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // The length and the message go out together, since some servers take one packet for the whole.
+    let mut framed = [0u8; 2 + QUERY_MOST];
+    let Some(place) = framed.get_mut(2..) else { return Err(Outcome::Usage) };
+    let Some(place) = place.get_mut(..query.len()) else { return Err(Outcome::Usage) };
+    place.copy_from_slice(query);
+    framed[0] = (query.len() / 256 % 256) as u8;
+    framed[1] = (query.len() % 256) as u8;
+    let Some(framed) = framed.get(..query.len().saturating_add(2)) else { return Err(Outcome::Usage) };
+    if !write_all(fd, framed) {
+        return Err(Outcome::Lost);
+    }
+    let mut length = [0u8; 2];
+    read_exact(fd, &mut length)?;
+    let n = (length[0] as usize) * 256 + length[1] as usize;
+    let Some(place) = out.get_mut(..n) else { return Err(Outcome::Malformed) };
+    read_exact(fd, place)?;
+    let Some(message) = out.get(..n) else { return Err(Outcome::Malformed) };
+    match judge(query, message) {
+        Reply::Other => Err(Outcome::Malformed),
+        _ => Ok(n),
+    }
+}
+
+/// Asks the DNS server at `server` a query of at most `QUERY_MOST` bytes, and gives the answer's length in `out`. It goes
+/// over UDP, twice if nothing comes for 5 seconds, and then over TCP if the answer didn't fit.
+pub fn ask(server: &[u8; 4], query: &[u8], out: &mut [u8]) -> Result<usize, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let fd = connected(To::Dns, server)?;
+    let mut came = over_udp(fd, query, out);
+    if matches!(came, Err(Outcome::Timeout)) {
+        came = over_udp(fd, query, out);
+    }
+    drop_socket(fd);
+    let (n, cut) = came?;
+    if !cut {
+        return Ok(n);
+    }
+    let fd = connected(To::DnsStream, server)?;
+    let came = over_tcp(fd, query, out);
+    drop_socket(fd);
+    came
+}
+
+/// The id of a DNS query, which nobody else can guess.
+pub fn new_id() -> Result<u16, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; 2];
+    if sys::getrandom(&mut random, 0) != 2 {
+        say(b"https: the system gives no random bytes\n");
+        return Err(Outcome::Connect);
+    }
+    Ok((random[0] as u16) * 256 + random[1] as u16)
+}
+
+/// The host's first IPv4 address, asked of the system's DNS server.
+pub fn address(host: &[u8]) -> Result<[u8; 4], Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let server = resolver()?;
+    let id = new_id()?;
+    let mut q = [0u8; QUERY_MOST];
+    let Some(n) = query(&mut q, id, host, A) else {
+        say(b"https: the host's name can't be asked for\n");
+        return Err(Outcome::Resolve);
+    };
+    let Some(q) = q.get(..n) else { return Err(Outcome::Resolve) };
+    let mut out = [0u8; HOST_ANSWER_MOST];
+    let n = match ask(&server, q, &mut out) {
+        Ok(n) => n,
+        Err(_) => {
+            say(b"https: the system's DNS server gives no answer\n");
+            return Err(Outcome::Resolve);
+        }
+    };
+    let Some(message) = out.get(..n) else { return Err(Outcome::Resolve) };
+    match answers(message, id, host, A) {
+        Ok(found) => {
+            let b = found.bytes[0];
+            Ok([b[0], b[1], b[2], b[3]])
+        }
+        Err(_) => {
+            say(b"https: the host has no IPv4 address\n");
+            Err(Outcome::Resolve)
+        }
+    }
+}
+
+fn write_all(fd: u32, bytes: &[u8]) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(fd, &bytes[sent..]);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+fn read_exact(fd: u32, buf: &mut [u8]) -> Result<(), Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = sys::read(fd, &mut buf[got..]);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 || n as usize > buf.len() - got {
+            return Err(if n == EAGAIN { Outcome::Timeout } else { Outcome::Lost });
+        }
+        got += n as usize;
+    }
+    Ok(())
+}
+
+/// One TLS record from the server, header included.
+fn read_record(fd: u32, record: &mut [u8]) -> Result<usize, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST {
+        return Err(Outcome::Lost);
+    }
+    read_exact(fd, &mut record[..5])?;
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 {
+        return Err(Outcome::Malformed);
+    }
+    read_exact(fd, &mut record[5..5 + len])?;
+    Ok(5 + len)
+}
+
+/// Seconds since 1970 by the real-time clock.
+fn now() -> u64
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+/// A request whose response is on its way.
+#[derive(Drop)]
+pub struct Transfer {
+    fd: u32,
+    tls: Client,
+    reader: Reader,
+    /// The application data of the latest record, how much there is, and how far it is read.
+    data: [u8; PLAIN],
+    held: usize,
+    at: usize,
+}
+
+/// What comes next of a response.
+#[derive(Clone, Copy, Drop)]
+pub enum Piece {
+    /// The response's head is whole. This comes once, and first.
+    Head,
+    /// Bytes of the body: `Transfer::bytes` gives them, until the next call of `next`.
+    Bytes(usize, usize),
+    /// The response is whole.
+    End,
+    /// The response was refused or cut short, and this is why.
+    Failed(Outcome),
+}
+
+/// What the connection gave.
+#[derive(Clone, Copy, Drop)]
+enum Filled {
+    Data,
+    /// The server ended the connection on purpose.
+    Closed,
+    /// The connection broke.
+    Lost(Outcome),
+}
+
+/// Seals bytes into records, and sends them.
+fn send_all(fd: u32, tls: &mut Client, bytes: &[u8]) -> bool
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = [0u8; OUT_MOST];
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(if rest.len() < PLAIN { rest.len() } else { PLAIN });
+        let Some(w) = tls.send(now, &mut out) else { return false };
+        if !write_all(fd, &out[..w]) {
+            return false;
+        }
+        rest = later;
+    }
+    true
+}
+
+/// The protocol that is named to a server in TLS's handshake.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Speaks {
+    Http1,
+    /// HTTP/2 alone: a server that doesn't choose it is refused.
+    Http2,
+    /// None is named.
+    Anything,
+}
+
+/// Opens TLS to `host` over the socket `fd`.
+fn handshake(fd: u32, host: &[u8], speaks: Speaks, random: &[u8; RANDOM_LEN], roots: &[u8]) -> Result<Client, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let at = now();
+    let mut tls = if matches!(speaks, Speaks::Anything) { Client::raw(random, at) } else { Client::web(random, at) };
+    if matches!(speaks, Speaks::Http2) && !tls.offer_h2() {
+        return Err(Outcome::Handshake);
+    }
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    let Some(n) = tls.start(host, &mut out) else {
+        say(b"https: the host's name can't be used for TLS\n");
+        return Err(Outcome::Handshake);
+    };
+    if !write_all(fd, &out[..n]) {
+        return Err(Outcome::Lost);
+    }
+    while !tls.is_open() {
+        let r = read_record(fd, &mut record)?;
+        if r > record.len() {
+            return Err(Outcome::Malformed);
+        }
+        match tls.receive_with(&record[..r], roots, &mut out, &mut data) {
+            Step::Write(w) => {
+                if w > out.len() || !write_all(fd, &out[..w]) {
+                    return Err(Outcome::Lost);
+                }
+            }
+            Step::Nothing => {}
+            Step::Fatal(w) => {
+                if w <= out.len() {
+                    write_all(fd, &out[..w]);
+                }
+                let code = tls.alert;
+                // no_application_protocol, from either side.
+                if code == 120 && matches!(speaks, Speaks::Http2) {
+                    say(b"https: the server doesn't offer HTTP/2 over TLS\n");
+                    return Err(Outcome::Handshake);
+                }
+                say(b"https: the server's TLS was refused, alert ");
+                say(&[b'0' + code / 100, b'0' + code / 10 % 10, b'0' + code % 10, b'\n']);
+                // From bad_certificate to certificate_unknown, and unknown_ca.
+                return Err(if (code >= 42 && code <= 46) || code == 48 { Outcome::Certificate } else { Outcome::Handshake });
+            }
+            _ => {
+                say(b"https: the server refused TLS\n");
+                return Err(Outcome::Handshake);
+            }
+        }
+    }
+    Ok(tls)
+}
+
+/// Opens TLS to `host` over the socket `fd`, and says so if it can't.
+pub fn secure(fd: u32, host: &[u8], speaks: Speaks, roots: &[u8]) -> Result<Client, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 128 {
+        say(b"https: the system gives no random bytes\n");
+        return Err(Outcome::Connect);
+    }
+    match handshake(fd, host, speaks, &random, roots) {
+        Ok(tls) => Ok(tls),
+        Err(why) => {
+            // What else can go wrong is said where it does. A server that ends the connection here refuses TLS 1.3.
+            match why {
+                Outcome::Lost => {
+                    say(b"https: the server ended the connection during TLS's handshake\n");
+                    return Err(Outcome::Handshake);
+                }
+                Outcome::Timeout => say(b"https: nothing came from the server for 10 seconds\n"),
+                Outcome::Malformed => say(b"https: the server doesn't speak TLS\n"),
+                _ => {}
+            }
+            Err(why)
+        }
+    }
+}
+
+impl Transfer {
+    /// The response's status.
+    pub fn status(&self) -> u16 {
+        self.reader.status()
+    }
+
+    /// The value of the response's first header field with this name.
+    pub fn header<'a>(&'a self, name: &[u8]) -> Option<&'a [u8]> {
+        self.reader.header(name)
+    }
+
+    /// The next piece of the body. Call it until it says `End` or `Failed`.
+    pub fn next(&mut self) -> Piece
+        always io { specs.Own specs.Keeps io.log }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        loop {
+            let Some(input) = self.data.get(..self.held) else { return Piece::Failed(Outcome::Malformed) };
+            match self.reader.read(input, self.at) {
+                Found::Head(n) => {
+                    self.at = n;
+                    return Piece::Head;
+                }
+                Found::Body(from, to) => {
+                    self.at = to;
+                    return Piece::Bytes(from, to);
+                }
+                Found::Done(_) => return Piece::End,
+                Found::Bad(_) => {
+                    say(b"https: the response is malformed\n");
+                    return Piece::Failed(Outcome::Malformed);
+                }
+                Found::More => {
+                    self.held = 0;
+                    self.at = 0;
+                    let (clean, why) = match self.fill() {
+                        Filled::Data => continue,
+                        Filled::Closed => (true, Outcome::Lost),
+                        Filled::Lost(why) => (false, why),
+                    };
+                    if self.reader.closed(clean) {
+                        return Piece::End;
+                    }
+                    if matches!(why, Outcome::Timeout) {
+                        say(b"https: nothing came from the server for 10 seconds\n");
+                    } else {
+                        say(b"https: the connection ended before the response did\n");
+                    }
+                    return Piece::Failed(why);
+                }
+            }
+        }
+    }
+
+    /// The bytes of a piece that `next` gave.
+    pub fn bytes(&self, from: usize, to: usize) -> &[u8] {
+        match self.data.get(from..to) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
+    }
+
+    /// Reads records until one brings application data.
+    fn fill(&mut self) -> Filled
+        always io { specs.Own specs.Keeps io.log }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let mut out = [0u8; OUT_MOST];
+        let mut record = [0u8; RECORD_MOST];
+        loop {
+            let r = match read_record(self.fd, &mut record) {
+                Ok(r) => r,
+                Err(why) => return Filled::Lost(why),
+            };
+            if r > record.len() {
+                return Filled::Lost(Outcome::Malformed);
+            }
+            match self.tls.receive(&record[..r], &mut out, &mut self.data) {
+                Step::Data(n) => {
+                    self.held = n;
+                    return Filled::Data;
+                }
+                Step::Write(w) => {
+                    if w > out.len() || !write_all(self.fd, &out[..w]) {
+                        return Filled::Lost(Outcome::Lost);
+                    }
+                }
+                Step::Nothing => {}
+                Step::Closed => return Filled::Closed,
+                Step::Fatal(_) => return Filled::Lost(Outcome::Malformed),
+            }
+        }
+    }
+
+    /// Closes the connection.
+    pub fn close(self)
+        always io { specs.Own specs.Keeps io.log }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        unsafe {
+            sys::close(self.fd);
+        }
+    }
+}
+
+/// How a body went out.
+#[derive(Clone, Copy, Drop)]
+enum Sent {
+    Whole,
+    /// The server took no more. It may have said why.
+    Stopped,
+    /// The rest of the body couldn't be read.
+    Unread,
+}
+
+/// Sends a body in chunks: `first`, and then what `from` gives up to its end. If that can't be read, the body's end
+/// isn't sent, so the server can't take a part of it for the whole.
+fn send_chunks(fd: u32, tls: &mut Client, first: &[u8], from: u32) -> Sent
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut plain = [0u8; PLAIN];
+    let mut rest = first;
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(if rest.len() < CHUNK { rest.len() } else { CHUNK });
+        let Some(n) = chunk(&mut plain, 0, now) else { return Sent::Stopped };
+        let Some(framed) = plain.get(..n) else { return Sent::Stopped };
+        if !send_all(fd, tls, framed) {
+            return Sent::Stopped;
+        }
+        rest = later;
+    }
+    let mut part = [0u8; CHUNK];
+    loop {
+        let got = sys::read(from, &mut part);
+        if got == 0 {
+            break;
+        }
+        if got < 0 || got as usize > CHUNK {
+            return Sent::Unread;
+        }
+        let Some(now) = part.get(..got as usize) else { return Sent::Unread };
+        let Some(n) = chunk(&mut plain, 0, now) else { return Sent::Stopped };
+        let Some(framed) = plain.get(..n) else { return Sent::Stopped };
+        if !send_all(fd, tls, framed) {
+            return Sent::Stopped;
+        }
+    }
+    let Some(n) = last_chunk(&mut plain, 0) else { return Sent::Stopped };
+    let Some(framed) = plain.get(..n) else { return Sent::Stopped };
+    if send_all(fd, tls, framed) { Sent::Whole } else { Sent::Stopped }
+}
+
+/// Closes a connection for which there is no `Transfer`.
+pub fn drop_socket(fd: u32)
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    unsafe {
+        sys::close(fd);
+    }
+}
+
+/// Sends a request, its head and its body, to `host`, trusting `roots`, certificates in DER one after another. The
+/// response comes from `Transfer::next`, and has no body if `bodiless`. A server that stops taking the body may have
+/// answered already, so that isn't an error yet.
+fn fetch(host: &[u8], head: &[u8], body: &[u8], more: Option<u32>, bodiless: bool, roots: &[u8]) -> Result<Transfer, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let address = address(host)?;
+    let fd = match connected(To::Web, &address) {
+        Ok(fd) => fd,
+        Err(why) => {
+            say(b"https: can't connect to the server\n");
+            return Err(why);
+        }
+    };
+    let mut tls = match secure(fd, host, Speaks::Http1, roots) {
+        Ok(tls) => tls,
+        Err(why) => {
+            drop_socket(fd);
+            return Err(why);
+        }
+    };
+    if !send_all(fd, &mut tls, head) {
+        say(b"https: the connection broke\n");
+        drop_socket(fd);
+        return Err(Outcome::Lost);
+    }
+    let sent = match more {
+        Some(from) => send_chunks(fd, &mut tls, body, from),
+        None => if send_all(fd, &mut tls, body) { Sent::Whole } else { Sent::Stopped },
+    };
+    if matches!(sent, Sent::Unread) {
+        say(b"https: the rest of the input can't be read\n");
+        drop_socket(fd);
+        return Err(Outcome::Read);
+    }
+    Ok(Transfer { fd, tls, reader: Reader::new(bodiless), data: [0u8; PLAIN], held: 0, at: 0 })
+}
+
+/// What to ask for.
+#[derive(Clone, Copy, Drop)]
+pub struct Ask<'a> {
+    pub method: &'a [u8],
+    /// The program's name, for `User-Agent`, as in `my-program/1.0`. It goes along to every origin.
+    pub agent: &'a [u8],
+    /// Header fields that the user gave. They don't go along when a redirect leaves the first origin.
+    pub fields: &'a [Field<'a>],
+    /// A token, for `Authorization: Bearer`. It doesn't go along either.
+    pub token: Option<Secret<'a>>,
+    pub body: &'a [u8],
+    /// A descriptor that gives the rest of the body, up to its end. The body is sent in chunks then, since its length
+    /// isn't known.
+    pub more: Option<u32>,
+    /// A whole request, whose target and fields are sent.
+    pub message: Option<Message<'a>>,
+    /// The value of a Range field. It goes along to another origin, since it says what is wanted and nothing of the user.
+    pub range: Option<&'a [u8]>,
+    /// The value of an If-Range field: a strong ETag, without which the range isn't meant. It goes along with `range`.
+    pub if_range: Option<&'a [u8]>,
+}
+
+fn has(fields: &[Field], name: &[u8]) -> bool {
+    for field in fields {
+        if same(field.name, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a method asks for something and changes nothing: GET and HEAD.
+fn only_asks(method: &[u8]) -> bool {
+    method == b"GET" || method == b"HEAD"
+}
+
+/// Writes the request's head.
+fn head_of(ask: &Ask, url: &Url, trail: &Trail, out: &mut [u8]) -> Option<usize> {
+    let mut own = [0u8; URL_MOST];
+    let n = url.target(&mut own)?;
+    let target = match ask.message {
+        Some(message) => message.target,
+        None => own.get(..n)?,
+    };
+    // A method that may have a body says so if it has none (RFC 9110 section 8.6).
+    let body = if ask.more.is_some() {
+        Body::Chunks
+    } else if ask.body.is_empty() && (only_asks(ask.method) || ask.message.is_some()) {
+        Body::Missing
+    } else {
+        Body::Length(ask.body.len())
+    };
+    let mut at = start(out, ask.method, target, url.name, body)?;
+    if let Some(message) = ask.message {
+        at = message.put_fields(out, at)?;
+    } else {
+        if !trail.own() || !has(ask.fields, b"user-agent") {
+            at = put_field(out, at, Field { name: b"User-Agent", value: ask.agent })?;
+        }
+        if !trail.own() || !has(ask.fields, b"accept") {
+            at = put_field(out, at, Field { name: b"Accept", value: b"*/*" })?;
+        }
+    }
+    if trail.own() {
+        for field in ask.fields {
+            at = put_field(out, at, *field)?;
+        }
+    }
+    if let Some(token) = ask.token {
+        at = token.put(trail, b"Authorization", b"Bearer ", out, at)?;
+    }
+    if let Some(range) = ask.range {
+        at = put_field(out, at, Field { name: b"Range", value: range })?;
+        if let Some(tag) = ask.if_range {
+            at = put_field(out, at, Field { name: b"If-Range", value: tag })?;
+        }
+    }
+    at = put_field(out, at, Field { name: b"Connection", value: b"close" })?;
+    finish(out, at)
+}
+
+/// Asks one URL, which has to be https: with a host's name and port 443. The response's head has come. The request is
+/// made before anything connects.
+fn send(ask: &Ask, url: &Url, trail: &Trail, roots: &[u8]) -> Result<Transfer, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // This driver looks up a name, and connects to port 443 alone.
+    let host = match url.host {
+        Host::Name(host) if same(url.scheme, b"https") && url.port_or_default() == Some(443) => host,
+        _ => {
+            say(b"https: only a host's name and port 443 are taken\n");
+            return Err(Outcome::Scheme);
+        }
+    };
+    let mut head = [0u8; HEAD_MOST];
+    let Some(n) = head_of(ask, url, trail, &mut head) else {
+        say(b"https: the request is too long or malformed\n");
+        return Err(Outcome::Usage);
+    };
+    let Some(head) = head.get(..n) else { return Err(Outcome::Usage) };
+    let mut transfer = fetch(host, head, ask.body, ask.more, ask.method == b"HEAD", roots)?;
+    let why = match transfer.next() {
+        Piece::Head => return Ok(transfer),
+        Piece::Failed(why) => why,
+        _ => Outcome::Malformed,
+    };
+    transfer.close();
+    Err(why)
+}
+
+/// What a redirect that isn't followed means for the whole.
+fn ends(stop: Stop) -> Outcome {
+    match stop {
+        Stop::Downgrade | Stop::Scheme => Outcome::Policy,
+        Stop::TooMany => Outcome::Redirects,
+        _ => Outcome::Malformed,
+    }
+}
+
+/// Why a redirect isn't followed.
+fn why(stop: Stop) -> &'static [u8] {
+    match stop {
+        Stop::Downgrade => b"https: refused a redirect from https to http\n",
+        Stop::Scheme => b"https: refused a redirect to a scheme other than https and http\n",
+        Stop::TooMany => b"https: more than 20 redirects\n",
+        _ => b"https: refused a redirect to a malformed URL\n",
+    }
+}
+
+/// `request` for a GET, by a program with this name.
+pub fn get(text: &[u8], roots: &[u8], agent: &[u8]) -> Result<Transfer, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    request(&Ask { method: b"GET", agent, fields: &[], token: None, body: b"", more: None, message: None, range: None, if_range: None }, text, roots)
+}
+
+/// Asks an https URL, trusting `roots`, certificates in DER one after another. A GET or HEAD without a body, and not a
+/// whole request of the user's, follows redirects. What is left of the response, its body, comes from
+/// `Transfer::next`.
+pub fn request(ask: &Ask, text: &[u8], roots: &[u8]) -> Result<Transfer, Outcome>
+    always io { specs.Own specs.Keeps io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut here = [0u8; URL_MOST];
+    if text.len() > URL_MOST {
+        say(b"https: the URL is too long\n");
+        return Err(Outcome::Url);
+    }
+    for i in 0..text.len() {
+        here[i] = text[i];
+    }
+    let mut len = text.len();
+    let mut trail = Trail::new(REDIRECTS);
+    loop {
+        let Some(text) = here.get(..len) else { return Err(Outcome::Url) };
+        let Ok(url) = parse(text) else { return Err(Outcome::Url) };
+        let transfer = send(ask, &url, &trail, roots)?;
+        let status = transfer.reader.status();
+        let follows = only_asks(ask.method) && ask.body.is_empty() && ask.more.is_none() && ask.message.is_none();
+        let mut there = [0u8; URL_MOST];
+        let n = match trail.follow(&url, ask.method, if follows { status } else { 0 }, transfer.reader.header(b"location"), &mut there) {
+            Ok(hop) => hop.text.len(),
+            Err(stop) => {
+                if matches!(stop, Stop::Answer | Stop::Nowhere) {
+                    return Ok(transfer);
+                }
+                say(why(stop));
+                transfer.close();
+                return Err(ends(stop));
+            }
+        };
+        transfer.close();
+        here = there;
+        len = n;
+    }
+}
