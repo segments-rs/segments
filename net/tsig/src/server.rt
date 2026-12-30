@@ -1,0 +1,207 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The server's side of TSIG: `judge` holds a query against the server's key (RFC 8945 section 5.2), and the `Signer` that it
+//! gives signs the answer, or a transfer's many, each over the one before (section 5.3).
+
+use dnswire::{Signature, Tsig, NAME_MOST};
+
+use crate::{append, bad_size, begin, chain, covers, in_time, same, six, timers, variables, Key, BADKEY, BADSIG, BADTIME, FUDGE, MAC_MOST};
+
+/// The MAC is right, and shorter than this server takes.
+const BADTRUNC: u16 = 22;
+
+/// What a query's signature is worth.
+#[derive(Clone, Copy, Drop)]
+pub enum Judged {
+    /// It has none.
+    Plain,
+    /// It is not well formed: FORMERR, unsigned.
+    Broken,
+    /// It has one, and so has the answer. `Signer::error` says if it was right.
+    Signed(Signer),
+}
+
+/// What signs the answers to a query. It holds no secret.
+#[derive(Clone, Copy, Drop)]
+pub struct Signer {
+    /// Where the query has its key's name and its algorithm's.
+    name: usize,
+    algorithm: usize,
+    /// 0 if the signature was right. Else the answer is NOTAUTH, and nothing is done for the query.
+    error: u16,
+    /// When the client says that it signed.
+    time: u64,
+    /// How far it says that its clock may be off.
+    fudge: u16,
+    /// The MAC before: the query's, then the last answer's.
+    mac: [u8; MAC_MOST],
+    mac_len: usize,
+    /// An answer has been signed.
+    later: bool,
+}
+
+/// Judges the query `msg`, which came at the time `now`, in seconds since 1970. `key` is the server's, if it has one.
+pub fn judge(key: Option<&Key>, msg: &[u8], now: u64) -> Judged
+    ensures {
+        elim result [
+          types.server-Judged.Signed s ↦ (s.later ≡ false) × (s.error ≡ 0 → elim key [
+            Some k ↦ (t : _) × specs.Verified k.now [] false msg.now now t × (specs.prior s ≡ specs.mac_in msg.now t)
+          | None ↦ ⊥
+          ])
+        | types.server-Judged.Plain ↦ ⊤
+        | types.server-Judged.Broken ↦ ⊤
+        ]
+    }
+{
+    let t = match dnswire::signature(msg) {
+        Signature::Here(t) => t,
+        Signature::Absent => return Judged::Plain,
+        Signature::Broken => return Judged::Broken,
+    };
+    let mut signer = Signer { name: t.at, algorithm: t.algorithm, error: BADKEY, time: t.time, fudge: t.fudge, mac: [0; MAC_MOST], mac_len: 0, later: false };
+    let Some(mac) = msg.get(t.mac..t.mac_end) else { return Judged::Broken };
+    if t.ttl != 0 {
+        return Judged::Broken;
+    }
+    let Some(key) = key else { return Judged::Signed(signer) };
+    if !dnswire::is_name_at(msg, t.at, key.name()) || !dnswire::is_name_at(msg, t.algorithm, key.algorithm.wire()) {
+        return Judged::Signed(signer);
+    }
+    if bad_size(key.algorithm, mac.len()) {
+        return Judged::Broken;
+    }
+    signer.error = verified(key, msg, &t, mac, now);
+    if signer.error != BADSIG {
+        if keep(&mut signer, mac).is_none() {
+            return Judged::Broken;
+        }
+    }
+    Judged::Signed(signer)
+}
+
+/// 0 if the MAC is right and in time, else the error. A MAC that was cut short must match as far as it goes.
+fn verified(key: &Key, msg: &[u8], t: &Tsig, mac: &[u8], now: u64) -> u16
+    ensures {
+        result ≡ 0 → (mac.now ≡ specs.signed_by key.now (specs.covered key.now msg.now false t.now)) × (specs.in_time now t.now.time t.now.fudge ≡ true)
+    }
+{
+    let mut running = begin(key);
+    if !covers(key, &mut running, msg, t, false) {
+        return BADSIG;
+    }
+    let ours = running.finish();
+    let Some(wanted) = ours.bytes().get(..mac.len()) else { return BADSIG };
+    if !same(mac, wanted) {
+        return BADSIG;
+    }
+    if !in_time(now, t.time, t.fudge) {
+        return BADTIME;
+    }
+    if mac.len() < ours.bytes().len() { BADTRUNC } else { 0 }
+}
+
+impl Signer {
+    /// The signature's error, 0 if there is none.
+    pub fn error(&self) -> u16 {
+        self.error
+    }
+
+    /// How many bytes `sign` adds. The names are written out, so they may be longer than in the query.
+    pub fn size(&self, key: Option<&Key>, query: &[u8]) -> usize {
+        let mut name = [0u8; NAME_MOST];
+        let a = name_len(query, self.name, &mut name);
+        let b = name_len(query, self.algorithm, &mut name);
+        let mac = match key {
+            Some(key) if self.signs() => key.algorithm.size(),
+            _ => 0,
+        };
+        let other: usize = if self.error == BADTIME { 6 } else { 0 };
+        // Type, class, TTL and length; then the time, fudge, MAC's length, id, error and the other data's length.
+        a.saturating_add(b).saturating_add(10 + 16).saturating_add(mac).saturating_add(other)
+    }
+
+    /// Whether the answers get a MAC: not if the server lacks the key, or the query's MAC was wrong.
+    fn signs(&self) -> bool
+        ensures { result ≡ specs.signs_answer self.now }
+    {
+        self.error != BADKEY && self.error != BADSIG
+    }
+
+    /// Signs the answer to `query` in the first `len` bytes of `msg` at the time `now`: its new length, and what signs the
+    /// next. `None` if `msg` has no room for `size` more bytes, or isn't a message.
+    pub fn sign(&self, key: Option<&Key>, query: &[u8], msg: &mut [u8], len: usize, now: u64) -> Option<(usize, Signer)>
+        ensures { elim result [ Some r ↦ r.0 ≤ length msg.new | None ↦ ⊤ ] }
+        ensures says {
+            elim result [
+              Some r ↦ (len ≤ length msg.old) × specs.Answers self.now r.1 (take len msg.old) now r.0 msg.new
+                × (specs.signs_answer self.now ≡ true → elim key [
+                    Some k ↦ specs.prior r.1 ≡ specs.answer_mac self.now k.now (take len msg.old) now
+                  | None ↦ ⊥
+                  ])
+            | None ↦ ⊤
+            ]
+        }
+    {
+        // The client must be able to tell its own time from the server's: its time and fudge come back, with the server's time (section 5.2.3).
+        let late = self.error == BADTIME;
+        let (time, fudge) = if late { (self.time, self.fudge) } else { (now, FUDGE) };
+        let clock = six(now);
+        let other: &[u8] = if late { &clock } else { b"" };
+        let answer = msg.get(..len)?;
+        let mut next = *self;
+        next.later = true;
+        next.mac_len = 0;
+        if self.signs() {
+            let key = key?;
+            let mut mac = begin(key);
+            chain(&mut mac, self.mac.get(..self.mac_len)?);
+            mac.update(answer);
+            if self.later {
+                timers(&mut mac, time, fudge);
+            } else {
+                variables(&mut mac, key, time, fudge, self.error, other);
+            }
+            let made = mac.finish();
+            keep(&mut next, made.bytes())?;
+        }
+        let mut name = [0u8; NAME_MOST];
+        let mut algorithm = [0u8; NAME_MOST];
+        let name = name_at(query, self.name, &mut name)?;
+        let algorithm = name_at(query, self.algorithm, &mut algorithm)?;
+        let made = next.mac.get(..next.mac_len)?;
+        let n = append(msg, len, name, algorithm, time, fudge, made, self.error, other)?;
+        Some((n, next))
+    }
+}
+
+/// Keeps a MAC for the next signature. `None` if it is longer than any.
+fn keep(signer: &mut Signer, mac: &[u8]) -> Option<()>
+    ensures same {
+        (signer.new.later ≡ signer.old.later) × (signer.new.error ≡ signer.old.error) × (signer.new.time ≡ signer.old.time)
+          × (signer.new.fudge ≡ signer.old.fudge)
+    }
+    ensures kept { elim result [ Some _ ↦ specs.prior signer.new ≡ mac.now | None ↦ ⊤ ] }
+{
+    if mac.len() > MAC_MOST {
+        return None;
+    }
+    for k in 0..mac.len() {
+        signer.mac[k] = mac[k];
+    }
+    signer.mac_len = mac.len();
+    Some(())
+}
+
+/// The name at `at` in the query, written out.
+fn name_at<'n>(query: &[u8], at: usize, name: &'n mut [u8; NAME_MOST]) -> Option<&'n [u8]> {
+    let (len, _) = dnswire::plain_name(query, at, name)?;
+    name.get(..len)
+}
+
+fn name_len(query: &[u8], at: usize, name: &mut [u8; NAME_MOST]) -> usize {
+    match dnswire::plain_name(query, at, name) {
+        Some((len, _)) => len,
+        None => 0,
+    }
+}
