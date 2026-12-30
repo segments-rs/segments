@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! SMS TPDU PDUs: deliver, submit and status (3GPP TS 23.040).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use gsm7::{pack_after, unpack_after};
+use sms_udh;
+use tbcd::{decode, encode};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_vectors;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Reason {
+    Says(&'static [u8]),
+    Short,
+    /// Memory ran out.
+    NoMemory,
+}
+
+fn from_digits(reason: tbcd::Reason) -> Reason {
+    match reason {
+        tbcd::Reason::Says(what) => Reason::Says(what),
+        tbcd::Reason::Short => Reason::Short,
+        tbcd::Reason::NoMemory => Reason::NoMemory,
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Address<'a> {
+    pub digits: &'a [u8],
+    pub international: bool,
+}
+
+/// A delivered short message after the SMSC address has been stripped.
+#[derive(Clone, Copy, Drop)]
+pub struct Deliver<'a> {
+    pub tpdu: &'a [u8],
+    pub addr_off: usize,
+    pub digit_count: usize,
+    pub international: bool,
+    pub pid: u8,
+    pub dcs: u8,
+    pub user_data: &'a [u8],
+    pub udh_len: usize,
+    /// How many septets of text follow the header, or 0 if the text isn't in the 7-bit alphabet.
+    pub septets: usize,
+}
+
+/// Whether text with this TP-DCS is in the 7-bit alphabet, uncompressed (3GPP TS 23.038 section 4).
+fn is_seven_bit(dcs: u8) -> bool {
+    match dcs >> 4 {
+        0..=7 => dcs & 0x20 == 0 && dcs & 0x0C != 0x04 && dcs & 0x0C != 0x08,
+        14 => false,
+        15 => dcs & 0x04 == 0,
+        _ => true,
+    }
+}
+
+/// How many septets a header of so many octets takes, with the bits that are left empty after it.
+fn header_septets(octets: usize) -> usize
+    requires small { octets ≤ 255 }
+    ensures value { result ≡ octets / 7 * 8 + (octets % 7 * 8 + 6) / 7 }
+{
+    octets / 7 * 8 + (octets % 7 * 8 + 6) / 7
+}
+
+/// Reads the address at `off`: whether it is international, where its digits start, how many there are, and where it ends.
+fn address_span(tpdu: &[u8], off: usize) -> Result<(bool, usize, usize, usize), Reason>
+    ensures inside { elim result [ Ok found ↦ found.3 ≤ length tpdu.now | Err _ ↦ ⊤ ] }
+{
+    if off >= tpdu.len() || tpdu.len() - off < 2 {
+        return Err(Reason::Short);
+    }
+    let digits = tpdu[off] as usize;
+    let toa = tpdu[off + 1];
+    let international = toa & 0x70 == 0x10;
+    let start = off + 2;
+    let bytes = (digits + 1) / 2;
+    if tpdu.len() - start < bytes {
+        return Err(Reason::Short);
+    }
+    Ok((international, start, digits, start + bytes))
+}
+
+/// Parses an SMS-DELIVER TPDU at `tpdu` (no SMSC length prefix).
+pub fn parse_deliver(tpdu: &[u8]) -> Result<(Deliver<'_>, usize), Reason> {
+    if tpdu.is_empty() {
+        return Err(Reason::Short);
+    }
+    let first = tpdu[0];
+    if first & 0x03 != 0 {
+        return Err(Reason::Says(b"not SMS-DELIVER"));
+    }
+    let udhi = (first & 0x40) != 0;
+    let (international, addr_off, digit_count, off) = address_span(tpdu, 1)?;
+    // The protocol, the coding, seven octets of time and the length of the user data.
+    if tpdu.len() - off < 10 {
+        return Err(Reason::Short);
+    }
+    let pid = tpdu[off];
+    let dcs = tpdu[off + 1];
+    // TP-UDL counts septets if the text is in the 7-bit alphabet, and octets if not.
+    let count = tpdu[off + 9] as usize;
+    let seven = is_seven_bit(dcs);
+    let udl = if seven { (count * 7 + 7) / 8 } else { count };
+    let data_start = off + 10;
+    if tpdu.len() - data_start < udl {
+        return Err(Reason::Short);
+    }
+    let end = data_start + udl;
+    let user_data = &tpdu[data_start..end];
+    let mut udh_len = 0;
+    if udhi {
+        udh_len = match sms_udh::parse(user_data) {
+            Ok((h, _)) => h,
+            Err(sms_udh::Reason::Says(what)) => return Err(Reason::Says(what)),
+            Err(sms_udh::Reason::Short) => return Err(Reason::Short),
+        };
+    }
+    let mut septets = 0;
+    if seven {
+        let taken = if udh_len <= 255 { header_septets(udh_len) } else { count };
+        if taken > count {
+            return Err(Reason::Says(b"header longer than the user data"));
+        }
+        septets = count - taken;
+    }
+    let deliver = Deliver {
+        tpdu,
+        addr_off,
+        digit_count,
+        international,
+        pid,
+        dcs,
+        user_data,
+        udh_len,
+        septets,
+    };
+    Ok((deliver, end))
+}
+
+/// Decodes the sender's digits for a parsed deliver PDU.
+pub fn sender_digits(deliver: &Deliver<'_>, out: &mut Vec<u8>) -> Result<(), Reason> {
+    let bytes = deliver.digit_count / 2 + deliver.digit_count % 2;
+    let at = deliver.addr_off;
+    if at > deliver.tpdu.len() || deliver.tpdu.len() - at < bytes {
+        return Err(Reason::Short);
+    }
+    decode(&deliver.tpdu[at..at + bytes], deliver.digit_count, out).map_err(from_digits)
+}
+
+/// Builds an SMS-SUBMIT TPDU into `out` without the SMSC length field. The message reference is 0, for the phone or modem to
+/// fill in, and there is no validity period. `dcs` has to name the 7-bit alphabet, as 0 does. The header and the text have
+/// room for 160 septets.
+pub fn write_submit(
+    dest: Address<'_>,
+    dcs: u8,
+    udh: &[u8],
+    user_septets: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Reason> {
+    let mut addr_bytes = Vec::new();
+    encode(dest.digits, &mut addr_bytes).map_err(from_digits)?;
+    let Ok(digits) = u8::try_from(dest.digits.len()) else {
+        return Err(Reason::Says(b"address too long"));
+    };
+    if !is_seven_bit(dcs) {
+        return Err(Reason::Says(b"the coding isn't the 7-bit alphabet"));
+    }
+    if udh.len() > 140 || user_septets.len() > 160 - header_septets(udh.len()) {
+        return Err(Reason::Says(b"user data too long"));
+    }
+    let udl = header_septets(udh.len()) + user_septets.len();
+    let mut packed = Vec::new();
+    if !pack_after(udh.len(), user_septets, &mut packed) {
+        return Err(Reason::NoMemory);
+    }
+    let head = [if udh.is_empty() { 0x01 } else { 0x41 }, 0, digits, if dest.international { 0x91 } else { 0x81 }];
+    let middle = [0, dcs, udl as u8];
+    let went = out.try_extend_from_copies(&head).is_ok()
+        && out.try_extend_from_copies(&addr_bytes).is_ok()
+        && out.try_extend_from_copies(&middle).is_ok()
+        && out.try_extend_from_copies(udh).is_ok()
+        && out.try_extend_from_copies(&packed).is_ok();
+    if went { Ok(()) } else { Err(Reason::NoMemory) }
+}
+
+/// Unpacks default-alphabet septets from user data, skipping a leading UDH. `deliver.septets` says how many there are.
+pub fn user_septets(deliver: &Deliver<'_>, septet_count: usize, out: &mut Vec<u8>) -> Result<(), Reason> {
+    if deliver.udh_len > deliver.user_data.len() {
+        return Err(Reason::Short);
+    }
+    match unpack_after(deliver.udh_len, &deliver.user_data[deliver.udh_len..], septet_count, out) {
+        Ok(()) => Ok(()),
+        Err(gsm7::Reason::Says(what)) => Err(Reason::Says(what)),
+        Err(gsm7::Reason::Short) => Err(Reason::Short),
+        Err(gsm7::Reason::NoMemory) => Err(Reason::NoMemory),
+    }
+}
