@@ -1,0 +1,395 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! LMS and HSS (RFC 8554), stateful hash-based signatures, with SHA-256 and n = m = 32: LM-OTS with Winternitz
+//! parameter 1, 2, 4 or 8 (types 1 to 4), and LMS trees of height 5, 10, 15, 20 or 25 (types 5 to 9). Verification
+//! of LMS signatures and of HSS signatures of up to 8 levels; an LMS public key and signatures from SEED and I,
+//! the private values derived as RFC 8554 appendix A does.
+//!
+//! Signing is stateful: each leaf q may sign once, ever. Nothing here can know which leaves were used, so the
+//! caller keeps the counter, persisted before a signature leaves it. An HSS signature is LMS signatures and public
+//! keys put together (RFC 8554 section 6.2); `hss_verify` checks one, and the tests build one.
+//!
+//! Signing computes the tree once, left to right, keeping a stack of at most 26 nodes (treehash), and catches
+//! leaf q's path as its nodes appear. SEED only ever enters SHA-256; every branch and index depends on the types,
+//! positions and the message digest's digits, which the signature reveals.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use sha256::Sha256;
+
+/// An LMS public key: type, LM-OTS type, I, T[1]. An HSS public key has the number of levels before it.
+pub const PUBLIC: usize = 56;
+pub const HSS_PUBLIC: usize = 60;
+
+const D_PBLC: [u8; 2] = [0x80, 0x80];
+const D_MESG: [u8; 2] = [0x81, 0x81];
+const D_LEAF: [u8; 2] = [0x82, 0x82];
+const D_INTR: [u8; 2] = [0x83, 0x83];
+
+/// LM-OTS's w, p and ls (RFC 8554 table 1), or w = 0 for an unknown type.
+fn ots_params(ots: u32) -> (usize, usize, u32) {
+    if ots == 1 {
+        (1, 265, 7)
+    } else if ots == 2 {
+        (2, 133, 6)
+    } else if ots == 3 {
+        (4, 67, 4)
+    } else if ots == 4 {
+        (8, 34, 0)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// An LMS type's tree height (RFC 8554 table 2), or 0 for an unknown type.
+fn height(lms: u32) -> usize {
+    if lms >= 5 && lms <= 9 {
+        5 * (lms as usize - 4)
+    } else {
+        0
+    }
+}
+
+/// An LMS signature's length: q, the LM-OTS signature (type, C, p values), the LMS type and h path nodes. 0 if a
+/// type is unknown.
+pub fn signature_len(lms: u32, ots: u32) -> usize {
+    let (w, p, _) = ots_params(ots);
+    let h = height(lms) % 26;
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    4 + 4 + 32 + 32 * (p % 266) + 4 + 32 * h
+}
+
+fn byte_at(src: &[u8], at: usize) -> u8 {
+    match src.get(at) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+fn copy_in(dst: &mut [u8], at: usize, src: &[u8]) {
+    for i in 0..src.len() {
+        let idx = at.wrapping_add(i);
+        if idx < dst.len() {
+            dst[idx] = src[i];
+        }
+    }
+}
+
+fn take32(src: &[u8], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32usize {
+        out[i] = byte_at(src, at.wrapping_add(i));
+    }
+    out
+}
+
+fn u32_at(src: &[u8], at: usize) -> u32 {
+    let mut v = 0u32;
+    for i in 0..4usize {
+        v = (v << 8) | byte_at(src, at.wrapping_add(i)) as u32;
+    }
+    v
+}
+
+/// SHA-256 after I ‖ u32str(r): every hash here starts so.
+fn start(id: &[u8; 16], r: u32) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(id);
+    h.update(&r.to_be_bytes());
+    h
+}
+
+/// x_q[i] = H(I ‖ u32str(q) ‖ u16str(i) ‖ u8str(0xff) ‖ SEED) (RFC 8554 appendix A).
+fn ots_x(base: &Sha256, i: usize, seed: &[u8; 32]) -> [u8; 32] {
+    let mut h = *base;
+    h.update(&[((i >> 8) % 256) as u8, (i % 256) as u8, 0xff]);
+    h.update(seed);
+    h.finish()
+}
+
+/// `steps` applications of the chain hash from step `from`.
+fn chain(base: &Sha256, i: usize, x: &[u8; 32], from: u32, steps: u32) -> [u8; 32] {
+    let mut v = *x;
+    for t in 0..255u32 {
+        if t < steps {
+            let mut h = *base;
+            h.update(&[((i >> 8) % 256) as u8, (i % 256) as u8, (from.wrapping_add(t) % 256) as u8]);
+            h.update(&v);
+            v = h.finish();
+        }
+    }
+    v
+}
+
+/// The digits a of Q ‖ Cksm(Q) (RFC 8554 section 4.4), Q = H(I ‖ u32str(q) ‖ D_MESG ‖ C ‖ message).
+fn digits(ots: u32, base: &Sha256, c: &[u8; 32], msg: &[u8]) -> [u32; 265] {
+    let (w, p, ls) = ots_params(ots);
+    let w = w % 9;
+    let mut h = *base;
+    h.update(&D_MESG);
+    h.update(c);
+    h.update(msg);
+    let q = h.finish();
+    let mut s = [0u8; 34];
+    for i in 0..32usize {
+        s[i] = q[i];
+    }
+    let mask = (1u32 << w).wrapping_sub(1);
+    let per = if w == 0 { 1 } else { 8 / w };
+    let mut sum = 0u32;
+    for i in 0..256usize {
+        if w > 0 && i < 256 / w {
+            let shift = (8usize.wrapping_sub(w.wrapping_mul(i % per)).wrapping_sub(w)) % 32;
+            sum = sum.wrapping_add(mask.wrapping_sub((s[(i * w / 8) % 34] as u32 >> shift) & mask));
+        }
+    }
+    sum = sum << (ls % 32);
+    s[32] = ((sum >> 8) % 256) as u8;
+    s[33] = (sum % 256) as u8;
+    let mut a = [0u32; 265];
+    for i in 0..265usize {
+        if w > 0 && i < p {
+            let shift = (8usize.wrapping_sub(w.wrapping_mul(i % per)).wrapping_sub(w)) % 32;
+            a[i] = (s[(i * w / 8) % 34] as u32 >> shift) & mask;
+        }
+    }
+    a
+}
+
+/// K, the LM-OTS public key of leaf q.
+fn ots_public(ots: u32, id: &[u8; 16], q: u32, seed: &[u8; 32]) -> [u8; 32] {
+    let (w, p, _) = ots_params(ots);
+    let top = (1u32 << (w % 9)).wrapping_sub(1);
+    let base = start(id, q);
+    let mut k = base;
+    k.update(&D_PBLC);
+    for i in 0..265usize {
+        if i < p {
+            let x = ots_x(&base, i, seed);
+            k.update(&chain(&base, i, &x, 0, top));
+        }
+    }
+    k.finish()
+}
+
+/// T[r] for leaf r = 2^h + q.
+fn leaf(ots: u32, id: &[u8; 16], h: usize, q: u32, seed: &[u8; 32]) -> [u8; 32] {
+    let r = (1u32 << (h % 32)).wrapping_add(q);
+    let mut t = start(id, r);
+    t.update(&D_LEAF);
+    t.update(&ots_public(ots, id, q, seed));
+    t.finish()
+}
+
+fn interior(id: &[u8; 16], r: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut t = start(id, r);
+    t.update(&D_INTR);
+    t.update(left);
+    t.update(right);
+    t.finish()
+}
+
+/// T[1] and the path of leaf `target`, each node computed once (treehash).
+fn tree(ots: u32, id: &[u8; 16], h: usize, seed: &[u8; 32], target: u32) -> ([u8; 32], [[u8; 32]; 25]) {
+    let h = h % 26;
+    let mut stack = [[0u8; 32]; 26];
+    let mut heights = [0usize; 26];
+    let mut sp = 0usize;
+    let mut path = [[0u8; 32]; 25];
+    let goal = (1u32 << h).wrapping_add(target);
+    for q in 0..(1u32 << h) {
+        let mut node = leaf(ots, id, h, q, seed);
+        let mut r = (1u32 << h).wrapping_add(q);
+        let mut level = 0usize;
+        let mut done = false;
+        for _ in 0..26 {
+            if !done {
+                if level < h && (r ^ 1) == goal >> (level % 32) {
+                    path[level % 25] = node;
+                }
+                if sp > 0 && heights[(sp - 1) % 26] == level {
+                    let left = stack[(sp - 1) % 26];
+                    sp = sp - 1;
+                    level = level.wrapping_add(1);
+                    r = r >> 1;
+                    node = interior(id, r, &left, &node);
+                } else {
+                    done = true;
+                }
+            }
+        }
+        stack[sp % 26] = node;
+        heights[sp % 26] = level;
+        sp = sp.wrapping_add(1);
+    }
+    (stack[0], path)
+}
+
+/// The LMS public key of SEED and I: u32str(type) ‖ u32str(otstype) ‖ I ‖ T[1]. False if a type is unknown.
+pub fn public_key(lms: u32, ots: u32, id: &[u8; 16], seed: &[u8; 32], public: &mut [u8; PUBLIC]) -> bool {
+    let h = height(lms);
+    if h == 0 || signature_len(lms, ots) == 0 {
+        return false;
+    }
+    let (root, _) = tree(ots, id, h, seed, 0);
+    copy_in(public, 0, &lms.to_be_bytes());
+    copy_in(public, 4, &ots.to_be_bytes());
+    copy_in(public, 8, id);
+    copy_in(public, 24, &root);
+    true
+}
+
+/// The HSS public key of an LMS key at the top of `levels` levels (1 to 8).
+pub fn hss_public_key(levels: u32, top: &[u8; PUBLIC], public: &mut [u8; HSS_PUBLIC]) -> bool {
+    if levels < 1 || levels > 8 {
+        return false;
+    }
+    copy_in(public, 0, &levels.to_be_bytes());
+    copy_in(public, 4, top);
+    true
+}
+
+/// The LMS signature of `msg` by leaf q, with randomizer C (n fresh random bytes), into `sig`, which must be
+/// signature_len(lms, ots) long. False if a type is unknown, q is past the last leaf, or `sig` has the wrong
+/// length. The caller must never sign twice with one q.
+pub fn sign(lms: u32, ots: u32, id: &[u8; 16], seed: &[u8; 32], q: u32, c: &[u8; 32], msg: &[u8], sig: &mut [u8]) -> bool {
+    let h = height(lms);
+    let len = signature_len(lms, ots);
+    if len == 0 || sig.len() != len || (q >> (h % 32)) != 0 {
+        return false;
+    }
+    let (_, p, _) = ots_params(ots);
+    let p = p % 266;
+    let h = h % 26;
+    let base = start(id, q);
+    let a = digits(ots, &base, c, msg);
+    copy_in(sig, 0, &q.to_be_bytes());
+    copy_in(sig, 4, &ots.to_be_bytes());
+    copy_in(sig, 8, c);
+    for i in 0..265usize {
+        if i < p {
+            let x = ots_x(&base, i, seed);
+            copy_in(sig, 40 + 32 * i, &chain(&base, i, &x, 0, a[i]));
+        }
+    }
+    let at = 40 + 32 * p;
+    copy_in(sig, at, &lms.to_be_bytes());
+    let (_, path) = tree(ots, id, h, seed, q);
+    for i in 0..25usize {
+        if i < h {
+            copy_in(sig, at.wrapping_add(4 + 32 * i), &path[i]);
+        }
+    }
+    true
+}
+
+/// Whether the LMS signature in `sig` from `at`, `len` bytes, signs `msg` under `public` (RFC 8554 algorithm 6a).
+fn verify_at(public: &[u8; PUBLIC], msg: &[u8], sig: &[u8], at: usize, len: usize) -> bool {
+    let lms = u32_at(public, 0);
+    let ots = u32_at(public, 4);
+    let h = height(lms) % 26;
+    let (w, p, _) = ots_params(ots);
+    let p = p % 266;
+    if signature_len(lms, ots) == 0 || len != signature_len(lms, ots) || at.wrapping_add(len) > sig.len() {
+        return false;
+    }
+    let q = u32_at(sig, at);
+    if u32_at(sig, at.wrapping_add(4)) != ots || u32_at(sig, at.wrapping_add(40 + 32 * p)) != lms || (q >> (h % 32)) != 0 {
+        return false;
+    }
+    let mut id = [0u8; 16];
+    for i in 0..16usize {
+        id[i] = public[8 + i];
+    }
+    let c = take32(sig, at.wrapping_add(8));
+    let base = start(&id, q);
+    let a = digits(ots, &base, &c, msg);
+    let top = (1u32 << (w % 9)).wrapping_sub(1);
+    let mut k = base;
+    k.update(&D_PBLC);
+    for i in 0..265usize {
+        if i < p {
+            let y = take32(sig, at.wrapping_add(40 + 32 * i));
+            k.update(&chain(&base, i, &y, a[i], top.wrapping_sub(a[i])));
+        }
+    }
+    let kc = k.finish();
+    let mut r = (1u32 << (h % 32)).wrapping_add(q);
+    let mut t = start(&id, r);
+    t.update(&D_LEAF);
+    t.update(&kc);
+    let mut node = t.finish();
+    let path_at = at.wrapping_add(44 + 32 * p);
+    for i in 0..25usize {
+        if i < h {
+            let sibling = take32(sig, path_at.wrapping_add(32 * i));
+            if r % 2 == 1 {
+                node = interior(&id, r >> 1, &sibling, &node);
+            } else {
+                node = interior(&id, r >> 1, &node, &sibling);
+            }
+            r = r >> 1;
+        }
+    }
+    let mut same = true;
+    for i in 0..32usize {
+        if node[i] != public[24 + i] {
+            same = false;
+        }
+    }
+    same
+}
+
+/// Whether `sig` is an LMS signature of `msg` under the LMS public key `public`.
+pub fn verify(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if public.len() != PUBLIC {
+        return false;
+    }
+    let mut key = [0u8; PUBLIC];
+    copy_in(&mut key, 0, public);
+    verify_at(&key, msg, sig, 0, sig.len())
+}
+
+/// Whether `sig` is an HSS signature of `msg` under the HSS public key `public` (RFC 8554 algorithm 6): each
+/// level's LMS signature of the next level's public key, then the last level's of the message.
+pub fn hss_verify(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if public.len() != HSS_PUBLIC {
+        return false;
+    }
+    let levels = u32_at(public, 0);
+    if levels < 1 || levels > 8 || u32_at(sig, 0) != levels.wrapping_sub(1) || sig.len() < 4 {
+        return false;
+    }
+    let mut key = [0u8; PUBLIC];
+    for i in 0..PUBLIC {
+        key[i] = public[4 + i];
+    }
+    let mut at = 4usize;
+    let mut ok = true;
+    for level in 0..7u32 {
+        if ok && level + 1 < levels {
+            // This level's signature's length follows from the LM-OTS type inside it and the LMS type after that.
+            let ots = u32_at(sig, at.wrapping_add(4));
+            let (_, p, _) = ots_params(ots);
+            let lms = u32_at(sig, at.wrapping_add(40 + 32 * (p % 266)));
+            let len = signature_len(lms, ots);
+            let mut child = [0u8; PUBLIC];
+            for i in 0..PUBLIC {
+                child[i] = byte_at(sig, at.wrapping_add(len).wrapping_add(i));
+            }
+            if len == 0 || !verify_at(&key, &child, sig, at, len) || at.wrapping_add(len.wrapping_add(PUBLIC)) > sig.len() {
+                ok = false;
+            }
+            key = child;
+            at = at.wrapping_add(len.wrapping_add(PUBLIC));
+        }
+    }
+    ok && at <= sig.len() && verify_at(&key, msg, sig, at, sig.len().wrapping_sub(at))
+}
