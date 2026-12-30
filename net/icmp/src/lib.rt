@@ -1,0 +1,494 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! ICMP (RFC 792), the control messages of IPv4: what a host or a router says when it can't deliver a datagram, and what
+//! ping asks.
+//!
+//! It reads and writes bytes, does no IO and keeps no clock. For all bytes, it is proved that `read` gives back the message
+//! that `write` wrote, that `answer` answers with what was asked and with nothing else, and that `error` never makes an error
+//! about an error, or about a datagram that went to many hosts.
+//!
+//! - `Message` has all messages of RFC 792. `read` judges the checksum and `write` makes it.
+//! - `answer` turns a request into its reply. `turn` does so for a whole datagram, whose addresses it changes about.
+//! - `may_report` says whether an error may be reported to a datagram's sender. `error` makes the message, and `original`
+//!   tells who gets one which datagram it is about.
+//! - `problem` finds what is wrong with a header, for `Message::Problem`. `is_detour` says when a router sends a `Redirect`.
+//! - `datagram` puts the IP header before a message.
+//!
+//! [ipwire](/s/ipwire) has the header of ICMPv6's messages and the extensions that routers put behind an error (RFC 4884), and
+//! [probing](/s/probing) does what ping and traceroute do.
+//!
+//! Hosts neither send nor heed `Quench` today (RFC 6633), and `Information` is history too (RFC 6918): both are here to be read.
+//! How many errors go out in a second is for the caller to limit (RFC 1812, 4.3.2.8).
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_or };
+
+use ipv4_options::{first, First, LOOSE_ROUTE, STRICT_ROUTE};
+use ipwire::{Icmp, Ipv4, ICMP};
+
+/// The time for a time stamp, from the milliseconds since 1970: those since midnight, UT.
+pub use ipv4_options::since_midnight;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_wire;
+
+/// The types of messages.
+pub const ECHO_REPLY: u8 = 0;
+pub const UNREACHABLE: u8 = 3;
+pub const QUENCH: u8 = 4;
+pub const REDIRECT: u8 = 5;
+pub const ECHO: u8 = 8;
+pub const EXCEEDED: u8 = 11;
+pub const PROBLEM: u8 = 12;
+pub const TIMESTAMP: u8 = 13;
+pub const TIMESTAMP_REPLY: u8 = 14;
+pub const INFORMATION: u8 = 15;
+pub const INFORMATION_REPLY: u8 = 16;
+
+/// The codes of `Unreachable`. Routers send the first two and the last two, and hosts the others.
+pub const NET: u8 = 0;
+pub const HOST: u8 = 1;
+pub const PROTOCOL: u8 = 2;
+pub const PORT: u8 = 3;
+pub const TOO_LARGE: u8 = 4;
+pub const ROUTE_FAILED: u8 = 5;
+
+/// The codes of `Redirect`: for the whole network or the host, and for all datagrams or those with the same type of service.
+pub const FOR_NET: u8 = 0;
+pub const FOR_HOST: u8 = 1;
+pub const FOR_SERVICE_AND_NET: u8 = 2;
+pub const FOR_SERVICE_AND_HOST: u8 = 3;
+
+/// The codes of `Exceeded`.
+pub const IN_TRANSIT: u8 = 0;
+pub const IN_REASSEMBLY: u8 = 1;
+
+/// A message, without the data behind it.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Message {
+    /// Asks for the same data back, or brings it.
+    Echo { reply: bool, id: u16, sequence: u16 },
+    /// The datagram can't get there. With the code `TOO_LARGE`, `most` is the size that would fit, or 0 if the router doesn't
+    /// say (RFC 1191).
+    Unreachable { code: u8, most: u16 },
+    /// The datagrams come too fast.
+    Quench,
+    /// Another router is nearer.
+    Redirect { code: u8, gateway: [u8; 4] },
+    /// The datagram was under way for too long.
+    Exceeded { code: u8 },
+    /// Something is wrong with the header, at the byte `pointer` if the code is 0.
+    Problem { code: u8, pointer: u8 },
+    /// Asks for the time, or tells it: when the request was sent, when it came and when the reply was sent, in milliseconds
+    /// since midnight, UT. Any other time has its highest bit set.
+    Timestamp { reply: bool, id: u16, sequence: u16, originate: u32, receive: u32, transmit: u32 },
+    /// Asks for the number of the network.
+    Information { reply: bool, id: u16, sequence: u16 },
+}
+
+/// Why a receiver drops a message.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Refused {
+    /// It is cut off.
+    Short,
+    /// It was changed on the way.
+    Checksum,
+    /// RFC 792 has no such type, or no such code for it.
+    Unknown,
+}
+
+/// Why there is no error message or datagram.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Fault {
+    /// Nobody may be told about this datagram.
+    Silent,
+    /// The message is no error.
+    NoError,
+    /// It would be larger than a datagram can be.
+    TooLarge,
+    /// Memory ran out.
+    NoMemory,
+}
+
+fn two(data: &[u8], at: usize) -> u16
+    requires { at + 2 ≤ length data.now }
+    ensures { result ≡ specs.two data.now at }
+{
+    data[at] as u16 * 256 + data[at + 1] as u16
+}
+
+fn four(data: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length data.now }
+    ensures { result ≡ specs.four data.now at }
+{
+    two(data, at) as u32 * 65536 + two(data, at + 2) as u32
+}
+
+/// Writes four bytes.
+fn put(data: &mut [u8], at: usize, value: u32)
+    requires { at + 4 ≤ length data.old }
+    ensures sized { length data.new ≡ length data.old }
+    ensures back { specs.four data.new at ≡ value }
+    ensures kept { (i : ℕ) → (i < at) ⊎ (at + 4 ≤ i) → get_or data.new i 0 ≡ get_or data.old i 0 }
+{
+    data[at] = (value / 16777216) as u8;
+    data[at + 1] = (value / 65536 % 256) as u8;
+    data[at + 2] = (value / 256 % 256) as u8;
+    data[at + 3] = (value % 256) as u8;
+}
+
+/// A time that isn't the milliseconds since midnight, UT, as a time stamp says so: with its highest bit set.
+pub fn other_time(any: u32) -> u32
+    ensures { result ≡ 2147483648 + any % 2147483648 }
+{
+    2147483648 + any % 2147483648
+}
+
+/// Judges a message, which is what an IP header with the protocol number 1 has behind it. Its data starts at `size()`.
+pub fn read(message: &[u8]) -> Result<Message, Refused>
+    ensures { result ≡ specs.read message.now }
+    ensures sized { (it : types.Message) → result ≡ Ok it → specs.size it ≤ length message.now }
+{
+    let Some(head) = Icmp::read(message) else {
+        return Err(Refused::Short);
+    };
+    if !ipwire::verifies(0, message) {
+        return Err(Refused::Checksum);
+    }
+    let Icmp { kind, code, id, sequence } = head;
+    if kind == UNREACHABLE {
+        return Ok(Message::Unreachable { code, most: sequence });
+    }
+    if kind == REDIRECT {
+        return Ok(Message::Redirect { code, gateway: [message[4], message[5], message[6], message[7]] });
+    }
+    if kind == EXCEEDED {
+        return Ok(Message::Exceeded { code });
+    }
+    if kind == PROBLEM {
+        return Ok(Message::Problem { code, pointer: message[4] });
+    }
+    let times = kind == TIMESTAMP || kind == TIMESTAMP_REPLY;
+    if times && message.len() < 20 {
+        return Err(Refused::Short);
+    }
+    if code != 0 {
+        return Err(Refused::Unknown);
+    }
+    if times {
+        return Ok(Message::Timestamp {
+            reply: kind == TIMESTAMP_REPLY,
+            id,
+            sequence,
+            originate: four(message, 8),
+            receive: four(message, 12),
+            transmit: four(message, 16),
+        });
+    }
+    if kind == ECHO || kind == ECHO_REPLY {
+        return Ok(Message::Echo { reply: kind == ECHO_REPLY, id, sequence });
+    }
+    if kind == INFORMATION || kind == INFORMATION_REPLY {
+        return Ok(Message::Information { reply: kind == INFORMATION_REPLY, id, sequence });
+    }
+    if kind == QUENCH { Ok(Message::Quench) } else { Err(Refused::Unknown) }
+}
+
+impl Message {
+    /// Where the data starts: at 20 for time stamps, and at 8 for the others.
+    pub fn size(&self) -> usize
+        ensures { result ≡ specs.size self.now }
+        ensures some { (8 ≤ result) × (result ≤ 20) }
+    {
+        match self {
+            Message::Timestamp { .. } => 20,
+            _ => 8,
+        }
+    }
+
+    pub fn is_error(&self) -> bool
+        ensures { result ≡ specs.is_error self.now }
+    {
+        match self {
+            Message::Echo { .. } => false,
+            Message::Timestamp { .. } => false,
+            Message::Information { .. } => false,
+            _ => true,
+        }
+    }
+
+    /// Writes the message before its data, which is in place from `size()` on, with the checksum of both. False, and nothing is
+    /// written, if there is no room.
+    pub fn write(&self, message: &mut [u8]) -> bool
+        ensures fits { result ≡ leb (specs.size self.now) (length message.old) }
+        ensures refused { result ≡ false → message.new ≡ message.old }
+        ensures sized { length message.new ≡ length message.old }
+        ensures back { result ≡ true → (specs.read message.new ≡ Ok self.now) × specs.has_body self.now message.new }
+        ensures kept { (i : ℕ) → specs.size self.now ≤ i → get_or message.new i 0 ≡ get_or message.old i 0 }
+    {
+        if message.len() < self.size() {
+            return false;
+        }
+        let head = match *self {
+            Message::Echo { reply, id, sequence } => Icmp { kind: if reply { ECHO_REPLY } else { ECHO }, code: 0, id, sequence },
+            Message::Unreachable { code, most } => Icmp { kind: UNREACHABLE, code, id: 0, sequence: most },
+            Message::Quench => Icmp { kind: QUENCH, code: 0, id: 0, sequence: 0 },
+            Message::Redirect { code, gateway } => {
+                Icmp { kind: REDIRECT, code, id: two(&gateway, 0), sequence: two(&gateway, 2) }
+            }
+            Message::Exceeded { code } => Icmp { kind: EXCEEDED, code, id: 0, sequence: 0 },
+            Message::Problem { code, pointer } => Icmp { kind: PROBLEM, code, id: pointer as u16 * 256, sequence: 0 },
+            Message::Timestamp { reply, id, sequence, originate, receive, transmit } => {
+                put(message, 8, originate);
+                put(message, 12, receive);
+                put(message, 16, transmit);
+                Icmp { kind: if reply { TIMESTAMP_REPLY } else { TIMESTAMP }, code: 0, id, sequence }
+            }
+            Message::Information { reply, id, sequence } => {
+                Icmp { kind: if reply { INFORMATION_REPLY } else { INFORMATION }, code: 0, id, sequence }
+            }
+        };
+        head.write(message, 0)
+    }
+}
+
+// ---- Requests
+
+/// The reply to a request. The times are when the request came and when the reply goes.
+pub fn reply_to(asked: Message, received: u32, sent: u32) -> Option<Message>
+    ensures { result ≡ specs.answer received sent asked }
+{
+    match asked {
+        Message::Echo { reply: false, id, sequence } => Some(Message::Echo { reply: true, id, sequence }),
+        Message::Timestamp { reply: false, id, sequence, originate, .. } => {
+            Some(Message::Timestamp { reply: true, id, sequence, originate, receive: received, transmit: sent })
+        }
+        Message::Information { reply: false, id, sequence } => Some(Message::Information { reply: true, id, sequence }),
+        _ => None,
+    }
+}
+
+/// Makes the reply out of a request, with the same data. False, and nothing is written, if this is no request that can be
+/// answered.
+pub fn answer(message: &mut [u8], received: u32, sent: u32) -> bool
+    ensures sized { length message.new ≡ length message.old }
+    ensures refused { result ≡ false → message.new ≡ message.old }
+    ensures answered {
+        result ≡ true → (it : types.Message)
+          × (specs.answering received sent (specs.read message.old) ≡ Some it)
+          × (specs.read message.new ≡ Ok it)
+          × (drop (specs.size it) message.new ≡ drop (specs.size it) message.old)
+    }
+    ensures always { result ≡ false → specs.answering received sent (specs.read message.old) ≡ None }
+{
+    let Ok(asked) = read(message) else { return false };
+    match reply_to(asked, received, sent) {
+        Some(reply) => reply.write(message),
+        None => false,
+    }
+}
+
+/// Whether an address is one host's: neither this network's (0.0.0.0/8) nor from 224.0.0.0 on.
+fn is_host(address: &[u8; 4]) -> bool
+    ensures { result ≡ specs.is_host address.now }
+{
+    address[0] != 0 && address[0] < 224
+}
+
+/// Turns a whole datagram that holds a request into the one that answers it: the addresses change places, `ttl` is new, and the
+/// message becomes its reply. False, and nothing is written, if it holds none that can be answered, if it is a fragment, isn't
+/// all of the slice, went to or came from many hosts, or if its sender chose the way: then the reply needs the way back.
+/// Other options stay as they are.
+pub fn turn(packet: &mut [u8], ttl: u8, received: u32, sent: u32) -> bool
+    ensures sized { length packet.new ≡ length packet.old }
+    ensures refused { result ≡ false → packet.new ≡ packet.old }
+    ensures turned { result ≡ true → specs.ipv4 packet.new ≡ specs.reversed ttl (specs.ipv4 packet.old) }
+    ensures sealed { result ≡ true → specs.verifies 0 (take (specs.ipv4 packet.old).header packet.new) ≡ true }
+    ensures allowed { result ≡ true → specs.may_report packet.old ≡ true }
+    ensures answered {
+        result ≡ true → (it : types.Message)
+          × (specs.answering received sent (specs.read (drop (specs.ipv4 packet.old).header packet.old)) ≡ Some it)
+          × (specs.read (drop (specs.ipv4 packet.old).header packet.new) ≡ Ok it)
+          × (drop ((specs.ipv4 packet.old).header + specs.size it) packet.new
+            ≡ drop ((specs.ipv4 packet.old).header + specs.size it) packet.old)
+    }
+{
+    let Some(head) = Ipv4::read(packet) else { return false };
+    if !may_report(packet) || head.protocol != ICMP || head.more_fragments || head.length as usize != packet.len() {
+        return false;
+    }
+    if !unrouted(&packet[20..head.header]) || !answer(&mut packet[head.header..], received, sent) {
+        return false;
+    }
+    Ipv4 { ttl, source: head.destination, destination: head.source, ..head }.write(packet)
+}
+
+// ---- Errors
+
+/// Where a datagram ends in what came: a network may add bytes behind it. A size that can't be right is passed over.
+fn end(head: &Ipv4, packet: &[u8]) -> usize
+    requires { (head.now ≡ specs.ipv4 packet.now) × (head.now.header ≤ length packet.now) }
+    ensures { result ≡ specs.end packet.now }
+    ensures inside { (head.now.header ≤ result) × (result ≤ length packet.now) }
+{
+    let said = head.length as usize;
+    if said < head.header || said > packet.len() { packet.len() } else { said }
+}
+
+/// Whether an error may be reported to the sender of this datagram. Not if its header is damaged, if it is a fragment but not
+/// the first, if it went to or came from many hosts, or if it is an ICMP error itself, or no ICMP message that is known to be
+/// none (RFC 792, and RFC 1122, 3.2.2). A router has to know by itself that an address is the broadcast address of a network.
+pub fn may_report(packet: &[u8]) -> bool
+    ensures { result ≡ specs.may_report packet.now }
+{
+    let Some(head) = Ipv4::read(packet) else { return false };
+    if !ipwire::verifies(0, &packet[..head.header]) || head.fragment != 0 || !is_host(&head.source) || !is_host(&head.destination) {
+        return false;
+    }
+    if head.protocol != ICMP {
+        return true;
+    }
+    if head.header >= end(&head, packet) {
+        return false;
+    }
+    let kind = packet[head.header];
+    kind == ECHO_REPLY || kind == ECHO || (kind >= TIMESTAMP && kind <= INFORMATION_REPLY)
+}
+
+/// Adds bytes. False if memory ran out.
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> bool
+    ensures { result ≡ true → out.new ≡ out.old ++ bytes.now }
+{
+    out.try_extend_from_copies(bytes).is_ok()
+}
+
+/// Makes the message that tells a datagram's sender what became of it: `about`, the datagram's header, and up to `most` bytes
+/// of its data. RFC 792 has 8, which is also the least, and routers send as much as fits into 576 bytes (RFC 1812, 4.3.2.3).
+pub fn error(packet: &[u8], about: Message, most: usize) -> Result<Vec<u8>, Fault>
+    ensures made {
+        (it : List ℕ) → result ≡ Ok it
+          → (specs.may_report packet.now ≡ true) × (specs.is_error about ≡ true) × (specs.read it ≡ Ok about)
+            × specs.has_body about it × (drop 8 it ≡ specs.quote most packet.now)
+    }
+    ensures silent { result ≡ Err types.Silent → specs.may_report packet.now ≡ false }
+    ensures no_error { result ≡ Err types.NoError → specs.is_error about ≡ false }
+{
+    if !about.is_error() {
+        return Err(Fault::NoError);
+    }
+    if !may_report(packet) {
+        return Err(Fault::Silent);
+    }
+    let Some(head) = Ipv4::read(packet) else { return Err(Fault::Silent) };
+    let end = end(&head, packet);
+    let data = if most < 8 { 8 } else { most };
+    let size = if end - head.header < data { end } else { head.header + data };
+    let mut out = Vec::new();
+    if !append(&mut out, &[0; 8]) || !append(&mut out, &packet[..size]) {
+        return Err(Fault::NoMemory);
+    }
+    if about.write(&mut out) { Ok(out) } else { Err(Fault::NoError) }
+}
+
+/// Which datagram an error is about.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Original {
+    pub protocol: u8,
+    /// The one who gets the error.
+    pub source: [u8; 4],
+    pub destination: [u8; 4],
+    /// The first four bytes of the data, which are the ports of TCP and UDP, and mean nothing for a protocol without ports.
+    pub source_port: u16,
+    pub destination_port: u16,
+}
+
+/// Reads what an error quotes, which is its data: `&message[8..]`. `None` if that is no header with 8 bytes behind it. Anybody
+/// can send an error: compare all of this with what was sent, and with TCP the sequence number too (RFC 5927).
+pub fn original(quoted: &[u8]) -> Option<Original>
+    ensures { result ≡ specs.original quoted.now }
+{
+    let head = Ipv4::read(quoted)?;
+    if quoted.len() - head.header < 8 {
+        return None;
+    }
+    Some(Original {
+        protocol: head.protocol,
+        source: head.source,
+        destination: head.destination,
+        source_port: two(quoted, head.header),
+        destination_port: two(quoted, head.header + 2),
+    })
+}
+
+/// Where a header is wrong, for `Message::Problem`: at 0 if its version or size can't be, and otherwise at the first option that is
+/// cut off. `None` if it is sound. What the fields between them say is for the caller to judge.
+pub fn problem(packet: &[u8]) -> Option<u8>
+    ensures { result ≡ specs.problem packet.now }
+{
+    let Some(head) = Ipv4::read(packet) else { return Some(0) };
+    let options = &packet[20..head.header];
+    let mut at = 0;
+    while at < options.len() {
+        match first(&options[at..]) {
+            First::End => return None,
+            First::Cut => return Some(20 + at as u8),
+            First::One(size) => at += size,
+        }
+    }
+    None
+}
+
+// ---- Redirects
+
+/// Whether the options are sound, and none is a source route.
+fn unrouted(options: &[u8]) -> bool
+    ensures { result ≡ specs.unrouted options.now }
+{
+    ipv4_options::sound(options) && ipv4_options::find(options, LOOSE_ROUTE).is_none()
+        && ipv4_options::find(options, STRICT_ROUTE).is_none()
+}
+
+/// Whether the sender of a datagram should go to the next gateway by itself, so that a router that passes the datagram on also
+/// sends it a `Redirect`: the sender and that gateway are on one network, whose addresses begin with the same `bits` bits, and
+/// the sender didn't choose the way (RFC 792, RFC 1812 5.2.7.2).
+pub fn is_detour(packet: &[u8], next: [u8; 4], bits: u32) -> bool
+    ensures { result ≡ specs.is_detour next bits packet.now }
+{
+    let Some(head) = Ipv4::read(packet) else { return false };
+    unrouted(&packet[20..head.header]) && networks::within(&head.source, &next, bits)
+}
+
+// ---- Whole datagrams
+
+/// Puts an IP header before a message.
+pub fn datagram(source: [u8; 4], destination: [u8; 4], ttl: u8, id: u16, message: &[u8]) -> Result<Vec<u8>, Fault>
+    ensures {
+        (it : List ℕ) → result ≡ Ok it
+          → (specs.ipv4 it ≡ specs.header source destination ttl id (length message.now)) × (drop 20 it ≡ message.now)
+            × (specs.verifies 0 (take 20 it) ≡ true) × (get_or it 0 0 / 16 ≡ 4)
+    }
+{
+    let head = Ipv4 {
+        header: 20,
+        type_of_service: 0,
+        length: 20,
+        id,
+        dont_fragment: false,
+        more_fragments: false,
+        fragment: 0,
+        ttl,
+        protocol: ICMP,
+        source,
+        destination,
+    };
+    match ipv4_fragments::packet(head, &[], message) {
+        Ok(it) => Ok(it),
+        Err(ipv4_fragments::Fault::NoMemory) => Err(Fault::NoMemory),
+        Err(_) => Err(Fault::TooLarge),
+    }
+}
