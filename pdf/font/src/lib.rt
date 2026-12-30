@@ -1,0 +1,311 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Reads a TrueType font, and puts the letters of it that a text needs into a PDF file (ISO 32000-2, sections 9.7 and 9.9).
+//!
+//! ```
+//! let font = Font::read(&bytes)?;                     // None if it isn't a font that is read here
+//! let own = font.code(0x404)?;                        // the number that stands for Є in the text
+//! let mut used = Used::new(&font)?;
+//! used.add(own, 0x404);
+//! let number = more.new_number()?;                    // text drawn with this object has two bytes for each letter: its number
+//! font.write(&mut more, number, &used)?;
+//! ```
+//!
+//! **Only the outlines that are used go along,** with the parts that they are made of. What is drawn doesn't depend on which other letters
+//! are in there. The names in the font go along as a whole, since they say whose it is and under which license. `embedding` tells what the
+//! font itself says about being put into files, and it is for the caller to heed that.
+//!
+//! **People can still search and copy the text,** since the file says which letter each number stands for. Many fonts have one outline for
+//! letters that look alike, such as the Latin A and the Cyrillic one. So each letter is its own number in the text, and the file says
+//! which outline it has. `read_distinct` is for a font without such letters.
+//!
+//! Letters are taken one by one, up to U+FFFE. So scripts whose letters change their form next to others, such as Arabic, don't come out
+//! right. Fonts with other outlines than TrueType's aren't read, and neither are collections of fonts.
+//!
+//! Nothing here trusts the font: whatever is in it, reading it ends, and one that is damaged is refused.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod object;
+mod smaller;
+#[cfg(test)]
+mod tests;
+
+use append::put;
+use document::{Trouble, What};
+
+/// More tables than any font has.
+const TABLES: usize = 64;
+
+pub(crate) fn number(bytes: &[u8], at: usize) -> Option<u16> {
+    match bytes.get(at..at.saturating_add(2))? {
+        [a, b] => Some(*a as u16 * 256 + *b as u16),
+        _ => None,
+    }
+}
+
+pub(crate) fn long(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(number(bytes, at)? as usize * 65536 + number(bytes, at.saturating_add(2))? as usize)
+}
+
+/// A number that may be below zero.
+pub(crate) fn signed(bytes: &[u8], at: usize) -> Option<i64> {
+    let own = number(bytes, at)? as i64;
+    Some(if own >= 32768 { own - 65536 } else { own })
+}
+
+/// A TrueType font.
+#[derive(Clone, Copy, Drop)]
+pub struct Font<'a> {
+    /// The table of letters, and the other ones.
+    letters: &'a [u8],
+    head: &'a [u8],
+    across: &'a [u8],
+    most: &'a [u8],
+    widths: &'a [u8],
+    places: &'a [u8],
+    outlines: &'a [u8],
+    names: &'a [u8],
+    /// What the instructions of the outlines need. Empty if there are none.
+    values: &'a [u8],
+    programs: &'a [u8],
+    before: &'a [u8],
+    /// How many units make the size of the text.
+    unit: u64,
+    /// How many outlines there are, and how many have a width of their own.
+    count: u16,
+    wide: u16,
+    /// Whether places are written with four bytes.
+    is_long: bool,
+    /// What the font says about its use. Empty if it doesn't.
+    rules: &'a [u8],
+    /// Whether a letter's number in a text is that of its outline, and not the letter itself.
+    is_distinct: bool,
+}
+
+/// What a font says about being put into files.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Embedding {
+    /// It may be, also into files that are changed later on.
+    Free,
+    /// Only into files for reading and printing.
+    Print,
+    /// Not without its owner's permission, or not in a way that is supported here: only as a whole, or without its outlines.
+    Never,
+    /// It says nothing about that.
+    Unsaid,
+}
+
+/// A table of the font, by its name.
+fn table<'a>(bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let count = number(bytes, 4)? as usize;
+    for n in 0..count.min(TABLES) {
+        let at = n.saturating_mul(16).saturating_add(12);
+        if bytes.get(at..at.saturating_add(4))? == name {
+            let from = long(bytes, at.saturating_add(8))?;
+            return bytes.get(from..from.saturating_add(long(bytes, at.saturating_add(12))?));
+        }
+    }
+    None
+}
+
+/// The table that says which outline each letter has: the one for Windows, or else one for Unicode in general.
+fn letters(bytes: &[u8]) -> Option<&[u8]> {
+    let own = table(bytes, b"cmap")?;
+    let count = number(own, 2)? as usize;
+    let mut found = None;
+    for n in 0..count.min(TABLES) {
+        let at = n.saturating_mul(8).saturating_add(4);
+        let (system, kind) = (number(own, at)?, number(own, at.saturating_add(2))?);
+        let is_windows = system == 3 && kind == 1;
+        if is_windows || system == 0 && kind <= 4 {
+            let rest = own.get(long(own, at.saturating_add(4))?..)?;
+            // Only this format is read.
+            if number(rest, 0)? == 4 {
+                found = Some(rest);
+                if is_windows {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+impl<'a> Font<'a> {
+    /// `None` if these bytes aren't a TrueType font, or lack a table that is needed.
+    pub fn read(bytes: &'a [u8]) -> Option<Font<'a>> {
+        Some(Font { is_distinct: false, ..Font::read_distinct(bytes)? })
+    }
+
+    /// The same for a font in which no two letters have the same outline. The numbers of its letters are those of the outlines, which
+    /// makes a file a little smaller. If two do have the same, a file can say only one of them where people search or copy.
+    pub fn read_distinct(bytes: &'a [u8]) -> Option<Font<'a>> {
+        if !bytes.starts_with(b"\x00\x01\x00\x00") {
+            return None;
+        }
+        let (head, across, most) = (table(bytes, b"head")?, table(bytes, b"hhea")?, table(bytes, b"maxp")?);
+        let out = Font {
+            letters: letters(bytes)?,
+            head,
+            across,
+            most,
+            widths: table(bytes, b"hmtx")?,
+            places: table(bytes, b"loca")?,
+            outlines: table(bytes, b"glyf")?,
+            names: table(bytes, b"name").unwrap_or(b""),
+            values: table(bytes, b"cvt ").unwrap_or(b""),
+            programs: table(bytes, b"fpgm").unwrap_or(b""),
+            before: table(bytes, b"prep").unwrap_or(b""),
+            unit: number(head, 18)? as u64,
+            count: number(most, 4)?,
+            wide: number(across, 34)?,
+            is_long: number(head, 50)? != 0,
+            rules: table(bytes, b"OS/2").unwrap_or(b""),
+            is_distinct: true,
+        };
+        if head.len() != 54 || across.len() != 36 || most.len() != 32 || out.unit == 0 || out.wide == 0 || out.wide > out.count {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// What the font says about being put into files (OpenType, `fsType`).
+    pub fn embedding(&self) -> Embedding {
+        let (Some(version), Some(own)) = (number(self.rules, 0), number(self.rules, 8)) else { return Embedding::Unsaid };
+        // Only as a whole, or only as pictures. The oldest tables have no such rules.
+        if version >= 2 && own & 0x300 != 0 {
+            return Embedding::Never;
+        }
+        // Old fonts may say several things, and then the one that allows most counts.
+        match own & 15 {
+            0 => Embedding::Free,
+            2 => Embedding::Never,
+            own if own & 8 != 0 => Embedding::Free,
+            own if own & 4 != 0 => Embedding::Print,
+            _ => Embedding::Never,
+        }
+    }
+
+    /// The number that stands for a letter in a text. `None` if the font doesn't have it.
+    pub fn code(&self, letter: u32) -> Option<u16> {
+        let own = self.glyph(letter)?;
+        Some(if self.is_distinct { own } else { (letter & 0xffff) as u16 })
+    }
+
+    /// The outline of what this number stands for.
+    pub(crate) fn outline_of(&self, code: u16) -> u16 {
+        if self.is_distinct { code } else { self.glyph(code as u32).unwrap_or(0) }
+    }
+
+    /// The number of the outline of a letter. `None` if the font doesn't have it.
+    pub(crate) fn glyph(&self, letter: u32) -> Option<u16> {
+        // The last one only ends the table.
+        if letter >= 0xffff {
+            return None;
+        }
+        let own = self.letters;
+        // Runs of letters: the ends of all, two empty bytes, the starts, what to add, and where to look instead.
+        let twice = number(own, 6)? as usize;
+        let row = |n: usize| twice.saturating_mul(n).saturating_add(if n == 0 { 14 } else { 16 });
+        for n in 0..twice / 2 {
+            let at = n.saturating_mul(2);
+            if letter > number(own, row(0).saturating_add(at))? as u32 {
+                continue;
+            }
+            let start = number(own, row(1).saturating_add(at))? as u32;
+            if letter < start {
+                return None;
+            }
+            let more = number(own, row(2).saturating_add(at))?;
+            let place = row(3).saturating_add(at);
+            let away = number(own, place)? as usize;
+            let found = if away == 0 {
+                (letter as u16).wrapping_add(more)
+            } else {
+                match number(own, place.saturating_add(away).saturating_add((letter.saturating_sub(start) as usize).saturating_mul(2)))? {
+                    0 => 0,
+                    own => own.wrapping_add(more),
+                }
+            };
+            return if found == 0 || found >= self.count { None } else { Some(found) };
+        }
+        None
+    }
+
+    /// How wide a letter is, by its number, in thousandths of the size of the text.
+    pub fn width(&self, code: u16) -> u64 {
+        let own = number(self.widths, (self.outline_of(code).min(self.wide.saturating_sub(1)) as usize).saturating_mul(4)).unwrap_or(0);
+        self.scaled(own as u64)
+    }
+
+    /// How far letters go above the line and below it, and how high capitals are, in thousandths of the size of the text.
+    pub fn heights(&self) -> (u64, u64, u64) {
+        let above = signed(self.across, 4).unwrap_or(0).max(0);
+        let below = signed(self.across, 6).unwrap_or(0).min(0);
+        let capital = self.capital().unwrap_or(above).max(0);
+        (self.scaled(above.unsigned_abs()), self.scaled(below.unsigned_abs()), self.scaled(capital.unsigned_abs()))
+    }
+
+    /// How high capitals are, in units: as high as H. `None` if there is none.
+    pub(crate) fn capital(&self) -> Option<i64> {
+        signed(self.outline(self.glyph(72)?)?, 8)
+    }
+
+    /// Units as thousandths of the size of the text.
+    pub(crate) fn scaled(&self, own: u64) -> u64 {
+        own.saturating_mul(2000).saturating_add(self.unit).checked_div(self.unit.saturating_mul(2)).unwrap_or(0)
+    }
+
+    /// The bytes of an outline, which are none for a blank. `None` if the font is damaged there.
+    pub(crate) fn outline(&self, glyph: u16) -> Option<&'a [u8]> {
+        let (n, places) = (glyph as usize, self.places);
+        let (from, to) = if self.is_long {
+            (long(places, n.saturating_mul(4))?, long(places, n.saturating_mul(4).saturating_add(4))?)
+        } else {
+            ((number(places, n.saturating_mul(2))? as usize).saturating_mul(2), (number(places, n.saturating_mul(2).saturating_add(2))? as usize).saturating_mul(2))
+        };
+        self.outlines.get(from..to)
+    }
+}
+
+/// Which letters a file needs.
+#[derive(Drop)]
+pub struct Used {
+    /// For each number in the text, its letter. 0 if it isn't used.
+    letters: Vec<u16>,
+}
+
+impl Used {
+    pub fn new(font: &Font) -> Result<Used, Trouble> {
+        let mut letters = Vec::new();
+        for _ in 0..if font.is_distinct { font.count } else { 0xffff } {
+            push(&mut letters, 0u16)?;
+        }
+        Ok(Used { letters })
+    }
+
+    /// Notes that this number is used for this letter.
+    pub fn add(&mut self, code: u16, letter: u16) {
+        if let Some(own) = self.letters.get_mut(code as usize) {
+            *own = letter;
+        }
+    }
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Trouble>
+    where T: Drop
+{
+    if list.try_reserve(1).is_ok() && list.push_within_capacity(item).is_ok() { Ok(()) } else { Err(Trouble { what: What::NoMemory, at: 0 }) }
+}
+
+/// Adds a number with two bytes, or with four.
+pub(crate) fn put_short(out: &mut Vec<u8>, own: u16) -> Result<(), Trouble> {
+    put(out, &own.to_be_bytes())
+}
+
+pub(crate) fn put_long(out: &mut Vec<u8>, own: u32) -> Result<(), Trouble> {
+    put(out, &own.to_be_bytes())
+}
