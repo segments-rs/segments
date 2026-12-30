@@ -1,0 +1,245 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Changes a file in protobuf's text format and leaves all else in it as it is: the header, comments, blank lines, line
+//! ends, order, and how other values are spelled.
+//!
+//! `update` makes a text say what a message says, so a program can read its configuration, change it and save it. `edit`
+//! changes single fields by their paths:
+//!
+//! ```rattle
+//! let ops = [Op::Set { path: b"server.timeout.seconds", value: b"30" }, Op::Clear { path: b"backend[name=\"eu\"].port" }];
+//! let new = edit(&schema, config, text, &ops, &Rules::new())?;
+//! ```
+//!
+//! A new value is spelled as the old one was. A removed field is commented out if it has a comment, or the group of
+//! fields that it is in does, and otherwise its line goes. A field that is added comes out of its comment if it was
+//! commented out. If it wasn't, it goes where the order of the fields that are there puts it, which is by number or by
+//! name, and never between a field and its comment. Values of a list that moved take their comments along. `Rules` can
+//! set all of this in another way for parts of a file, and so can comments such as `# txtpb: order: ORDER_NAME`.
+//!
+//! What is returned has been read again and says exactly what was asked for. Otherwise there is a fault and no text.
+//! If a text already says it, the same bytes come back.
+//!
+//! It is proved that this ends and never panics, whatever the text is, and that the step that puts the changes into a
+//! text leaves every byte outside of them (`specs.spliced`). Which changes there are, so the rules, is tested.
+
+mod lex;
+mod merge;
+mod path;
+mod place;
+mod render;
+mod rules;
+mod schema;
+mod splice;
+#[cfg(test)]
+mod tests;
+mod tree;
+mod value;
+
+use crate::{Message, Schema, Unknown, WriteFault, read, write};
+use lex::{NONE, append, push};
+use merge::{Merge, Pair, Pass};
+pub use rules::{Order, Removal, Rule, Rules};
+use rules::Book;
+use tree::Doc;
+
+/// Why there is no new text. A place in the text is one in the text as it is before the change that can't be made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Memory ran out.
+    Memory,
+    /// The old text is not right.
+    Text(crate::Fault),
+    /// The new message can't be written as a text.
+    Message(WriteFault),
+    /// A change has a value that its field can't have. The place is one in the value.
+    Value(crate::Fault),
+    /// The path leads nowhere from this place in it on: there is no such field or value, or a list or map lacks
+    /// brackets that pick one of its values.
+    Path(usize),
+    /// With the change the text would be wrong, as it is without a required field.
+    Result(crate::Fault),
+    /// A rule keeps the field at this place of the text as it is.
+    Frozen(usize),
+    /// The comment on the line that starts here begins with `txtpb:`, but what follows is no rule.
+    Directive(usize),
+    /// The new text would not say what was asked for. This is a fault of this crate.
+    Unfaithful,
+}
+
+/// A change of one field.
+///
+/// A path has the names of fields with points between them. `[2]` picks a value of a list, where the first is 0, and
+/// `[name="eu"]` the one whose field `name` says this. `["eu"]` picks an entry of a map by its key. `[+]` is a new value.
+/// An extension's name stands in brackets of its own: `server.[acme.limit]`.
+///
+/// A value is spelled as in a text, such as `30`, `"eu"`, `{ host: "a" }` or `[1, 2]`. A string may lack its quotes.
+#[derive(Clone, Copy, Drop)]
+pub enum Op<'a> {
+    /// Gives a field this value. What is missing on the way to it is made.
+    Set { path: &'a [u8], value: &'a [u8] },
+    /// Adds a value, or several, to the end of a list, or entries to a map. To any other field it gives this value.
+    Add { path: &'a [u8], value: &'a [u8] },
+    /// Takes away a field, or a value of a list or a map. It is no fault if there is none.
+    Clear { path: &'a [u8] },
+}
+
+/// Changes a text so that it says what a message says, whose bytes these are.
+pub fn update(schema: &Schema, message: Message, text: &[u8], new: &[u8], rules: &Rules) -> Result<Vec<u8>, Fault> {
+    let was = said(schema, message, text)?;
+    let new = match write(schema, message, new, Unknown::Refuse, NONE) {
+        Ok(it) => it,
+        Err(WriteFault::Memory) => return Err(Fault::Memory),
+        Err(fault) => return Err(Fault::Message(fault)),
+    };
+    let wanted = match read(schema, message, &new) {
+        Ok(it) => it,
+        Err(crate::Fault::Memory) => return Err(Fault::Memory),
+        Err(_) => return Err(Fault::Unfaithful),
+    };
+    let mut out = Vec::new();
+    append(&mut out, text)?;
+    if was == wanted {
+        return Ok(out);
+    }
+    let new = Doc::new(schema, message, &new)?;
+    for pass in [Pass::Revive, Pass::Move, Pass::Change] {
+        let next = {
+            let old = Doc::new(schema, message, &out)?;
+            let book = Book::new(&old, rules)?;
+            let mut merge = Merge::new(&old, &new, &book, pass);
+            push(&mut merge.work, Pair { old: 0, new: 0, is_partial: false })?;
+            merge.run()?
+        };
+        if let Some(next) = next {
+            out = next;
+        }
+    }
+    checked(schema, message, out, &wanted)
+}
+
+/// Makes some changes, one after another. If one of them can't be made, there is no text.
+pub fn edit(schema: &Schema, message: Message, text: &[u8], ops: &[Op], rules: &Rules) -> Result<Vec<u8>, Fault> {
+    said(schema, message, text)?;
+    let mut out = Vec::new();
+    append(&mut out, text)?;
+    for &op in ops {
+        out = one(schema, message, out, op, rules)?;
+    }
+    Ok(out)
+}
+
+/// Makes one change.
+fn one(schema: &Schema, message: Message, text: Vec<u8>, op: Op, rules: &Rules) -> Result<Vec<u8>, Fault> {
+    let (path, value, is_add) = match op {
+        Op::Set { path, value } => (path, Some(value), false),
+        Op::Add { path, value } => (path, Some(value), true),
+        Op::Clear { path } => (path, None, false),
+    };
+    let wanted = {
+        let old = Doc::new(schema, message, &text)?;
+        let target = path::find(&old, path, value)?;
+        if value.is_none() && target.is_missing {
+            None
+        } else {
+            let of = old.item(target.body).message;
+            let plain = match (value, of) {
+                (Some(_), Some(of)) => {
+                    let new = Doc::new(schema, of, &target.fragment)?;
+                    target.plain(&old, Some(&new), is_adding(&target, &new, is_add))?
+                }
+                _ => target.plain(&old, None, false)?,
+            };
+            Some(match read(schema, message, &plain) {
+                Ok(it) => it,
+                Err(crate::Fault::Memory) => return Err(Fault::Memory),
+                Err(fault) => return Err(Fault::Result(fault)),
+            })
+        }
+    };
+    let Some(wanted) = wanted else {
+        return Ok(text);
+    };
+    if value.is_some() && !is_add && said(schema, message, &text)? == wanted && !is_explicit(schema, message, &text, path, value)? {
+        return Ok(text);
+    }
+    let mut out = text;
+    for pass in [Pass::Revive, Pass::Move, Pass::Change] {
+        let next = {
+            let old = Doc::new(schema, message, &out)?;
+            let target = path::find(&old, path, value)?;
+            let book = Book::new(&old, rules)?;
+            let of = match old.item(target.body).message {
+                Some(it) => it,
+                None => return Err(Fault::Unfaithful),
+            };
+            let new = Doc::new(schema, of, &target.fragment)?;
+            let mut merge = Merge::new(&old, &new, &book, pass);
+            if value.is_none() {
+                if pass == Pass::Change {
+                    let body = merge.body(target.body)?;
+                    if target.value != NONE {
+                        merge.remove_value(&body, target.value)?;
+                    } else {
+                        for &entry in &target.entries {
+                            merge.remove(&body, entry)?;
+                        }
+                    }
+                }
+                merge.finished()?
+            } else {
+                if target.value != NONE {
+                    let body = merge.body(target.body)?;
+                    merge.pair(&body, target.value, new.entry(0).first)?;
+                } else {
+                    merge.is_adding = is_adding(&target, &new, is_add);
+                    push(&mut merge.work, Pair { old: target.body, new: 0, is_partial: true })?;
+                }
+                merge.run()?
+            }
+        };
+        if let Some(next) = next {
+            out = next;
+            if is_add && pass == Pass::Revive {
+                // What was to be added is there now.
+                if said(schema, message, &out)? == wanted {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    checked(schema, message, out, &wanted)
+}
+
+/// Whether what is there stays, and the new values come to it.
+fn is_adding(target: &path::Target, new: &Doc, is_add: bool) -> bool {
+    match new.entry(0).field {
+        Some(it) => it.is_repeated && (is_add || target.is_missing),
+        None => false,
+    }
+}
+
+/// Whether a field that isn't written gets a value that says no more than that, such as 0. It is written then.
+fn is_explicit(schema: &Schema, message: Message, text: &[u8], path: &[u8], value: Option<&[u8]>) -> Result<bool, Fault> {
+    let old = Doc::new(schema, message, text)?;
+    Ok(path::find(&old, path, value)?.is_missing)
+}
+
+/// What a text says, as the bytes of the message.
+fn said(schema: &Schema, message: Message, text: &[u8]) -> Result<Vec<u8>, Fault> {
+    match read(schema, message, text) {
+        Ok(it) => Ok(it),
+        Err(crate::Fault::Memory) => Err(Fault::Memory),
+        Err(fault) => Err(Fault::Text(fault)),
+    }
+}
+
+/// The text, if it says what is wanted.
+fn checked(schema: &Schema, message: Message, text: Vec<u8>, wanted: &[u8]) -> Result<Vec<u8>, Fault> {
+    match read(schema, message, &text) {
+        Ok(it) if it[..] == *wanted => Ok(text),
+        Err(crate::Fault::Memory) => Err(Fault::Memory),
+        _ => Err(Fault::Unfaithful),
+    }
+}

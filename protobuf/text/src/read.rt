@@ -1,0 +1,1192 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! From a text to the bytes of a message.
+//!
+//! Each field becomes a part: a record of the wire format, in a pool. Where a message ends, its parts are sorted by
+//! number, those of a map by their keys too, and they make up the record of that message, which is a part of the one
+//! around it.
+
+use crate::DEPTH_MOST;
+use crate::number::{Natural, float, float_len, named, natural};
+use crate::scan::{Bracketed, between, bracketed, byte, gap, is_letter, is_quote, number_end, separator, strings, word_end};
+use crate::value::Value;
+use crate::schema::{EMPTY, Field, Kind, Message, NONE, Schema, Span, order, part};
+use crate::wire::{
+    GROUP, GROUP_END, append, is_narrow, is_signed, put_bytes, put_tag, put_value, put_varint, rank, wire_of,
+};
+use protobuf::LENGTH;
+use std::cmp::Ordering;
+use std::str;
+
+ghost { from RattleIeee.Bits use top };
+ghost { from Rattle.core.specs.Traits.Cmp use Greater, Less };
+ghost { from native.List use drop as from_on, get_elem? as item_at };
+ghost { from Rattle.protobuf_text.specs.Shown use boolean as shown_boolean, integer as shown_integer };
+
+/// Why a text is refused, mostly with the place of the byte where it goes wrong.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Memory ran out.
+    Memory,
+    /// This is not UTF-8, as a text has to be.
+    Encoding(usize),
+    /// This is not the text format.
+    Syntax(usize),
+    /// The message has no field with this name, or there is no such extension or type.
+    Unknown(usize),
+    /// The field is there already, or another one of its oneof is.
+    Repeated(usize),
+    /// The field can't have this value.
+    Value(usize),
+    /// The message that starts here lacks a required field.
+    Missing(usize),
+    /// Here a message starts that is more than `DEPTH_MOST` deep.
+    TooDeep(usize),
+    /// This string is not UTF-8 once its escapes are read. A field of type `bytes` may have such a one.
+    NotUtf8(usize),
+}
+
+/// A record that waits in the pool, or one value of a packed one.
+#[derive(Clone, Copy)]
+struct Part {
+    number: u32,
+    is_packed: bool,
+    is_entry: bool,
+    /// The value of a map's key, and of what may become one, so that a greater key has a greater rank.
+    rank: u64,
+    /// The same for a string.
+    key: Span,
+    at: Span,
+}
+
+/// A message that has not ended yet.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// Where it starts in the text.
+    at: usize,
+    /// The bracket that ends it.
+    close: u8,
+    /// The place of its type, or none if it belongs to a reserved name and is only passed over.
+    message: usize,
+    /// The field that it is a value of, if that may have more in a list.
+    listed: usize,
+    is_listed: bool,
+    /// How its record is written.
+    number: u32,
+    is_group: bool,
+    is_entry: bool,
+    /// Whether it is what an Any holds. Then nothing is written for an empty one.
+    is_held: bool,
+    parts: usize,
+    pool: usize,
+    seen: usize,
+}
+
+#[derive(Drop)]
+struct Text<'a> {
+    schema: &'a Schema,
+    frames: Vec<Frame>,
+    parts: Vec<Part>,
+    pool: Vec<u8>,
+    /// The places of the fields that a message has and may have only once.
+    seen: Vec<usize>,
+}
+
+/// Reads the text of a message and gives its bytes. The fields come in the order of their numbers, and the entries of a
+/// map in the order of their keys.
+pub fn read(schema: &Schema, message: Message, text: &[u8]) -> Result<Vec<u8>, Fault>
+    ensures reads_back {
+        (body : specs.Body) → specs.IsMessage schema.now message.place body
+          → text.now ≡ specs.text_of schema.now 0 body
+          → elim result [ Ok bytes ↦ bytes ≡ specs.bytes_of body | Err fault ↦ fault ≡ types.Memory ]
+    }
+{
+    if let Err(error) = str::from_utf8(text) {
+        return Err(Fault::Encoding(error.valid_up_to()));
+    }
+    let mut it = Text { schema, frames: Vec::new(), parts: Vec::new(), pool: Vec::new(), seen: Vec::new() };
+    let top = Frame {
+        at: 0,
+        close: 0,
+        message: message.place,
+        listed: NONE,
+        is_listed: false,
+        number: 0,
+        is_group: false,
+        is_entry: false,
+        is_held: false,
+        parts: 0,
+        pool: 0,
+        seen: 0,
+    };
+    it.enter(top)?;
+    let mut p = 0;
+    'field: loop {
+        p = gap(text, p);
+        let Some(&frame) = it.frames.last() else {
+            return Err(Fault::Syntax(p));
+        };
+        let is_top = it.frames.len() == 1;
+        let Some(c) = byte(text, p) else {
+            return if is_top { it.body(frame) } else { Err(Fault::Syntax(p)) };
+        };
+        if !is_top && c == frame.close {
+            it.leave()?;
+            p = if frame.is_listed { it.next_listed(text, frame, p + 1)? } else { separator(text, p + 1) };
+        } else {
+            p = it.field(text, frame, p)?;
+        }
+    }
+}
+
+/// Reads one value that is no message, and gives where it ends.
+pub(crate) fn one(schema: &Schema, it: Field, text: &[u8], at: usize) -> Result<(Value, usize), Fault>
+    requires { at ≤ length text.now }
+{
+    if it.kind == Kind::Message {
+        return Err(Fault::Value(at));
+    }
+    if it.kind == Kind::String || it.kind == Kind::Bytes {
+        let (said, end) = bytes_said(text, it.kind == Kind::String, at)?;
+        return Ok((Value::Said(said), end));
+    }
+    let reader = Text { schema, frames: Vec::new(), parts: Vec::new(), pool: Vec::new(), seen: Vec::new() };
+    let (value, end) = reader.plain(text, it, at)?;
+    Ok((Value::Plain(value), end))
+}
+
+fn room<T: Drop>(to: &mut Vec<T>, it: T) -> Result<(), Fault>
+    ensures { elim result [ Ok _ ↦ to.new ≡ to.old ++ [ it ] | Err fault ↦ fault ≡ types.Memory ] }
+{
+    match to.try_push(it) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Fault::Memory),
+    }
+}
+
+fn kept(is_done: bool) -> Result<(), Fault>
+    ensures { elim result [ Ok _ ↦ is_done ≡ true | Err fault ↦ fault ≡ types.Memory ] }
+{
+    if is_done { Ok(()) } else { Err(Fault::Memory) }
+}
+
+/// Past the colon at `at` or after it, if one is there, and the spaces and comments around it.
+fn colon(text: &[u8], at: usize) -> (usize, bool)
+    requires { at ≤ length text.now }
+    ensures { (at ≤ result.0) × result.0 ≤ length text.now }
+    ensures there {
+        (rest : List ℕ) → from_on at text.now ≡ 58 ∷ 32 ∷ rest → result ≡ (at + 2 + specs.blank false rest, true)
+    }
+    ensures missing { (rest : List ℕ) → from_on at text.now ≡ 32 ∷ 123 ∷ rest → result ≡ (at + 1, false) }
+{
+    let p = gap(text, at);
+    if byte(text, p) == Some(b':') { (gap(text, p + 1), true) } else { (p, false) }
+}
+
+/// The bracket that ends the message whose bracket is at `at`, if one is there.
+fn closing(text: &[u8], at: usize) -> Option<u8>
+    ensures curly { item_at text.now at ≡ Some 123 → result ≡ Some 125 }
+    ensures { elim result [ Some _ ↦ at < length text.now | None ↦ ⊤ ] }
+{
+    match byte(text, at) {
+        Some(b'{') => Some(b'}'),
+        Some(b'<') => Some(b'>'),
+        _ => None,
+    }
+}
+
+/// Past the value at `at`, whatever field it might be for.
+pub(crate) fn pass(text: &[u8], at: usize) -> Result<usize, Fault>
+    requires { at ≤ length text.now }
+    ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+{
+    if is_quote(byte(text, at)) {
+        let mut said = Vec::new();
+        return strings(text, at, &mut said);
+    }
+    let is_negative = byte(text, at) == Some(b'-');
+    let from = if is_negative { gap(text, at + 1) } else { at };
+    let end = number_end(text, from);
+    let word = &text[from..end];
+    if word.is_empty() {
+        return Err(Fault::Syntax(from));
+    }
+    let is_name = if is_negative { named(word, true).is_some() } else { is_letter(word[0]) && word_end(text, from) == end };
+    let is_natural = match natural(word) {
+        Natural::No => false,
+        _ => true,
+    };
+    if is_name || is_natural || float_len(word).is_some() { Ok(end) } else { Err(Fault::Syntax(from)) }
+}
+
+/// What is wrong with the value at `at`, which doesn't suit its field.
+fn unfit(text: &[u8], at: usize) -> Fault
+    requires { at ≤ length text.now }
+{
+    match pass(text, at) {
+        Ok(_) => Fault::Value(at),
+        Err(fault) => fault,
+    }
+}
+
+/// Whether the integer with this sign and size is one of its kind.
+fn fits(kind: Kind, is_negative: bool, size: u64) -> bool
+    ensures unsigned {
+        is_negative ≡ false → specs.is_signed kind ≡ false
+          → size < cond (specs.is_narrow kind) 4294967296 18446744073709551616 → result ≡ true
+    }
+    ensures positive {
+        specs.is_signed kind ≡ true → size < cond (specs.is_narrow kind) 2147483648 9223372036854775808 → result ≡ true
+    }
+    ensures negative {
+        is_negative ≡ true → specs.is_signed kind ≡ true
+          → size ≤ cond (specs.is_narrow kind) 2147483648 9223372036854775808 → result ≡ true
+    }
+{
+    if is_signed(kind) {
+        let most = if is_narrow(kind) { 1 << 31 } else { 1 << 63 };
+        size < most || (is_negative && size == most)
+    } else {
+        !is_negative && (!is_narrow(kind) || size <= 0xffff_ffff)
+    }
+}
+
+/// The integer at `at`, as its two's complement in 64 bits, and where it ends.
+fn integer(text: &[u8], at: usize, kind: Kind) -> Result<(u64, usize), Fault>
+    requires { at ≤ length text.now }
+    ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+    ensures reads_back {
+        (value : ℕ) (rest : List ℕ) → specs.InRange (specs.is_signed kind) (specs.is_narrow kind) value
+          → from_on at text.now ≡ shown_integer (specs.is_signed kind) value ++ rest
+          → specs.number_run false rest ≡ 0
+          → result ≡ Ok (value, at + length (shown_integer (specs.is_signed kind) value))
+    }
+{
+    let is_negative = byte(text, at) == Some(b'-');
+    let from = if is_negative { gap(text, at + 1) } else { at };
+    let end = number_end(text, from);
+    if end <= at {
+        return Err(unfit(text, at));
+    }
+    match natural(&text[from..end]) {
+        Natural::Is(size) if fits(kind, is_negative, size) => {
+            Ok((if is_negative { 0u64.wrapping_sub(size) } else { size }, end))
+        }
+        _ => Err(unfit(text, at)),
+    }
+}
+
+fn boolean(text: &[u8], at: usize) -> Result<(u64, usize), Fault>
+    requires { at ≤ length text.now }
+    ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+    ensures reads_back {
+        (value : ℕ) (rest : List ℕ) → value < 2 → from_on at text.now ≡ shown_boolean value ++ rest
+          → specs.number_run true rest ≡ 0
+          → result ≡ Ok (value, at + length (shown_boolean value))
+    }
+{
+    let end = number_end(text, at);
+    let word = &text[at..end];
+    if word.is_empty() {
+        return Err(unfit(text, at));
+    }
+    if word == b"true" || word == b"True" || word == b"t" {
+        return Ok((1, end));
+    }
+    if word == b"false" || word == b"False" || word == b"f" {
+        return Ok((0, end));
+    }
+    match natural(word) {
+        Natural::Is(n) if n < 2 => Ok((n, end)),
+        _ => Err(unfit(text, at)),
+    }
+}
+
+/// The bits of the float at `at`, and where it ends.
+fn floating(text: &[u8], at: usize, is_double: bool) -> Result<(u64, usize), Fault>
+    requires { at ≤ length text.now }
+    ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+    ensures reads_back {
+        (value : ℕ) (rest : List ℕ) → value < 2 * top (specs.format_of is_double)
+          → from_on at text.now ≡ specs.float is_double value ++ rest
+          → specs.number_run false rest ≡ 0
+          → result ≡ Ok (specs.settled is_double value, at + length (specs.float is_double value))
+    }
+{
+    let is_negative = byte(text, at) == Some(b'-');
+    let from = if is_negative { gap(text, at + 1) } else { at };
+    let end = number_end(text, from);
+    let word = &text[from..end];
+    let bits = match named(word, is_double) {
+        Some(bits) => Some(bits),
+        None => float(word, is_double),
+    };
+    let sign = if is_double { 1 << 63 } else { 1 << 31 };
+    match bits {
+        Some(bits) if end > at => Ok((if is_negative { bits | sign } else { bits }, end)),
+        _ => Err(unfit(text, at)),
+    }
+}
+
+/// What the string at `at` says, together with those that follow it, and where it ends. It has to be UTF-8 if it `is_text`.
+fn bytes_said(text: &[u8], is_text: bool, at: usize) -> Result<(Vec<u8>, usize), Fault>
+    requires { at ≤ length text.now }
+    ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+    ensures reads_back {
+        (said rest : List ℕ) → specs.all_bytes said → (is_text ≡ true → specs.IsUtf8 said)
+          → specs.is_next (specs.skip rest) ≡ true
+          → from_on at text.now ≡ specs.quoted is_text said ++ (10 ∷ rest)
+          → elim result [
+            | Ok it ↦ (it.0 ≡ said) × (it.1 ≡ at + length (specs.quoted is_text said))
+            | Err fault ↦ fault ≡ types.Memory
+            ]
+    }
+{
+    if !is_quote(byte(text, at)) {
+        return Err(unfit(text, at));
+    }
+    let mut said = Vec::new();
+    let end = strings(text, at, &mut said)?;
+    if is_text && str::from_utf8(&said).is_err() {
+        return Err(Fault::NotUtf8(at));
+    }
+    Ok((said, end))
+}
+
+impl<'a> Text<'a> {
+    fn enter(&mut self, frame: Frame) -> Result<(), Fault>
+        ensures {
+            elim result [
+              | Ok _ ↦ (self.new ≡ record self.old { frames = self.old.frames ++ [ frame ] })
+              | Err fault ↦ (fault ≡ types.Memory) ⊎ (100 ≤ length self.old.frames)
+              ]
+        }
+    {
+        if self.frames.len() >= DEPTH_MOST {
+            return Err(Fault::TooDeep(frame.at));
+        }
+        room(&mut self.frames, frame)
+    }
+
+    /// Notes that a message has a field, unless it may have more of it.
+    fn note(&mut self, frame: Frame, place: usize, it: Field, at: usize) -> Result<(), Fault>
+        ensures {
+            specs.IsApart self.old.schema.now place it frame.seen self.old.seen → elim result [
+              | Ok _ ↦ (self.new ≡ record self.old { seen = specs.noted place it self.old.seen })
+              | Err fault ↦ fault ≡ types.Memory
+              ]
+        }
+    {
+        if it.is_repeated {
+            return Ok(());
+        }
+        let mut i = frame.seen;
+        while i < self.seen.len() {
+            let before = self.seen[i];
+            if before == place {
+                return Err(Fault::Repeated(at));
+            }
+            if it.oneof != NONE {
+                if let Some(other) = self.schema.field(before) {
+                    if other.oneof == it.oneof {
+                        return Err(Fault::Repeated(at));
+                    }
+                }
+            }
+            i += 1;
+        }
+        room(&mut self.seen, place)
+    }
+
+    /// Reads the field at `at`, or its start if it is a message, and gives where to go on.
+    fn field(&mut self, text: &[u8], frame: Frame, at: usize) -> Result<usize, Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures reads_plain {
+            (place value : ℕ) (it : types.schema-Field) (rest : List ℕ) → (frame.message ≡ 18446744073709551615 → ⊥)
+              → specs.Names self.old.schema.now frame.message place it
+              → specs.IsApart self.old.schema.now place it frame.seen self.old.seen
+              → specs.IsValue self.old.schema.now it value
+              → (frame.is_entry ≡ false → it.is_implicit ≡ true → value ≡ 0 → ⊥)
+              → specs.is_next (specs.skip rest) ≡ true
+              → from_on at text.now
+                ≡ specs.name_of self.old.schema.now it ++ (58 ∷ 32 ∷ (specs.value_text self.old.schema.now it value ++ (10 ∷ rest)))
+              → elim result [
+                | Ok end ↦ (from_on end text.now ≡ specs.skip rest)
+                  × specs.AddsTo (specs.number_item it.is_packed it value) (specs.noted place it self.old.seen) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+        ensures reads_said {
+            (place : ℕ) (said : List ℕ) (it : types.schema-Field) (rest : List ℕ)
+              → (frame.message ≡ 18446744073709551615 → ⊥)
+              → specs.Names self.old.schema.now frame.message place it
+              → specs.IsApart self.old.schema.now place it frame.seen self.old.seen
+              → specs.IsSaid it.kind said → (frame.is_entry ≡ false → it.is_implicit ≡ true → said ≡ [] → ⊥)
+              → specs.is_next (specs.skip rest) ≡ true
+              → from_on at text.now
+                ≡ specs.name_of self.old.schema.now it
+                  ++ (58 ∷ 32 ∷ (specs.quoted (specs.is_string it.kind) said ++ (10 ∷ rest)))
+              → elim result [
+                | Ok end ↦ (from_on end text.now ≡ specs.skip rest)
+                  × specs.AddsTo (specs.said_item it said) (specs.noted place it self.old.seen) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+        ensures reads_start {
+            (place : ℕ) (it : types.schema-Field) (rest : List ℕ) → (frame.message ≡ 18446744073709551615 → ⊥)
+              → specs.Names self.old.schema.now frame.message place it
+              → specs.IsApart self.old.schema.now place it frame.seen self.old.seen
+              → it.kind ≡ types.Message → length self.old.frames < 100
+              → from_on at text.now ≡ specs.name_of self.old.schema.now it ++ (32 ∷ 123 ∷ rest)
+              → elim result [
+                | Ok end ↦ (from_on end text.now ≡ rest)
+                  × (from : ℕ) × specs.Begins place it from (specs.noted place it self.old.seen) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+    {
+        if byte(text, at) == Some(b'[') {
+            let it = bracketed(text, at + 1)?;
+            if it.type_name.is_some() && frame.message != NONE {
+                return self.held(text, frame, &it, at);
+            }
+            let place = if frame.message == NONE { None } else { self.schema.field_named(frame.message, &it.name, true) };
+            if place.is_none() && frame.message != NONE {
+                return Err(Fault::Unknown(at));
+            }
+            return self.valued(text, frame, place, at, it.end);
+        }
+        let (place, end) = self.named(text, frame, at)?;
+        self.valued(text, frame, place, at, end)
+    }
+
+    /// The field whose name is at `at`, or none if the name is reserved, and where the name ends.
+    fn named(&self, text: &[u8], frame: Frame, at: usize) -> Result<(Option<usize>, usize), Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures finds {
+            (place c : ℕ) (name rest : List ℕ) → (frame.message ≡ 18446744073709551615 → ⊥)
+              → specs.is_name name ≡ true → specs.is_word c ≡ false
+              → specs.FirstNamed self.now.schema.now frame.message name false place
+              → from_on at text.now ≡ name ++ (c ∷ rest)
+              → result ≡ Ok (Some place, at + length name)
+        }
+    {
+        let end = word_end(text, at);
+        let name = &text[at..end];
+        if name.is_empty() || !is_letter(name[0]) {
+            return Err(Fault::Syntax(at));
+        }
+        let place = if frame.message == NONE { None } else { self.schema.field_named(frame.message, name, false) };
+        if place.is_none() && frame.message != NONE && !self.schema.is_reserved(frame.message, name) {
+            return Err(Fault::Unknown(at));
+        }
+        Ok((place, end))
+    }
+
+    /// Reads what comes after the name at `at`, which ends at `from`.
+    fn valued(&mut self, text: &[u8], frame: Frame, place: Option<usize>, at: usize, from: usize) -> Result<usize, Fault>
+        requires { from ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (from < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures reads_plain {
+            (number value : ℕ) (it : types.schema-Field) (rest : List ℕ) → place ≡ Some number
+              → item_at self.old.schema.now.fields number ≡ Some it
+              → specs.IsApart self.old.schema.now number it frame.seen self.old.seen
+              → specs.IsValue self.old.schema.now it value
+              → (frame.is_entry ≡ false → it.is_implicit ≡ true → value ≡ 0 → ⊥)
+              → specs.is_next (specs.skip rest) ≡ true
+              → from_on from text.now ≡ 58 ∷ 32 ∷ (specs.value_text self.old.schema.now it value ++ (10 ∷ rest))
+              → elim result [
+                | Ok end ↦ (from_on end text.now ≡ specs.skip rest)
+                  × specs.AddsTo (specs.number_item it.is_packed it value) (specs.noted number it self.old.seen) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+        ensures reads_said {
+            (number : ℕ) (said : List ℕ) (it : types.schema-Field) (rest : List ℕ) → place ≡ Some number
+              → item_at self.old.schema.now.fields number ≡ Some it
+              → specs.IsApart self.old.schema.now number it frame.seen self.old.seen
+              → specs.IsSaid it.kind said → (frame.is_entry ≡ false → it.is_implicit ≡ true → said ≡ [] → ⊥)
+              → specs.is_next (specs.skip rest) ≡ true
+              → from_on from text.now ≡ 58 ∷ 32 ∷ (specs.quoted (specs.is_string it.kind) said ++ (10 ∷ rest))
+              → elim result [
+                | Ok end ↦ (from_on end text.now ≡ specs.skip rest)
+                  × specs.AddsTo (specs.said_item it said) (specs.noted number it self.old.seen) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+        ensures reads_start {
+            (number : ℕ) (it : types.schema-Field) (rest : List ℕ) → place ≡ Some number
+              → item_at self.old.schema.now.fields number ≡ Some it
+              → specs.IsApart self.old.schema.now number it frame.seen self.old.seen
+              → it.kind ≡ types.Message → length self.old.frames < 100
+              → from_on from text.now ≡ 32 ∷ 123 ∷ rest
+              → elim result [
+                | Ok end ↦ (from_on end text.now ≡ rest)
+                  × (start : ℕ) × specs.Begins number it start (specs.noted number it self.old.seen) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+    {
+        let (p, has_colon) = colon(text, from);
+        let Some(place) = place else {
+            return self.skipped(text, p, has_colon);
+        };
+        let Some(it) = self.schema.field(place) else {
+            return Err(Fault::Unknown(at));
+        };
+        self.note(frame, place, it, at)?;
+        if it.is_repeated && byte(text, p) == Some(b'[') {
+            return if it.kind == Kind::Message {
+                self.first_listed(text, place, it, p)
+            } else {
+                self.list(text, frame, it, has_colon, p)
+            };
+        }
+        if it.kind == Kind::Message {
+            return self.open(text, place, it, false, p);
+        }
+        if !has_colon {
+            return Err(Fault::Syntax(p));
+        }
+        let end = self.scalar(text, frame, it, p)?;
+        Ok(separator(text, end))
+    }
+
+    /// Starts the first message of the list whose bracket is at `at`, if it has any.
+    fn first_listed(&mut self, text: &[u8], place: usize, it: Field, at: usize) -> Result<usize, Fault>
+        requires { at < length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+    {
+        let p = gap(text, at + 1);
+        if byte(text, p) == Some(b']') {
+            return Ok(separator(text, p + 1));
+        }
+        self.open(text, place, it, true, p)
+    }
+
+    /// Reads the values in the list whose bracket is at `at`.
+    fn list(&mut self, text: &[u8], frame: Frame, it: Field, has_colon: bool, at: usize) -> Result<usize, Fault>
+        requires { at < length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+    {
+        if !has_colon {
+            return Err(Fault::Syntax(at));
+        }
+        let mut p = gap(text, at + 1);
+        if byte(text, p) == Some(b']') {
+            return Ok(separator(text, p + 1));
+        }
+        'value: loop {
+            p = self.scalar(text, frame, it, p)?;
+            p = gap(text, p);
+            match byte(text, p) {
+                Some(b',') => p = gap(text, p + 1),
+                Some(b']') => return Ok(separator(text, p + 1)),
+                _ => return Err(Fault::Syntax(p)),
+            }
+        }
+    }
+
+    /// Starts a message whose bracket is at `at`.
+    fn open(&mut self, text: &[u8], place: usize, it: Field, is_listed: bool, at: usize) -> Result<usize, Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures begins {
+            is_listed ≡ false → item_at text.now at ≡ Some 123 → length self.old.frames < 100 → elim result [
+              | Ok end ↦ (end ≡ at + 1) × specs.Begins place it at self.old.seen self.old self.new
+              | Err fault ↦ fault ≡ types.Memory
+              ]
+        }
+    {
+        let Some(close) = closing(text, at) else {
+            return Err(Fault::Syntax(at));
+        };
+        let frame = Frame {
+            at,
+            close,
+            message: it.target,
+            listed: place,
+            is_listed,
+            number: it.number,
+            is_group: it.is_group,
+            is_entry: it.is_map,
+            is_held: false,
+            parts: self.parts.len(),
+            pool: self.pool.len(),
+            seen: self.seen.len(),
+        };
+        self.enter(frame)?;
+        Ok(at + 1)
+    }
+
+    /// Starts a message of which nothing is kept.
+    fn open_skipped(&mut self, text: &[u8], is_listed: bool, at: usize) -> Result<usize, Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+    {
+        let Some(close) = closing(text, at) else {
+            return Err(Fault::Syntax(at));
+        };
+        let frame = Frame {
+            at,
+            close,
+            message: NONE,
+            listed: NONE,
+            is_listed,
+            number: 0,
+            is_group: false,
+            is_entry: false,
+            is_held: false,
+            parts: self.parts.len(),
+            pool: self.pool.len(),
+            seen: self.seen.len(),
+        };
+        self.enter(frame)?;
+        Ok(at + 1)
+    }
+
+    /// Goes on in a list of messages after one of them.
+    fn next_listed(&mut self, text: &[u8], before: Frame, at: usize) -> Result<usize, Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at ≤ end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+    {
+        let p = gap(text, at);
+        match byte(text, p) {
+            Some(b']') => Ok(separator(text, p + 1)),
+            Some(b',') => {
+                let p = gap(text, p + 1);
+                if before.listed == NONE {
+                    return self.open_skipped(text, true, p);
+                }
+                let Some(it) = self.schema.field(before.listed) else {
+                    return Err(Fault::Syntax(p));
+                };
+                self.open(text, before.listed, it, true, p)
+            }
+            _ => Err(Fault::Syntax(p)),
+        }
+    }
+
+    /// Passes over the value of a reserved name.
+    fn skipped(&mut self, text: &[u8], at: usize, has_colon: bool) -> Result<usize, Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+    {
+        if closing(text, at).is_some() {
+            return self.open_skipped(text, false, at);
+        }
+        if byte(text, at) != Some(b'[') {
+            if !has_colon {
+                return Err(Fault::Syntax(at));
+            }
+            let end = pass(text, at)?;
+            return Ok(separator(text, end));
+        }
+        let mut p = gap(text, at + 1);
+        if closing(text, p).is_some() {
+            return self.open_skipped(text, true, p);
+        }
+        if byte(text, p) == Some(b']') {
+            return Ok(separator(text, p + 1));
+        }
+        if !has_colon {
+            return Err(Fault::Syntax(at));
+        }
+        'value: loop {
+            p = pass(text, p)?;
+            p = gap(text, p);
+            match byte(text, p) {
+                Some(b',') => p = gap(text, p + 1),
+                Some(b']') => return Ok(separator(text, p + 1)),
+                _ => return Err(Fault::Syntax(p)),
+            }
+        }
+    }
+
+    /// Starts the message that an Any holds, after the URL of its type.
+    fn held(&mut self, text: &[u8], frame: Frame, url: &Bracketed, at: usize) -> Result<usize, Fault>
+        requires { (at < url.now.end) × url.now.end ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+    {
+        let is_any = match self.schema.type_at(frame.message) {
+            Some(of) => of.is_any,
+            None => false,
+        };
+        if !is_any {
+            return Err(Fault::Unknown(at));
+        }
+        let from = match url.type_name {
+            Some(from) => from,
+            None => 0,
+        };
+        let Some(message) = self.schema.message_named(between(&url.name, from, url.name.len())) else {
+            return Err(Fault::Unknown(at));
+        };
+        // It stands for both fields, so none of them may be there.
+        for number in 1..3 {
+            let Some(place) = self.schema.field_numbered(frame.message, number) else {
+                return Err(Fault::Unknown(at));
+            };
+            let Some(it) = self.schema.field(place) else {
+                return Err(Fault::Unknown(at));
+            };
+            self.note(frame, place, it, at)?;
+        }
+        let start = self.pool.len();
+        kept(put_bytes(&mut self.pool, 1, &url.name))?;
+        self.keep(1, false, 0, EMPTY, start)?;
+        let mut p = gap(text, url.end);
+        if byte(text, p) == Some(b':') {
+            p = gap(text, p + 1);
+        }
+        let Some(close) = closing(text, p) else {
+            return Err(Fault::Syntax(p));
+        };
+        let inner = Frame {
+            at: p,
+            close,
+            message: message.place,
+            listed: NONE,
+            is_listed: false,
+            number: 2,
+            is_group: false,
+            is_entry: false,
+            is_held: true,
+            parts: self.parts.len(),
+            pool: self.pool.len(),
+            seen: self.seen.len(),
+        };
+        self.enter(inner)?;
+        Ok(p + 1)
+    }
+
+    /// Makes what is in the pool from `start` on a part.
+    fn keep(&mut self, number: u32, is_packed: bool, rank: u64, key: Span, start: usize) -> Result<(), Fault>
+        ensures {
+            elim result [
+              | Ok _ ↦ (self.new.schema ≡ self.old.schema) × (self.new.frames ≡ self.old.frames)
+                × (self.new.seen ≡ self.old.seen) × (self.new.pool ≡ self.old.pool)
+                × (self.new.parts
+                  ≡ self.old.parts ++ [ specs.kept_part is_packed number rank key start (length self.old.pool) ])
+              | Err fault ↦ fault ≡ types.Memory
+              ]
+        }
+    {
+        let at = Span { from: start, to: self.pool.len() };
+        room(&mut self.parts, Part { number, is_packed, is_entry: false, rank, key, at })
+    }
+
+    /// Keeps a string or bytes.
+    fn keep_bytes(&mut self, it: Field, bytes: &[u8]) -> Result<(), Fault>
+        ensures {
+            elim result [
+              | Ok _ ↦ specs.Adds (specs.said_item it bytes.now) self.old self.new
+              | Err fault ↦ fault ≡ types.Memory
+              ]
+        }
+    {
+        let start = self.pool.len();
+        kept(put_bytes(&mut self.pool, it.number, bytes))?;
+        let to = self.pool.len();
+        let key = Span { from: if bytes.len() <= to { to - bytes.len() } else { to }, to };
+        self.keep(it.number, false, 0, key, start)
+    }
+
+    /// Keeps a number, a boolean or an enum.
+    fn keep_value(&mut self, it: Field, value: u64) -> Result<(), Fault>
+        ensures {
+            elim result [
+              | Ok _ ↦ specs.Adds (specs.number_item it.is_packed it value) self.old self.new
+              | Err fault ↦ fault ≡ types.Memory
+              ]
+        }
+    {
+        let start = self.pool.len();
+        if !it.is_packed {
+            kept(put_tag(&mut self.pool, it.number, wire_of(it.kind)))?;
+        }
+        kept(put_value(&mut self.pool, it.kind, value))?;
+        self.keep(it.number, it.is_packed, rank(it.kind, value), EMPTY, start)
+    }
+
+    /// Reads a value that is no message.
+    fn scalar(&mut self, text: &[u8], frame: Frame, it: Field, at: usize) -> Result<usize, Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok end ↦ (at < end) × end ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures reads_plain {
+            (value : ℕ) (rest : List ℕ) → specs.IsValue self.old.schema.now it value
+              → (frame.is_entry ≡ false → it.is_implicit ≡ true → value ≡ 0 → ⊥)
+              → from_on at text.now ≡ specs.value_text self.old.schema.now it value ++ (10 ∷ rest)
+              → elim result [
+                | Ok end ↦ (end ≡ at + length (specs.value_text self.old.schema.now it value))
+                  × specs.Adds (specs.number_item it.is_packed it value) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+        ensures reads_said {
+            (said rest : List ℕ) → specs.IsSaid it.kind said → (frame.is_entry ≡ false → it.is_implicit ≡ true → said ≡ [] → ⊥)
+              → specs.is_next (specs.skip rest) ≡ true
+              → from_on at text.now ≡ specs.quoted (specs.is_string it.kind) said ++ (10 ∷ rest)
+              → elim result [
+                | Ok end ↦ (end ≡ at + length (specs.quoted (specs.is_string it.kind) said))
+                  × specs.Adds (specs.said_item it said) self.old self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+    {
+        // An entry of a map always has both its key and its value.
+        let is_dropped = it.is_implicit && !frame.is_entry;
+        if it.kind == Kind::String || it.kind == Kind::Bytes {
+            let (said, end) = bytes_said(text, it.kind == Kind::String, at)?;
+            if !(is_dropped && said.is_empty()) {
+                self.keep_bytes(it, &said)?;
+            }
+            return Ok(end);
+        }
+        let (value, end) = self.plain(text, it, at)?;
+        if !(is_dropped && value == 0) {
+            self.keep_value(it, value)?;
+        }
+        Ok(end)
+    }
+
+    /// The number, the boolean or the enum value at `at`, and where it ends.
+    fn plain(&self, text: &[u8], it: Field, at: usize) -> Result<(u64, usize), Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures reads_back {
+            (value : ℕ) (rest : List ℕ) → specs.IsValue self.now.schema.now it value
+              → from_on at text.now ≡ specs.value_text self.now.schema.now it value ++ (10 ∷ rest)
+              → result ≡ Ok (value, at + length (specs.value_text self.now.schema.now it value))
+        }
+    {
+        match it.kind {
+            Kind::Double => floating(text, at, true),
+            Kind::Float => floating(text, at, false),
+            Kind::Bool => boolean(text, at),
+            Kind::Enum => self.enumerated(text, it.target, at),
+            _ => integer(text, at, it.kind),
+        }
+    }
+
+    /// The enum value at `at`, by its name or its number.
+    fn enumerated(&self, text: &[u8], place: usize, at: usize) -> Result<(u64, usize), Fault>
+        requires { at ≤ length text.now }
+        ensures { elim result [ Ok it ↦ (at < it.1) × it.1 ≤ length text.now | Err _ ↦ ⊤ ] }
+        ensures reads_back {
+            (value : ℕ) (rest : List ℕ) → specs.InRange true true value → specs.IsEnum self.now.schema.now place value
+              → from_on at text.now ≡ specs.enum_text self.now.schema.now place value ++ (10 ∷ rest)
+              → result ≡ Ok (value, at + length (specs.enum_text self.now.schema.now place value))
+        }
+    {
+        let end = word_end(text, at);
+        let word = &text[at..end];
+        if !word.is_empty() && is_letter(word[0]) {
+            return match self.schema.number_of(place, word) {
+                Some(number) => Ok((number, end)),
+                None => Err(unfit(text, at)),
+            };
+        }
+        let (value, end) = integer(text, at, Kind::Enum)?;
+        if !self.schema.takes(place, value) {
+            return Err(Fault::Value(at));
+        }
+        Ok((value, end))
+    }
+
+    /// Ends the innermost message, which becomes a part of the one around it.
+    fn leave(&mut self) -> Result<(), Fault>
+        ensures closes {
+            (outer : List types.read-Frame) (frame : types.read-Frame) (last now : ℕ)
+              → self.old.frames ≡ outer ++ [ frame ] → (frame.message ≡ 18446744073709551615 → ⊥)
+              → frame.is_group ≡ false → frame.is_held ≡ false
+              → specs.Tiles frame.pool last (from_on frame.parts self.old.parts) (length self.old.pool) now
+              → frame.pool ≤ length self.old.pool
+              → specs.AreWell frame.is_entry (specs.items_of self.old.pool (from_on frame.parts self.old.parts))
+              → specs.HasAll self.old.schema.now frame.message (from_on frame.seen self.old.seen)
+              → elim result [
+                | Ok _ ↦ specs.AddsTo
+                    (specs.closed frame.is_entry frame.number
+                      (specs.items_of self.old.pool (from_on frame.parts self.old.parts)))
+                    (take frame.seen self.old.seen)
+                    (specs.before frame (record self.old { frames = outer })) self.new
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+    {
+        let Some(frame) = self.frames.pop() else {
+            return Ok(());
+        };
+        if frame.message == NONE {
+            return Ok(());
+        }
+        let (rank, mut key, key_from) = self.key(frame)?;
+        let body = self.body(frame)?;
+        if frame.is_held && body.is_empty() {
+            return Ok(());
+        }
+        let start = self.pool.len();
+        kept(put_tag(&mut self.pool, frame.number, if frame.is_group { GROUP } else { LENGTH }))?;
+        if !frame.is_group {
+            kept(put_varint(&mut self.pool, body.len() as u64))?;
+        }
+        let inside = self.pool.len();
+        kept(append(&mut self.pool, &body))?;
+        if frame.is_group {
+            kept(put_tag(&mut self.pool, frame.number, GROUP_END))?;
+        }
+        if key_from <= key.from && key.from <= key.to {
+            let from = inside.saturating_add(key.from - key_from);
+            key = Span { from, to: from.saturating_add(key.to - key.from) };
+        }
+        let at = Span { from: start, to: self.pool.len() };
+        room(&mut self.parts, Part {
+            number: frame.number,
+            is_packed: false,
+            is_entry: frame.is_entry,
+            rank,
+            key,
+            at,
+        })
+    }
+
+    /// Of a map's entry the rank and the place of its key, and where the key's record starts.
+    fn key(&mut self, frame: Frame) -> Result<(u64, Span, usize), Fault>
+        ensures other {
+            frame.is_entry ≡ false
+              → (self.new ≡ self.old) × (result ≡ Ok (0, record { from = 0; to = 0; }, 0))
+        }
+        ensures entry {
+            (first : types.read-Part) → frame.is_entry ≡ true
+              → specs.IsPair (specs.items_of self.old.pool (from_on frame.parts self.old.parts))
+              → item_at self.old.parts frame.parts ≡ Some first
+              → (self.new ≡ self.old) × (result ≡ Ok (first.rank, first.key, first.at.from))
+        }
+    {
+        let (mut rank, mut key, mut key_from) = (0, EMPTY, 0);
+        if frame.is_entry {
+            self.fill(frame)?;
+            // The key has the number 1, so its record is the first one.
+            let mut i = frame.parts;
+            while i < self.parts.len() {
+                let it = self.parts[i];
+                if it.number == 1 {
+                    (rank, key, key_from) = (it.rank, it.key, it.at.from);
+                }
+                i += 1;
+            }
+        }
+        Ok((rank, key, key_from))
+    }
+
+    /// Gives an entry of a map its key and its value, if they are missing.
+    fn fill(&mut self, frame: Frame) -> Result<(), Fault>
+        ensures {
+            specs.IsPair (specs.items_of self.old.pool (from_on frame.parts self.old.parts))
+              → elim result [ Ok _ ↦ self.new ≡ self.old | Err _ ↦ ⊥ ]
+        }
+    {
+        for number in 1..3 {
+            let Some(place) = self.schema.field_numbered(frame.message, number) else {
+                continue;
+            };
+            let Some(it) = self.schema.field(place) else {
+                continue;
+            };
+            let mut is_there = false;
+            let mut i = frame.parts;
+            while i < self.parts.len() {
+                is_there = is_there || self.parts[i].number == number;
+                i += 1;
+            }
+            if is_there {
+                continue;
+            }
+            match it.kind {
+                Kind::Message => {
+                    // The empty message would lack any required field.
+                    if let Some(of) = self.schema.type_at(it.target) {
+                        if of.required > 0 {
+                            return Err(Fault::Missing(frame.at));
+                        }
+                    }
+                    self.keep_bytes(it, b"")?;
+                }
+                Kind::String | Kind::Bytes => self.keep_bytes(it, b"")?,
+                Kind::Enum => {
+                    let first = self.schema.first_of(it.target);
+                    self.keep_value(it, first)?;
+                }
+                _ => self.keep_value(it, 0)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// How many required fields are there, among those noted from `from` on.
+    fn required(&self, from: usize) -> usize
+        ensures { result ≡ specs.required_in self.now.schema.now.fields (from_on from self.now.seen) }
+    {
+        let mut count = 0;
+        let mut i = from;
+        while i < self.seen.len() {
+            if let Some(it) = self.schema.field(self.seen[i]) {
+                if it.is_required {
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// The bytes of a message that has ended, whose parts then are gone.
+    fn body(&mut self, frame: Frame) -> Result<Vec<u8>, Fault>
+        ensures ends {
+            (last now : ℕ)
+              → specs.Tiles frame.pool last (from_on frame.parts self.old.parts) (length self.old.pool) now
+              → specs.IsSorted (specs.items_of self.old.pool (from_on frame.parts self.old.parts))
+              → specs.HasAll self.old.schema.now frame.message (from_on frame.seen self.old.seen)
+              → elim result [
+                | Ok out ↦ (out ≡ specs.content (specs.items_of self.old.pool (from_on frame.parts self.old.parts)))
+                  × (self.new ≡ specs.before frame self.old)
+                | Err fault ↦ fault ≡ types.Memory
+                ]
+        }
+    {
+        if let Some(of) = self.schema.type_at(frame.message) {
+            if self.required(frame.seen) < of.required {
+                return Err(Fault::Missing(frame.at));
+            }
+        }
+        if !in_order(&self.pool, &self.parts, frame.parts) {
+            self.sort(frame.parts);
+        }
+        let out = joined(&self.pool, &self.parts, frame.parts)?;
+        self.parts.truncate(frame.parts);
+        self.pool.truncate(frame.pool);
+        self.seen.truncate(frame.seen);
+        Ok(out)
+    }
+
+    /// Puts the parts from `from` on in order.
+    fn sort(&mut self, from: usize) {
+        let pool = &self.pool;
+        if from < self.parts.len() {
+            self.parts[from..].sort_unstable_by(|a, b| before(pool, a, b));
+        }
+    }
+}
+
+/// Whether the parts from `from` on are in order, as they are in a text that this crate has written.
+fn in_order(pool: &[u8], parts: &[Part], from: usize) -> bool
+    ensures {
+        (start last to now : ℕ) → specs.Tiles start last (from_on from parts.now) to now
+          → specs.IsSorted (specs.items_of pool.now (from_on from parts.now)) → result ≡ true
+    }
+{
+    let mut i = from;
+    while i < parts.len() && parts.len() - i > 1 {
+        if before(pool, &parts[i], &parts[i + 1]) == Ordering::Greater {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The records of the parts from `from` on, which are in order. Packed ones of one field become one record.
+fn joined(pool: &[u8], parts: &[Part], from: usize) -> Result<Vec<u8>, Fault>
+    ensures {
+        (start last to now : ℕ) → specs.Tiles start last (from_on from parts.now) to now → to ≤ length pool.now
+          → specs.IsSorted (specs.items_of pool.now (from_on from parts.now))
+          → elim result [
+            | Ok out ↦ out ≡ specs.content (specs.items_of pool.now (from_on from parts.now))
+            | Err fault ↦ fault ≡ types.Memory
+            ]
+    }
+{
+    let mut out = Vec::new();
+    let mut i = from;
+    'part: while i < parts.len() {
+        let it = parts[i];
+        i += 1;
+        if it.is_packed {
+            i = packed(&mut out, pool, parts, it, i)?;
+            continue;
+        }
+        if it.is_entry && i < parts.len() {
+            // A later entry with the same key takes the place of this one.
+            let next = parts[i];
+            if next.number == it.number && by_key(pool, &it, &next) == Ordering::Equal {
+                continue;
+            }
+        }
+        kept(append(&mut out, part(pool, it.at)))?;
+    }
+    Ok(out)
+}
+
+/// Adds one record for the packed value `first` and those of the same field that follow from `i` on, and gives where
+/// they end.
+fn packed(out: &mut Vec<u8>, pool: &[u8], parts: &[Part], first: Part, from: usize) -> Result<usize, Fault>
+    ensures { elim result [ Ok end ↦ from ≤ end | Err _ ↦ ⊤ ] }
+    ensures runs {
+        (last to now : ℕ) → first.at.from ≤ first.at.to
+          → specs.Tiles first.at.to last (from_on from parts.now) to now → to ≤ length pool.now
+          → elim result [
+            | Ok end ↦ specs.HasRun pool.now parts.now first to now from end out.old out.new
+            | Err fault ↦ fault ≡ types.Memory
+            ]
+    }
+{
+    let mut size = first.at.to.saturating_sub(first.at.from);
+    let mut end = from;
+    'run: while end < parts.len() && parts[end].number == first.number {
+        let more = parts[end].at;
+        size = size.saturating_add(more.to.saturating_sub(more.from));
+        end += 1;
+    }
+    kept(put_tag(out, first.number, LENGTH) && put_varint(out, size as u64))?;
+    kept(append(out, part(pool, first.at)))?;
+    let mut i = from;
+    'each: while i < end && i < parts.len() {
+        kept(append(out, part(pool, parts[i].at)))?;
+        i += 1;
+    }
+    Ok(end)
+}
+
+fn by_key(pool: &[u8], a: &Part, b: &Part) -> Ordering
+    ensures { specs.is_less (specs.part_key pool.now a.now) (specs.part_key pool.now b.now) ≡ true → result ≡ Less }
+{
+    match a.rank.cmp(&b.rank) {
+        Ordering::Equal => order(part(pool, a.key), part(pool, b.key)),
+        other => other,
+    }
+}
+
+/// By number, the entries of a map by their keys, and then as they came.
+fn before(pool: &[u8], a: &Part, b: &Part) -> Ordering
+    ensures {
+        a.now.number ≤ b.now.number → a.now.at.from ≤ b.now.at.from
+          → (a.now.is_entry ≡ true → a.now.number ≡ b.now.number
+            → specs.is_less (specs.part_key pool.now a.now) (specs.part_key pool.now b.now) ≡ true)
+          → result ≢ Greater
+    }
+{
+    match a.number.cmp(&b.number) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    if a.is_entry && b.is_entry {
+        match by_key(pool, a, b) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    a.at.from.cmp(&b.at.from)
+}

@@ -1,0 +1,1062 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! From the bytes of a message to a text.
+//!
+//! The records of a message become parts, which are sorted by number, those of a map by their keys too. Then each part is
+//! written, and one that is a message has its own records read when its turn comes.
+
+use crate::DEPTH_MOST;
+use crate::scan::type_name;
+use crate::schema::{EMPTY, Field, Kind, Message, NONE, Schema, Span, order, part as piece};
+use crate::show::{quote, show_hex, show_natural, show_value};
+use crate::wire::{GROUP, Record, append, from_wire, push, rank, record, value_at, wire_of};
+use protobuf::{FIXED32, FIXED64, LENGTH, VARINT, utf8};
+use std::cmp::Ordering;
+
+ghost { from Rattle.core.specs.Traits.Cmp use Greater, Less };
+ghost { from native.List use drop as from_on, get_elem? as item_at, take };
+
+/// What to do with a field that the schema doesn't have, that has another wire type there, or whose enum is closed and
+/// lacks the number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unknown {
+    /// Write no text at all.
+    Refuse,
+    /// Leave it out. The text then lacks something, and nothing shows it.
+    Omit,
+    /// Write its number for its name, as `protoc` does. This is for people: `read` refuses it.
+    Show,
+}
+
+/// Why no text is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteFault {
+    /// Memory ran out.
+    Memory,
+    /// The bytes are no message.
+    Malformed,
+    /// The field with this number is unknown, and `Unknown::Refuse` was asked for.
+    Unknown(u32),
+    /// A message lacks a required field.
+    Missing,
+    /// Messages stand more than `DEPTH_MOST` deep in one another.
+    TooDeep,
+    /// The field with this number is a `string` and not UTF-8.
+    NotUtf8(u32),
+    /// The text would be longer than allowed.
+    TooLong,
+}
+
+/// A record of a message, or what an Any holds.
+#[derive(Clone, Copy)]
+struct Part {
+    /// The place of its field, or none.
+    field: usize,
+    number: u32,
+    wire: u32,
+    /// A number as `from_wire` gives it, or as the wire has it if the field is unknown. For what an Any holds it is the
+    /// place of the message type.
+    value: u64,
+    is_held: bool,
+    /// Whether another field of its oneof came later.
+    is_dropped: bool,
+    /// The key of a map's entry.
+    rank: u64,
+    /// The same for a string, and the URL of what an Any holds.
+    key: Span,
+    /// The bytes that it has inside.
+    at: Span,
+    /// Which came first.
+    from: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    is_entry: bool,
+    /// The next part to write.
+    next: usize,
+    parts: usize,
+    pool: usize,
+}
+
+/// Which field of a oneof counts, and from which record on.
+#[derive(Clone, Copy)]
+struct Choice {
+    oneof: usize,
+    field: usize,
+    since: usize,
+}
+
+/// A message inside an Any that is still to be checked.
+#[derive(Clone, Copy)]
+struct Unchecked {
+    message: usize,
+    at: Span,
+    depth: usize,
+}
+
+#[derive(Drop)]
+struct Writer<'a> {
+    schema: &'a Schema,
+    unknown: Unknown,
+    frames: Vec<Frame>,
+    parts: Vec<Part>,
+    /// The message's bytes, and after them those of messages that were in several pieces.
+    pool: Vec<u8>,
+}
+
+/// Writes the message that these bytes are, as a text of at most `most` bytes.
+///
+/// `read` gives the same message back, unless `unknown` left something out or wrote it by its number. An Any is written
+/// with the fields of what it holds if the schema has that type and knows every field in it, and otherwise as its URL
+/// and its bytes.
+pub fn write(
+    schema: &Schema,
+    message: Message,
+    bytes: &[u8],
+    unknown: Unknown,
+    most: usize,
+) -> Result<Vec<u8>, WriteFault>
+    ensures { elim result [ Ok text ↦ length text ≤ most | Err _ ↦ ⊤ ] }
+    ensures writes_back {
+        (body : specs.Body) → specs.IsSound schema.now → specs.IsMessage schema.now message.place body
+          → specs.HasNoAny schema.now message.place body → bytes.now ≡ specs.bytes_of body
+          → elim result [ Ok text ↦ text ≡ specs.text_of schema.now 0 body | Err _ ↦ ⊤ ]
+    }
+{
+    let mut out = Vec::new();
+    let mut it = Writer { schema, unknown, frames: Vec::new(), parts: Vec::new(), pool: Vec::new() };
+    done(append(&mut it.pool, bytes))?;
+    it.open(message.place, Span { from: 0, to: bytes.len() }, false)?;
+    'part: loop {
+        if out.len() > most {
+            return Err(WriteFault::TooLong);
+        }
+        match it.next()? {
+            Some(part) => it.show(&mut out, part)?,
+            None => {
+                if it.frames.len() <= 1 {
+                    return Ok(out);
+                }
+                it.close(&mut out)?;
+            }
+        }
+    }
+}
+
+fn done(is_done: bool) -> Result<(), WriteFault>
+    ensures { elim result [ Ok _ ↦ is_done ≡ true | Err _ ↦ ⊤ ] }
+{
+    if is_done { Ok(()) } else { Err(WriteFault::Memory) }
+}
+
+fn room<T: Drop>(to: &mut Vec<T>, it: T) -> Result<(), WriteFault>
+    ensures { elim result [ Ok _ ↦ to.new ≡ to.old ++ [ it ] | Err _ ↦ ⊤ ] }
+{
+    match to.try_push(it) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(WriteFault::Memory),
+    }
+}
+
+fn length(at: Span) -> usize
+    ensures { result ≡ at.to - at.from }
+{
+    at.to.saturating_sub(at.from)
+}
+
+fn is_plain(kind: Kind) -> bool
+    ensures plain { (value : ℕ) → specs.IsPlain kind value → result ≡ true }
+    ensures long { specs.IsLong kind → result ≡ false }
+{
+    match kind {
+        Kind::String | Kind::Bytes | Kind::Message => false,
+        _ => true,
+    }
+}
+
+/// Whether a part has a zero or nothing in it, which is the same as no value in some fields.
+fn is_zero(field: Field, it: Part) -> bool
+    ensures { specs.HasValue field it → result ≡ false }
+{
+    if is_plain(field.kind) { it.value == 0 } else { length(it.at) == 0 }
+}
+
+/// By number, the entries of a map by their keys, and then as they came.
+fn before(pool: &[u8], a: &Part, b: &Part) -> Ordering {
+    match a.number.cmp(&b.number) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match by_key(pool, a, b) {
+        Ordering::Equal => a.from.cmp(&b.from),
+        other => other,
+    }
+}
+
+fn by_key(pool: &[u8], a: &Part, b: &Part) -> Ordering
+    ensures less { specs.is_less (specs.own_key pool.now a.now) (specs.own_key pool.now b.now) ≡ true → result ≡ Less }
+    ensures least { specs.own_key pool.now a.now ≡ specs.no_key → result ≢ Greater }
+{
+    match a.rank.cmp(&b.rank) {
+        Ordering::Equal => order(piece(pool, a.key), piece(pool, b.key)),
+        other => other,
+    }
+}
+
+/// Whether the parts from `from` on are in order, as they are if the message was written in the order of its numbers.
+fn in_order(pool: &[u8], parts: &[Part], from: usize) -> bool
+    ensures { (last : ℕ) → specs.InOrder pool.now last (from_on from parts.now) → result ≡ true }
+{
+    let mut i = from;
+    while i < parts.len() && parts.len() - i > 1 {
+        let (a, b) = (&parts[i], &parts[i + 1]);
+        if a.number > b.number || (a.number == b.number && by_key(pool, a, b) == Ordering::Greater) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl<'a> Writer<'a> {
+    /// The part for a record that starts at `from`, or none if it is unknown and left out.
+    fn part(&self, message: usize, it: Record, from: usize, unknown: Unknown) -> Result<Option<Part>, WriteFault>
+        ensures plain {
+            (place : ℕ) (field : types.schema-Field) (value : ℕ)
+              → specs.IsUsual self.now.schema.now false message place field → specs.IsValue self.now.schema.now field value
+              → it.number ≡ field.number → it.wire ≡ specs.wire_type field.kind
+              → it.value ≡ specs.on_wire field.kind value
+              → elim result [
+                | Ok found ↦ (new : types.write-Part) × (found ≡ Some new) × specs.PlainPart self.now.pool place field value new
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures long {
+            (place : ℕ) (field : types.schema-Field) (bytes : List ℕ)
+              → specs.IsUsual self.now.schema.now false message place field → specs.IsLong field.kind
+              → it.number ≡ field.number → it.wire ≡ 2 → it.inside.to ≤ length self.now.pool
+              → specs.piece self.now.pool it.inside ≡ bytes
+              → elim result [
+                | Ok found ↦
+                    (new : types.write-Part) × (found ≡ Some new)
+                    × specs.LongPart self.now.pool place field specs.no_key bytes new
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures packed {
+            (place : ℕ) (field : types.schema-Field) (value : ℕ) (more : List ℕ)
+              → specs.IsUsual self.now.schema.now false message place field → field.is_repeated ≡ true
+              → it.number ≡ field.number → it.wire ≡ 2
+              → specs.HoldsValues self.now.schema.now field self.now.pool it.inside (value ∷ more)
+              → elim result [
+                | Ok found ↦ (new : types.write-Part) × (found ≡ Some new)
+                  × specs.LongPart self.now.pool place field specs.no_key (specs.values_bytes field.kind (value ∷ more)) new
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures entry {
+            (place : ℕ) (field : types.schema-Field) (body : specs.Body) (depth : ℕ)
+              → specs.IsUsual self.now.schema.now true message place field → field.kind ≡ types.Message
+              → it.number ≡ field.number → it.wire ≡ 2 → it.inside.to ≤ length self.now.pool
+              → specs.piece self.now.pool it.inside ≡ specs.bytes_of body → specs.IsWell true body
+              → specs.Follows self.now.schema.now true field.target depth [] 0 body
+              → specs.HasNumbers self.now.schema.now field.target body
+              → elim result [
+                | Ok found ↦ (new : types.write-Part) × (found ≡ Some new)
+                  × specs.LongPart self.now.pool place field (specs.first_key (specs.left_items body))
+                      (specs.bytes_of body) new
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        let mut part = Part {
+            field: NONE,
+            number: it.number,
+            wire: it.wire,
+            value: it.value,
+            is_held: false,
+            is_dropped: false,
+            rank: 0,
+            key: EMPTY,
+            at: it.inside,
+            from,
+        };
+        if let Some(place) = self.schema.field_numbered(message, it.number) {
+            if let Some(field) = self.schema.field(place) {
+                if self.is_known(field, it, &mut part, unknown)? {
+                    part.field = place;
+                    return Ok(Some(part));
+                }
+            }
+        }
+        match unknown {
+            Unknown::Refuse => Err(WriteFault::Unknown(it.number)),
+            Unknown::Omit => Ok(None),
+            Unknown::Show => Ok(Some(part)),
+        }
+    }
+
+    /// Whether the field can have what the record says. This sets the part's value or its key.
+    fn is_known(&self, field: Field, it: Record, part: &mut Part, unknown: Unknown) -> Result<bool, WriteFault>
+        ensures plain {
+            (value : ℕ) → specs.IsValue self.now.schema.now field value → it.wire ≡ specs.wire_type field.kind
+              → it.value ≡ specs.on_wire field.kind value
+              → elim result [
+                | Ok is_known ↦ (is_known ≡ true) × (part.new ≡ record part.old { value = value })
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures long {
+            specs.IsLong field.kind → field.is_map ≡ false → field.is_group ≡ false → it.wire ≡ 2
+              → elim result [ Ok is_known ↦ (is_known ≡ true) × (part.new ≡ part.old) | Err _ ↦ ⊤ ]
+        }
+        ensures packed {
+            (value : ℕ) (more : List ℕ) → field.is_repeated ≡ true → it.wire ≡ 2
+              → specs.HoldsValues self.now.schema.now field self.now.pool it.inside (value ∷ more)
+              → elim result [
+                | Ok is_known ↦ (is_known ≡ true) × (part.new ≡ record part.old { is_dropped = false })
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures entry {
+            (body : specs.Body) (depth : ℕ) → field.kind ≡ types.Message → field.is_map ≡ true → field.is_group ≡ false
+              → it.wire ≡ 2 → specs.own_key self.now.pool part.old ≡ specs.no_key → it.inside.to ≤ length self.now.pool
+              → specs.piece self.now.pool it.inside ≡ specs.bytes_of body → specs.IsWell true body
+              → specs.Follows self.now.schema.now true field.target depth [] 0 body
+              → specs.HasNumbers self.now.schema.now field.target body
+              → elim result [
+                | Ok is_known ↦ (is_known ≡ true)
+                  × (specs.own_key self.now.pool part.new ≡ specs.first_key (specs.left_items body))
+                  × (part.new ≡ record part.old { rank = part.new.rank; key = part.new.key })
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        if field.kind == Kind::Message {
+            if it.wire != (if field.is_group { GROUP } else { LENGTH }) {
+                return Ok(false);
+            }
+            return if field.is_map { self.entry(field, it.inside, part) } else { Ok(true) };
+        }
+        if is_plain(field.kind) {
+            if field.is_repeated && it.wire == LENGTH {
+                part.is_dropped = !self.has_shown(field, it, unknown)?;
+                return Ok(true);
+            }
+            if it.wire != wire_of(field.kind) {
+                return Ok(false);
+            }
+            part.value = from_wire(field.kind, it.value);
+            return Ok(self.takes(field, part.value));
+        }
+        if it.wire != LENGTH {
+            return Ok(false);
+        }
+        if field.kind == Kind::String && !utf8(piece(&self.pool, it.inside)) {
+            return Err(WriteFault::NotUtf8(field.number));
+        }
+        Ok(true)
+    }
+
+    fn takes(&self, field: Field, value: u64) -> bool
+        ensures { specs.IsValue self.now.schema.now field value → result ≡ true }
+        ensures long { specs.IsLong field.kind → result ≡ true }
+    {
+        field.kind != Kind::Enum || self.schema.takes(field.target, value)
+    }
+
+    /// Whether any value of a packed record is written. All of them have to be well formed.
+    fn has_shown(&self, field: Field, it: Record, unknown: Unknown) -> Result<bool, WriteFault>
+        ensures {
+            (value : ℕ) (more : List ℕ)
+              → specs.HoldsValues self.now.schema.now field self.now.pool it.inside (value ∷ more)
+              → elim result [ Ok is_shown ↦ is_shown ≡ true | Err _ ↦ ⊤ ]
+        }
+    {
+        let mut is_shown = false;
+        let mut p = it.inside.from;
+        'value: while p < it.inside.to {
+            let Some((raw, next)) = value_at(&self.pool, p, it.inside.to, wire_of(field.kind)) else {
+                return Err(WriteFault::Malformed);
+            };
+            if self.takes(field, from_wire(field.kind, raw)) || unknown == Unknown::Show {
+                is_shown = true;
+            } else if unknown == Unknown::Refuse {
+                return Err(WriteFault::Unknown(field.number));
+            }
+            p = next;
+        }
+        Ok(is_shown)
+    }
+
+    /// Finds the key of a map's entry. The whole entry is unknown if its value is.
+    fn entry(&self, field: Field, at: Span, part: &mut Part) -> Result<bool, WriteFault>
+        ensures finds {
+            (body : specs.Body) (depth : ℕ) → specs.own_key self.now.pool part.old ≡ specs.no_key → at.to ≤ length self.now.pool
+              → specs.piece self.now.pool at ≡ specs.bytes_of body → specs.IsWell true body
+              → specs.Follows self.now.schema.now true field.target depth [] 0 body
+              → specs.HasNumbers self.now.schema.now field.target body
+              → elim result [
+                | Ok is_known ↦ (is_known ≡ true)
+                  × (specs.own_key self.now.pool part.new ≡ specs.first_key (specs.left_items body))
+                  × (part.new ≡ record part.old { rank = part.new.rank; key = part.new.key })
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        let mut is_known = true;
+        let mut p = at.from;
+        'each: while p < at.to {
+            let Some(it) = record(&self.pool, p, at.to) else {
+                return Err(WriteFault::Malformed);
+            };
+            p = it.next;
+            let Some(place) = self.schema.field_numbered(field.target, it.number) else {
+                continue;
+            };
+            let Some(of) = self.schema.field(place) else {
+                continue;
+            };
+            if it.wire != wire_of(of.kind) {
+                continue;
+            }
+            if it.number == 1 {
+                part.key = it.inside;
+                part.rank = if is_plain(of.kind) { rank(of.kind, from_wire(of.kind, it.value)) } else { 0 };
+            } else {
+                is_known = self.takes(of, from_wire(of.kind, it.value));
+            }
+        }
+        // A missing key is a zero, which a signed kind doesn't give the least rank.
+        if part.rank == 0 && part.key.from == part.key.to {
+            if let Some(place) = self.schema.field_numbered(field.target, 1) {
+                if let Some(of) = self.schema.field(place) {
+                    if is_plain(of.kind) && !self.has_key(at) {
+                        part.rank = rank(of.kind, 0);
+                    }
+                }
+            }
+        }
+        Ok(is_known)
+    }
+
+    /// Whether a record of an entry has the number 1, or is malformed, which `entry` refuses before it asks.
+    fn has_key(&self, at: Span) -> bool
+        ensures {
+            (body : specs.Body) (message depth : ℕ) → specs.piece self.now.pool at ≡ specs.bytes_of body
+              → at.to ≤ length self.now.pool → specs.IsWell true body
+              → specs.Follows self.now.schema.now true message depth [] 0 body → result ≡ true
+        }
+    {
+        let mut p = at.from;
+        'each: while p < at.to {
+            let Some(it) = record(&self.pool, p, at.to) else {
+                return true;
+            };
+            if it.number == 1 {
+                return true;
+            }
+            p = it.next;
+        }
+        false
+    }
+
+    /// Starts to write the message that has these bytes in the pool.
+    fn open(&mut self, message: usize, at: Span, is_entry: bool) -> Result<(), WriteFault>
+        ensures begins {
+            (body : specs.Body) (depth : ℕ) → specs.IsWell is_entry body → at.to ≤ length self.old.pool
+              → specs.piece self.old.pool at ≡ specs.bytes_of body
+              → specs.Follows self.old.schema.now is_entry message depth [] 0 body
+              → specs.HasNumbers self.old.schema.now message body
+              → elim result [
+                | Ok _ ↦ (self.new.schema ≡ self.old.schema) × (self.new.pool ≡ self.old.pool)
+                  × specs.Began is_entry self.old.pool self.old.frames self.old.parts self.new.frames self.new.parts body
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        if self.frames.len() >= DEPTH_MOST {
+            return Err(WriteFault::TooDeep);
+        }
+        let first = self.parts.len();
+        room(&mut self.frames, Frame { is_entry, next: first, parts: first, pool: self.pool.len() })?;
+        let mut choices: Vec<Choice> = Vec::new();
+        let mut has_others = false;
+        let mut p = at.from;
+        'each: while p < at.to {
+            let Some(it) = record(&self.pool, p, at.to) else {
+                return Err(WriteFault::Malformed);
+            };
+            if let Some(part) = self.part(message, it, p, self.unknown)? {
+                room(&mut self.parts, part)?;
+                if note(self.schema, &mut choices, part.field, p)? {
+                    has_others = true;
+                }
+            }
+            p = it.next;
+        }
+        if is_entry {
+            self.fill(message, first)?;
+        }
+        if has_others {
+            self.drop_others(&choices, first);
+        }
+        let pool = &self.pool;
+        if first < self.parts.len() && !in_order(pool, &self.parts, first) {
+            self.parts[first..].sort_unstable_by(|a, b| before(pool, a, b));
+        }
+        let Some(of) = self.schema.type_at(message) else {
+            return Ok(());
+        };
+        if of.required > 0 && self.count_required(first) < of.required {
+            return Err(WriteFault::Missing);
+        }
+        if of.is_any { self.expand(first) } else { Ok(()) }
+    }
+
+    /// Drops the parts of a oneof that came before another field of it.
+    fn drop_others(&mut self, choices: &[Choice], first: usize)
+    {
+        let mut i = first;
+        while i < self.parts.len() {
+            let mut it = self.parts[i];
+            if let Some(field) = self.schema.field(it.field) {
+                for choice in choices {
+                    if choice.oneof == field.oneof && (choice.field != it.field || it.from < choice.since) {
+                        it.is_dropped = true;
+                    }
+                }
+            }
+            self.parts[i] = it;
+            i += 1;
+        }
+    }
+
+    /// How many required fields are there, among parts in the order of their numbers.
+    fn count_required(&self, first: usize) -> usize {
+        let mut count = 0;
+        let mut last = NONE;
+        let mut i = first;
+        while i < self.parts.len() {
+            let place = self.parts[i].field;
+            if place != last {
+                if let Some(field) = self.schema.field(place) {
+                    if field.is_required {
+                        count += 1;
+                    }
+                }
+            }
+            last = place;
+            i += 1;
+        }
+        count
+    }
+
+    /// Gives an entry of a map its key and its value, if they are missing.
+    fn fill(&mut self, message: usize, first: usize) -> Result<(), WriteFault>
+        ensures {
+            (key value : types.write-Part) → from_on first self.old.parts ≡ [ key, value ] → key.number ≡ 1
+              → value.number ≡ 2 → self.new ≡ self.old
+        }
+    {
+        for number in 1..3 {
+            let mut is_there = false;
+            let mut i = first;
+            while i < self.parts.len() {
+                is_there = is_there || self.parts[i].number == number;
+                i += 1;
+            }
+            if is_there {
+                continue;
+            }
+            let Some(place) = self.schema.field_numbered(message, number) else {
+                continue;
+            };
+            let Some(field) = self.schema.field(place) else {
+                continue;
+            };
+            let value = if field.kind == Kind::Enum { self.schema.first_of(field.target) } else { 0 };
+            room(&mut self.parts, Part {
+                field: place,
+                number,
+                wire: wire_of(field.kind),
+                value,
+                is_held: false,
+                is_dropped: false,
+                rank: 0,
+                key: EMPTY,
+                at: EMPTY,
+                from: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Puts what an Any holds in the place of its parts, if it can be written with its fields.
+    fn expand(&mut self, first: usize) -> Result<(), WriteFault>
+    {
+        let mut url = EMPTY;
+        let mut held = EMPTY;
+        let mut i = first;
+        while i < self.parts.len() {
+            let it = self.parts[i];
+            if it.field == NONE {
+                return Ok(());
+            }
+            if it.number == 1 {
+                url = it.at;
+            } else {
+                held = it.at;
+            }
+            i += 1;
+        }
+        let name = piece(&self.pool, url);
+        let Some(from) = type_name(name) else {
+            return Ok(());
+        };
+        let Some(message) = self.schema.message_named(&name[from..]) else {
+            return Ok(());
+        };
+        if !self.is_whole(message.place, held, self.frames.len())? {
+            return Ok(());
+        }
+        self.parts.truncate(first);
+        room(&mut self.parts, Part {
+            field: NONE,
+            number: 2,
+            wire: LENGTH,
+            value: message.place as u64,
+            is_held: true,
+            is_dropped: false,
+            rank: 0,
+            key: url,
+            at: held,
+            from: 0,
+        })
+    }
+
+    /// Whether these bytes are a message with nothing unknown or missing in it, so that writing it can't fail. An Any in
+    /// it can always be written, so what that one holds isn't looked at.
+    fn is_whole(&self, message: usize, at: Span, depth: usize) -> Result<bool, WriteFault> {
+        let mut left: Vec<Unchecked> = Vec::new();
+        room(&mut left, Unchecked { message, at, depth })?;
+        // Each message in it takes a byte or more, so this is often enough.
+        for _ in 0..length(at).saturating_add(1) {
+            let Some(it) = left.pop() else {
+                return Ok(true);
+            };
+            if it.depth >= DEPTH_MOST {
+                return Ok(false);
+            }
+            match self.check(it, &mut left) {
+                Ok(true) => {}
+                Err(WriteFault::Memory) => return Err(WriteFault::Memory),
+                _ => return Ok(false),
+            }
+        }
+        Ok(left.is_empty())
+    }
+
+    /// Checks one message, and adds those right in it to `left`.
+    fn check(&self, of: Unchecked, left: &mut Vec<Unchecked>) -> Result<bool, WriteFault> {
+        let Some(message) = self.schema.type_at(of.message) else {
+            return Ok(false);
+        };
+        let mut required: Vec<usize> = Vec::new();
+        let mut has_value = false;
+        let mut p = of.at.from;
+        'each: while p < of.at.to {
+            let Some(it) = record(&self.pool, p, of.at.to) else {
+                return Ok(false);
+            };
+            let Some(part) = self.part(of.message, it, p, Unknown::Refuse)? else {
+                return Ok(false);
+            };
+            let Some(field) = self.schema.field(part.field) else {
+                return Ok(false);
+            };
+            has_value = has_value || it.number == 2;
+            if field.is_required && !has(&required, part.field) {
+                room(&mut required, part.field)?;
+            }
+            if field.kind == Kind::Message {
+                room(left, Unchecked { message: field.target, at: it.inside, depth: of.depth.saturating_add(1) })?;
+            }
+            p = it.next;
+        }
+        if message.is_entry && !has_value {
+            // The value will be an empty message, which may lack a field.
+            if let Some(place) = self.schema.field_numbered(of.message, 2) {
+                if let Some(field) = self.schema.field(place) {
+                    if let Some(value) = self.schema.type_at(field.target) {
+                        return Ok(field.kind != Kind::Message || value.required == 0);
+                    }
+                }
+            }
+        }
+        Ok(required.len() >= message.required)
+    }
+
+    /// The next part that is written, or none at the message's end.
+    fn next(&mut self) -> Result<Option<Part>, WriteFault>
+        ensures takes {
+            (front : List types.write-Frame) (frame : types.write-Frame) (message depth last : ℕ) (seen : List ℕ)
+              (body : specs.Body)
+              → self.old.frames ≡ front ++ [ frame ] → specs.IsSorted (specs.left_items body)
+              → specs.Are self.old.pool (from_on frame.next self.old.parts) body
+              → specs.Follows self.old.schema.now frame.is_entry message depth seen last body
+              → specs.HasNumbers self.old.schema.now message body
+              → elim result [ Ok found ↦ specs.Took self.old self.new front frame found body | Err _ ↦ ⊤ ]
+        }
+    {
+        let Some(&frame) = self.frames.last() else {
+            return Ok(None);
+        };
+        let mut found = None;
+        let mut i = frame.next;
+        'part: while i < self.parts.len() {
+            let (taken, after) = self.taken(frame.is_entry, i)?;
+            i = after;
+            if taken.is_some() {
+                found = taken;
+                break;
+            }
+        }
+        if let Some(last) = self.frames.last_mut() {
+            last.next = i;
+        }
+        Ok(found)
+    }
+
+    /// What is written for the part at `i`, if anything is, and where the parts after it start.
+    fn taken(&mut self, is_entry: bool, i: usize) -> Result<(Option<Part>, usize), WriteFault>
+        requires { i < length self.old.parts }
+        ensures { elim result [ Ok it ↦ i < it.1 | Err _ ↦ ⊤ ] }
+        ensures keeps {
+            (self.new.schema ≡ self.old.schema) × (self.new.parts ≡ self.old.parts) × self.new.frames ≡ self.old.frames
+        }
+        ensures single {
+            (it : types.write-Part) (field : types.schema-Field)
+              → specs.IsSingle self.old.schema.now is_entry self.old.pool self.old.parts i it field
+              → elim result [ Ok found ↦ (found ≡ (Some it, i + 1)) × (self.new ≡ self.old) | Err _ ↦ ⊤ ]
+        }
+    {
+        let it = self.parts[i];
+        let after = i + 1;
+        if it.is_dropped {
+            return Ok((None, after));
+        }
+        let Some(field) = self.schema.field(it.field) else {
+            return Ok((Some(it), after));
+        };
+        if self.is_continued(it.field, after) {
+            if field.is_map {
+                if by_key(&self.pool, &it, &self.parts[after]) == Ordering::Equal {
+                    return Ok((None, after));
+                }
+            } else if !field.is_repeated {
+                if field.kind != Kind::Message {
+                    return Ok((None, after));
+                }
+                let (whole, last) = self.whole(it, after)?;
+                return Ok((if field.is_implicit && !is_entry && is_zero(field, whole) { None } else { Some(whole) }, last));
+            }
+        }
+        Ok((if field.is_implicit && !is_entry && is_zero(field, it) { None } else { Some(it) }, after))
+    }
+
+    /// Whether the part at `i` is of this field.
+    fn is_continued(&self, field: usize, i: usize) -> bool
+        ensures yes { result ≡ true → i < length self.now.parts }
+        ensures no {
+            ((other : types.write-Part) → item_at self.now.parts i ≡ Some other → other.field ≡ field → ⊥)
+              → result ≡ false
+        }
+    {
+        i < self.parts.len() && self.parts[i].field == field
+    }
+
+    /// A message in several pieces, which is one with all of them after one another, and where the parts after it start.
+    fn whole(&mut self, first: Part, from: usize) -> Result<(Part, usize), WriteFault>
+        ensures { elim result [ Ok it ↦ from ≤ it.1 | Err _ ↦ ⊤ ] }
+        ensures keeps {
+            (self.new.schema ≡ self.old.schema) × (self.new.parts ≡ self.old.parts) × self.new.frames ≡ self.old.frames
+        }
+    {
+        let mut whole = Vec::new();
+        done(append(&mut whole, piece(&self.pool, first.at)))?;
+        let mut i = from;
+        'piece: while i < self.parts.len() && self.parts[i].field == first.field {
+            done(append(&mut whole, piece(&self.pool, self.parts[i].at)))?;
+            i += 1;
+        }
+        let from = self.pool.len();
+        done(append(&mut self.pool, &whole))?;
+        let mut it = first;
+        it.at = Span { from, to: self.pool.len() };
+        Ok((it, i))
+    }
+
+    fn indent(&self, out: &mut Vec<u8>) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old ≤ length out.new | Err _ ↦ ⊤ ] }
+        ensures is {
+            elim result [ Ok _ ↦ out.new ≡ out.old ++ specs.blanks (length self.now.frames - 1) | Err _ ↦ ⊤ ]
+        }
+    {
+        for _ in 1..self.frames.len() {
+            done(append(out, b"  "))?;
+        }
+        Ok(())
+    }
+
+    /// Ends the innermost message.
+    fn close(&mut self, out: &mut Vec<u8>) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old < length out.new | Err _ ↦ ⊤ ] }
+        ensures ends {
+            (front : List types.write-Frame) (frame : types.write-Frame) → self.old.frames ≡ front ++ [ frame ]
+              → elim result [
+                | Ok _ ↦ (out.new ≡ out.old ++ (specs.blanks (length front - 1) ++ [ 125, 10 ]))
+                  × (self.new.schema ≡ self.old.schema) × (self.new.frames ≡ front)
+                  × (self.new.parts ≡ take frame.parts self.old.parts)
+                  × (self.new.pool ≡ take frame.pool self.old.pool)
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        if let Some(frame) = self.frames.pop() {
+            self.parts.truncate(frame.parts);
+            self.pool.truncate(frame.pool);
+        }
+        self.indent(out)?;
+        done(append(out, b"}\n"))
+    }
+
+    /// Writes a part, or its first line if it is a message.
+    fn show(&mut self, out: &mut Vec<u8>, it: Part) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old < length out.new | Err _ ↦ ⊤ ] }
+        ensures plain {
+            (place : ℕ) (field : types.schema-Field) (value : ℕ)
+              → item_at self.old.schema.now.fields place ≡ Some field → field.is_extension ≡ false
+              → specs.IsValue self.old.schema.now field value → specs.PlainPart self.old.pool place field value it
+              → elim result [
+                | Ok _ ↦ (self.new ≡ self.old)
+                  × (out.new ≡ out.old ++ specs.plain_line self.old.schema.now (length self.old.frames - 1) field value)
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures said {
+            (place : ℕ) (field : types.schema-Field) (bytes : List ℕ)
+              → item_at self.old.schema.now.fields place ≡ Some field → field.is_extension ≡ false
+              → specs.IsSaid field.kind bytes → specs.LongPart self.old.pool place field specs.no_key bytes it
+              → elim result [
+                | Ok _ ↦ (self.new ≡ self.old)
+                  × (out.new ≡ out.old ++ specs.said_line self.old.schema.now (length self.old.frames - 1) field bytes)
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures packed {
+            (place : ℕ) (field : types.schema-Field) (value : ℕ) (more : List ℕ)
+              → item_at self.old.schema.now.fields place ≡ Some field → field.is_extension ≡ false
+              → specs.AreValues self.old.schema.now field (value ∷ more)
+              → specs.LongPart self.old.pool place field specs.no_key (specs.values_bytes field.kind (value ∷ more)) it
+              → elim result [
+                | Ok _ ↦ (self.new ≡ self.old)
+                  × (out.new
+                    ≡ out.old
+                      ++ specs.lines_of self.old.schema.now (length self.old.frames - 1) field (value ∷ more) [])
+                | Err _ ↦ ⊤
+                ]
+        }
+        ensures inner {
+            (place : ℕ) (field : types.schema-Field) (body : specs.Body) (depth : ℕ)
+              → item_at self.old.schema.now.fields place ≡ Some field → field.is_extension ≡ false
+              → field.kind ≡ types.Message → specs.IsWell field.is_map body
+              → specs.LongPart self.old.pool place field (specs.key_in field body) (specs.bytes_of body) it
+              → specs.Follows self.old.schema.now field.is_map field.target depth [] 0 body
+              → specs.HasNumbers self.old.schema.now field.target body
+              → elim result [
+                | Ok _ ↦ (out.new ≡ out.old ++ specs.first_line self.old.schema.now (length self.old.frames - 1) field)
+                  × (self.new.schema ≡ self.old.schema) × (self.new.pool ≡ self.old.pool)
+                  × specs.Began field.is_map self.old.pool self.old.frames self.old.parts self.new.frames self.new.parts body
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        self.indent(out)?;
+        if it.is_held {
+            done(push(out, b'['))?;
+            done(append(out, piece(&self.pool, it.key)))?;
+            done(append(out, b"] {\n"))?;
+            return self.open(it.value as usize, it.at, false);
+        }
+        let Some(field) = self.schema.field(it.field) else {
+            return self.show_unknown(out, it);
+        };
+        if is_plain(field.kind) && it.wire == LENGTH {
+            return self.show_packed(out, field, it.at);
+        }
+        self.show_name(out, field)?;
+        if field.kind == Kind::Message {
+            done(append(out, b" {\n"))?;
+            return self.open(field.target, it.at, field.is_map);
+        }
+        done(append(out, b": "))?;
+        if is_plain(field.kind) {
+            self.show_plain(out, field, it.value)?;
+        } else {
+            let bytes = piece(&self.pool, it.at);
+            done(quote(out, bytes, b'"', field.kind == Kind::String))?;
+        }
+        done(push(out, b'\n'))
+    }
+
+    fn show_name(&self, out: &mut Vec<u8>, field: Field) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old ≤ length out.new | Err _ ↦ ⊤ ] }
+        ensures is {
+            field.is_extension ≡ false
+              → elim result [ Ok _ ↦ out.new ≡ out.old ++ specs.name_of self.now.schema.now field | Err _ ↦ ⊤ ]
+        }
+    {
+        if field.is_extension {
+            done(push(out, b'['))?;
+            done(append(out, self.schema.text(field.name)))?;
+            return done(push(out, b']'));
+        }
+        done(append(out, self.schema.text(field.shown)))
+    }
+
+    /// Writes a number, a boolean or an enum, which has its name if it has one.
+    fn show_plain(&self, out: &mut Vec<u8>, field: Field, value: u64) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old ≤ length out.new | Err _ ↦ ⊤ ] }
+        ensures is {
+            specs.IsPlain field.kind value
+              → elim result [ Ok _ ↦ out.new ≡ out.old ++ specs.value_text self.now.schema.now field value | Err _ ↦ ⊤ ]
+        }
+    {
+        if field.kind == Kind::Enum {
+            if let Some(name) = self.schema.name_of(field.target, value) {
+                return done(append(out, self.schema.text(name)));
+            }
+        }
+        done(show_value(out, field.kind, value))
+    }
+
+    /// Writes the values of a packed record, each on its own line. The first line has its indent.
+    fn show_packed(&self, out: &mut Vec<u8>, field: Field, at: Span) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old < length out.new | Err _ ↦ ⊤ ] }
+        ensures is {
+            (value : ℕ) (more : List ℕ) → field.is_extension ≡ false
+              → specs.HoldsValues self.now.schema.now field self.now.pool at (value ∷ more)
+              → elim result [
+                | Ok _ ↦ out.new
+                  ≡ out.old
+                    ++ specs.rest_lines self.now.schema.now (length self.now.frames - 1) field true (value ∷ more)
+                | Err _ ↦ ⊤
+                ]
+        }
+    {
+        let mut is_first = true;
+        let mut p = at.from;
+        'value: while p < at.to {
+            let Some((raw, next)) = value_at(&self.pool, p, at.to, wire_of(field.kind)) else {
+                return Err(WriteFault::Malformed);
+            };
+            p = next;
+            let value = from_wire(field.kind, raw);
+            let is_known = self.takes(field, value);
+            if !is_known && self.unknown != Unknown::Show {
+                continue;
+            }
+            if !is_first {
+                self.indent(out)?;
+            }
+            is_first = false;
+            if is_known {
+                self.show_name(out, field)?;
+                done(append(out, b": "))?;
+                self.show_plain(out, field, value)?;
+            } else {
+                done(show_natural(out, field.number as u64))?;
+                done(append(out, b": "))?;
+                done(show_natural(out, raw))?;
+            }
+            done(push(out, b'\n'))?;
+        }
+        if is_first { Err(WriteFault::Malformed) } else { Ok(()) }
+    }
+
+    /// Writes a field by its number. The wire says no more than how long it is, so bytes that may be a message stay a
+    /// string.
+    fn show_unknown(&mut self, out: &mut Vec<u8>, it: Part) -> Result<(), WriteFault>
+        ensures { elim result [ Ok _ ↦ length out.old < length out.new | Err _ ↦ ⊤ ] }
+    {
+        done(show_natural(out, it.number as u64))?;
+        if it.wire == GROUP {
+            done(append(out, b" {\n"))?;
+            return self.open(NONE, it.at, false);
+        }
+        done(append(out, b": "))?;
+        if it.wire == VARINT {
+            done(show_natural(out, it.value))?;
+        } else if it.wire == FIXED32 || it.wire == FIXED64 {
+            done(append(out, b"0x"))?;
+            done(show_hex(out, it.value, if it.wire == FIXED64 { 16 } else { 8 }))?;
+        } else {
+            let bytes = piece(&self.pool, it.at);
+            done(quote(out, bytes, b'"', false))?;
+        }
+        done(push(out, b'\n'))
+    }
+}
+
+fn has(places: &[usize], place: usize) -> bool {
+    for &it in places {
+        if it == place {
+            return true;
+        }
+    }
+    false
+}
+
+/// Notes a part of the field at `place` that starts at `since`, and says whether another field of its oneof came before.
+fn note(schema: &Schema, choices: &mut Vec<Choice>, place: usize, since: usize) -> Result<bool, WriteFault>
+    ensures {
+        (field : types.schema-Field) (seen : List ℕ) → item_at schema.now.fields place ≡ Some field
+          → (field.is_repeated ≡ true → field.oneof ≡ 18446744073709551615)
+          → specs.IsApart schema.now place field 0 seen → specs.AreSeen schema.now seen choices.old
+          → elim result [
+            | Ok has_other ↦ (has_other ≡ false) × specs.AreSeen schema.now (specs.noted place field seen) choices.new
+            | Err _ ↦ ⊤
+            ]
+    }
+{
+    let Some(field) = schema.field(place) else {
+        return Ok(false);
+    };
+    if field.oneof == NONE || field.is_repeated {
+        return Ok(false);
+    }
+    choose(choices, Choice { oneof: field.oneof, field: place, since })
+}
+
+/// Notes which field of a oneof came last, and says whether another one of it came before.
+fn choose(choices: &mut Vec<Choice>, it: Choice) -> Result<bool, WriteFault>
+    ensures {
+        ((i : ℕ) (other : types.write-Choice) → item_at choices.old i ≡ Some other → other.oneof ≡ it.oneof → ⊥)
+          → elim result [ Ok has_other ↦ (has_other ≡ false) × (choices.new ≡ choices.old ++ [ it ]) | Err _ ↦ ⊤ ]
+    }
+{
+    for i in 0..choices.len() {
+        if choices[i].oneof == it.oneof {
+            let is_other = choices[i].field != it.field;
+            if is_other {
+                choices[i] = it;
+            }
+            return Ok(is_other);
+        }
+    }
+    room(choices, it)?;
+    Ok(false)
+}
