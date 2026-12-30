@@ -1,0 +1,193 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A stream's data when it is a file: no copy of it is kept, only how far it has gone and which parts were lost, to be
+//! read from the file again (docs/QUIC_SPEED.md, F2). The packets that carried it are in recovery's records, and each
+//! of those ends once, acknowledged or lost. So a byte below `next` is in a record outstanding (`flying` counts
+//! them), in a lost range, or acknowledged, and all of it has arrived when nothing is left to send, no range is lost
+//! and nothing is flying.
+//!
+//! The lost ranges are kept sorted and apart, RANGES at most. One more, and the two nearest each other become one: the
+//! bytes between them go twice, which the client drops, but the list can't run out.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use quic_stream::Chunk;
+
+#[cfg(test)]
+mod tests;
+
+/// Lost ranges kept, for one stream.
+pub const RANGES: usize = 32;
+
+/// Bytes `start` to `end`, not included, of the stream.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Range {
+    pub start: u64,
+    pub end: u64,
+}
+
+const EMPTY: Range = Range { start: 0, end: 0 };
+
+/// A stream's file part: bytes `base` to `end` of the stream. `owner` and `stream` mark whose it is while it is lent
+/// from the program's pool (0: free).
+#[derive(Clone, Copy, Drop)]
+pub struct Body {
+    pub owner: u64,
+    pub stream: u64,
+    pub base: u64,
+    pub end: u64,
+    /// The first byte never sent.
+    pub next: u64,
+    /// Bytes in packets outstanding.
+    pub flying: u64,
+    pub lost_n: usize,
+    pub lost: [Range; RANGES],
+}
+
+impl Body {
+    pub fn new() -> Body {
+        Body { owner: 0, stream: 0, base: 0, end: 0, next: 0, flying: 0, lost_n: 0, lost: [EMPTY; RANGES] }
+    }
+
+    /// Whether every byte has arrived.
+    pub fn done(&self) -> bool {
+        self.next >= self.end && self.lost_n == 0 && self.flying == 0
+    }
+
+    /// How many bytes haven't arrived: those never sent, those lost and those in packets outstanding.
+    pub fn left(&self) -> u64 {
+        let mut n = self.end.saturating_sub(self.next).saturating_add(self.flying);
+        for i in 0..RANGES {
+            if i < self.lost_n {
+                n = n.saturating_add(self.lost[i].end.saturating_sub(self.lost[i].start));
+            }
+        }
+        n
+    }
+
+    /// The next piece to send, `most` bytes at most: lost bytes first, the lowest; then new ones, not past the stream's
+    /// `limit` and `credit` at most (the connection's). The piece that ends the file ends the stream.
+    pub fn next(&self, most: usize, credit: u64, limit: u64) -> Option<Chunk> {
+        let (start, n) = if self.lost_n > 0 {
+            (self.lost[0].start, self.lost[0].end.saturating_sub(self.lost[0].start))
+        } else {
+            let left = self.end.saturating_sub(self.next);
+            let open = limit.saturating_sub(self.next);
+            let n = if left < open { left } else { open };
+            (self.next, if n < credit { n } else { credit })
+        };
+        let len = if n < most as u64 { n as usize } else { most };
+        if len == 0 {
+            return None;
+        }
+        Some(Chunk { offset: start, len, fin: start.saturating_add(len as u64) >= self.end })
+    }
+
+    /// The front of what `next` gave went out. Returns how many bytes were never sent before.
+    pub fn on_sent(&mut self, c: &Chunk) -> u64 {
+        let stop = c.offset.saturating_add(c.len as u64);
+        self.flying = self.flying.saturating_add(c.len as u64);
+        if self.lost_n > 0 && self.lost_n <= RANGES && c.offset == self.lost[0].start {
+            if stop < self.lost[0].end {
+                self.lost[0].start = stop;
+            } else {
+                for i in 1..RANGES {
+                    self.lost[i - 1] = self.lost[i];
+                }
+                self.lost_n -= 1;
+            }
+        }
+        if stop > self.next {
+            let grew = stop - self.next;
+            self.next = stop;
+            grew
+        } else {
+            0
+        }
+    }
+
+    /// A piece arrived.
+    pub fn on_acked(&mut self, c: &Chunk) {
+        self.flying = self.flying.saturating_sub(c.len as u64);
+    }
+
+    /// A piece was lost: it goes again.
+    pub fn on_lost(&mut self, c: &Chunk) {
+        self.flying = self.flying.saturating_sub(c.len as u64);
+        let stop = c.offset.saturating_add(c.len as u64);
+        let stop = if stop < self.next { stop } else { self.next };
+        if c.offset < stop {
+            self.add(Range { start: c.offset, end: stop });
+        }
+    }
+
+    /// Adds a range to the lost ones: with those it touches it becomes one.
+    fn add(&mut self, r: Range) {
+        let n = if self.lost_n < RANGES { self.lost_n } else { RANGES };
+        // Losses are found lowest first, so it mostly lengthens the last one.
+        if n > 0 && r.start >= self.lost[n - 1].start && r.start <= self.lost[n - 1].end {
+            if r.end > self.lost[n - 1].end {
+                self.lost[n - 1].end = r.end;
+            }
+            return;
+        }
+        let mut all = [EMPTY; RANGES + 1];
+        let mut m: usize = 0;
+        let mut new = r;
+        let mut placed = false;
+        for i in 0..n {
+            let old = self.lost[i];
+            if old.end >= new.start && old.start <= new.end && !placed {
+                if old.start < new.start {
+                    new.start = old.start;
+                }
+                if old.end > new.end {
+                    new.end = old.end;
+                }
+                continue;
+            }
+            if !placed && old.start > new.end {
+                if m <= RANGES {
+                    all[m] = new;
+                    m += 1;
+                }
+                placed = true;
+            }
+            if m <= RANGES {
+                all[m] = old;
+                m += 1;
+            }
+        }
+        if !placed && m <= RANGES {
+            all[m] = new;
+            m += 1;
+        }
+        if m > RANGES {
+            // One too many: the two nearest each other become one.
+            let mut at: usize = 1;
+            let mut least = u64::MAX;
+            for i in 1..RANGES + 1 {
+                let gap = all[i].start.saturating_sub(all[i - 1].end);
+                if gap < least {
+                    least = gap;
+                    at = i;
+                }
+            }
+            if at >= 1 && at <= RANGES {
+                all[at - 1].end = all[at].end;
+                for i in 1..RANGES + 1 {
+                    if i > at {
+                        all[i - 1] = all[i];
+                    }
+                }
+            }
+            m = RANGES;
+        }
+        for i in 0..RANGES {
+            self.lost[i] = all[i];
+        }
+        self.lost_n = m;
+    }
+}
