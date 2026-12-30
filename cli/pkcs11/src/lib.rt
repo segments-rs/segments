@@ -1,0 +1,487 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A program's connection to `p11-kit server`, and through it to smart cards and USB keys. `p11rpc` has the messages.
+//!
+//! ```
+//! let mut link = Link::connect(path)?;
+//! for token in &link.tokens()? { .. }
+//! let session = link.open(slot)?;
+//! link.login(session, pin)?;                          // one try: a wrong PIN ends the connection
+//! let signature = link.sign(session, &key, how, hash, Some(pin))?;
+//! link.close();
+//! ```
+//!
+//! **Whoever serves the socket gets the PIN.** So the other end has to be run by the same user as this program, and Linux says
+//! who that is. **A PIN is tried once:** if the token refuses it, the connection is over, and nothing more can be asked with it.
+//! Some tokens destroy their keys after a few wrong ones.
+//!
+//! The one function that makes a socket has a contract that says which: one of Unix's own, which doesn't leave the computer. Linux
+//! only. Nothing here panics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use p11rpc::{header, Answer, Class, Failure, Item, Mechanism, Object, Request, Session, Slot, Token, HEADER, VERSION};
+use std::os::linux as sys;
+
+/// The most objects of a class that a token may have.
+pub const OBJECTS_MOST: usize = 1024;
+/// How long to wait for an answer to begin, and then for the rest of it. A card takes a second or two for a signature, and some
+/// wait for a finger.
+const SECONDS: u8 = 120;
+/// The longest path of a socket. Its zero comes after it.
+const PATH_MOST: usize = 107;
+
+/// Why a token can't be used.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Trouble {
+    /// Nobody said where the server's socket is.
+    NoAddress,
+    /// The address is something else than the path of a socket.
+    BadAddress,
+    /// Linux wouldn't connect, and this is its error number.
+    CantConnect(i64),
+    /// Another user, with this number, runs the server.
+    OtherUser(u32),
+    /// The server speaks another version of the protocol.
+    OtherVersion(u8),
+    /// The server ended the connection.
+    Closed,
+    /// It isn't used any more, since the token refused a PIN.
+    Over,
+    /// No answer came in time.
+    TooLate,
+    /// The token has more on it than any real one.
+    TooMany,
+    Token(Failure),
+}
+
+impl Trouble {
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Trouble::NoAddress => b"nothing says where p11-kit's server is. Start one with `p11-kit server`, and give its socket with --socket or in P11_KIT_SERVER_ADDRESS",
+            Trouble::BadAddress => b"this isn't the path of a socket",
+            Trouble::CantConnect(why) => match why {
+                -2 => b"there is no such socket. Is `p11-kit server` running?",
+                -13 => b"this user may not use the socket",
+                -111 => b"nobody serves the socket any more",
+                _ => b"can't connect to the socket",
+            },
+            Trouble::OtherUser(_) => b"another user runs the server, and would get the PIN",
+            Trouble::OtherVersion(_) => b"the server speaks a version of the protocol that this program doesn't know",
+            Trouble::Closed => b"the server ended the connection",
+            Trouble::Over => b"this connection is over, because the token refused the PIN",
+            Trouble::TooLate => b"the token didn't answer in time",
+            Trouble::TooMany => b"there are more objects on the token than this program takes",
+            Trouble::Token(why) => why.text(),
+        }
+    }
+}
+
+/// What `P11_KIT_SERVER_ADDRESS` has before the path.
+const UNIX: &[u8] = b"unix:path=";
+
+fn got<T>(what: Result<T, Failure>) -> Result<T, Trouble> {
+    match what {
+        Ok(it) => Ok(it),
+        Err(why) => Err(Trouble::Token(why)),
+    }
+}
+
+/// Where the server's socket is: at `given`, or where p11-kit's own programs look, which is at `P11_KIT_SERVER_ADDRESS`, or else
+/// in the user's folder for such things.
+pub fn address(given: Option<&[u8]>) -> Result<Vec<u8>, Trouble>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut out = Vec::new();
+    if let Some(path) = given {
+        // As it stands in the variable, or without what comes before the path.
+        add(&mut out, path.strip_prefix(UNIX).unwrap_or(path))?;
+    } else if let Some(address) = std::env::var_bytes(b"P11_KIT_SERVER_ADDRESS") {
+        let Some(path) = address.strip_prefix(UNIX) else { return Err(Trouble::BadAddress) };
+        for &b in path {
+            // Several addresses, or characters that are written as numbers.
+            if b == b';' || b == b'%' || b == b',' {
+                return Err(Trouble::BadAddress);
+            }
+        }
+        add(&mut out, path)?;
+    } else if let Some(folder) = std::env::var_bytes(b"XDG_RUNTIME_DIR") {
+        add(&mut out, folder)?;
+        add(&mut out, b"/p11-kit/pkcs11")?;
+    } else {
+        return Err(Trouble::NoAddress);
+    }
+    Ok(out)
+}
+
+fn add(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Trouble> {
+    if out.try_reserve(bytes.len()).is_err() {
+        return Err(Trouble::Token(Failure::NoMemory));
+    }
+    for &b in bytes {
+        if out.push_within_capacity(b).is_err() {
+            return Err(Trouble::Token(Failure::NoMemory));
+        }
+    }
+    Ok(())
+}
+
+/// A new socket of the kind that stays on this computer: AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC. An allowlist names a call without
+/// its arguments, so this contract says what they are, and nothing else in the crate makes sockets.
+fn local_socket() -> isize
+    always io { ⊤ }
+    ensures io { specs.IsLocalSocket io.old io.new }
+    spec { λ run. limited_to (λ _. call_named "socket") this-clauses run }
+{
+    sys::socket(1, 0x80001, 0)
+}
+
+/// Seconds of a clock that nobody sets.
+fn clock() -> u64
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    u64::from_le_bytes([time[0], time[1], time[2], time[3], time[4], time[5], time[6], time[7]])
+}
+
+/// A connection to the server. It lasts until `close`, or as long as the program.
+#[derive(Drop)]
+pub struct Link {
+    fd: u32,
+    serial: u32,
+    /// Why nothing more can be asked. A server that didn't answer once isn't asked again: its next answer could be the old one.
+    over: Option<Trouble>,
+    /// When the answer that is being read has to be complete.
+    until: u64,
+}
+
+impl Link {
+    /// Connects to the server at this path, and starts the token's library.
+    pub fn connect(path: &[u8]) -> Result<Link, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        // struct sockaddr_un: the family, and the path with its zero.
+        let mut name = [0u8; 110];
+        name[0] = 1;
+        if path.is_empty() || path.len() > PATH_MOST {
+            return Err(Trouble::BadAddress);
+        }
+        for i in 0..path.len() {
+            // One that starts with a zero isn't a file, and anybody may have made it.
+            if path[i] == 0 {
+                return Err(Trouble::BadAddress);
+            }
+            name[2 + i] = path[i];
+        }
+        let fd = local_socket();
+        if fd < 0 || fd > 0x7fff_ffff {
+            return Err(Trouble::CantConnect(fd as i64));
+        }
+        let mut link = Link { fd: fd as u32, serial: 0, over: None, until: u64::MAX };
+        match link.begin(&name) {
+            Ok(()) => Ok(link),
+            Err(why) => {
+                // Nothing more goes to whoever this is.
+                link.over = Some(why);
+                link.close();
+                Err(why)
+            }
+        }
+    }
+
+    /// Whether anything can still be asked.
+    pub fn is_over(&self) -> bool {
+        self.over.is_some()
+    }
+
+    fn begin(&mut self, name: &[u8; 110]) -> Result<(), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let time = [SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        sys::setsockopt_sndtimeo(self.fd, 1, 21, Some(&time), 16);
+        sys::setsockopt_rcvtimeo(self.fd, 1, 20, Some(&time), 16);
+        let done = sys::connect(self.fd, Some(name), 110);
+        if done != 0 {
+            return Err(Trouble::CantConnect(done as i64));
+        }
+        // struct ucred: the process, its user and its group.
+        let mut other = [0u8; 128];
+        let mut size = [128u8, 0, 0, 0];
+        if sys::getsockopt_peercred(self.fd, 1, 17, &mut other, &mut size) != 0 || size != [12, 0, 0, 0] {
+            return Err(Trouble::OtherUser(u32::MAX));
+        }
+        let user = u32::from_le_bytes([other[4], other[5], other[6], other[7]]);
+        if sys::geteuid() != user as isize {
+            return Err(Trouble::OtherUser(user));
+        }
+        self.send(&[VERSION])?;
+        let mut version = [0u8; 1];
+        self.fill(&mut version)?;
+        if version[0] != VERSION {
+            return Err(Trouble::OtherVersion(version[0]));
+        }
+        got(self.ask(&mut Request::initialize())?.done())
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut sent: usize = 0;
+        for _ in 0..1u64 << 20 {
+            if sent >= bytes.len() {
+                return Ok(());
+            }
+            let Some(rest) = bytes.get(sent..) else { return Err(Trouble::Closed) };
+            // MSG_NOSIGNAL: without it, a server that has gone would end this program without a word.
+            let n = sys::sendto(self.fd, rest, 0x4000, None, 0);
+            if n == -4 {
+                continue;
+            }
+            if n <= 0 || n as usize > rest.len() {
+                return Err(if n == -11 { Trouble::TooLate } else { Trouble::Closed });
+            }
+            sent += n as usize;
+        }
+        Err(Trouble::Closed)
+    }
+
+    /// Reads until `out` is full.
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let mut have: usize = 0;
+        for _ in 0..1u64 << 24 {
+            if have >= out.len() {
+                return Ok(());
+            }
+            let Some(rest) = out.get_mut(have..) else { return Err(Trouble::Closed) };
+            let room = rest.len();
+            let n = sys::read(self.fd, rest);
+            if n == -4 {
+                continue;
+            }
+            if n <= 0 || n as usize > room {
+                return Err(if n == -11 { Trouble::TooLate } else { Trouble::Closed });
+            }
+            have += n as usize;
+            // Each read waits by itself, so a server that sends a byte now and then needs this.
+            if have < out.len() && clock() > self.until {
+                return Err(Trouble::TooLate);
+            }
+        }
+        Err(Trouble::Closed)
+    }
+
+    fn ask(&mut self, request: &mut Request) -> Result<Answer, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        if let Some(why) = self.over {
+            return Err(why);
+        }
+        let answer = self.exchange(request);
+        match &answer {
+            Ok(_) | Err(Trouble::Token(Failure::Refused(_))) => {}
+            Err(why) => self.over = Some(*why),
+        }
+        answer
+    }
+
+    fn exchange(&mut self, request: &mut Request) -> Result<Answer, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.serial = self.serial.wrapping_add(1);
+        let message = match request.message(self.serial) {
+            Ok(message) => message,
+            Err(why) => return Err(Trouble::Token(why)),
+        };
+        self.send(message)?;
+        self.until = clock().saturating_add(2 * SECONDS as u64);
+        let mut start = [0u8; HEADER];
+        self.fill(&mut start)?;
+        let (options, body) = match header(&start, self.serial) {
+            Ok(both) => both,
+            Err(why) => return Err(Trouble::Token(why)),
+        };
+        let size = options + body;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve(size).is_err() {
+            return Err(Trouble::Token(Failure::NoMemory));
+        }
+        for _ in 0..size {
+            if bytes.push_within_capacity(0u8).is_err() {
+                return Err(Trouble::Token(Failure::NoMemory));
+            }
+        }
+        self.fill(bytes.as_mut_slice())?;
+        got(Answer::read(request, bytes, options))
+    }
+
+    /// The tokens that are there and that somebody has set up, and why one can't be read, if there is such a one.
+    pub fn tokens(&mut self) -> Result<(Vec<Token>, Option<Failure>), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        let mut out = Vec::new();
+        let mut unread = None;
+        let slots = got(self.ask(&mut Request::slots())?.slots())?;
+        for slot in &slots {
+            let token = match self.ask(&mut Request::token(*slot)) {
+                Ok(answer) => got(answer.token(*slot))?,
+                // It was taken out just now, or it is a card of another kind.
+                Err(Trouble::Token(Failure::Refused(0xe0 | 0xe1))) => continue,
+                Err(Trouble::Token(Failure::Refused(why))) => {
+                    unread = Some(Failure::Refused(why));
+                    continue;
+                }
+                Err(why) => return Err(why),
+            };
+            if token.is_set_up() && (out.try_reserve(1).is_err() || out.push_within_capacity(token).is_err()) {
+                return Err(Trouble::Token(Failure::NoMemory));
+            }
+        }
+        Ok((out, unread))
+    }
+
+    /// The token that is in this reader now.
+    pub fn token(&mut self, slot: Slot) -> Result<Token, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        got(self.ask(&mut Request::token(slot))?.token(slot))
+    }
+
+    /// The numbers of the ways in which a token can sign, and of all else that it can do.
+    pub fn mechanisms(&mut self, slot: Slot) -> Result<Vec<u64>, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        got(self.ask(&mut Request::mechanisms(slot))?.mechanisms())
+    }
+
+    pub fn open(&mut self, slot: Slot) -> Result<Session, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        got(self.ask(&mut Request::open(slot))?.session())
+    }
+
+    /// Gives the token its PIN. **After a wrong one this connection is over,** so nothing can try again with it.
+    pub fn login(&mut self, session: Session, pin: &[u8]) -> Result<(), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        self.give(&mut Request::login(session, pin))
+    }
+
+    fn give(&mut self, request: &mut Request) -> Result<(), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+    {
+        let done = match self.ask(request) {
+            Ok(answer) => got(answer.done()),
+            Err(why) => Err(why),
+        };
+        if done.is_err() && self.over.is_none() {
+            self.over = Some(Trouble::Over);
+        }
+        done
+    }
+
+    /// All objects of a class that can be read, and why one can't, if there is such a one. Most tokens show their private keys only
+    /// after `login`.
+    pub fn objects(&mut self, session: Session, class: Class) -> Result<(Vec<Item>, Option<Failure>), Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        got(self.ask(&mut Request::find(session, class))?.done())?;
+        let mut found: Vec<Object> = Vec::new();
+        let mut is_all = false;
+        for _ in 0..OBJECTS_MOST + 1 {
+            let more = got(self.ask(&mut Request::found(session))?.objects())?;
+            if more.is_empty() {
+                is_all = true;
+                break;
+            }
+            for object in &more {
+                if found.len() >= OBJECTS_MOST {
+                    return Err(Trouble::TooMany);
+                }
+                if found.try_reserve(1).is_err() || found.push_within_capacity(*object).is_err() {
+                    return Err(Trouble::Token(Failure::NoMemory));
+                }
+            }
+        }
+        if !is_all {
+            return Err(Trouble::TooMany);
+        }
+        got(self.ask(&mut Request::find_end(session))?.done())?;
+        let mut out = Vec::new();
+        let mut unread = None;
+        for object in &found {
+            let item = match self.ask(&mut Request::attributes(session, *object, class)) {
+                Ok(answer) => answer.item(*object),
+                Err(Trouble::Token(why)) => Err(why),
+                Err(why) => return Err(why),
+            };
+            let item = match item {
+                Ok(item) => item,
+                Err(Failure::Refused(why)) => {
+                    unread = Some(Failure::Refused(why));
+                    continue;
+                }
+                Err(why) => return Err(Trouble::Token(why)),
+            };
+            if out.try_reserve(1).is_err() || out.push_within_capacity(item).is_err() {
+                return Err(Trouble::Token(Failure::NoMemory));
+            }
+        }
+        Ok((out, unread))
+    }
+
+    /// Signs a hash, or a DigestInfo. `pin` is the one that `login` had, for a key that wants it once more for each signature.
+    /// After a wrong one the connection is over here too. Without one, such a key isn't asked at all.
+    pub fn sign(&mut self, session: Session, key: &Item, how: Mechanism, hash: &[u8], pin: Option<&[u8]>) -> Result<Vec<u8>, Trouble>
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+    {
+        let again = match (key.wants_pin, pin) {
+            (false, _) => None,
+            (true, Some(pin)) => Some(pin),
+            // CKR_USER_NOT_LOGGED_IN.
+            (true, None) => return Err(Trouble::Token(Failure::Refused(0x101))),
+        };
+        got(self.ask(&mut Request::sign_init(session, how, key.object))?.done())?;
+        if let Some(pin) = again {
+            self.give(&mut Request::login_again(session, pin))?;
+        }
+        got(self.ask(&mut Request::sign(session, hash))?.signature())
+    }
+
+    /// Logs out of every token and ends the connection.
+    pub fn close(mut self)
+        always io { ⊤ }
+        spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+    {
+        if self.over == Some(Trouble::Over) {
+            self.over = None;
+        }
+        // A server that doesn't answer any more isn't asked, and one that refuses this has nothing better to do.
+        let _ = self.ask(&mut Request::finalize());
+        unsafe {
+            sys::close(self.fd);
+        }
+    }
+}
