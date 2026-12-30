@@ -1,0 +1,531 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `signzone`: signs a zone file with DNSSEC, offline. It reads and checks the zone as `checkzone` does, signs it
+//! and writes it as `compilezone` does, then prints the DS records that the parent zone needs.
+//!
+//! A key is a file, given with its algorithm (`--key`), any that a zone may still use: `dnssign` lists them, and what bytes
+//! a key of each has. An RSA key is in PKCS#8 or PKCS#1, as text or not. `-k` and `--ed25519` are short for the two that most
+//! zones should have, P-256 and Ed25519. Each key signs the whole zone. Given two, both sign every set, as a rollover needs (RFC 6781 section 4.1.2), from one algorithm
+//! to another too. With `--with`, somebody else signs the same zone with a key of their own (RFC 8901): their public key is listed
+//! beside ours. `--public` writes ours for them. The dates are given and no clock is read, so the same key, zone and dates always give the same
+//! file.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`): open, read and write files, write to fd 1 and 2, and grow the
+//! heap. It never panics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use args::{Check, Command, Opt, Positional, Problem, Reason, Slot, Takes, Validate};
+use dnssec::Name;
+use dnssign::{Key, Refused};
+use zone::{report, Reader, Step, Zone};
+use zonesign::{Denial, Fault, Plan};
+use zonetool::write_all;
+
+const HELP: usize = 0;
+const QUIET: usize = 1;
+const KEY: usize = 2;
+const STARTS: usize = 3;
+const EXPIRES: usize = 4;
+const OUTPUT: usize = 5;
+const HASHED: usize = 6;
+const OPT_OUT: usize = 7;
+const PUBLISH: usize = 8;
+const KEEP: usize = 9;
+const SERIAL: usize = 10;
+const KEY_ED25519: usize = 11;
+
+const KEY_ANY: usize = 12;
+const DIGEST: usize = 13;
+const WITH: usize = 14;
+const PUBLIC: usize = 15;
+
+const TIME: u16 = 0;
+const NAMED_KEY: u16 = 1;
+const KEYS_MOST: usize = 4;
+const DAY: u32 = 86400;
+const BUDGET: usize = 1 << 30;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-q"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"quiet: write nothing but the zone and errors" },
+    Opt { names: &[b"-k"], takes: Takes::Value(b"KEY"), check: Check::Any, required: false, repeats: true, stops: false, help: b"a private key for ECDSA P-256 (algorithm 13): a file of 32 bytes, as 'openssl rand 32' makes. Up to 4 keys of any kind, each of which signs everything" },
+    Opt { names: &[b"-s"], takes: Takes::Value(b"START"), check: Check::Custom(TIME), required: true, repeats: false, stops: false, help: b"when the signatures start to be good, as YYYYMMDDHHMMSS in UTC or in seconds since 1970" },
+    Opt { names: &[b"-e"], takes: Takes::Value(b"EXPIRY"), check: Check::Custom(TIME), required: true, repeats: false, stops: false, help: b"when they expire, written the same way" },
+    Opt { names: &[b"-o"], takes: Takes::Value(b"FILE"), check: Check::Any, required: true, repeats: false, stops: false, help: b"where to write the signed zone: a file, or - for standard output" },
+    Opt { names: &[b"-3"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"use NSEC3 records, which hide the zone's names behind hashes (no salt, no extra rounds: RFC 9276), instead of NSEC" },
+    Opt { names: &[b"-A"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"with -3, leave out delegations that have no DS record (opt-out)" },
+    Opt { names: &[b"-c"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: false, help: b"add CDS and CDNSKEY records of the keys, also of those that --with gives, which tell the parent zone what its DS records should be (RFC 7344)" },
+    Opt { names: &[b"-i"], takes: Takes::Value(b"DAYS"), check: Check::Number { least: 1, most: 3650 }, required: false, repeats: false, stops: false, help: b"keep the signatures in FILE that are good for more than so many days after START, and make only the others" },
+    Opt { names: &[b"-n"], takes: Takes::Value(b"SERIAL"), check: Check::Number { least: 0, most: 4294967295 }, required: false, repeats: false, stops: false, help: b"give the zone this serial number, which can't be older than the one in FILE" },
+    Opt { names: &[b"--ed25519"], takes: Takes::Value(b"KEY"), check: Check::Any, required: false, repeats: true, stops: false, help: b"a private key for Ed25519 (algorithm 15): such a file too. Don't use one file for two kinds" },
+    Opt { names: &[b"--key"], takes: Takes::Value(b"ALGORITHM:KEY"), check: Check::Custom(NAMED_KEY), required: false, repeats: true, stops: false, help: b"a private key for any algorithm, by its number or name: 8 RSASHA256 and 10 RSASHA512 (a PKCS#8 or PKCS#1 file, as 'openssl genrsa 2048' makes), 13 ECDSAP256SHA256, 14 ECDSAP384SHA384 (48 bytes), 15 ED25519, 16 ED448 (57 bytes), 17 SM2SM3, 18 ML-DSA-44, 19 MTL-ML-DSA-44, 23 ECC-GOST12 (32 bytes, the lowest first). Those without a word have 32 bytes. Few resolvers know 17, 18, 19 and 23 yet, and take a zone that has no other as unsigned" },
+    Opt { names: &[b"-d"], takes: Takes::Value(b"TYPE"), check: Check::OneOf(&[b"2", b"4", b"5", b"6"]), required: false, repeats: false, stops: false, help: b"the digest of the DS records, and of CDS records: 2 is SHA-256, the default, 4 SHA-384, 5 GOST R 34.11-2012 and 6 SM3" },
+    Opt { names: &[b"--with"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: true, stops: false, help: b"another signer's public keys: DNSKEY records as text, such as --public writes. They are listed in the zone beside ours, so that both can sign it (RFC 8901). Whoever has such a key can sign for your zone, so don't take the file from the open network" },
+    Opt { names: &[b"--public"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"write our keys' DNSKEY records to this file, for another signer's --with" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"ZONE", check: Check::HostName, required: true, repeats: false, help: b"the zone's name, its origin" },
+    Positional { name: b"FILE", check: Check::Any, required: true, repeats: false, help: b"the zone file; NSEC and NSEC3 records and signatures in it are replaced" },
+];
+
+const COMMAND: Command = Command {
+    program: b"signzone",
+    summary: b"Signs a zone file with DNSSEC, and prints the DS records for its parent. The same key, zone and dates always give the same file.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"signzone --help",
+};
+
+/// What stands before the first colon and after it.
+fn halves(value: &[u8]) -> Option<(&[u8], &[u8])> {
+    for k in 0..value.len() {
+        if value[k] == b':' {
+            return Some((value.get(..k)?, value.get(k + 1..)?));
+        }
+    }
+    None
+}
+
+/// The number of an algorithm, given as that or as IANA's mnemonic in any case.
+fn algorithm_named(name: &[u8]) -> Option<u8> {
+    let mut small = [0u8; 20];
+    let mut number: usize = 0;
+    let mut digits = !name.is_empty() && name.len() <= 3;
+    if name.len() > small.len() {
+        return None;
+    }
+    for k in 0..name.len() {
+        let c = name[k];
+        if k < 20 {
+            small[k] = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+        }
+        if c >= b'0' && c <= b'9' && k < 3 {
+            number = number.saturating_mul(10).saturating_add((c - b'0') as usize);
+        } else {
+            digits = false;
+        }
+    }
+    if digits {
+        return if number < 256 { Some(number as u8) } else { None };
+    }
+    let small = small.get(..name.len())?;
+    if small == b"rsasha256" {
+        Some(8)
+    } else if small == b"rsasha512" {
+        Some(10)
+    } else if small == b"ecdsap256sha256" {
+        Some(13)
+    } else if small == b"ecdsap384sha384" {
+        Some(14)
+    } else if small == b"ed25519" {
+        Some(15)
+    } else if small == b"ed448" {
+        Some(16)
+    } else if small == b"sm2sm3" {
+        Some(17)
+    } else if small == b"ml-dsa-44" || small == b"mldsa44" {
+        Some(18)
+    } else if small == b"mtl-ml-dsa-44" || small == b"mtlmldsa44" {
+        Some(19)
+    } else if small == b"ecc-gost12" {
+        Some(23)
+    } else if small == b"rsasha1" {
+        Some(5)
+    } else if small == b"nsec3rsasha1" || small == b"rsasha1-nsec3-sha1" {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Checks;
+
+impl Validate for Checks {
+    fn check(&self, tag: u16, value: &[u8]) -> Result<(), Reason> {
+        if tag == NAMED_KEY {
+            let Some((name, path)) = halves(value) else { return Err(Reason::Says(b"it must be an algorithm, a colon and a file, as in ED448:my.key")) };
+            return match algorithm_named(name) {
+                Some(1 | 3 | 5 | 6 | 7 | 12) => Err(Reason::Says(b"nobody should sign with this algorithm any more (RFC 9904, RFC 9905 and RFC 9906)")),
+                Some(8 | 10 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 23) if !path.is_empty() => Ok(()),
+                Some(8 | 10 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 23) => Err(Reason::Says(b"there is no file after the colon")),
+                _ => Err(Reason::Says(b"the algorithm before the colon must be 8, 10, 13, 14, 15, 16, 17, 18, 19 or 23, or its name: --help lists them")),
+            };
+        }
+        match dnswire::seconds_from_text(value) {
+            Some(_) => Ok(()),
+            None => Err(Reason::Says(b"it must be a time in UTC as YYYYMMDDHHMMSS, or in seconds since 1970")),
+        }
+    }
+}
+
+fn say(bytes: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let _ = write_all(2, bytes);
+}
+
+/// Says that something is wrong with what is named, on standard error.
+fn complain(about: &[u8], what: &[u8])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(b"signzone: ");
+    say(about);
+    say(b": ");
+    say(what);
+    say(b"\n");
+}
+
+/// The RSA key in a file's bytes: PKCS#8 or PKCS#1, as it is or in PEM.
+fn rsa_key(algorithm: u8, bytes: &[u8]) -> Result<Key, &'static [u8]> {
+    const NOT: &[u8] = b"this is no RSA key in PKCS#8 or PKCS#1 without a password, as 'openssl genrsa 2048' makes";
+    let mut der: Vec<u8> = Vec::new();
+    let mut from = bytes;
+    if let pem::Next::Block(block) = pem::next(bytes) {
+        if (block.label != b"PRIVATE KEY" && block.label != b"RSA PRIVATE KEY") || pem::decode(block.body, &mut der).is_err() {
+            return Err(NOT);
+        }
+        from = der.as_slice();
+    }
+    let mut wrapped: Vec<u8> = Vec::new();
+    if pkcs8::read(from).is_err() {
+        if pkcs8::wrap(from, &mut wrapped).is_err() {
+            return Err(NOT);
+        }
+        from = wrapped.as_slice();
+    }
+    let Ok(info) = pkcs8::read(from) else { return Err(NOT) };
+    match pkcs8::Key::read(&info) {
+        Ok(pkcs8::Key::Rsa(private)) => match Key::rsa(algorithm, &private, true) {
+            Some(key) => Ok(key),
+            None => Err(b"an RSA key for DNSSEC has 2048 to 4096 bits, a number that 64 divides"),
+        },
+        Ok(_) => Err(NOT),
+        Err(why) => Err(why.text()),
+    }
+}
+
+/// The key in a file, for an algorithm that `Checks` took.
+fn read_key(path: &[u8], algorithm: u8) -> Option<Key>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(bytes) = zonetool::read_file(path) else {
+        complain(path, b"the key can't be read");
+        return None;
+    };
+    if algorithm == 8 || algorithm == 10 {
+        return match rsa_key(algorithm, bytes.as_slice()) {
+            Ok(key) => Some(key),
+            Err(why) => {
+                complain(path, why);
+                None
+            }
+        };
+    }
+    let (size, what): (usize, &'static [u8]) = match algorithm {
+        14 => (48, b"a key for this algorithm is a file of just 48 bytes, not text"),
+        16 => (57, b"a key for this algorithm is a file of just 57 bytes, not text"),
+        _ => (32, b"a key for this algorithm is a file of just 32 bytes, not text"),
+    };
+    if bytes.len() != size {
+        complain(path, what);
+        return None;
+    }
+    let key = Key::new(algorithm, bytes.as_slice(), true);
+    if key.is_none() {
+        complain(path, b"these bytes are no key of this algorithm; make another");
+    }
+    key
+}
+
+/// Adds the zone's DNSKEY records in a file to those there are. False if it can't, and says why.
+fn read_others(path: &[u8], out: &mut Zone) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(text) = zonetool::read_file(path) else {
+        complain(path, b"it can't be read");
+        return false;
+    };
+    let Some(mut reader) = Reader::new(text.as_slice(), out.origin(), 1) else { return false };
+    let mut line = [0u8; 65535];
+    let mut data = [0u8; 65535];
+    let mut found = false;
+    for _ in 0..usize::MAX {
+        match reader.next(&mut line, &mut data) {
+            Ok(Step::End) => {
+                if !found {
+                    complain(path, b"it has no DNSKEY record for this zone");
+                }
+                return found;
+            }
+            Ok(Step::Record(r)) => {
+                if r.kind != 48 || zone::compare_names(r.owner(), out.origin()) != 0 {
+                    continue;
+                }
+                let Some(data) = data.get(..r.data_len) else { return false };
+                if out.add(&r, data).is_err() {
+                    complain(path, b"there are too many keys");
+                    return false;
+                }
+                found = true;
+            }
+            _ => {
+                complain(path, b"it isn't a file of DNS records");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether two keys are the same.
+fn same_key(a: &Key, b: &Key) -> bool {
+    let (a, b) = (a.data(), b.data());
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        if a[k] != b[k] {
+            return false;
+        }
+    }
+    true
+}
+
+fn number(text: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    for k in 0..text.len() {
+        if text[k] >= b'0' && text[k] <= b'9' {
+            n = n.saturating_mul(10).saturating_add((text[k] - b'0') as u32);
+        }
+    }
+    n
+}
+
+fn why_refused(why: Refused) -> &'static [u8] {
+    match why {
+        Refused::Outside => b"it is outside the zone",
+        Refused::Type => b"sets of this type aren't signed",
+        Refused::Dates => b"the signatures would expire before they start",
+        Refused::Empty => b"it has no records",
+        Refused::Data(_) => b"its data isn't valid for its type",
+        Refused::Twice => b"a record is there twice",
+        Refused::Broken => b"the signature that was made is wrong: this computer made a mistake",
+        Refused::NoMemory => b"out of memory",
+    }
+}
+
+fn why_not(fault: Fault) -> &'static [u8] {
+    match fault {
+        Fault::NoSoa => b"there is no SOA record",
+        Fault::Serial => b"the serial number given with -n is older than the zone's own (RFC 1982)",
+        Fault::Digest => b"it has a ZONEMD record, a digest that signing would make wrong; take it out",
+        Fault::Name => b"a record's name can't be used",
+        Fault::LongName => b"the zone's name is too long for NSEC3",
+        Fault::Collision => b"two names have the same hash; use NSEC, without -3",
+        Fault::NoKey => b"there is no key",
+        Fault::OtherKey => b"--with gives a DNSKEY record that isn't a key for signing zones, or is revoked",
+        Fault::OtherAlgorithm => b"--with gives a key of an algorithm that none of ours has: all signers have to use the same ones (RFC 8901)",
+        Fault::DsType => b"DS records with digests of this type aren't made",
+        Fault::Set { why, .. } => why_refused(why),
+        Fault::NoMemory => b"out of memory",
+    }
+}
+
+/// Says why the zone isn't signed, with the set at fault.
+fn explain(origin: &[u8], fault: Fault)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let Fault::Set { owner, owner_len, kind, why } = fault else {
+        complain(origin, why_not(fault));
+        return;
+    };
+    let mut text = [0u8; 1024];
+    let n = dnswire::name_to_text(owner.get(..owner_len).unwrap_or(b"\0"), &mut text);
+    say(b"signzone: ");
+    say(text.get(..n).unwrap_or(b""));
+    say(b" ");
+    say(dnswire::type_name(kind).unwrap_or(b"(a type without a name)"));
+    say(b": ");
+    say(why_refused(why));
+    say(b"\n");
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 1 };
+    let m = match args::parse(&COMMAND, given, &Checks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            say(&text[..n]);
+            return 1;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        let _ = write_all(1, &text[..n]);
+        return 0;
+    }
+    let (Some(origin), Some(file), Some(output)) = (m.positional(0), m.positional(1), m.value(OUTPUT)) else { return 1 };
+    let (Some(starts), Some(expires)) = (m.value(STARTS), m.value(EXPIRES)) else { return 1 };
+    let (Some(starts), Some(expires)) = (dnswire::seconds_from_text(starts), dnswire::seconds_from_text(expires)) else { return 1 };
+    if !dnssec::after(expires, starts) {
+        say(b"signzone: the signatures would expire before they start: -e must be after -s, by less than 68 years\n");
+        return 1;
+    }
+    if m.has(OPT_OUT) && !m.has(HASHED) {
+        say(b"signzone: -A is for NSEC3: give -3 too\n");
+        return 1;
+    }
+    let mut keys: Vec<Key> = Vec::new();
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        let (algorithm, path) = match found.slot {
+            Slot::Option(KEY) => (dnssign::P256, found.value),
+            Slot::Option(KEY_ED25519) => (dnssign::ED25519, found.value),
+            Slot::Option(KEY_ANY) => {
+                let Some((name, path)) = halves(found.value) else { return 1 };
+                let Some(algorithm) = algorithm_named(name) else { return 1 };
+                (algorithm, path)
+            }
+            _ => continue,
+        };
+        let Some(key) = read_key(path, algorithm) else { return 1 };
+        for j in 0..keys.len() {
+            if same_key(&keys[j], &key) {
+                complain(path, b"this key was given already");
+                return 1;
+            }
+        }
+        if keys.len() >= KEYS_MOST {
+            say(b"signzone: more than 4 keys\n");
+            return 1;
+        }
+        if keys.try_reserve(1).is_err() || keys.push_within_capacity(key).is_err() {
+            return 1;
+        }
+    }
+    if keys.is_empty() {
+        say(b"signzone: there is no key: give -k, --ed25519 or --key\n");
+        return 1;
+    }
+    let quiet = m.has(QUIET);
+    let fd = zonetool::messages_to(output);
+    let Some(zone) = zonetool::checked(origin, file, zonetool::Format::Text, false, fd, None, quiet, BUDGET) else {
+        if quiet {
+            complain(file, b"the zone has errors: checkzone shows them");
+        }
+        return 1;
+    };
+    let Some(mut others) = Zone::new(zone.origin(), 1 << 20) else { return 1 };
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        if let Slot::Option(WITH) = found.slot {
+            if !read_others(found.value, &mut others) {
+                return 1;
+            }
+        }
+    }
+    others.finish();
+    let digest = match m.value(DIGEST) {
+        Some(text) => (number(text) % 256) as u8,
+        None => 2,
+    };
+    let plan = Plan {
+        starts,
+        expires,
+        denial: if m.has(HASHED) { Denial::Nsec3 { opt_out: m.has(OPT_OUT) } } else { Denial::Nsec },
+        keep: match m.value(KEEP) {
+            Some(days) => Some(number(days).saturating_mul(DAY)),
+            None => None,
+        },
+        publish: m.has(PUBLISH),
+        digest,
+        serial: match m.value(SERIAL) {
+            Some(text) => Some(number(text)),
+            None => None,
+        },
+    };
+    let signed = match zonesign::signed_with(&zone, keys.as_slice(), Some(&others), &plan, BUDGET) {
+        Ok(z) => z,
+        Err(fault) => {
+            explain(origin, fault);
+            return 1;
+        }
+    };
+    if let Some(path) = m.value(PUBLIC) {
+        let written = match zonesign::key_records(zone.origin(), keys.as_slice(), 3600, 1 << 20) {
+            Ok(records) => zonetool::write_zone(&records, path),
+            Err(_) => false,
+        };
+        if !written {
+            complain(path, b"it can't be written");
+            return 1;
+        }
+    }
+    if !zonetool::write_zone(&signed, output) {
+        complain(output, b"it can't be written");
+        return 1;
+    }
+    if quiet {
+        return 0;
+    }
+    let Some((apex, _)) = Name::read(zone.origin(), 0) else { return 1 };
+    for k in 0..keys.len() {
+        let mut line = [0u8; 1024];
+        let Some((ds, len)) = keys[k].ds(&apex, digest) else { return 1 };
+        let n = report::record_line(zone.origin(), 3600, 1, 43, ds.get(..len).unwrap_or(&[]), &mut line);
+        let Some(line) = line.get(..n) else { return 1 };
+        if !write_all(fd, line) {
+            return 1;
+        }
+    }
+    // The parent needs those of the other signers too.
+    for k in 0..others.len() {
+        let Some(rr) = others.get(k) else { break };
+        let mut ours = !dnssec::is_entry_point(rr.data);
+        for j in 0..keys.len() {
+            if keys[j].data() == rr.data {
+                ours = true;
+            }
+        }
+        if ours {
+            continue;
+        }
+        let mut line = [0u8; 1024];
+        let Some((ds, len)) = zonesign::ds_of(rr.data, &apex, digest) else { return 1 };
+        let n = report::record_line(zone.origin(), 3600, 1, 43, ds.get(..len).unwrap_or(&[]), &mut line);
+        let Some(line) = line.get(..n) else { return 1 };
+        if !write_all(fd, line) {
+            return 1;
+        }
+    }
+    0
+}
