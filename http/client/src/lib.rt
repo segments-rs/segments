@@ -1,0 +1,528 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The client side of HTTP/1.1 (RFC 9112), as the ACME program needs it: a request with an optional body, and a
+//! response parsed strictly. A response must have a well-formed status line and fields, no obsolete line folding
+//! and no bare LF, and either one Content-Length, or chunked Transfer-Encoding, or neither and a body that runs to
+//! the connection's close. Both at once, or two lengths that differ, is refused, as RFC 9112 section 6.3 asks.
+//!
+//! Every read goes through `get` and every position through checked arithmetic.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The longest body taken, and the most header fields.
+pub const BODY_MOST: usize = 1 << 20;
+const FIELDS_MOST: usize = 100;
+
+fn byte(b: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some v ↦ v < 2 ^ 8 | None ↦ ⊤ ] }
+{
+    match b.get(at) {
+        Some(v) => Some(*v as usize),
+        None => None,
+    }
+}
+
+fn lower(v: usize) -> usize
+    requires { v < 2 ^ 8 }
+    ensures { result < 2 ^ 8 }
+{
+    if v >= 0x41 && v <= 0x5a { v + 0x20 } else { v }
+}
+
+fn is_tchar(c: usize) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)
+        || c == 0x21 || c == 0x23 || c == 0x24 || c == 0x25 || c == 0x26 || c == 0x27 || c == 0x2a || c == 0x2b
+        || c == 0x2d || c == 0x2e || c == 0x5e || c == 0x5f || c == 0x60 || c == 0x7c || c == 0x7e
+}
+
+fn is_vchar(c: usize) -> bool {
+    c >= 0x21 && c <= 0x7e
+}
+
+/// Writes bytes into `out` at `at`, returning where they end.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = at.checked_add(bytes.len())?;
+    if end > out.len() {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        out[at + i] = bytes[i];
+    }
+    Some(end)
+}
+
+fn is_text(c: usize) -> bool {
+    is_vchar(c) || c == 0x20
+}
+
+fn all_tchar(bytes: &[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if !is_tchar(bytes[i] as usize) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_vchar(bytes: &[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if !is_vchar(bytes[i] as usize) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_text(bytes: &[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if !is_text(bytes[i] as usize) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A request: `METHOD path HTTP/1.1`, Host, a User-Agent, Accept, the body's Content-Type and Content-Length if
+/// there is a body, and Connection: close. The method must be a token, the host and path visible characters,
+/// and the content type visible characters and spaces.
+pub fn request(out: &mut [u8], method: &[u8], host: &[u8], path: &[u8], content_type: &[u8], body: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if method.is_empty() || host.is_empty() || path.is_empty() || body.len() > BODY_MOST {
+        return None;
+    }
+    if !all_tchar(method) || !all_vchar(host) || !all_vchar(path) || !all_text(content_type) {
+        return None;
+    }
+    let mut at = put(out, 0, method)?;
+    at = put(out, at, b" ")?;
+    at = put(out, at, path)?;
+    at = put(out, at, b" HTTP/1.1\r\nHost: ")?;
+    at = put(out, at, host)?;
+    at = put(out, at, b"\r\nUser-Agent: rattle-web-acme\r\nAccept: */*\r\n")?;
+    if !body.is_empty() || !content_type.is_empty() {
+        at = put(out, at, b"Content-Type: ")?;
+        at = put(out, at, content_type)?;
+        at = put(out, at, b"\r\nContent-Length: ")?;
+        // At most 1 MiB, so seven digits, without leading zeros.
+        let mut digits = [b'0'; 7];
+        let mut n = body.len();
+        for i in 0..7 {
+            digits[6 - i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        let mut first: usize = 6;
+        for i in 0..6 {
+            let k = 5 - i;
+            if digits[k] != b'0' {
+                first = k;
+            }
+        }
+        let first = if first > 6 { 6 } else { first };
+        at = put(out, at, &digits[first..])?;
+        at = put(out, at, b"\r\n")?;
+    }
+    at = put(out, at, b"Connection: close\r\n\r\n")?;
+    put(out, at, body)
+}
+
+/// Where a response's body is.
+#[derive(Clone, Copy, Drop)]
+pub enum Body {
+    /// From `start` to `end`.
+    Range(usize, usize),
+    /// Chunked, from `start`: `dechunk` decodes it.
+    Chunked(usize),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Response {
+    pub status: u16,
+    /// Where the header fields start, and where the head ends (after the empty line).
+    pub fields: usize,
+    pub head_end: usize,
+    pub body: Body,
+}
+
+/// How far a response has come.
+#[derive(Clone, Copy, Drop)]
+pub enum Read {
+    /// Not all there yet.
+    More,
+    Done(Response),
+    /// Not a response this client takes.
+    Bad,
+}
+
+/// Where the line at `at` ends (its CR), if it ends with CRLF before `buf` does. A CR or LF alone is refused.
+fn line_end(buf: &[u8], at: usize) -> Option<Option<usize>> {
+    let mut p = at;
+    for _ in 0..8192 {
+        let c = match byte(buf, p) {
+            Some(c) => c,
+            None => return Some(None),
+        };
+        if c == 0x0d {
+            return match byte(buf, p.checked_add(1)?) {
+                Some(0x0a) => Some(Some(p)),
+                Some(_) => None,
+                None => Some(None),
+            };
+        }
+        if c == 0x0a {
+            return None;
+        }
+        p = p.checked_add(1)?;
+    }
+    None
+}
+
+/// Whether the field line from `start` to `end` is named `name`, ignoring case.
+fn named(buf: &[u8], start: usize, end: usize, name: &[u8]) -> bool {
+    let colon = match start.checked_add(name.len()) {
+        Some(c) => c,
+        None => return false,
+    };
+    if colon >= end || byte(buf, colon) != Some(0x3a) {
+        return false;
+    }
+    for i in 0..name.len() {
+        match byte(buf, start + i) {
+            Some(c) => {
+                if lower(c) != lower(name[i] as usize) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The value of the field line from `start` to `end`: after the colon, without spaces or tabs at either end.
+fn value(buf: &[u8], start: usize, end: usize) -> Option<(usize, usize)>
+    ensures { elim result [ Some v ↦ v.0 ≤ v.1 | None ↦ ⊤ ] }
+{
+    let mut colon = start;
+    for _ in 0..8192 {
+        if colon >= end || byte(buf, colon)? == 0x3a {
+            break;
+        }
+        colon += 1;
+    }
+    if colon >= end {
+        return None;
+    }
+    let mut a = colon + 1;
+    let mut b = end;
+    for _ in 0..8192 {
+        if a < b && (byte(buf, a)? == 0x20 || byte(buf, a)? == 0x09) {
+            a += 1;
+        }
+        if b > a && (byte(buf, b - 1)? == 0x20 || byte(buf, b - 1)? == 0x09) {
+            b -= 1;
+        }
+    }
+    if a > b {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// A decimal number of at most 7 digits, so at most BODY_MOST-ish.
+fn number(buf: &[u8], start: usize, end: usize) -> Option<usize> {
+    if end <= start || end - start > 7 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for i in 0..7 {
+        if i < end - start {
+            let c = byte(buf, start.checked_add(i)?)?;
+            if c < 0x30 || c > 0x39 {
+                return None;
+            }
+            n = n.wrapping_mul(10).wrapping_add(c - 0x30);
+        }
+    }
+    Some(n)
+}
+
+/// The value of the first field named `name` in a response's head, if there is one.
+pub fn header(buf: &[u8], r: &Response, name: &[u8]) -> Option<(usize, usize)> {
+    let mut at = r.fields;
+    for _ in 0..FIELDS_MOST {
+        if at >= r.head_end {
+            return None;
+        }
+        let end = line_end(buf, at)??;
+        if end == at {
+            return None;
+        }
+        if named(buf, at, end, name) {
+            return value(buf, at, end);
+        }
+        at = end.checked_add(2)?;
+    }
+    None
+}
+
+/// Reads a response from `buf`, which holds everything received so far; `closed` says the server has closed
+/// the connection, so no more will come.
+pub fn response(buf: &[u8], closed: bool) -> Read {
+    match response_or_none(buf, closed) {
+        Some(Some(r)) => Read::Done(r),
+        Some(None) => if closed { Read::Bad } else { Read::More },
+        None => Read::Bad,
+    }
+}
+
+/// Some(Some) for a whole response, Some(None) for one not yet whole, None for one refused.
+fn response_or_none(buf: &[u8], closed: bool) -> Option<Option<Response>> {
+    let status_end = match line_end(buf, 0)? {
+        Some(e) => e,
+        None => return Some(None),
+    };
+    // HTTP/1.1 SP 3DIGIT SP reason
+    let prefix = b"HTTP/1.1 ";
+    if status_end < 12 {
+        return None;
+    }
+    for i in 0..9 {
+        if byte(buf, i)? != prefix[i] as usize {
+            return None;
+        }
+    }
+    let mut code: usize = 0;
+    for i in 9..12 {
+        let c = byte(buf, i)?;
+        if c < 0x30 || c > 0x39 {
+            return None;
+        }
+        code = code.wrapping_mul(10).wrapping_add(c - 0x30);
+    }
+    if code > 999 {
+        return None;
+    }
+    let status = code as u16;
+    if status < 200 || (status_end > 12 && byte(buf, 12)? != 0x20) {
+        return None;
+    }
+    for i in 13..8192 {
+        if i < status_end {
+            let c = byte(buf, i)?;
+            if !is_text(c) && c != 0x09 {
+                return None;
+            }
+        }
+    }
+    let fields = status_end.checked_add(2)?;
+    let mut at = fields;
+    let mut length: Option<usize> = None;
+    let mut chunked = false;
+    let mut ended = false;
+    for _ in 0..FIELDS_MOST + 1 {
+        let end = match line_end(buf, at)? {
+            Some(e) => e,
+            None => return Some(None),
+        };
+        if end == at {
+            at = end.checked_add(2)?;
+            ended = true;
+            break;
+        }
+        // name: token, then a colon; the value has no controls but tab.
+        let first = byte(buf, at)?;
+        if first == 0x20 || first == 0x09 {
+            return None;
+        }
+        let mut colon = at;
+        for _ in 0..8192 {
+            if colon >= end {
+                break;
+            }
+            let c = byte(buf, colon)?;
+            if c == 0x3a {
+                break;
+            }
+            if !is_tchar(c) {
+                return None;
+            }
+            colon += 1;
+        }
+        if colon >= end || colon == at {
+            return None;
+        }
+        for _ in 0..8192 {
+            let next = colon.checked_add(1)?;
+            if next >= end {
+                break;
+            }
+            colon = next;
+            let c = byte(buf, colon)?;
+            if !is_text(c) && c != 0x09 && c < 0x80 {
+                return None;
+            }
+        }
+        if named(buf, at, end, b"content-length") {
+            let (a, b) = value(buf, at, end)?;
+            let n = number(buf, a, b)?;
+            if n > BODY_MOST || (length.is_some() && length != Some(n)) {
+                return None;
+            }
+            length = Some(n);
+        } else if named(buf, at, end, b"transfer-encoding") {
+            let (a, b) = value(buf, at, end)?;
+            let want = b"chunked";
+            if b - a != want.len() {
+                return None;
+            }
+            for i in 0..want.len() {
+                if lower(byte(buf, a + i)?) != want[i] as usize {
+                    return None;
+                }
+            }
+            chunked = true;
+        }
+        at = end.checked_add(2)?;
+    }
+    // More fields than FIELDS_MOST is refused.
+    if !ended {
+        return None;
+    }
+    let head_end = at;
+    if chunked && length.is_some() {
+        return None;
+    }
+    let body = if status == 204 || status == 304 {
+        Body::Range(head_end, head_end)
+    } else if chunked {
+        Body::Chunked(head_end)
+    } else {
+        match length {
+            Some(n) => {
+                let end = head_end.checked_add(n)?;
+                if end > buf.len() {
+                    return Some(None);
+                }
+                Body::Range(head_end, end)
+            }
+            None => {
+                if !closed || head_end > buf.len() || buf.len() - head_end > BODY_MOST {
+                    return Some(None);
+                }
+                Body::Range(head_end, buf.len())
+            }
+        }
+    };
+    Some(Some(Response { status, fields, head_end, body }))
+}
+
+/// How decoding a chunked body went.
+#[derive(Clone, Copy, Drop)]
+pub enum Chunks {
+    More,
+    /// The body's length in `out`.
+    Done(usize),
+    Bad,
+}
+
+/// Decodes a chunked body that starts at `start` into `out`. Chunk extensions are skipped; trailer fields must
+/// be well formed and are ignored.
+pub fn dechunk(buf: &[u8], start: usize, out: &mut [u8]) -> Chunks {
+    let mut at = start;
+    let mut used: usize = 0;
+    for _ in 0..4096 {
+        let end = match line_end(buf, at) {
+            Some(Some(e)) => e,
+            Some(None) => return Chunks::More,
+            None => return Chunks::Bad,
+        };
+        // chunk-size in hex, then optional extensions after a ';'.
+        // At most 7 hex digits, so a chunk is below 2^28 bytes.
+        let mut size: usize = 0;
+        let mut digits: usize = 0;
+        let mut p = at;
+        for _ in 0..8 {
+            if p < end {
+                let c = match byte(buf, p) {
+                    Some(c) => c,
+                    None => return Chunks::Bad,
+                };
+                let d = if c >= 0x30 && c <= 0x39 {
+                    c - 0x30
+                } else if c >= 0x61 && c <= 0x66 {
+                    c - 0x61 + 10
+                } else if c >= 0x41 && c <= 0x46 {
+                    c - 0x41 + 10
+                } else {
+                    16
+                };
+                if d < 16 && digits < 7 {
+                    size = size.wrapping_mul(16).wrapping_add(d);
+                    digits += 1;
+                    p += 1;
+                }
+            }
+        }
+        if digits == 0 || (p < end && byte(buf, p) != Some(0x3b) && byte(buf, p) != Some(0x20) && byte(buf, p) != Some(0x09)) {
+            return Chunks::Bad;
+        }
+        at = match end.checked_add(2) {
+            Some(a) => a,
+            None => return Chunks::Bad,
+        };
+        if size == 0 {
+            // Trailer fields, then an empty line.
+            for _ in 0..FIELDS_MOST {
+                match line_end(buf, at) {
+                    Some(Some(e)) => {
+                        if e == at {
+                            return Chunks::Done(used);
+                        }
+                        at = match e.checked_add(2) {
+                            Some(a) => a,
+                            None => return Chunks::Bad,
+                        };
+                    }
+                    Some(None) => return Chunks::More,
+                    None => return Chunks::Bad,
+                }
+            }
+            return Chunks::Bad;
+        }
+        let data_end = match at.checked_add(size) {
+            Some(e) => e,
+            None => return Chunks::Bad,
+        };
+        let after = match data_end.checked_add(2) {
+            Some(e) => e,
+            None => return Chunks::Bad,
+        };
+        if after > buf.len() {
+            return Chunks::More;
+        }
+        if buf[data_end] != 0x0d || buf[data_end + 1] != 0x0a {
+            return Chunks::Bad;
+        }
+        let total = match used.checked_add(size) {
+            Some(t) => t,
+            None => return Chunks::Bad,
+        };
+        if total > out.len() {
+            return Chunks::Bad;
+        }
+        for i in 0..size {
+            out[used + i] = buf[at + i];
+        }
+        used = total;
+        at = after;
+    }
+    Chunks::Bad
+}
