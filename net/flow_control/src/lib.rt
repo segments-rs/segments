@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Stop and go on an Ethernet link: PAUSE frames (IEEE 802.3, annex 31B), and priority flow control (PFC, IEEE 802.1Qbb), which
+//! stops each of eight priorities by itself. Storage and RoCE need it, since a full switch then doesn't drop their frames.
+//!
+//! It does no IO and has no clock.
+//!
+//! - `Control` is such a frame's data, to read and write. It goes to `ADDRESS` in a frame of the kind `ethernet::MAC_CONTROL`,
+//!   and no switch passes it on.
+//! - `Gate` is the sending side: it keeps what the other side said, and tells whether a frame of a priority may start now.
+//! - `Valve` is the receiving side: it is told how full a queue is, and says when to send "stop" and when "go".
+//!
+//! Proved: a control frame reads back as it was written. After "stop", the gate is shut for that priority until the time that the
+//! frame gave is over, and for no other. While the queue is as full as `high` or more, the other side is always kept stopped: the
+//! valve says so at once, and again before the time runs out.
+//!
+//! Both ends have to agree on which priorities stop: [dcbx](/s/dcbx) does that.
+//!
+//! A sender that hears "stop" still finishes its frame, and what is on the cable arrives. So `high` has to leave room for that.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+ghost { from native.List use get_or };
+
+/// The group address that these frames go to.
+pub const ADDRESS: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x01];
+
+/// The time in a frame counts in the time that 512 bits take on the link.
+pub const QUANTUM_BITS: u64 = 512;
+
+/// What a control frame says. A time of 0 means "go".
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Control {
+    /// Stop everything for this time.
+    Pause(u16),
+    /// Stop some priorities: bit `n` of the first number stands for priority `n`, and only for those does a time count.
+    Priorities(u8, [u16; 8]),
+}
+
+fn two(bytes: &[u8], at: usize) -> u16
+    requires { at + 2 ≤ length bytes.now }
+    ensures { result ≡ specs.two bytes.now at }
+{
+    bytes[at] as u16 * 256 + bytes[at + 1] as u16
+}
+
+impl Control {
+    /// Reads the data of a frame of the kind MAC control. `None` if it is cut off or says something else.
+    pub fn read(data: &[u8]) -> Option<Control>
+        ensures { result ≡ specs.read data.now }
+    {
+        if data.len() < 4 {
+            return None;
+        }
+        let code = two(data, 0);
+        if code == 0x0001 {
+            return Some(Control::Pause(two(data, 2)));
+        }
+        // The first byte of the second word is always 0.
+        if code != 0x0101 || data.len() < 20 {
+            return None;
+        }
+        Some(Control::Priorities(data[3], [
+            two(data, 4), two(data, 6), two(data, 8), two(data, 10), two(data, 12), two(data, 14), two(data, 16), two(data, 18),
+        ]))
+    }
+
+    /// The data of the frame. The rest up to the least size of a frame is zeros, which are here already: 46 bytes.
+    pub fn bytes(&self) -> [u8; 46]
+        ensures { specs.read result ≡ Some self.now }
+    {
+        match self {
+            Control::Pause(time) => [
+                0, 1, (*time / 256) as u8, (*time % 256) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            Control::Priorities(which, times) => {
+                let t = *times;
+                [
+                    1, 1, 0, *which, (t[0] / 256) as u8, (t[0] % 256) as u8, (t[1] / 256) as u8, (t[1] % 256) as u8,
+                    (t[2] / 256) as u8, (t[2] % 256) as u8, (t[3] / 256) as u8, (t[3] % 256) as u8, (t[4] / 256) as u8,
+                    (t[4] % 256) as u8, (t[5] / 256) as u8, (t[5] % 256) as u8, (t[6] / 256) as u8, (t[6] % 256) as u8,
+                    (t[7] / 256) as u8, (t[7] % 256) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0,
+                ]
+            }
+        }
+    }
+}
+
+/// How many nanoseconds a time in a frame takes on a link of so many megabits a second, rounded up.
+pub fn nanoseconds(time: u16, megabits: u32) -> u64
+    ensures { result ≡ specs.takes time megabits }
+    ensures rounded { 0 < megabits → (time * 512000 ≤ result * megabits) × (result * megabits < time * 512000 + megabits) }
+{
+    if megabits == 0 {
+        return 0;
+    }
+    let bits = time as u64 * 512_000;
+    let rate = megabits as u64;
+    (bits + (rate - 1)) / rate
+}
+
+/// Whether frames may start, for each priority.
+#[derive(Clone, Copy, Drop)]
+pub struct Gate {
+    megabits: u32,
+    /// When it opens, in nanoseconds of the caller's clock.
+    until: [u64; 8],
+}
+
+impl Gate {
+    /// A link of so many megabits a second, on which nobody has said "stop" yet.
+    pub fn new(megabits: u32) -> Gate
+        ensures { (result.megabits ≡ megabits) × ((i : ℕ) → get_or result.until i 0 ≡ 0) }
+    {
+        Gate { megabits, until: [0; 8] }
+    }
+
+    /// The other side sent this. A new time takes the place of the old one, also if it is shorter.
+    pub fn heard(&mut self, control: &Control, now: u64)
+        ensures link { self.new.megabits ≡ self.old.megabits }
+        ensures times { (i : ℕ) → i < 8 → get_or self.new.until i 0 ≡ specs.after self.old control.now now i }
+    {
+        self.until = [
+            self.after(control, now, 0), self.after(control, now, 1), self.after(control, now, 2), self.after(control, now, 3),
+            self.after(control, now, 4), self.after(control, now, 5), self.after(control, now, 6), self.after(control, now, 7),
+        ];
+    }
+
+    /// When the gate opens for priority `i` after this frame.
+    fn after(&self, control: &Control, now: u64, i: usize) -> u64
+        requires { i < 8 }
+        ensures { result ≡ specs.after self.now control.now now i }
+    {
+        match control {
+            Control::Pause(time) => now.saturating_add(nanoseconds(*time, self.megabits)),
+            Control::Priorities(which, times) => {
+                if (*which >> i) % 2 == 1 { now.saturating_add(nanoseconds(times[i], self.megabits)) } else { self.until[i] }
+            }
+        }
+    }
+
+    /// Whether a frame of this priority may start now. A control frame always may.
+    pub fn open(&self, priority: u8, now: u64) -> bool
+        ensures { result ≡ leb (get_or self.now.until (priority % 8) 0) now }
+    {
+        self.until[(priority % 8) as usize] <= now
+    }
+
+    /// When it opens for this priority, unless the other side says more.
+    pub fn opens(&self, priority: u8) -> u64
+        ensures { result ≡ get_or self.now.until (priority % 8) 0 }
+    {
+        self.until[(priority % 8) as usize]
+    }
+}
+
+/// What a receiver tells the other side about one queue.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Say {
+    /// Send no more for the time that `Valve::new` was given.
+    Stop,
+    /// Go on: a time of 0.
+    Go,
+}
+
+/// Says when to stop the other side, for one queue.
+#[derive(Clone, Copy, Drop)]
+pub struct Valve {
+    high: u64,
+    low: u64,
+    /// How long one "stop" holds, in nanoseconds.
+    holds: u64,
+    /// Until when the other side is stopped, if it is.
+    stopped: Option<u64>,
+
+    ghost order: { low ≤ high },
+}
+
+impl Valve {
+    /// "Stop" is said from `high` bytes on, and "go" once there are no more than `low`. If `low` is larger, `high` counts for both.
+    pub fn new(high: u64, low: u64, holds: u64) -> Valve
+        ensures { (result.high ≡ high) × (result.holds ≡ holds) × (result.stopped ≡ None) }
+    {
+        Valve { high, low: if low < high { low } else { high }, holds, stopped: None }
+    }
+
+    /// The queue holds this much now. Call it after each frame that comes or leaves, and at the time that `due` gives.
+    pub fn level(&mut self, held: u64, now: u64) -> Option<Say>
+        ensures same { (self.new.high ≡ self.old.high) × (self.new.low ≡ self.old.low) × (self.new.holds ≡ self.old.holds) }
+        ensures full { self.old.high ≤ held → 0 < held → specs.Stopped self.new now }
+        ensures stop { result ≡ Some types.Stop → self.new.stopped ≡ Some (min (now + self.old.holds) 18446744073709551615) }
+        ensures go { result ≡ Some types.Go → (self.new.stopped ≡ None) × (held ≤ self.old.low) }
+        ensures silent { result ≡ None → self.new.stopped ≡ self.old.stopped }
+    {
+        let Some(until) = self.stopped else {
+            if held >= self.high && held > 0 {
+                self.stopped = Some(now.saturating_add(self.holds));
+                return Some(Say::Stop);
+            }
+            return None;
+        };
+        if held <= self.low && (held < self.high || held == 0) {
+            self.stopped = None;
+            return Some(Say::Go);
+        }
+        // Half of the time is left for this frame to get there.
+        if now >= until || until - now <= self.holds / 2 {
+            self.stopped = Some(now.saturating_add(self.holds));
+            return Some(Say::Stop);
+        }
+        None
+    }
+
+    /// When to call `level` again at the latest.
+    pub fn due(&self) -> Option<u64> {
+        match self.stopped {
+            Some(until) => Some(until.saturating_sub(self.holds / 2)),
+            None => None,
+        }
+    }
+}
