@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! SFTP version 3 without its IO, the client's side (draft-ietf-secsh-filexfer-02), which is what OpenSSH and nearly all other servers speak:
+//! `ask` writes what the client wants, and `reply` reads what the server answers. It runs over a channel of SSH, on which the server
+//! was asked for its service `sftp`.
+//!
+//! Send `hello` first, and wait for `Reply::Version`. After that, each request has a number of the caller's choice, and its answer has the
+//! same. Many can be on their way at once. Bytes come in parts of any length: `frame` says how many make up the next message.
+//!
+//! Names and texts in an answer are the server's, and may hold anything: a `/`, or what a terminal obeys.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use ssh_wire::{byte, put, put_string, put_u32, string, u32_of};
+
+/// The longest message that is taken. OpenSSH sends at most 256 KiB.
+pub const FRAME_MOST: usize = 262144 + 1024;
+/// The most bytes of a file in one request, which every server has to take.
+pub const PART_MOST: usize = 32768;
+/// Room for a request with names of 4096 bytes at most, or with `PART_MOST` bytes of a file.
+pub const ASK_MOST: usize = 33280;
+
+/// The status that says all is well, that the end is reached, that there is no such file, and that it isn't allowed.
+pub const OK: u32 = 0;
+pub const EOF: u32 = 1;
+pub const NO_SUCH_FILE: u32 = 2;
+pub const DENIED: u32 = 3;
+
+/// A file's mode has these bits: which of them say what it is, and those for a folder and for a plain file.
+pub const KIND: u32 = 0o170000;
+pub const FOLDER: u32 = 0o040000;
+pub const PLAIN: u32 = 0o100000;
+
+/// How to open a file.
+#[derive(Clone, Copy, Drop)]
+pub enum How {
+    Read,
+    /// To write a new file with this mode. It is an error if there is one.
+    New(u32),
+    /// To read and write one that is there.
+    Again,
+}
+
+/// What a client asks for.
+#[derive(Clone, Copy, Drop)]
+pub enum Ask<'a> {
+    Open(&'a [u8], How),
+    Close(&'a [u8]),
+    /// Bytes of an open file: from where, and how many.
+    Read(&'a [u8], u64, u32),
+    /// Bytes to write into an open file: from where, and which.
+    Write(&'a [u8], u64, &'a [u8]),
+    /// What is known of a path, and of an open file.
+    Stat(&'a [u8]),
+    FileStat(&'a [u8]),
+    OpenFolder(&'a [u8]),
+    ReadFolder(&'a [u8]),
+    /// From, and to. Whether it may replace a file, the draft leaves open, and OpenSSH doesn't let it.
+    Rename(&'a [u8], &'a [u8]),
+    /// The same, and it replaces a file, as in POSIX. The server has to have the extension `REPLACE`.
+    Replace(&'a [u8], &'a [u8]),
+}
+
+pub const REPLACE: &[u8] = b"posix-rename@openssh.com";
+
+/// What is known of a file.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Attributes {
+    pub size: Option<u64>,
+    pub mode: Option<u32>,
+    /// When it was changed, in seconds since 1970.
+    pub changed: Option<u32>,
+}
+
+/// What a server says. Each borrows from the message.
+#[derive(Clone, Copy, Drop)]
+pub enum Reply<'a> {
+    /// The server's version, and its extensions, for `extends`. It answers `hello` and has no number, which is given as 0.
+    Version(u32, &'a [u8]),
+    /// How it went, and a text for people.
+    Status(u32, &'a [u8]),
+    /// What names an open file or folder from now on.
+    Handle(&'a [u8]),
+    Data(&'a [u8]),
+    /// So many names, for `next_name`.
+    Names(u32, &'a [u8]),
+    Attributes(Attributes),
+}
+
+fn put_u64(out: &mut [u8], at: usize, value: u64) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n ≤ length out.new) × (at ≤ n) | None ↦ ⊤ ] }
+    ensures same_size { length out.new ≡ length out.old }
+{
+    let at = put_u32(out, at, (value / 4294967296) as u32)?;
+    put_u32(out, at, (value % 4294967296) as u32)
+}
+
+/// Writes the length of a message into its first four bytes.
+fn sealed(out: &mut [u8], end: usize) -> Option<usize>
+    ensures { elim result [ Some n ↦ (n ≤ length out.new) × (n ≡ end) | None ↦ ⊤ ] }
+{
+    if end < 4 || end > out.len() || end - 4 > FRAME_MOST {
+        return None;
+    }
+    put_u32(out, 0, (end - 4) as u32)?;
+    Some(end)
+}
+
+/// Writes the first message, which asks for version 3, and says how long it is.
+pub fn hello(out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let end = put(out, 0, &[0, 0, 0, 0, 1])?;
+    let end = put_u32(out, end, 3)?;
+    sealed(out, end)
+}
+
+/// Writes a request with its number, and says how long it is. `None` if there is no room in `out`.
+pub fn ask(what: &Ask<'_>, number: u32, out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let kind = match what {
+        Ask::Open(..) => 3u8,
+        Ask::Close(_) => 4,
+        Ask::Read(..) => 5,
+        Ask::Write(..) => 6,
+        Ask::FileStat(_) => 8,
+        Ask::OpenFolder(_) => 11,
+        Ask::ReadFolder(_) => 12,
+        Ask::Stat(_) => 17,
+        Ask::Rename(..) => 18,
+        Ask::Replace(..) => 200,
+    };
+    let at = put(out, 0, &[0, 0, 0, 0, kind])?;
+    let at = put_u32(out, at, number)?;
+    let end = match what {
+        Ask::Open(path, how) => {
+            let at = put_string(out, at, path)?;
+            // READ is 1, WRITE 2, CREAT 8 and EXCL 32. Of the attributes, only the mode is said, whose flag is 4.
+            match how {
+                How::Read => {
+                    let at = put_u32(out, at, 1)?;
+                    put_u32(out, at, 0)?
+                }
+                How::New(mode) => {
+                    let at = put_u32(out, at, 2 + 8 + 32)?;
+                    let at = put_u32(out, at, 4)?;
+                    put_u32(out, at, *mode)?
+                }
+                How::Again => {
+                    let at = put_u32(out, at, 1 + 2)?;
+                    put_u32(out, at, 0)?
+                }
+            }
+        }
+        Ask::Close(handle) | Ask::FileStat(handle) | Ask::ReadFolder(handle) => put_string(out, at, handle)?,
+        Ask::Stat(path) | Ask::OpenFolder(path) => put_string(out, at, path)?,
+        Ask::Read(handle, from, count) => {
+            let at = put_string(out, at, handle)?;
+            let at = put_u64(out, at, *from)?;
+            put_u32(out, at, *count)?
+        }
+        Ask::Write(handle, from, bytes) => {
+            let at = put_string(out, at, handle)?;
+            let at = put_u64(out, at, *from)?;
+            put_string(out, at, bytes)?
+        }
+        Ask::Rename(from, to) => {
+            let at = put_string(out, at, from)?;
+            put_string(out, at, to)?
+        }
+        Ask::Replace(from, to) => {
+            let at = put_string(out, at, REPLACE)?;
+            let at = put_string(out, at, from)?;
+            put_string(out, at, to)?
+        }
+    };
+    sealed(out, end)
+}
+
+/// How many bytes the next message has with its length, as soon as its first four are there: before that, 4. `None` if it is longer than
+/// `FRAME_MOST`, or empty.
+pub fn frame(have: &[u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ (4 ≤ n) × (n ≤ 263172) | None ↦ ⊤ ] }
+{
+    if have.len() < 4 {
+        return Some(4);
+    }
+    let (len, _) = u32_of(have)?;
+    let len = len as usize;
+    if len == 0 || len > FRAME_MOST { None } else { Some(4 + len) }
+}
+
+fn u64_of(bytes: &[u8]) -> Option<(u64, &[u8])>
+    ensures shorter { elim result [ Some r ↦ length r.1.now ≤ length bytes.now | None ↦ ⊤ ] }
+{
+    let (high, rest) = u32_of(bytes)?;
+    let (low, rest) = u32_of(rest)?;
+    Some((high as u64 * 4294967296 + low as u64, rest))
+}
+
+/// Reads a file's attributes, and gives what follows them.
+fn attributes(bytes: &[u8]) -> Option<(Attributes, &[u8])> {
+    let (flags, rest) = u32_of(bytes)?;
+    let mut out = Attributes { size: None, mode: None, changed: None };
+    let mut rest = rest;
+    if flags & 1 != 0 {
+        let (size, after) = u64_of(rest)?;
+        out.size = Some(size);
+        rest = after;
+    }
+    if flags & 2 != 0 {
+        // The owner and the group, by numbers of that computer.
+        let (_, after) = u64_of(rest)?;
+        rest = after;
+    }
+    if flags & 4 != 0 {
+        let (mode, after) = u32_of(rest)?;
+        out.mode = Some(mode);
+        rest = after;
+    }
+    if flags & 8 != 0 {
+        let (_, after) = u32_of(rest)?;
+        let (changed, after) = u32_of(after)?;
+        out.changed = Some(changed);
+        rest = after;
+    }
+    if flags & 0x8000_0000 != 0 {
+        let (count, after) = u32_of(rest)?;
+        rest = after;
+        // Each takes 8 bytes at least, so the bytes end first if the count is a lie.
+        for _ in 0..count {
+            let (_, after) = string(rest)?;
+            let (_, after) = string(after)?;
+            rest = after;
+        }
+    }
+    Some((out, rest))
+}
+
+/// Reads a whole message, without its length: its number, and what it says. `None` if it isn't well formed, or is none that a server sends.
+pub fn reply(message: &[u8]) -> Option<(u32, Reply<'_>)> {
+    let (kind, rest) = byte(message)?;
+    let (number, rest) = u32_of(rest)?;
+    match kind {
+        2 => Some((0, Reply::Version(number, rest))),
+        101 => {
+            let (status, rest) = u32_of(rest)?;
+            // Old servers leave out the text.
+            let text = match string(rest) {
+                Some((text, _)) => text,
+                None => b"",
+            };
+            Some((number, Reply::Status(status, text)))
+        }
+        102 => {
+            let (handle, _) = string(rest)?;
+            // So long at most, says the draft.
+            if handle.len() > 256 {
+                return None;
+            }
+            Some((number, Reply::Handle(handle)))
+        }
+        103 => {
+            let (data, _) = string(rest)?;
+            Some((number, Reply::Data(data)))
+        }
+        104 => {
+            let (count, rest) = u32_of(rest)?;
+            Some((number, Reply::Names(count, rest)))
+        }
+        105 => {
+            let (attributes, _) = attributes(rest)?;
+            Some((number, Reply::Attributes(attributes)))
+        }
+        _ => None,
+    }
+}
+
+/// The first of the names in `Reply::Names`, what is known of it, and the rest. The name is that within its folder.
+pub fn next_name(names: &[u8]) -> Option<(&[u8], Attributes, &[u8])> {
+    let (name, rest) = string(names)?;
+    // The same as a line of `ls -l`, which each server writes in its own way.
+    let (_, rest) = string(rest)?;
+    let (attributes, rest) = attributes(rest)?;
+    Some((name, attributes, rest))
+}
+
+/// Whether the server has an extension in this version, by what `Reply::Version` gave.
+pub fn extends(extensions: &[u8], name: &[u8], version: &[u8]) -> bool {
+    let mut rest = extensions;
+    // Each takes 8 bytes at least.
+    for _ in 0..extensions.len() / 8 {
+        let Some((one, after)) = string(rest) else { return false };
+        let Some((its, after)) = string(after) else { return false };
+        if one == name && its == version {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
