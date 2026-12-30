@@ -1,0 +1,576 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Decompresses Deflate64, piece by piece and from any source of bytes, or all at once.
+//!
+//! Deflate64 is the method 9 of ZIP files, which Windows uses for files over 2 GB. It is DEFLATE (RFC 1951) with a window of
+//! 64 KB in place of 32 KB, and with matches of up to 65,538 bytes. 7z files can have it too, and hardly anything else does.
+//! For DEFLATE itself take `inflater`, which has the same functions as this crate. The two formats don't tell themselves
+//! apart. Compression isn't here.
+//!
+//! ```
+//! let data = deflate64::read(&packed, 1 << 20)?;
+//! ```
+//!
+//! An `Inflater` takes about 400 KB of memory, however long the data is, packed or not. It reads from a `Source`: bytes in
+//! memory, a file on a disk or a connection.
+//!
+//! ```
+//! let mut it = Inflater::new()?;
+//! it.start();
+//! loop {
+//!     let piece = it.next(&mut source)?;
+//!     if piece.is_empty() {
+//!         break;
+//!     }
+//!     ..
+//! }
+//! ```
+//!
+//! It is proved that the pieces together are exactly what the format gives for the bytes of the source, by a specification
+//! that is written down on its own, and that everything else is refused. No input makes it panic, read outside of its
+//! buffers or go on forever.
+//!
+//! **Damage may show only at the end.** What came before it is what the bytes stand for so far. Deflate64 has no checksum, so
+//! some damage never shows: ZIP files have one, which `zip` compares. A few bytes can stand for many thousand times as many,
+//! so set yourself a limit if you keep the pieces.
+//!
+//! **It is stricter than some.** 7-Zip and Info-ZIP's unzip also read data with lengths for the symbols 286 and 287, which mean
+//! nothing, and with codes for distances that leave words over. Both are refused here, as `inflater` and zlib refuse them in
+//! DEFLATE. No program is known to write them.
+//!
+//! For formats with Deflate64 in them, `front` and `skip` read what stands before and behind it, and `move_to` goes to
+//! another place. `fill`, `waiting` and `consume` are `next` in three steps.
+//!
+//! If the packed data is encrypted, give `fill_filtered` and `front_filtered` a `Filter`, which changes the bytes after they
+//! are read. `Plain` changes nothing. Both are those of `inflater`.
+//!
+//! If the source fails, `next` says so and nothing is lost: ask again when it has more. An `Inflater` reads up to 64 KB
+//! ahead, and it waits for about 1 KB or the end of the source before it goes on. So don't use it for a conversation, where
+//! the other side waits for an answer to less than that.
+//!
+//! It makes no system calls but those for its memory, so a program that proves which ones it makes can use it.
+//!
+//! The code and most of the proofs are those of `inflater`, and so in large part of Rattle's own zlib example, by Anthropic.
+//! LICENSES.txt names the projects that they learned from, and their licenses.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod bits;
+mod blocks;
+mod bytes;
+mod code;
+mod filter;
+mod header;
+mod input;
+mod numbers;
+mod output;
+mod symbols;
+mod table;
+mod tables;
+
+ghost { from Rattle.byte_source.types use NoMemory };
+ghost { from native.List use drop, length, take };
+
+pub use inflater::{Filter, Plain};
+
+use bits::Bits;
+use blocks::{Blocks, Stage};
+use byte_source::{Bytes, Fault, Source};
+use input::Buffer;
+use output::SLACK;
+use tables::Tables;
+
+/// How many bytes of the source are in memory at most, unless `front` is asked for more.
+const INPUT: usize = 65536;
+/// How much output is in memory: what a match can reach back to, and what is new.
+const WINDOW: usize = 262144;
+/// How far back a match can reach.
+const REACH: usize = 65536;
+/// The least room that a piece starts with.
+const LEAST: usize = 131072;
+
+/// Why there is no piece.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// The format doesn't allow what is there, or the data ends too early.
+    Invalid,
+    /// There is more output than the limit. Only `read` and `decompress` say so.
+    TooLong,
+    /// There is no memory. Only `read` and `decompress` say so.
+    NoMemory,
+    /// The source gave nothing. Nothing is lost, so it may be asked again.
+    Unread(Fault),
+}
+
+/// Takes Deflate64 data apart piece by piece.
+#[derive(Drop)]
+pub struct Inflater {
+    buffer: Buffer,
+    blocks: Blocks,
+    /// The output, up to `end`. What `from` is behind was taken.
+    window: Vec<u8>,
+    from: usize,
+    end: usize,
+}
+
+impl Inflater {
+    /// Takes about 400 KB of memory, which is all that it ever needs. None if there isn't that much.
+    pub fn new() -> Option<Inflater>
+        ensures sound { (it : _) → result ≡ Some it → specs.Good it }
+        ensures sees { (it : _) → result ≡ Some it → (all : List ℕ) → specs.Sees it all × (specs.follows it all ≡ all) }
+    {
+        let mut bytes = Vec::new();
+        let mut window = Vec::new();
+        if bytes.try_resize(INPUT, 0u8).is_err() || window.try_resize(WINDOW, 0u8).is_err() {
+            return None;
+        }
+        Some(Inflater {
+            buffer: Buffer {
+                bytes,
+                filled: 0,
+                at: 0,
+                stop: None,
+                last: false,
+            },
+            blocks: Blocks {
+                bits: Bits { word: 0, count: 0, next: 0 },
+                stage: Stage::Head,
+                ending: 0,
+                tables: Tables::new()?,
+                fixed: false,
+            },
+            window,
+            from: 0,
+            end: 0,
+        })
+    }
+
+    /// Goes to a place in the source. If there is a `stop`, the source counts as ended there.
+    pub fn move_to(&mut self, at: usize, stop: Option<usize>)
+        requires { specs.Good self.old }
+        ensures sound { specs.Good self.new }
+        ensures sees {
+            (all : List ℕ) → specs.Sees self.new all × (specs.follows self.new all ≡ drop at (specs.within stop all))
+        }
+    {
+        self.buffer.filled = 0;
+        self.buffer.at = at;
+        self.buffer.stop = stop;
+        self.buffer.last = false;
+        self.blocks.bits = Bits { word: 0, count: 0, next: 0 };
+        self.blocks.stage = Stage::Head;
+        self.from = 0;
+        self.end = 0;
+    }
+
+    /// Leaves out the rest of a byte that was begun.
+    fn align(&mut self)
+        requires { specs.Good self.old }
+        ensures sound { specs.Good self.new }
+        ensures whole { (self.new.blocks.bits.count ≡ 0) × (self.new.blocks.bits.word ≡ 0) }
+        ensures follows { (all : List ℕ) → specs.follows self.new all ≡ specs.follows self.old all }
+        ensures shown { specs.shown self.new ≡ specs.shown self.old }
+        ensures same { (self.new.buffer ≡ self.old.buffer) × (self.new.blocks.stage ≡ self.old.blocks.stage) }
+        ensures place { specs.place self.old ≤ specs.place self.new }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        let bits = self.blocks.bits;
+        self.blocks.bits = Bits {
+            word: 0,
+            count: 0,
+            next: bits.next - (bits.count >> 3) as usize,
+        };
+    }
+
+    /// Here starts Deflate64 data. The pieces that `next` gives from now on are its content.
+    pub fn start(&mut self)
+        requires { specs.Good self.old }
+        ensures sound { specs.Good self.new }
+        ensures sees { (all : List ℕ) → specs.Sees self.old all → specs.Sees self.new all }
+        ensures starts { (all : List ℕ) → specs.owes self.new all ≡ specs.inflate64 (specs.follows self.old all) }
+        ensures left { specs.left self.new ≤ specs.left self.old + 2 ^ 19 }
+    {
+        self.align();
+        self.blocks.stage = Stage::Head;
+        self.from = 0;
+        self.end = 0;
+    }
+
+    /// Reads until there are `want` bytes of input, or all that the source has.
+    fn load<S: Source, F: Filter>(&mut self, s: &mut S, f: &F, want: usize) -> Result<(), Fault>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Good self.old }
+        requires room { want + 8 ≤ length self.old.buffer.bytes }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Good self.new }
+        ensures sees {
+            (all : List ℕ)
+            → specs.Through (S-Source.agrees s.new) (F-Filter.seen f.now) all
+            → specs.Sees self.old all → specs.Sees self.new all
+        }
+        ensures follows { (all : List ℕ) → specs.follows self.new all ≡ specs.follows self.old all }
+        ensures owes { (n : ℕ) (all : List ℕ) → specs.owes_from n self.new all ≡ specs.owes_from n self.old all }
+        ensures same {
+            (self.new.blocks.stage ≡ self.old.blocks.stage) × (self.new.end ≡ self.old.end) × (self.new.from ≡ self.old.from)
+            × (self.new.blocks.bits.count ≡ self.old.blocks.bits.count)
+        }
+        ensures window { self.new.window ≡ self.old.window }
+        ensures place { specs.place self.new ≡ specs.place self.old }
+        ensures enough {
+            result ≡ Ok tt → specs.Enough (specs.loaded self.new.buffer) self.new.buffer.last self.new.blocks.bits.next want
+        }
+        ensures faults { (fault : _) → result ≡ Err fault → S-Source.fails fault }
+    {
+        let next = self.blocks.bits.next;
+        // What a reader has in its word came from the eight bytes in front of `next`.
+        let gone = self.buffer.forget(if next < 8 { 0 } else { next - 8 });
+        self.blocks.bits.next = next - gone;
+        // If the place has no number, nothing was forgotten, and nothing is read either.
+        let most = self.buffer.bytes.len();
+        self.buffer.read(s, f, if next - gone > 8 { most } else { next - gone + want })
+    }
+
+    /// The bytes that come next: at least `least` of them, or all that there are. This is for what stands around
+    /// Deflate64 data, such as the header of a file.
+    pub fn front<S: Source>(&mut self, s: &mut S, least: usize) -> Result<&[u8], Fault>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Good self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Good self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Sees self.old all → specs.Sees self.new all }
+        ensures follows { (all : List ℕ) → specs.follows self.new all ≡ specs.follows self.old all }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+        ensures shows { (bytes : _) → result ≡ Ok bytes → bytes.now ≡ specs.shown self.new }
+        ensures starts {
+            (bytes : _)
+            → result ≡ Ok bytes
+            → (all : List ℕ) → specs.Sees self.new all → specs.Starts bytes.now (specs.follows self.new all)
+        }
+        ensures enough {
+            (bytes : _)
+            → result ≡ Ok bytes
+            → length bytes.now < least → (all : List ℕ) → specs.Sees self.new all → specs.follows self.new all ≡ bytes.now
+        }
+        ensures faults { (fault : _) → result ≡ Err fault → (fault ≡ NoMemory) ⊎ S-Source.fails fault }
+    {
+        self.front_filtered(s, &Plain, least)
+    }
+
+    /// The same, with bytes that the filter changes. Take the same one until the next `move_to`.
+    pub fn front_filtered<S: Source, F: Filter>(&mut self, s: &mut S, f: &F, least: usize) -> Result<&[u8], Fault>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Good self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Good self.new }
+        ensures sees {
+            (all : List ℕ)
+            → specs.Through (S-Source.agrees s.new) (F-Filter.seen f.now) all
+            → specs.Sees self.old all → specs.Sees self.new all
+        }
+        ensures follows { (all : List ℕ) → specs.follows self.new all ≡ specs.follows self.old all }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+        ensures shows { (bytes : _) → result ≡ Ok bytes → bytes.now ≡ specs.shown self.new }
+        ensures starts {
+            (bytes : _)
+            → result ≡ Ok bytes
+            → (all : List ℕ) → specs.Sees self.new all → specs.Starts bytes.now (specs.follows self.new all)
+        }
+        ensures enough {
+            (bytes : _)
+            → result ≡ Ok bytes
+            → length bytes.now < least → (all : List ℕ) → specs.Sees self.new all → specs.follows self.new all ≡ bytes.now
+        }
+        ensures faults { (fault : _) → result ≡ Err fault → (fault ≡ NoMemory) ⊎ S-Source.fails fault }
+    {
+        self.align();
+        if !self.buffer.last && self.buffer.filled - self.blocks.bits.next < least {
+            let Some(size) = least.checked_add(8) else {
+                return Err(Fault::NoMemory);
+            };
+            if !self.buffer.grow(size) {
+                return Err(Fault::NoMemory);
+            }
+            self.load(s, f, least)?;
+        }
+        Ok(self.buffer.bytes.as_slice().split_at(self.buffer.filled).0.split_at(self.blocks.bits.next).1)
+    }
+
+    /// What `front` gave, without what was left out since. It asks no source.
+    pub fn peek(&self) -> &[u8]
+        requires { specs.Good self.now }
+        ensures { result.now ≡ specs.shown self.now }
+    {
+        let bits = self.blocks.bits;
+        let next = bits.next - (bits.count >> 3) as usize;
+        self.buffer.bytes.as_slice().split_at(self.buffer.filled).0.split_at(next).1
+    }
+
+    /// Goes on behind the first `n` of the bytes that `front` gave.
+    pub fn skip(&mut self, n: usize)
+        requires sound { specs.Good self.old }
+        requires there { n ≤ length (specs.shown self.old) }
+        ensures sound { specs.Good self.new }
+        ensures sees { (all : List ℕ) → specs.Sees self.old all → specs.Sees self.new all }
+        ensures follows { (all : List ℕ) → specs.follows self.new all ≡ drop n (specs.follows self.old all) }
+        ensures left { specs.left self.new + 2 ^ 24 * n ≤ specs.left self.old }
+    {
+        self.align();
+        self.blocks.bits.next += n;
+    }
+
+    /// Forgets the output that no match can reach.
+    fn slide(&mut self)
+        requires sound { specs.Good self.old }
+        requires far { 65536 ≤ self.old.end }
+        requires taken { self.old.from ≡ self.old.end }
+        ensures sound { specs.Good self.new }
+        ensures same { (self.new.buffer ≡ self.old.buffer) × (self.new.blocks ≡ self.old.blocks) }
+        ensures end { (self.new.end ≡ 65536) × (self.new.from ≡ 65536) }
+        ensures owes { (all : List ℕ) → specs.owes self.new all ≡ specs.owes self.old all }
+    {
+        self.window.copy_within(self.end - REACH..self.end, 0);
+        self.from = REACH;
+        self.end = REACH;
+    }
+
+    /// Goes on until some of the content waits, and says how many bytes that is. It is 0 only behind the last one. If some
+    /// waits already, nothing happens.
+    pub fn fill<S: Source>(&mut self, s: &mut S) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Good self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Good self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Sees self.old all → specs.Sees self.new all }
+        ensures owes {
+            (all : List ℕ)
+            → S-Source.agrees s.new all → specs.Sees self.old all → specs.owes self.new all ≡ specs.owes self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → n ≡ length (specs.waiting self.new) }
+        ensures ends {
+            result ≡ Ok 0
+            → (all : List ℕ) → specs.Sees self.new all → specs.owes self.new all ≡ Some ([], specs.follows self.new all)
+        }
+        ensures invalid {
+            result ≡ Err types.Invalid
+            → (all : List ℕ) → S-Source.agrees s.new all → specs.Sees self.old all → specs.owes self.old all ≡ None
+        }
+        ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Invalid) ⊎ ((fault : _) × (e ≡ types.Unread fault)) }
+        ensures faults { (fault : _) → result ≡ Err (types.Unread fault) → S-Source.fails fault }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        self.fill_filtered(s, &Plain)
+    }
+
+    /// The same, with bytes that the filter changes. Take the same one until the next `move_to`.
+    pub fn fill_filtered<S: Source, F: Filter>(&mut self, s: &mut S, f: &F) -> Result<usize, Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Good self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Good self.new }
+        ensures sees {
+            (all : List ℕ)
+            → specs.Through (S-Source.agrees s.new) (F-Filter.seen f.now) all
+            → specs.Sees self.old all → specs.Sees self.new all
+        }
+        ensures owes {
+            (all : List ℕ)
+            → specs.Through (S-Source.agrees s.new) (F-Filter.seen f.now) all
+            → specs.Sees self.old all → specs.owes self.new all ≡ specs.owes self.old all
+        }
+        ensures waits { (n : ℕ) → result ≡ Ok n → n ≡ length (specs.waiting self.new) }
+        ensures ends {
+            result ≡ Ok 0
+            → (all : List ℕ) → specs.Sees self.new all → specs.owes self.new all ≡ Some ([], specs.follows self.new all)
+        }
+        ensures invalid {
+            result ≡ Err types.Invalid
+            → (all : List ℕ)
+            → specs.Through (S-Source.agrees s.new) (F-Filter.seen f.now) all
+            → specs.Sees self.old all → specs.owes self.old all ≡ None
+        }
+        ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Invalid) ⊎ ((fault : _) × (e ≡ types.Unread fault)) }
+        ensures faults { (fault : _) → result ≡ Err (types.Unread fault) → S-Source.fails fault }
+        ensures left { specs.left self.new ≤ specs.left self.old }
+    {
+        if self.from < self.end {
+            return Ok(self.end - self.from);
+        }
+        if self.window.len() - self.end < LEAST {
+            self.slide();
+        }
+        'pieces: while self.window.len() - self.end >= SLACK && !self.blocks.is_done() {
+            if !self.buffer.last && self.buffer.filled - self.blocks.bits.next < 1024 {
+                // What is there goes out before the source is asked, which may take long.
+                if self.end > self.from {
+                    break;
+                }
+                if let Err(fault) = self.load(s, f, 1024) {
+                    return Err(Error::Unread(fault));
+                }
+            }
+            let input = self.buffer.bytes.as_slice().split_at(self.buffer.filled).0;
+            self.end = self.blocks.go_on(input, self.buffer.last, self.window.as_mut_slice(), self.end);
+        }
+        if self.end == self.from && self.blocks.is_broken() {
+            return Err(Error::Invalid);
+        }
+        Ok(self.end - self.from)
+    }
+
+    /// The part of the content that waits after `fill`.
+    pub fn waiting(&self) -> &[u8]
+        requires { specs.Good self.now }
+        ensures { result.now ≡ specs.waiting self.now }
+    {
+        self.window.as_slice().split_at(self.end).0.split_at(self.from).1
+    }
+
+    /// Takes the first `n` bytes away from what waits.
+    pub fn consume(&mut self, n: usize)
+        requires sound { specs.Good self.old }
+        requires there { n ≤ length (specs.waiting self.old) }
+        ensures sound { specs.Good self.new }
+        ensures same {
+            (self.new.buffer ≡ self.old.buffer) × (self.new.blocks ≡ self.old.blocks)
+            × (self.new.window ≡ self.old.window) × (self.new.end ≡ self.old.end)
+        }
+        ensures gives {
+            (all : List ℕ) → specs.owes self.old all ≡ specs.behind (take n (specs.waiting self.old)) (specs.owes self.new all)
+        }
+        ensures rest { specs.waiting self.new ≡ drop n (specs.waiting self.old) }
+        ensures left { specs.left self.new + n ≡ specs.left self.old }
+    {
+        self.from += n;
+    }
+
+    /// The next piece of the content: what waits after `fill`, and takes it away. It is empty only behind the last one.
+    pub fn next<S: Source>(&mut self, s: &mut S) -> Result<&[u8], Error>
+        requires ready { S-Source.ready s.old }
+        requires sound { specs.Good self.old }
+        ensures ready { S-Source.ready s.new }
+        ensures keeps { (all : List ℕ) → S-Source.agrees s.new all → S-Source.agrees s.old all }
+        ensures sound { specs.Good self.new }
+        ensures sees { (all : List ℕ) → S-Source.agrees s.new all → specs.Sees self.old all → specs.Sees self.new all }
+        ensures gives {
+            (piece : _)
+            → result ≡ Ok piece
+            → (all : List ℕ)
+            → S-Source.agrees s.new all
+            → specs.Sees self.old all → specs.owes self.old all ≡ specs.behind piece.now (specs.owes self.new all)
+        }
+        ensures ends {
+            (piece : _)
+            → result ≡ Ok piece
+            → piece.now ≡ []
+            → (all : List ℕ) → specs.Sees self.new all → specs.owes self.new all ≡ Some ([], specs.follows self.new all)
+        }
+        ensures invalid {
+            result ≡ Err types.Invalid
+            → (all : List ℕ) → S-Source.agrees s.new all → specs.Sees self.old all → specs.owes self.old all ≡ None
+        }
+        ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Invalid) ⊎ ((fault : _) × (e ≡ types.Unread fault)) }
+        ensures faults {
+            (fault : _)
+            → result ≡ Err (types.Unread fault)
+            → S-Source.fails fault
+                × ((all : List ℕ)
+                    → S-Source.agrees s.new all → specs.Sees self.old all → specs.owes self.new all ≡ specs.owes self.old all)
+        }
+        ensures left {
+            (specs.left self.new ≤ specs.left self.old)
+            × ((piece : _) → result ≡ Ok piece → specs.left self.new + length piece.now ≤ specs.left self.old)
+        }
+    {
+        let n = self.fill(s)?;
+        let from = self.from;
+        self.consume(n);
+        Ok(self.window.as_slice().split_at(self.end).0.split_at(from).1)
+    }
+}
+
+/// All that the data expands to, and at most `limit` bytes. Nothing may stand behind it.
+///
+/// A small file can stand for a lot of output. This never makes more than `limit` bytes.
+pub fn read(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    ensures { specs.GivesUpTo limit (λ made. made) (specs.decompress bytes.now) result }
+    ensures at_most { (made : _) → result ≡ Ok made → length made ≤ limit }
+{
+    let mut source = Bytes::new(bytes);
+    let Some(mut it) = Inflater::new() else {
+        return Err(Error::NoMemory);
+    };
+    it.start();
+    let mut out = Vec::new();
+    'pieces: loop {
+        let n = it.fill(&mut source)?;
+        if n == 0 {
+            ended(&mut it, &mut source)?;
+            return Ok(out);
+        }
+        if n > limit - out.len() {
+            return Err(Error::TooLong);
+        }
+        if out.try_extend_from_copies(it.waiting()).is_err() {
+            return Err(Error::NoMemory);
+        }
+        it.consume(n);
+    }
+}
+
+/// The same, into the start of `out`. It says how long the output is, and gives `TooLong` if `out` is too short for it. After
+/// an error `out` may hold anything.
+pub fn decompress(bytes: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures { specs.GivesUpTo (length out.old) (λ n. take n out.new) (specs.decompress bytes.now) result }
+    ensures at_most { (n : ℕ) → result ≡ Ok n → n ≤ length out.new }
+    ensures same_length { length out.new ≡ length out.old }
+{
+    let mut source = Bytes::new(bytes);
+    let Some(mut it) = Inflater::new() else {
+        return Err(Error::NoMemory);
+    };
+    it.start();
+    let mut len = 0;
+    'pieces: loop {
+        let n = it.fill(&mut source)?;
+        if n == 0 {
+            ended(&mut it, &mut source)?;
+            return Ok(len);
+        }
+        if n > out.len() - len {
+            return Err(Error::TooLong);
+        }
+        out.split_at_mut(len).1.split_at_mut(n).0.copy_from_slice(it.waiting());
+        it.consume(n);
+        len += n;
+    }
+}
+
+/// Whether nothing stands behind the data.
+fn ended(it: &mut Inflater, source: &mut Bytes) -> Result<(), Error>
+    requires sound { specs.Good it.old }
+    requires sees { specs.Sees it.old source.old.bytes.now }
+    ensures over { result ≡ Ok tt → specs.follows it.old source.old.bytes.now ≡ [] }
+    ensures more { result ≡ Err types.Invalid → specs.follows it.old source.old.bytes.now ≢ [] }
+    ensures errors { (e : _) → result ≡ Err e → (e ≡ types.Invalid) ⊎ (e ≡ types.NoMemory) }
+{
+    match it.front(source, 1) {
+        Ok(rest) => {
+            if rest.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            }
+        }
+        Err(_) => Err(Error::NoMemory),
+    }
+}
+
+#[cfg(test)]
+mod tests;
