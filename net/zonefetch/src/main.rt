@@ -1,0 +1,402 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! `zonefetch`, which keeps a secondary DNS server's copies of zones: `zonefetch --primary 192.0.2.53 example.org=/srv/copies/example.org`.
+//! It asks the zone's primary for the serial number when the SOA record says so, and at once when told to; fetches the zone if
+//! there is a newer one (AXFR, RFC 5936); and puts it in the old one's place. `authd --secondary` serves the copies, and passes on
+//! the primary's NOTIFY. So the program that answers the world can't connect to anything, and the one that can answers nobody.
+//!
+//! - **A copy is replaced in one step,** and only by a zone that came whole and that `authd` can load. With `--key` every part of
+//!   it has to be signed (TSIG, RFC 8945). Else the old copy stays.
+//! - **Beside `FILE`** it keeps `FILE.state`, a note of when the primary last confirmed the copy: `authd` stops serving it when the
+//!   SOA record's expiry has passed since. `FILE.new` and `FILE.state.new` are files being written.
+//! - **It is told** through a UDP socket that systemd passes as descriptor 3 (`deploy/zonefetch.socket`), on loopback: a zone's
+//!   name in wire form means that its primary has news. That only makes it ask sooner.
+//! - **`--once`** looks at each zone once and ends, for a timer or a first copy.
+//!
+//! `main` carries a whole-program allowlist (`specs.allowed`), and never panics.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod fetch;
+mod store;
+
+use args::{Check, Command, Opt, Positional, Problem, Reason, Takes, Validate};
+use dnsclient::{now_ms, now_seconds, write_all, Address, STDERR, STDOUT};
+use dnswire::NAME_MOST;
+use std::os::linux as sys;
+use zonecopy::{Note, Soa};
+
+const TAG_ZONE: u16 = 0;
+const TAG_PRIMARY: u16 = 1;
+
+const HELP: usize = 0;
+const PRIMARY: usize = 1;
+const KEY: usize = 2;
+const ONCE: usize = 3;
+
+/// The socket that systemd passes.
+const SOCKET: u32 = 3;
+/// How many primaries there may be.
+const PRIMARIES_MOST: usize = 8;
+/// Two looks at a zone are at least this many seconds apart, however often it is told of news.
+const APART: u64 = 2;
+
+const OPTIONS: &[Opt] = &[
+    Opt { names: &[b"-h", b"--help"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: true, stops: true, help: b"show this help" },
+    Opt { names: &[b"-p", b"--primary"], takes: Takes::Value(b"ADDRESS[@PORT]"), check: Check::Custom(TAG_PRIMARY), required: true, repeats: true, stops: false, help: b"a server to fetch the zones from. If there are several, the next is asked when one fails" },
+    Opt { names: &[b"-k", b"--key"], takes: Takes::Value(b"FILE"), check: Check::Any, required: false, repeats: false, stops: false, help: b"a TSIG key, as tsig-keygen writes it. Every answer then has to be signed with it" },
+    Opt { names: &[b"-1", b"--once"], takes: Takes::Nothing, check: Check::Any, required: false, repeats: false, stops: false, help: b"look at each zone once and end: with 0 if the primary confirmed every copy, or gave a new one" },
+];
+
+const POSITIONALS: &[Positional] = &[
+    Positional { name: b"ZONE=FILE", check: Check::Custom(TAG_ZONE), required: true, repeats: true, help: b"a zone's name, and where to keep its copy" },
+];
+
+const COMMAND: Command = Command {
+    program: b"zonefetch",
+    summary: b"Keeps copies of zones up to date with their primary DNS server, for authd to serve.",
+    options: OPTIONS,
+    positionals: POSITIONALS,
+    help_hint: b"zonefetch --help",
+};
+
+#[derive(Clone, Copy, Drop)]
+struct Checks;
+
+impl Validate for Checks {
+    fn check(&self, tag: u16, value: &[u8]) -> Result<(), Reason> {
+        if tag == TAG_ZONE {
+            let Some((name, file)) = split(value, b'=') else { return Err(Reason::Says(b"it must be a zone's name, =, and a file")) };
+            if !args::host_name(name) {
+                return Err(Reason::NotHostName);
+            }
+            if file.is_empty() {
+                return Err(Reason::Says(b"the file is missing"));
+            }
+            if !store::fits(file) {
+                return Err(Reason::Says(b"the file's path is too long"));
+            }
+            return Ok(());
+        }
+        match primary(value) {
+            Some(_) => Ok(()),
+            None => Err(Reason::Says(b"it must be an IPv4 or IPv6 address, and @ and a port if that isn't 53")),
+        }
+    }
+}
+
+/// What is before and after the first `at`.
+fn split(text: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    for k in 0..text.len() {
+        if text[k] == at {
+            return Some((text.get(..k)?, text.get(k.checked_add(1)?..)?));
+        }
+    }
+    None
+}
+
+/// Where a zone comes from. `text` is as it was given.
+#[derive(Clone, Copy, Drop)]
+pub struct Primary {
+    pub address: Address,
+    pub port: u16,
+    pub text: &'static [u8],
+}
+
+/// `ADDRESS` or `ADDRESS@PORT`.
+fn primary(text: &[u8]) -> Option<(Address, u16)> {
+    match split(text, b'@') {
+        None => Some((dnsclient::address_of(text)?, 53)),
+        Some((a, port)) => {
+            let port = args::number(port)?;
+            if port == 0 || port > 65535 {
+                return None;
+            }
+            Some((dnsclient::address_of(a)?, port as u16))
+        }
+    }
+}
+
+/// `zonefetch: ` and these parts, on a line.
+pub fn say(parts: &[&[u8]])
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    write_all(STDERR, b"zonefetch: ");
+    for k in 0..parts.len() {
+        write_all(STDERR, parts[k]);
+    }
+    write_all(STDERR, b"\n");
+}
+
+/// A zone, and what is known of its copy.
+#[derive(Clone, Copy, Drop)]
+struct Held {
+    name: &'static [u8],
+    file: &'static [u8],
+    wire: [u8; NAME_MOST],
+    wire_len: usize,
+    /// None of these if there is no copy to go by.
+    held: Option<(Note, Soa)>,
+    /// When to look next, and when it was looked at, in seconds of the clock that only goes forward.
+    due: u64,
+    looked: u64,
+    failures: u32,
+}
+
+/// Looks at a zone: whether a primary confirmed the copy or gave a new one.
+fn look(copy: &mut Held, primaries: &[Option<Primary>; PRIMARIES_MOST], key: Option<&tsig::Key>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    for k in 0..PRIMARIES_MOST {
+        let Some(p) = &primaries[k] else { break };
+        let ours = match copy.held {
+            Some((_, soa)) => Some(soa.serial),
+            None => None,
+        };
+        let theirs = match fetch::serial(copy.name, p, key) {
+            Ok(soa) => soa,
+            Err(why) => {
+                say(&[copy.name, b": no serial number from ", p.text, b": ", why]);
+                continue;
+            }
+        };
+        if let Some((note, soa)) = copy.held {
+            if theirs.serial == soa.serial {
+                let note = Note { serial: note.serial, fetched: note.fetched, checked: now_seconds() };
+                if !store::keep_note(copy.file, &note) {
+                    say(&[copy.name, b": can't write ", copy.file, b".state"]);
+                    return false;
+                }
+                copy.held = Some((note, soa));
+                return true;
+            }
+            if !zonecopy::newer(theirs.serial, soa.serial) {
+                say(&[copy.name, b": ", p.text, b" has an older serial number than the copy"]);
+                continue;
+            }
+        }
+        // What was asked before the zone was sent is what counts: the primary may have a newer one by the time that it is here.
+        let checked = now_seconds();
+        match fetch::zone(copy.name, copy.file, p, key, ours) {
+            Ok(soa) => {
+                let note = Note { serial: soa.serial, fetched: now_seconds(), checked };
+                if !store::keep_note(copy.file, &note) {
+                    say(&[copy.name, b": can't write ", copy.file, b".state"]);
+                    copy.held = None;
+                    return false;
+                }
+                copy.held = Some((note, soa));
+                let mut digits = [0u8; 20];
+                let start = dnsclient::decimal(soa.serial as u64, &mut digits);
+                say(&[copy.name, b": fetched serial ", digits.get(start..).unwrap_or(b""), b" from ", p.text]);
+                return true;
+            }
+            Err(why) => say(&[copy.name, b": not fetched from ", p.text, b": ", why]),
+        }
+    }
+    false
+}
+
+fn look_at(copy: &mut Held, primaries: &[Option<Primary>; PRIMARIES_MOST], key: Option<&tsig::Key>) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let good = look(copy, primaries, key);
+    let soa = match &copy.held {
+        Some((_, soa)) => Some(soa),
+        None => None,
+    };
+    copy.looked = now_ms() / 1000;
+    let wait = match soa {
+        Some(soa) if good => {
+            copy.failures = 0;
+            zonecopy::after_success(soa)
+        }
+        _ => {
+            copy.failures = copy.failures.saturating_add(1);
+            zonecopy::after_failure(soa, copy.failures)
+        }
+    };
+    copy.due = copy.looked.saturating_add(wait);
+    good
+}
+
+fn same_name(copy: &Held, told: &[u8]) -> bool {
+    match copy.wire.get(..copy.wire_len) {
+        // Lengths first: `is_name_at` would follow a pointer.
+        Some(name) => told.len() == name.len() && !name.is_empty() && dnswire::is_name_at(told, 0, name),
+        None => false,
+    }
+}
+
+/// Waits up to so many seconds for word of news, and takes all of it that is there: those zones are due.
+fn wait(copies: &mut Vec<Held>, seconds: u64) -> bool
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let s = seconds.to_le_bytes();
+    let timeout = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 0, 0, 0, 0, 0, 0, 0, 0];
+    // SOL_SOCKET, SO_RCVTIMEO.
+    if sys::setsockopt_rcvtimeo(SOCKET, 1, 20, Some(&timeout), 16) != 0 {
+        return false;
+    }
+    for turn in 0..256 {
+        let mut told = [0u8; NAME_MOST + 1];
+        let mut address = [0u8; 128];
+        let mut length = [128u8, 0, 0, 0];
+        // Only the first waits: MSG_DONTWAIT for the others.
+        let flags: u32 = if turn == 0 { 0 } else { 0x40 };
+        let n = sys::recvfrom(SOCKET, &mut told, flags, &mut address, &mut length);
+        if n < 0 {
+            // EAGAIN and EINTR. Anything else would come again at once.
+            return n == -11 || n == -4;
+        }
+        let Some(told) = told.get(..n as usize) else { continue };
+        for k in 0..copies.len() {
+            let Some(c) = copies.get_mut(k) else { break };
+            if same_name(c, told) {
+                let soon = c.looked.saturating_add(APART);
+                if soon < c.due {
+                    c.due = soon;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Goes on for good. The exit code if it can't.
+fn keep(copies: &mut Vec<Held>, primaries: &[Option<Primary>; PRIMARIES_MOST], key: Option<&tsig::Key>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut kind = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    // SOL_SOCKET, SO_TYPE: SOCK_DGRAM is 2.
+    if sys::getsockopt_type(SOCKET, 1, 3, &mut kind, &mut length) != 0 || kind[0] != 2 {
+        say(&[b"no UDP socket was passed: systemd opens it, or systemd-socket-activate --datagram; or use --once"]);
+        return 1;
+    }
+    loop {
+        let mut next = u64::MAX;
+        for k in 0..copies.len() {
+            let Some(c) = copies.get_mut(k) else { break };
+            if c.due <= now_ms() / 1000 {
+                look_at(c, primaries, key);
+            }
+            if c.due < next {
+                next = c.due;
+            }
+        }
+        let now = now_ms() / 1000;
+        let left = next.saturating_sub(now);
+        if left > 0 && !wait(copies, if left > 3600 { 3600 } else { left }) {
+            say(&[b"can't wait at the socket"]);
+            return 1;
+        }
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST + 1 {
+        let Some(a) = argv.next_bytes() else { break };
+        if count >= args::ARGS_MOST {
+            let n = args::explain(&COMMAND, Problem::TooMany, &mut text);
+            write_all(STDERR, &text[..n]);
+            return 1;
+        }
+        list[count] = a;
+        count += 1;
+    }
+    let Some(given) = list.get(..count) else { return 1 };
+    let m = match args::parse(&COMMAND, given, &Checks) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&COMMAND, problem, &mut text);
+            write_all(STDERR, &text[..n]);
+            return 1;
+        }
+    };
+    if m.has(HELP) {
+        let n = args::help(&COMMAND, &mut text);
+        write_all(STDOUT, &text[..n]);
+        return 0;
+    }
+    let mut key = None;
+    if let Some(file) = m.value(KEY) {
+        let Some(text) = zonetool::read_file(file) else {
+            say(&[b"can't read ", file]);
+            return 1;
+        };
+        match tsig::key_from_file(text.as_slice()) {
+            Ok(k) => key = Some(k),
+            Err(why) => {
+                say(&[file, b": ", why.says()]);
+                return 1;
+            }
+        }
+    }
+    let mut primaries: [Option<Primary>; PRIMARIES_MOST] = [None; PRIMARIES_MOST];
+    let mut primary_count: usize = 0;
+    let mut copies: Vec<Held> = Vec::new();
+    for k in 0..m.len() {
+        let Some(found) = m.get(k) else { break };
+        match found.slot {
+            args::Slot::Option(o) => {
+                if o == PRIMARY {
+                    let Some((address, port)) = primary(found.value) else { return 1 };
+                    if primary_count >= PRIMARIES_MOST {
+                        say(&[b"too many primaries"]);
+                        return 1;
+                    }
+                    primaries[primary_count] = Some(Primary { address, port, text: found.value });
+                    primary_count += 1;
+                }
+            }
+            args::Slot::Positional(_) => {
+                let Some((name, file)) = split(found.value, b'=') else { return 1 };
+                let mut wire = [0u8; NAME_MOST];
+                let Some(wire_len) = dnswire::encode_name(name, &mut wire) else {
+                    say(&[b"not a zone's name: ", name]);
+                    return 1;
+                };
+                let held = store::held(name, file);
+                let copy = Held { name, file, wire, wire_len, held, due: 0, looked: 0, failures: 0 };
+                for z in 0..copies.len() {
+                    let Some(other) = copies.get(z) else { break };
+                    if same_name(&copy, other.wire.get(..other.wire_len).unwrap_or(b"")) {
+                        say(&[b"given twice: ", name]);
+                        return 1;
+                    }
+                }
+                if copies.try_reserve(1).is_err() || copies.push_within_capacity(copy).is_err() {
+                    say(&[b"not enough memory"]);
+                    return 1;
+                }
+            }
+        }
+    }
+    if m.has(ONCE) {
+        let mut code: u8 = 0;
+        for k in 0..copies.len() {
+            let Some(c) = copies.get_mut(k) else { break };
+            if !look_at(c, &primaries, key.as_ref()) {
+                code = 2;
+            }
+        }
+        return code;
+    }
+    keep(&mut copies, &primaries, key.as_ref())
+}
