@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! DTLS 1.3's handshake transport (RFC 9147 sections 5 and 7), sans IO: how handshake messages cross a network
+//! that loses, reorders and duplicates datagrams.
+//!
+//! - A handshake message travels as fragments, each with a 12-byte header (section 5.2): type, length,
+//!   message_seq, fragment_offset and fragment_length. `write_fragment` writes one; `Reassembly` takes fragments
+//!   of the next expected message in any order, overlapping or repeated, and gives the whole message with a
+//!   TLS-1.3-style 4-byte header, which is what the transcript hashes (section 5.2).
+//! - The peer acknowledges records with ACKs (content type 26, section 7): a list of (epoch, sequence number).
+//!   `Flight` remembers which records carried which fragments, so only what isn't acknowledged is sent again.
+//! - `Timer` resends a flight that isn't acknowledged: first after 1 s, doubling each time (section 5.8.2), up to
+//!   60 s, and gives up after 7 tries.
+//! - A server proves a client's address before it does any work (section 5.1) with a stateless cookie in a
+//!   HelloRetryRequest: an HMAC over the address, the first ClientHello's hash, flags and the time, carrying the hash
+//!   and flags, which the transcript needs after a HelloRetryRequest.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use sha256::{hmac, same, LEN};
+
+pub const HEADER: usize = 12;
+/// The largest handshake message taken: a Certificate of a chain within 16 KiB.
+pub const MESSAGE_MOST: usize = 16384;
+const BITS: usize = MESSAGE_MOST / 64;
+
+/// A fragment's header.
+#[derive(Clone, Copy, Drop)]
+pub struct FragmentHeader {
+    pub msg_type: u8,
+    pub length: usize,
+    pub message_seq: u16,
+    pub offset: usize,
+    pub fragment_length: usize,
+}
+
+fn u24(b: &[u8], at: usize) -> usize {
+    if at > b.len() || b.len() - at < 3 {
+        return 0;
+    }
+    ((b[at] as usize) << 16) | ((b[at + 1] as usize) << 8) | (b[at + 2] as usize)
+}
+
+/// The fragment at `at` in a handshake record's content: its header, where its bytes start, and where the next
+/// fragment starts. `None` if the header is cut short or the fragment runs past the content or its message.
+pub fn read_fragment(b: &[u8], at: usize) -> Option<(FragmentHeader, usize, usize)> {
+    if at > b.len() || b.len() - at < HEADER {
+        return None;
+    }
+    let h = FragmentHeader {
+        msg_type: b[at],
+        length: u24(b, at + 1),
+        message_seq: ((b[at + 4] as u16) << 8) | (b[at + 5] as u16),
+        offset: u24(b, at + 6),
+        fragment_length: u24(b, at + 9),
+    };
+    let start = at + HEADER;
+    if h.fragment_length > b.len() - start || h.offset > h.length || h.fragment_length > h.length - h.offset {
+        return None;
+    }
+    Some((h, start, start + h.fragment_length))
+}
+
+/// Writes the fragment of `body` (a whole message's body) from `offset`, `len` bytes, at `out[at..]`.
+pub fn write_fragment(out: &mut [u8], at: usize, msg_type: u8, message_seq: u16, body: &[u8], offset: usize, len: usize)
+    -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if body.len() > MESSAGE_MOST || offset > body.len() || len > body.len() - offset {
+        return None;
+    }
+    let end = at.checked_add(HEADER)?.checked_add(len)?;
+    if end > out.len() {
+        return None;
+    }
+    let l = (body.len() as u32).to_be_bytes();
+    let o = (offset as u32).to_be_bytes();
+    let f = (len as u32).to_be_bytes();
+    let s = message_seq.to_be_bytes();
+    let header = [msg_type, l[1], l[2], l[3], s[0], s[1], o[1], o[2], o[3], f[1], f[2], f[3]];
+    for i in 0..HEADER {
+        out[at + i] = header[i];
+    }
+    for i in 0..len {
+        out[at + HEADER + i] = body[offset + i];
+    }
+    Some(end)
+}
+
+/// What a fragment did.
+#[derive(Clone, Copy, Drop)]
+pub enum Took {
+    /// The message is whole: `Reassembly::message` has it.
+    Complete,
+    /// More of it is needed.
+    Partial,
+    /// A fragment of a message already taken: the peer resent it, so it may need an ACK or the reply resent.
+    Old,
+    /// A fragment of a later message: dropped, the peer resends it.
+    Future,
+    /// Inconsistent with what came before (a different type or length, overlapping bytes that differ): refused.
+    Malformed,
+}
+
+/// The next expected handshake message, gathered from its fragments.
+#[derive(Drop)]
+pub struct Reassembly {
+    pub expected: u16,
+    active: bool,
+    msg_type: u8,
+    length: usize,
+    /// The message as TLS 1.3 writes it: type, 24-bit length, body.
+    buf: [u8; 4 + MESSAGE_MOST],
+    have: [u64; BITS],
+    received: usize,
+}
+
+impl Reassembly {
+    pub fn new(first: u16) -> Reassembly {
+        Reassembly {
+            expected: first,
+            active: false,
+            msg_type: 0,
+            length: 0,
+            buf: [0u8; 4 + MESSAGE_MOST],
+            have: [0u64; BITS],
+            received: 0,
+        }
+    }
+
+    /// Takes one fragment, read by `read_fragment`, whose bytes are `bytes`.
+    pub fn take(&mut self, h: &FragmentHeader, bytes: &[u8]) -> Took {
+        if h.message_seq < self.expected {
+            return Took::Old;
+        }
+        if h.message_seq > self.expected {
+            return Took::Future;
+        }
+        if h.length > MESSAGE_MOST || h.offset > h.length || h.fragment_length > h.length - h.offset
+            || bytes.len() != h.fragment_length
+        {
+            return Took::Malformed;
+        }
+        if !self.active {
+            self.active = true;
+            self.msg_type = h.msg_type;
+            self.length = h.length;
+            self.received = 0;
+            self.have = [0u64; BITS];
+            let l = (h.length as u32).to_be_bytes();
+            self.buf[0] = h.msg_type;
+            self.buf[1] = l[1];
+            self.buf[2] = l[2];
+            self.buf[3] = l[3];
+        } else if h.msg_type != self.msg_type || h.length != self.length {
+            return Took::Malformed;
+        }
+        for i in 0..bytes.len() {
+            let p = h.offset + i;
+            if p < MESSAGE_MOST {
+                let word = p / 64;
+                let bit = 1u64 << (p % 64) as u64;
+                if self.have[word] & bit != 0 {
+                    if self.buf[4 + p] != bytes[i] {
+                        return Took::Malformed;
+                    }
+                } else {
+                    self.buf[4 + p] = bytes[i];
+                    self.have[word] |= bit;
+                    self.received = self.received.wrapping_add(1);
+                }
+            }
+        }
+        if self.received >= self.length { Took::Complete } else { Took::Partial }
+    }
+
+    /// The whole message, TLS-style, once `take` said Complete.
+    pub fn message(&self) -> &[u8] {
+        if self.active && self.received >= self.length && self.length <= MESSAGE_MOST {
+            &self.buf[..4 + self.length]
+        } else {
+            &self.buf[..0]
+        }
+    }
+
+    /// Moves on to the next message.
+    pub fn advance(&mut self) {
+        self.active = false;
+        self.received = 0;
+        self.length = 0;
+        if self.expected < 0xffff {
+            self.expected += 1;
+        }
+    }
+}
+
+// ---- ACKs (section 7).
+
+fn comes_before(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// Notes a record that came among the first `count` of `list`, for an ACK, and says how many there are now. An ACK names
+/// records in increasing order, however they came, and each once. When the list is full, its lowest makes room.
+pub fn note_record(list: &mut [(u64, u64)], count: usize, epoch: u64, seq: u64) -> usize
+    ensures { result ≤ length list.new }
+    ensures same_length { length list.new ≡ length list.old }
+{
+    let mut n = if count > list.len() { list.len() } else { count };
+    let new = (epoch, seq);
+    for i in 0..n {
+        if list[i].0 == epoch && list[i].1 == seq {
+            return n;
+        }
+    }
+    if n == list.len() {
+        if n == 0 || comes_before(new, list[0]) {
+            return n;
+        }
+        for i in 1..n {
+            list[i - 1] = list[i];
+        }
+        n -= 1;
+    }
+    let mut at = n;
+    'places: while at > 0 {
+        if !comes_before(new, list[at - 1]) {
+            break 'places;
+        }
+        list[at] = list[at - 1];
+        at -= 1;
+    }
+    list[at] = new;
+    n + 1
+}
+
+/// Writes an ACK's content: a 16-bit length, then (epoch, sequence number) as two 64-bit numbers each.
+pub fn write_ack(out: &mut [u8], at: usize, records: &[(u64, u64)]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    if records.len() > 4095 {
+        return None;
+    }
+    let body = records.len() * 16;
+    let end = at.checked_add(2)?.checked_add(body)?;
+    if end > out.len() {
+        return None;
+    }
+    let l = (body as u16).to_be_bytes();
+    out[at] = l[0];
+    out[at + 1] = l[1];
+    for k in 0..records.len() {
+        let e = records[k].0.to_be_bytes();
+        let s = records[k].1.to_be_bytes();
+        for i in 0..8 {
+            out[at + 2 + 16 * k + i] = e[i];
+            out[at + 2 + 16 * k + 8 + i] = s[i];
+        }
+    }
+    Some(end)
+}
+
+/// Reads an ACK's content into `into`: how many record numbers. `None` if malformed or too many.
+pub fn read_ack(b: &[u8], into: &mut [(u64, u64)]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length into.new | None ↦ ⊤ ] }
+{
+    if b.len() < 2 {
+        return None;
+    }
+    let len = ((b[0] as usize) << 8) | (b[1] as usize);
+    if len != b.len() - 2 || len % 16 != 0 || len / 16 > into.len() {
+        return None;
+    }
+    let n = len / 16;
+    for k in 0..n {
+        let mut e: u64 = 0;
+        let mut s: u64 = 0;
+        for i in 0..8 {
+            e = (e << 8) | (b[2 + 16 * k + i] as u64);
+            s = (s << 8) | (b[2 + 16 * k + 8 + i] as u64);
+        }
+        into[k] = (e, s);
+    }
+    Some(n)
+}
+
+// ---- Flights: which record carried what, and what is acknowledged.
+
+pub const SENT_MOST: usize = 64;
+
+/// A record sent in the current flight: its number, and the fragment it carried (which message, from where, how
+/// much).
+#[derive(Clone, Copy, Drop)]
+pub struct Sent {
+    pub epoch: u64,
+    pub seq: u64,
+    pub message: usize,
+    pub offset: usize,
+    pub len: usize,
+    pub acked: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Flight {
+    pub sent: [Sent; SENT_MOST],
+    pub count: usize,
+}
+
+impl Flight {
+    pub fn new() -> Flight {
+        Flight { sent: [Sent { epoch: 0, seq: 0, message: 0, offset: 0, len: 0, acked: false }; SENT_MOST], count: 0 }
+    }
+
+    /// Records that a record carried a fragment; false if the flight is full.
+    pub fn record(&mut self, epoch: u64, seq: u64, message: usize, offset: usize, len: usize) -> bool {
+        if self.count >= SENT_MOST {
+            return false;
+        }
+        self.sent[self.count] = Sent { epoch, seq, message, offset, len, acked: false };
+        self.count += 1;
+        true
+    }
+
+    /// Marks a record acknowledged; false if it isn't one of this flight's.
+    pub fn ack(&mut self, epoch: u64, seq: u64) -> bool {
+        let mut found = false;
+        for i in 0..SENT_MOST {
+            if i < self.count && self.sent[i].epoch == epoch && self.sent[i].seq == seq {
+                self.sent[i].acked = true;
+                found = true;
+            }
+        }
+        found
+    }
+
+    pub fn all_acked(&self) -> bool {
+        for i in 0..SENT_MOST {
+            if i < self.count && !self.sent[i].acked {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The fragments to send again: those of records not acknowledged, in order (index `k` of them).
+    pub fn unacked(&self, k: usize) -> Option<Sent> {
+        let mut seen: usize = 0;
+        for i in 0..SENT_MOST {
+            if i < self.count && !self.sent[i].acked {
+                if seen == k {
+                    return Some(self.sent[i]);
+                }
+                seen = seen.wrapping_add(1);
+            }
+        }
+        None
+    }
+
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+}
+
+// ---- Retransmission (section 5.8.2).
+
+pub const INITIAL_MS: u64 = 1000;
+pub const LONGEST_MS: u64 = 60_000;
+pub const TRIES_MOST: u32 = 7;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Fire {
+    NotYet,
+    /// Send the flight's unacknowledged fragments again, in new records.
+    Retransmit,
+    /// Too many tries: drop the connection.
+    GiveUp,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Timer {
+    pub armed: bool,
+    pub due_ms: u64,
+    pub interval_ms: u64,
+    pub tries: u32,
+}
+
+impl Timer {
+    pub fn new() -> Timer {
+        Timer { armed: false, due_ms: 0, interval_ms: INITIAL_MS, tries: 0 }
+    }
+
+    /// Starts the timer for a flight just sent.
+    pub fn arm(&mut self, now_ms: u64) {
+        self.armed = true;
+        self.due_ms = now_ms.saturating_add(self.interval_ms);
+    }
+
+    /// The flight was acknowledged (or answered): stop, and start the next flight's timer afresh.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        self.interval_ms = INITIAL_MS;
+        self.tries = 0;
+    }
+
+    /// What the time `now_ms` means: nothing yet, a retransmission (and the timer backs off), or giving up.
+    pub fn fire(&mut self, now_ms: u64) -> Fire {
+        if !self.armed || now_ms < self.due_ms {
+            return Fire::NotYet;
+        }
+        if self.tries >= TRIES_MOST {
+            self.armed = false;
+            return Fire::GiveUp;
+        }
+        self.tries += 1;
+        self.interval_ms = if self.interval_ms >= LONGEST_MS / 2 { LONGEST_MS } else { self.interval_ms * 2 };
+        self.due_ms = now_ms.saturating_add(self.interval_ms);
+        Fire::Retransmit
+    }
+}
+
+// ---- The stateless cookie (sections 5.1 and 5.3).
+
+/// A cookie: the first ClientHello's hash, a byte of flags (what the HelloRetryRequest asked for, so the server can
+/// write it again for the transcript), the time it was made (seconds), and an HMAC over the client's address and
+/// all of those.
+pub const COOKIE: usize = LEN + 1 + 8 + LEN;
+pub const PEER_MOST: usize = 64;
+
+fn cookie_mac(key: &[u8; LEN], peer: &[u8], hash: &[u8; LEN], flags: u8, time: [u8; 8]) -> [u8; LEN] {
+    let label = b"rattle dtls cookie";
+    let mut m = [0u8; 18 + 1 + PEER_MOST + LEN + 1 + 8];
+    for i in 0..18 {
+        m[i] = label[i];
+    }
+    let p = if peer.len() > PEER_MOST { PEER_MOST } else { peer.len() };
+    m[18] = p as u8;
+    for i in 0..p {
+        m[19 + i] = peer[i];
+    }
+    for i in 0..LEN {
+        m[19 + p + i] = hash[i];
+    }
+    m[19 + p + LEN] = flags;
+    for i in 0..8 {
+        m[20 + p + LEN + i] = time[i];
+    }
+    hmac(key, &m[..20 + p + LEN + 8])
+}
+
+/// A cookie for a client at `peer` (its address and port, as bytes) whose first ClientHello hashed to `hash`.
+pub fn make_cookie(key: &[u8; LEN], peer: &[u8], hash: &[u8; LEN], flags: u8, now_s: u64) -> [u8; COOKIE] {
+    let time = now_s.to_be_bytes();
+    let mac = cookie_mac(key, peer, hash, flags, time);
+    let mut c = [0u8; COOKIE];
+    for i in 0..LEN {
+        c[i] = hash[i];
+        c[LEN + 9 + i] = mac[i];
+    }
+    c[LEN] = flags;
+    for i in 0..8 {
+        c[LEN + 1 + i] = time[i];
+    }
+    c
+}
+
+/// The first ClientHello's hash and the flags, if `cookie` is this server's for `peer` and at most `lifetime_s` old.
+pub fn check_cookie(key: &[u8; LEN], peer: &[u8], cookie: &[u8], now_s: u64, lifetime_s: u64) -> Option<([u8; LEN], u8)> {
+    if cookie.len() != COOKIE || peer.len() > PEER_MOST {
+        return None;
+    }
+    let mut hash = [0u8; LEN];
+    let mut mac = [0u8; LEN];
+    let mut time = [0u8; 8];
+    for i in 0..LEN {
+        hash[i] = cookie[i];
+        mac[i] = cookie[LEN + 9 + i];
+    }
+    let flags = cookie[LEN];
+    let mut made: u64 = 0;
+    for i in 0..8 {
+        time[i] = cookie[LEN + 1 + i];
+        made = (made << 8) | (cookie[LEN + 1 + i] as u64);
+    }
+    if !same(&mac, &cookie_mac(key, peer, &hash, flags, time)) {
+        return None;
+    }
+    if made > now_s || now_s - made > lifetime_s {
+        return None;
+    }
+    Some((hash, flags))
+}
