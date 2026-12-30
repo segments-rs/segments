@@ -1,0 +1,642 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! PKCS#12 files (RFC 7292), which are also called PFX and end in `.p12` or `.pfx`: private keys and their certificates,
+//! under one password.
+//!
+//! ```
+//! let mut left = pbes::ROUNDS;
+//! let contents = pkcs12::read(file, Some("password"), &mut left)?;
+//! for key in &contents.keys { .. }
+//! ```
+//!
+//! `read` takes files with a MAC of the older kind, over SHA-1, SHA-2, SHA-3, GOST 34.311 or Kupyna-256, and with PBMAC1
+//! (RFC 9579); the crate `pbes` lists the ways of encryption. Files in BER are fine too: Windows and Java write them.
+//!
+//! **A file without a MAC is refused,** since nobody could tell whether its key was exchanged. So is one that is signed
+//! instead, which no common program writes.
+//!
+//! **A wrong password isn't the same as a damaged file.** When the MAC is wrong but the password still opens a key, or
+//! when the parts that nobody encrypted make no sense, the answer is `Damaged`; otherwise it is `WrongPassword`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub use contents::{Contents, Item, Part, Protection};
+pub use pbes::Way;
+
+use der::Tag;
+use hashes::{Hash, Hmac};
+use pbes::{Derivation, Scheme};
+use pbkdf::Purpose;
+use refusals::{one, only, Id, Refusal};
+
+const DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01";
+const ENCRYPTED_DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x06";
+const PBMAC1: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x05\x0e";
+const SHROUDED_KEY: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01\x02";
+const CERTIFICATE: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01\x03";
+const BAGS: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01";
+const X509: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x16\x01";
+const FRIENDLY_NAME: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x14";
+const LOCAL_KEY_ID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x15";
+const SHA256: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x01";
+const GOST34311: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x02\x01";
+const KUPYNA256: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x02\x02\x01";
+
+const BMP_STRING: Tag = Tag { class: der::Class::Universal, constructed: false, number: 30 };
+
+/// How deep bags may be inside each other. Real files have no such bags at all.
+const DEPTH: usize = 4;
+
+/// The DER form of an element in BER, which has to be all of `b`.
+fn to_der(b: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    match ber::to_der(b, &mut out) {
+        Ok(used) => if used == b.len() { Ok(out) } else { Err(Refusal::Malformed) },
+        Err(why) => Err(match why {
+            ber::Refusal::Malformed => Refusal::Malformed,
+            ber::Refusal::TooDeep => Refusal::TooLarge,
+            ber::Refusal::NoMemory => Refusal::NoMemory,
+        }),
+    }
+}
+
+/// The hash that a MAC names.
+fn hash_named(id: &[u8]) -> Option<Hash> {
+    if id == b"\x2b\x0e\x03\x02\x1a" {
+        return Some(Hash::Sha1);
+    }
+    let (last, before) = id.split_last()?;
+    if before != &SHA256[..8] {
+        return None;
+    }
+    match *last {
+        1 => Some(Hash::Sha256),
+        2 => Some(Hash::Sha384),
+        3 => Some(Hash::Sha512),
+        4 => Some(Hash::Sha224),
+        6 => Some(Hash::Sha512_256),
+        7 => Some(Hash::Sha3_224),
+        8 => Some(Hash::Sha3_256),
+        9 => Some(Hash::Sha3_384),
+        10 => Some(Hash::Sha3_512),
+        _ => None,
+    }
+}
+
+/// One of Ukraine's two hashes. Their digests both have 32 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Own {
+    Gost34311,
+    Kupyna,
+}
+
+impl Own {
+    fn digest(self, data: &[u8]) -> [u8; 32] {
+        match self {
+            Own::Gost34311 => gost34311::digest(data),
+            Own::Kupyna => kupyna::kupyna256(data),
+        }
+    }
+
+    /// The key for the MAC in PKCS#12's older way (RFC 7292, appendix B.2). It is as long as one digest, so nothing has
+    /// to be added to the blocks for a second one.
+    fn key(self, password: &[u8], salt: &[u8], rounds: u32) -> Option<[u8; 32]> {
+        let block = match self {
+            Own::Gost34311 => 32usize,
+            Own::Kupyna => 64,
+        };
+        let mut input = Vec::new();
+        if !(der::append(&mut input, &[3u8; 64][..block]) && repeat(salt, block, &mut input) && repeat(password, block, &mut input)) {
+            return None;
+        }
+        let mut a = self.digest(&input);
+        for _ in 1..rounds {
+            a = self.digest(&a);
+        }
+        Some(a)
+    }
+
+    /// The MAC itself: HMAC with the older hash, and Kupyna's own.
+    fn mac(self, key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+        match self {
+            Own::Gost34311 => gost34311::hmac(key, data),
+            Own::Kupyna => kupyna::kmac256(key, data),
+        }
+    }
+}
+
+/// Adds `data`, repeated to whole blocks. None at all stays nothing.
+fn repeat(data: &[u8], block: usize, out: &mut Vec<u8>) -> bool
+    requires { 0 < block }
+{
+    let len = data.len();
+    if len == 0 {
+        return true;
+    }
+    for i in 0..((len - 1) / block + 1).saturating_mul(block) {
+        if !der::append(out, &[data[i % len]]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the MAC that `mac` describes, the contents of a MacData, is right for `content` with this password.
+fn is_right(mac: &[u8], content: &[u8], password: Option<&str>, left: &mut u64) -> Result<bool, Refusal> {
+    let (info, rest) = one(mac, der::SEQUENCE)?;
+    let (algorithm, after) = one(info, der::SEQUENCE)?;
+    let digest = only(after, der::OCTET_STRING)?;
+    let (salt, rest) = one(rest, der::OCTET_STRING)?;
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    if id == PBMAC1 {
+        return pbes::is_mac(parameters, password, left, content, digest);
+    }
+    let rounds = if rest.is_empty() { 1u32 } else { pbes::count(only(rest, der::INTEGER)?)? };
+    let own = if id == GOST34311 {
+        Some(Own::Gost34311)
+    } else if id == KUPYNA256 {
+        Some(Own::Kupyna)
+    } else {
+        None
+    };
+    let hash = hash_named(id);
+    if own.is_none() && hash.is_none() {
+        return Err(Refusal::Unsupported(Id::new(id)));
+    }
+    let (text, len) = pbes::wide(password)?;
+    pbes::spend(rounds, 1, left)?;
+    if let Some(h) = hash {
+        let mut key = [0u8; hashes::MOST];
+        let key = &mut key[..h.size()];
+        let _ = pbkdf::pkcs12(h, Purpose::Mac, &text[..len], salt, rounds, key);
+        let mut m = Hmac::new(h, key);
+        m.update(content);
+        return Ok(hashes::same(m.finish().bytes(), digest));
+    }
+    if let Some(h) = own {
+        let Some(key) = h.key(&text[..len], salt, rounds) else { return Err(Refusal::NoMemory) };
+        return Ok(hashes::same(&h.mac(&key, content), digest));
+    }
+    Ok(false)
+}
+
+/// How the MAC that `mac` describes protects the file.
+fn mac_protection(mac: &[u8]) -> Result<Protection, Refusal> {
+    let (info, rest) = one(mac, der::SEQUENCE)?;
+    let (algorithm, _) = one(info, der::SEQUENCE)?;
+    let (_, rest) = one(rest, der::OCTET_STRING)?;
+    let (id, parameters) = one(algorithm, der::OBJECT_IDENTIFIER)?;
+    if id == PBMAC1 {
+        let (derivation, scheme, rounds) = pbes::mac_scheme(parameters)?;
+        return Ok(Protection { part: Part::Whole, derivation: derivation.name(), rounds, algorithm: scheme.mac_name(), is_broken: false });
+    }
+    let rounds = if rest.is_empty() { 1u32 } else { pbes::count(only(rest, der::INTEGER)?)? };
+    // The names are the ones that PBKDF2 has for the same MACs.
+    let scheme = if id == GOST34311 {
+        Derivation::Gost34311
+    } else if id == KUPYNA256 {
+        Derivation::Kupyna
+    } else {
+        match hash_named(id) {
+            Some(hash) => Derivation::Pbkdf2(hash),
+            None => return Err(Refusal::Unsupported(Id::new(id))),
+        }
+    };
+    Ok(Protection { part: Part::Whole, derivation: b"PKCS#12's old derivation", rounds, algorithm: scheme.mac_name(), is_broken: false })
+}
+
+/// Reads a file's contents bag by bag.
+#[derive(Drop)]
+struct Walk<'p> {
+    password: Option<&'p str>,
+    contents: Contents,
+    /// How many encrypted things the password has opened.
+    opened: usize,
+    /// Whether to go on after something that can't be read: then only `opened` and `broken` are of interest.
+    lenient: bool,
+    /// Whether something was malformed that no password changes.
+    broken: bool,
+    /// If only the ways of encryption are of interest: those found so far. Then nothing is decrypted.
+    looked: Option<Vec<Protection>>,
+}
+
+impl<'p> Walk<'p> {
+    /// The result of one part, or success if the walk goes on anyway.
+    fn pass(&mut self, result: Result<(), Refusal>) -> Result<(), Refusal> {
+        if !self.lenient {
+            return result;
+        }
+        if result == Err(Refusal::Malformed) {
+            self.broken = true;
+        }
+        Ok(())
+    }
+
+    /// Counts a part that the password has opened, if that shows that the whole password is right.
+    fn count(&mut self, scheme: &Scheme) {
+        if !scheme.cuts(self.password) {
+            self.opened = self.opened.saturating_add(1);
+        }
+    }
+
+    /// Notes how a part is encrypted, if that is all there is to do. Otherwise it is to be decrypted.
+    fn notes(&mut self, part: Part, scheme: &Scheme) -> Result<bool, Refusal> {
+        match &mut self.looked {
+            Some(list) => {
+                let one = Protection { part, derivation: scheme.derivation().name(), rounds: scheme.rounds(), algorithm: scheme.cipher_name(), is_broken: scheme.is_broken() };
+                contents::add_protection(list, one)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// All of the file's content (AuthenticatedSafe).
+    fn all(&mut self, content: &[u8], left: &mut u64) -> Result<(), Refusal> {
+        let whole = to_der(content)?;
+        let mut rest = only(&whole, der::SEQUENCE)?;
+        for _ in 0..contents::MOST {
+            if rest.is_empty() {
+                return Ok(());
+            }
+            let (info, after) = one(rest, der::SEQUENCE)?;
+            let done = self.part(info, left);
+            self.pass(done)?;
+            rest = after;
+        }
+        Err(Refusal::TooLarge)
+    }
+
+    /// One part of it (ContentInfo), encrypted or not.
+    fn part(&mut self, info: &[u8], left: &mut u64) -> Result<(), Refusal> {
+        let (id, value) = one(info, der::OBJECT_IDENTIFIER)?;
+        let value = only(value, der::context(0, true))?;
+        if id == DATA {
+            let plain = to_der(only(value, der::OCTET_STRING)?)?;
+            return self.bags(only(&plain, der::SEQUENCE)?, left, DEPTH);
+        }
+        if id != ENCRYPTED_DATA {
+            return Err(Refusal::Unsupported(Id::new(id)));
+        }
+        let (_, rest) = one(only(value, der::SEQUENCE)?, der::INTEGER)?;
+        // Attributes that nobody encrypted may follow.
+        let (inside, _) = one(rest, der::SEQUENCE)?;
+        let (kind, rest) = one(inside, der::OBJECT_IDENTIFIER)?;
+        let (algorithm, rest) = one(rest, der::SEQUENCE)?;
+        if kind != DATA {
+            return Err(Refusal::Unsupported(Id::new(kind)));
+        }
+        let scheme = pbes::read(algorithm)?;
+        if self.notes(Part::Certificates, &scheme)? {
+            return Ok(());
+        }
+        let mut data = joined(rest)?;
+        let len = match scheme.open(self.password, left, &mut data) {
+            Ok(len) => len,
+            Err(why) => return Err(of_a_part(why)),
+        };
+        data.truncate(len);
+        // What comes out isn't bags if the password is wrong, even where the padding fits.
+        let Ok(plain) = to_der(&data) else { return Err(Refusal::KeyPassword) };
+        let Ok(bags) = only(&plain, der::SEQUENCE) else { return Err(Refusal::KeyPassword) };
+        self.count(&scheme);
+        self.bags(bags, left, DEPTH)
+    }
+
+    /// The bags in `bags`, one after another (SafeContents).
+    fn bags(&mut self, bags: &[u8], left: &mut u64, depth: usize) -> Result<(), Refusal> {
+        let mut rest = bags;
+        for _ in 0..contents::MOST {
+            if rest.is_empty() {
+                return Ok(());
+            }
+            let (bag, after) = one(rest, der::SEQUENCE)?;
+            let done = self.bag(bag, left, depth);
+            self.pass(done)?;
+            rest = after;
+        }
+        Err(Refusal::TooLarge)
+    }
+
+    /// One bag (SafeBag).
+    fn bag(&mut self, bag: &[u8], left: &mut u64, depth: usize) -> Result<(), Refusal> {
+        let (id, rest) = one(bag, der::OBJECT_IDENTIFIER)?;
+        let (value, rest) = one(rest, der::context(0, true))?;
+        let attributes = if rest.is_empty() { rest } else { only(rest, der::SET)? };
+        let kind = match id.split_last() {
+            Some((last, before)) => if before == BAGS { *last } else { 0 },
+            None => 0,
+        };
+        let mut name = Vec::new();
+        if let Some(values) = pkcs8::attribute(attributes, FRIENDLY_NAME) {
+            if !contents::to_utf8(only(values, BMP_STRING)?, &mut name) {
+                return Err(Refusal::NoMemory);
+            }
+        }
+        let mut own_id: &[u8] = &[];
+        if let Some(values) = pkcs8::attribute(attributes, LOCAL_KEY_ID) {
+            own_id = only(values, der::OCTET_STRING)?;
+        }
+        match kind {
+            1 => {
+                pkcs8::read(value)?;
+                if let Some(list) = &mut self.looked {
+                    return contents::add_protection(list, Protection::no_cipher());
+                }
+                self.contents.add_key(value, &name, own_id)
+            }
+            2 => {
+                let sealed = pkcs8::read_encrypted(value)?;
+                if self.notes(Part::Key, &sealed.scheme)? {
+                    return Ok(());
+                }
+                let key = match sealed.open(self.password, left) {
+                    Ok(key) => key,
+                    Err(why) => return Err(of_a_part(why)),
+                };
+                self.count(&sealed.scheme);
+                self.contents.add_key(&key, &name, own_id)
+            }
+            3 => {
+                let (kind, rest) = one(only(value, der::SEQUENCE)?, der::OBJECT_IDENTIFIER)?;
+                if kind != X509 {
+                    self.contents.others = self.contents.others.saturating_add(1);
+                    return Ok(());
+                }
+                self.contents.add_certificate(only(only(rest, der::context(0, true))?, der::OCTET_STRING)?, &name, own_id)
+            }
+            6 => {
+                if depth == 0 {
+                    return Err(Refusal::TooLarge);
+                }
+                self.bags(only(value, der::SEQUENCE)?, left, depth - 1)
+            }
+            _ => {
+                self.contents.others = self.contents.others.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Why a part doesn't open. If the MAC was right, the password is the file's, and the part is as it was written. So the part
+/// has another password. If the MAC was wrong, nobody looks at the reason.
+fn of_a_part(why: Refusal) -> Refusal {
+    match why {
+        Refusal::WrongPassword => Refusal::KeyPassword,
+        other => other,
+    }
+}
+
+/// The encrypted bytes of an EncryptedContentInfo: a string with the tag [0], whole or in parts.
+fn joined(b: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    if let Some((data, rest)) = der::expect(b, der::context(0, false)) {
+        if !rest.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        return if der::append(&mut out, data) { Ok(out) } else { Err(Refusal::NoMemory) };
+    }
+    let mut rest = only(b, der::context(0, true))?;
+    for _ in 0..b.len() {
+        if rest.is_empty() {
+            break;
+        }
+        let (part, after) = one(rest, der::OCTET_STRING)?;
+        if !der::append(&mut out, part) {
+            return Err(Refusal::NoMemory);
+        }
+        rest = after;
+    }
+    Ok(out)
+}
+
+/// The content of a file that is DER, and its MacData.
+fn outside<'a>(whole: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Refusal> {
+    let (version, rest) = one(only(whole, der::SEQUENCE)?, der::INTEGER)?;
+    let (info, rest) = one(rest, der::SEQUENCE)?;
+    let (id, value) = one(info, der::OBJECT_IDENTIFIER)?;
+    if der::small(version) != Some(3) {
+        return Err(Refusal::Malformed);
+    }
+    if id != DATA {
+        return Err(Refusal::Unsupported(Id::new(id)));
+    }
+    let content = only(only(value, der::context(0, true))?, der::OCTET_STRING)?;
+    if rest.is_empty() {
+        return Err(Refusal::NoMac);
+    }
+    Ok((content, only(rest, der::SEQUENCE)?))
+}
+
+/// How a file is protected, as far as that shows without its password: a key inside an encrypted part doesn't.
+pub fn protections(file: &[u8]) -> Result<Vec<Protection>, Refusal> {
+    let whole = to_der(file)?;
+    let (content, mac) = outside(&whole)?;
+    let mut list = Vec::new();
+    contents::add_protection(&mut list, mac_protection(mac)?)?;
+    let mut left = 0;
+    let mut walk = Walk { password: None, contents: Contents::new(), opened: 0, lenient: false, broken: false, looked: Some(list) };
+    walk.all(content, &mut left)?;
+    match walk.looked {
+        Some(list) => Ok(list),
+        None => Err(Refusal::NoMemory),
+    }
+}
+
+/// Everything in a PKCS#12 file. The rounds of all its parts come from the budget `left`; `pbes::ROUNDS` is a good one.
+///
+/// Without a password, `None`, only a file that has none is read; a file whose password is empty is read with either.
+///
+/// If the check fails but the password opens a part, the file was changed, and the reason is `Damaged`. OpenSSL can also make
+/// files whose check has another password than the keys (`-twopass`). They look the same, and get the same reason.
+pub fn read(file: &[u8], password: Option<&str>, left: &mut u64) -> Result<Contents, Refusal> {
+    let whole = to_der(file)?;
+    let (content, mac) = outside(&whole)?;
+    let mut password = password;
+    let mut right = is_right(mac, content, password, left)?;
+    if !right && password.unwrap_or("").is_empty() {
+        // Programs disagree about what an empty password is.
+        let other = if password.is_none() { Some("") } else { None };
+        right = is_right(mac, content, other, left)?;
+        if !right && password.is_none() {
+            return Err(Refusal::NeedsPassword);
+        }
+        if right {
+            password = other;
+        }
+    }
+    let mut walk = Walk { password, contents: Contents::new(), opened: 0, lenient: !right, broken: false, looked: None };
+    let done = walk.all(content, left);
+    if !right {
+        let broken = walk.broken || done == Err(Refusal::Malformed);
+        return Err(if walk.opened > 0 || broken { Refusal::Damaged } else { Refusal::WrongPassword });
+    }
+    done?;
+    Ok(walk.contents)
+}
+
+/// 64 bytes that nobody can guess without `random`, others for each `n`.
+fn fresh(random: &[u8; pbes::RANDOM], n: u32) -> [u8; pbes::RANDOM] {
+    let mut h = Hmac::new(Hash::Sha512, random);
+    h.update(b"rattle_web pkcs12");
+    h.update(&n.to_be_bytes());
+    first(h.finish().bytes())
+}
+
+/// The first N bytes of a digest, which has no fewer.
+fn first<const N: usize>(digest: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        if i < digest.len() {
+            out[i] = digest[i];
+        }
+    }
+    out
+}
+
+/// An attribute with one value, which `write` adds.
+fn write_attribute(id: &[u8], tag: Tag, value: &[u8], out: &mut Vec<u8>) -> bool {
+    let whole = out.len();
+    if !der::write(out, der::OBJECT_IDENTIFIER, id) {
+        return false;
+    }
+    let values = out.len();
+    der::write(out, tag, value) && der::enclose(out, values, der::SET) && der::enclose(out, whole, der::SEQUENCE)
+}
+
+/// The attributes of a bag, or nothing if it has neither a name nor an identifier.
+fn write_attributes(item: &Item, out: &mut Vec<u8>) -> bool {
+    let mut name = Vec::new();
+    let mut id = Vec::new();
+    if !item.name.is_empty() {
+        if let Ok(text) = core::str::from_utf8(&item.name) {
+            if let Ok((wide, len)) = pbes::wide(Some(text)) {
+                // Without the two zeros at its end.
+                if len >= 2 && !write_attribute(FRIENDLY_NAME, BMP_STRING, &wide[..len - 2], &mut name) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !item.id.is_empty() && !write_attribute(LOCAL_KEY_ID, der::OCTET_STRING, &item.id, &mut id) {
+        return false;
+    }
+    if name.is_empty() && id.is_empty() {
+        return true;
+    }
+    // DER sorts a SET's elements by their bytes.
+    let whole = out.len();
+    let done = if is_before(&name, &id) {
+        der::append(out, &name) && der::append(out, &id)
+    } else {
+        der::append(out, &id) && der::append(out, &name)
+    };
+    done && der::enclose(out, whole, der::SET)
+}
+
+fn is_before(a: &[u8], b: &[u8]) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    true
+}
+
+/// A bag with a certificate.
+fn write_certificate(item: &Item, out: &mut Vec<u8>) -> bool {
+    let whole = out.len();
+    if !der::write(out, der::OBJECT_IDENTIFIER, CERTIFICATE) {
+        return false;
+    }
+    let value = out.len();
+    if !der::write(out, der::OBJECT_IDENTIFIER, X509) {
+        return false;
+    }
+    let certificate = out.len();
+    der::write(out, der::OCTET_STRING, &item.der) && der::enclose(out, certificate, der::context(0, true)) && der::enclose(out, value, der::SEQUENCE)
+        && der::enclose(out, value, der::context(0, true)) && write_attributes(item, out) && der::enclose(out, whole, der::SEQUENCE)
+}
+
+/// Turns success and failure for lack of memory into a result.
+fn enough(done: bool) -> Result<(), Refusal> {
+    if done { Ok(()) } else { Err(Refusal::NoMemory) }
+}
+
+/// Adds a PKCS#12 file with these keys and certificates to `out`. All of it is encrypted, the certificates too, since
+/// people's names and numbers are in them.
+///
+/// `random` is new random bytes from the system. With 600,000 rounds or more, guessing a password is slow; a file with
+/// `Way::Ukraine` usually has 10,000. A key and its certificate should have the same `id`, or programs don't know that
+/// they belong together.
+pub fn write(way: Way, password: &str, rounds: u32, random: &[u8; pbes::RANDOM], contents: &Contents, out: &mut Vec<u8>) -> Result<(), Refusal> {
+    if rounds == 0 {
+        return Err(Refusal::Malformed);
+    }
+    let whole = out.len();
+    enough(der::write_small(out, 3))?;
+    let info = out.len();
+    enough(der::write(out, der::OBJECT_IDENTIFIER, DATA))?;
+    let content = out.len();
+    if !contents.certificates.is_empty() {
+        let mut bags = Vec::new();
+        for item in &contents.certificates {
+            enough(write_certificate(item, &mut bags))?;
+        }
+        enough(der::enclose(&mut bags, 0, der::SEQUENCE))?;
+        let part = out.len();
+        enough(der::write(out, der::OBJECT_IDENTIFIER, ENCRYPTED_DATA))?;
+        let value = out.len();
+        enough(der::write_small(out, 0))?;
+        let inside = out.len();
+        enough(der::write(out, der::OBJECT_IDENTIFIER, DATA))?;
+        pbes::seal(way, password, rounds, &fresh(random, 1), der::context(0, false), &bags, out)?;
+        enough(der::enclose(out, inside, der::SEQUENCE) && der::enclose(out, value, der::SEQUENCE) && der::enclose(out, value, der::context(0, true))
+            && der::enclose(out, part, der::SEQUENCE))?;
+    }
+    let part = out.len();
+    enough(der::write(out, der::OBJECT_IDENTIFIER, DATA))?;
+    let bags = out.len();
+    let mut n = 1u32;
+    for item in &contents.keys {
+        n = n.wrapping_add(1);
+        let bag = out.len();
+        enough(der::write(out, der::OBJECT_IDENTIFIER, SHROUDED_KEY))?;
+        let value = out.len();
+        pkcs8::seal(way, password, rounds, &fresh(random, n), &item.der, out)?;
+        enough(der::enclose(out, value, der::context(0, true)) && write_attributes(item, out) && der::enclose(out, bag, der::SEQUENCE))?;
+    }
+    enough(der::enclose(out, bags, der::SEQUENCE) && der::enclose(out, bags, der::OCTET_STRING) && der::enclose(out, bags, der::context(0, true))
+        && der::enclose(out, part, der::SEQUENCE) && der::enclose(out, content, der::SEQUENCE))?;
+    // The MAC is over everything so far, from here on.
+    let salt = fresh(random, 0);
+    let (text, len) = pbes::wide(Some(password))?;
+    let covered = out.get(content..).unwrap_or(b"");
+    let (id, mac): (&[u8], [u8; 32]) = match way {
+        Way::Aes => {
+            let mut key = [0u8; 32];
+            let _ = pbkdf::pkcs12(Hash::Sha256, Purpose::Mac, &text[..len], &salt[..16], rounds, &mut key);
+            let mut h = Hmac::new(Hash::Sha256, &key);
+            h.update(covered);
+            (SHA256, first(h.finish().bytes()))
+        }
+        Way::Ukraine => {
+            let Some(key) = Own::Kupyna.key(&text[..len], &salt[..16], rounds) else { return Err(Refusal::NoMemory) };
+            (KUPYNA256, Own::Kupyna.mac(&key, covered))
+        }
+    };
+    enough(der::enclose(out, content, der::OCTET_STRING) && der::enclose(out, content, der::context(0, true)) && der::enclose(out, info, der::SEQUENCE))?;
+    let data = out.len();
+    enough(der::write(out, der::OBJECT_IDENTIFIER, id) && der::write(out, der::NULL, b"") && der::enclose(out, data, der::SEQUENCE)
+        && der::write(out, der::OCTET_STRING, &mac) && der::enclose(out, data, der::SEQUENCE) && der::write(out, der::OCTET_STRING, &salt[..16])
+        && der::write_small(out, rounds as u64) && der::enclose(out, data, der::SEQUENCE) && der::enclose(out, whole, der::SEQUENCE))
+}
