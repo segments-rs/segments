@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What is asked of a primary, over TCP: the serial number, and the whole zone. With a key, every question is signed, and nothing
+//! counts before the signature that covers it was checked.
+
+use dnsclient::{ask_tcp, hang_up, now_ms, now_seconds, read_message, reason_text, Ask, MESSAGE_MOST, QUERY_MOST};
+use dnswire::{Query, Took, Xfr, NAME_MOST};
+use std::os::linux as sys;
+use tsig::{Checker, Key};
+use zone::Zone;
+use zonecopy::Soa;
+
+use crate::{store, Primary};
+
+const TYPE_SOA: u16 = 6;
+const TYPE_AXFR: u16 = 252;
+/// How many seconds a primary may take over each part of an answer, and over a whole transfer.
+const PATIENCE: u64 = 10;
+const TRANSFER_PATIENCE: u64 = 3600;
+/// The most bytes that a transfer may have, and that the zone may take in memory: as much as authd takes for one.
+const TRANSFER_MOST: usize = 1 << 28;
+const ZONE_MOST: usize = 1 << 30;
+
+const NO_MEMORY: &[u8] = b"not enough memory";
+
+/// A question, ready to send, and what checks its answers.
+#[derive(Clone, Copy, Drop)]
+struct Asked {
+    wire: [u8; QUERY_MOST],
+    len: usize,
+    checker: Option<Checker>,
+}
+
+fn question(name: &[u8], kind: u16, key: Option<&Key>) -> Result<Asked, &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut random = [0u8; 2];
+    if sys::getrandom(&mut random, 0) != 2 {
+        return Err(b"no random bytes");
+    }
+    let q = Query {
+        id: (random[0] as u16) << 8 | random[1] as u16,
+        name,
+        kind,
+        class: dnswire::CLASS_IN,
+        recurse: false,
+        authentic: false,
+        checking_disabled: false,
+        edns: None,
+        have: None,
+    };
+    let mut asked = Asked { wire: [0u8; QUERY_MOST], len: 0, checker: None };
+    let Some(len) = dnswire::query(&mut asked.wire, &q) else { return Err(b"no question can be made of its name") };
+    asked.len = len;
+    if let Some(key) = key {
+        let Some(signed) = tsig::sign(key, &mut asked.wire, len, now_seconds()) else { return Err(b"the question can't be signed") };
+        asked.len = signed.len;
+        asked.checker = Some(signed.checker);
+    }
+    Ok(asked)
+}
+
+/// The primary's SOA record.
+pub fn serial(name: &[u8], from: &Primary, key: Option<&Key>) -> Result<Soa, &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut asked = question(name, TYPE_SOA, key)?;
+    let Some(wire) = asked.wire.get(..asked.len) else { return Err(NO_MEMORY) };
+    let ask = Ask { port: from.port, seconds: PATIENCE, tries: 1 };
+    let fd = match ask_tcp(&from.address, &ask, wire) {
+        Ok(fd) => fd,
+        Err(trouble) => return Err(reason_text(trouble.failure)),
+    };
+    let mut answer = [0u8; MESSAGE_MOST];
+    let got = read_message(fd, &mut answer);
+    hang_up(fd);
+    let got = match got {
+        Ok(got) => got,
+        Err(failure) => return Err(reason_text(failure)),
+    };
+    let Some(answer) = answer.get(..got) else { return Err(NO_MEMORY) };
+    if let Some(c) = &mut asked.checker {
+        if let Some(why) = c.check(answer, now_seconds()).complaint() {
+            return Err(why);
+        }
+    }
+    zonecopy::soa_in(wire, answer)
+}
+
+/// Fetches the zone, and puts it in the place of the copy in `file`, whose serial number is `ours`: its SOA record. The old copy
+/// stays if anything is wrong with the new one.
+pub fn zone(name: &[u8], file: &[u8], from: &Primary, key: Option<&Key>, ours: Option<u32>) -> Result<Soa, &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stream: Vec<u8> = Vec::new();
+    transfer(name, from, key, &mut stream)?;
+    let zone = loaded(name, stream.as_slice())?;
+    let Some(soa) = zonecopy::soa_of(&zone) else { return Err(b"it has no SOA record") };
+    if let Some(ours) = ours {
+        if !zonecopy::newer(soa.serial, ours) {
+            return Err(b"the zone that came isn't newer than the copy");
+        }
+    }
+    store::replace(name, file, &zone, soa.serial, ZONE_MOST)?;
+    Ok(soa)
+}
+
+/// The messages of a transfer, each after its length, once they are all there and all vouched for.
+fn transfer(name: &[u8], from: &Primary, key: Option<&Key>, stream: &mut Vec<u8>) -> Result<(), &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut asked = question(name, TYPE_AXFR, key)?;
+    let Some(wire) = asked.wire.get(..asked.len) else { return Err(NO_MEMORY) };
+    let ask = Ask { port: from.port, seconds: PATIENCE, tries: 1 };
+    let fd = match ask_tcp(&from.address, &ask, wire) {
+        Ok(fd) => fd,
+        Err(trouble) => return Err(reason_text(trouble.failure)),
+    };
+    let done = messages(fd, wire, &mut asked.checker, stream);
+    hang_up(fd);
+    done
+}
+
+fn messages(fd: u32, wire: &[u8], checker: &mut Option<Checker>, stream: &mut Vec<u8>) -> Result<(), &'static [u8]>
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let started = now_ms();
+    let mut xfr = Xfr::new(None);
+    let mut answer = [0u8; MESSAGE_MOST];
+    for _ in 0..TRANSFER_MOST {
+        let got = match read_message(fd, &mut answer) {
+            Ok(got) => got,
+            Err(failure) => return Err(reason_text(failure)),
+        };
+        let Some(a) = answer.get(..got) else { return Err(NO_MEMORY) };
+        if let Some(c) = checker {
+            if let Some(why) = c.check(a, now_seconds()).complaint() {
+                return Err(why);
+            }
+        }
+        let (Some(q), Some(h)) = (dnswire::header(wire), dnswire::header(a)) else { return Err(b"a message isn't well formed") };
+        if h.id != q.id {
+            return Err(b"it answered something else");
+        }
+        if h.rcode() != 0 {
+            return Err(match dnswire::rcode_name(h.rcode()) {
+                Some(name) => name,
+                None => b"it answered with an error",
+            });
+        }
+        if stream.len() > TRANSFER_MOST - MESSAGE_MOST - 2 {
+            return Err(b"the zone is too large");
+        }
+        if zonetool::append(stream, &[(got / 256 % 256) as u8, (got % 256) as u8]).is_none() || zonetool::append(stream, a).is_none() {
+            return Err(NO_MEMORY);
+        }
+        let Some(reading) = dnswire::read_through(a, Some(dnswire::CLASS_IN)) else { return Err(b"a message isn't well formed") };
+        match xfr.take(a, &reading) {
+            Took::More => {}
+            Took::Empty => return Err(b"a message without records"),
+            Took::NotSoa => return Err(b"it doesn't start with the SOA record"),
+            Took::Done => {
+                if let Some(c) = checker {
+                    if c.open() {
+                        return Err(b"its last message isn't signed");
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if now_ms().saturating_sub(started) > TRANSFER_PATIENCE * 1000 {
+            return Err(b"it took too long");
+        }
+    }
+    Err(b"the zone is too large")
+}
+
+/// The zone in a transfer's messages.
+fn loaded(name: &[u8], stream: &[u8]) -> Result<Zone, &'static [u8]> {
+    let mut origin = [0u8; NAME_MOST];
+    let Some(origin_len) = dnswire::encode_name(name, &mut origin) else { return Err(b"no zone has this name") };
+    let Some(origin) = origin.get(..origin_len) else { return Err(NO_MEMORY) };
+    let (Some(mut zone), Some(mut t)) = (Zone::new(origin, ZONE_MOST), zone::transfer::Transfer::new(stream, origin)) else { return Err(NO_MEMORY) };
+    let mut data = [0u8; MESSAGE_MOST];
+    for _ in 0..usize::MAX {
+        let r = match t.next(&mut data) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                zone.finish();
+                return Ok(zone);
+            }
+            Err(_) => return Err(b"what came isn't a whole zone: dig +save and checkzone -f transfer say why"),
+        };
+        let Some(d) = data.get(..r.data_len) else { return Err(NO_MEMORY) };
+        if zone.add(&r, d).is_err() {
+            return Err(b"the zone is too large");
+        }
+    }
+    Err(NO_MEMORY)
+}
