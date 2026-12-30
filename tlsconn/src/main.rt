@@ -1,0 +1,3214 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The HTTPS shell: one process per TLS connection.
+//!
+//! systemd accepts the connection (`Accept=yes`) and passes it as fd 0 and fd 1, with the document root as the
+//! working directory, and the private key and certificate chain as open files from fd 3 on (`OpenFile=`). An
+//! ML-DSA-87 key and its chain may come too, for a client that lists mldsa87 and not ECDSA (CNSA 2.0). A file
+//! holding one certificate that is neither key's is the pinned root of client certificates: with it, every client
+//! must present an ML-DSA-87 chain to that root (CNSA 2.0's mutual TLS). A client root needs a file of the clients to
+//! let in, lines `allow=NAME` or `allow=*`, and may have a file of revocation lists in DER (`//tls/clients`).
+//!
+//! The private keys can stay with another process, `keyholderd` (`//tls/keyholderd`). Then the first of the open files, fd 3, is a
+//! connection to it, none of the others is a key, and this process asks for the one signature that its handshake needs and closes the
+//! connection. It never has a key, and can't ask for a second signature.
+//!
+//! TLS 1.3 is the Rattle server in `//tls/server`: no foreign code takes part. The process serves its one
+//! connection, single-threaded, and exits. ALPN chooses HTTP/2 (`//http2/server`) when the client offers it,
+//! HTTP/1.1 otherwise. `main` carries a whole-program allowlist (`specs.allowed`): `read`,
+//! `write` to fd 1, fd 2 and fd 3 only, `pread64`, `openat2`, `fstat`, `close`, `getrandom`, `clock_gettime` and two
+//! socket options, and the heap's own work (mapping pages and the like, never a system call the trace sees): gRPC
+//! calls and replies live on the heap, every allocation may fail, and nothing aborts for lack of memory. It may
+//! not panic, spawn, or make any other call. And it reads only from fd 0, and an answer from fd 3: files and credentials come
+//! through `pread64`. gRPC (`//grpc`) is served over HTTP/2, and gRPC-Web (`//grpc/web`): the health service, `grpc.health.v1.Health`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::os::linux as sys;
+use http_head::{field, scan, Head, Method, Scan};
+use canonical_link::{canonical, is_page, page_links, page_of, twin_of, wants_markdown, HEAD_MOST};
+use http_range::{choose as part_asked, content_range, Answer, TEXT};
+use static_path::map;
+use host_route::{bare, check, folder, kept, leaves, respelled, sent, site, unslashed, NAME, SITES_MOST};
+use content_encoding::{choose, container_of, is_dictionary, may_vary, PAGE_VARY, TABLE, VARY};
+use http_cache::{matches, policy, policy_unchanged, tag};
+use http_date::{format, parse};
+use date_calc_format::{format as render_date, update as tick_date};
+use log_visitor::{append, append_target};
+use p256::public_key;
+use mldsa::{keygen87, PK87, SK87};
+use settings::{Next, Settings};
+use tls_clients::{is_lists, is_rules};
+use tls_keyholder::{leaf, request, signature, Kind, ANSWER_MOST, REQUEST_MOST};
+use web_settings::{line, names};
+use tls_server::{Chosen, Rules, Server, Step, OUT_MOST, PLAIN, PROTOCOL_H2, RANDOM_LEN, RECORD_MOST};
+use http2_server::{Connection, Event, INTERNAL_ERROR, REFUSED_STREAM, STREAMS_MOST};
+use hpack::{encode, Fields, LIST_FIELDS};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+ghost { from RattleDescriptions.Mode use no_effects };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const LOG: u32 = 2;
+/// A connection to the program that has the private keys, if there is one: the first of the files that the service opens.
+const KEYHOLDER: u32 = 3;
+/// How many seconds that program has for an answer.
+const SIGNING: u8 = 5;
+/// A request head has this long to arrive once its first byte has.
+const DEADLINE: u64 = 10;
+/// An idle connection waits this long for its next request. Each connection is a process, so an idle one is not
+/// free: 30 s keeps a browser's connection for the next click without holding processes for long.
+const IDLE: u64 = 30;
+const HEAD_LIMIT: usize = 16384;
+const PATH_LIMIT: usize = 1024;
+const AT_FDCWD: u32 = 4294967196;
+/// No descriptor: `openat2` refuses it, so nothing is found beneath it.
+const NO_FOLDER: u32 = 4294967295;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+/// The longest rules for other host names taken (`//http/route`).
+const RULES_MOST: usize = 1024;
+/// The longest Host or `:authority` looked at.
+const HOST_FIELD: usize = 300;
+/// The longest `Link` value: `//http/link`'s longest URL and what goes around it.
+const LINK_MOST: usize = 512;
+/// The longest Accept-Encoding looked at over HTTP/2.
+const ACCEPT_MOST: usize = 256;
+/// The longest `Location`: `https://`, a host name and a target, as `//http/route` bounds them.
+const LOCATION_MOST: usize = 1024;
+/// The longest Alt-Svc value taken.
+const ALT_MOST: usize = 128;
+
+/// The bytes before the first NUL, and the NUL, as a string for `os::linux`.
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → linux.is_string bytes.now ≡ true }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[bytes.len() - 1] != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() - 1 {
+        if bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Copies `bytes` to `out` at `at`, and gives where it ends.
+fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if at > out.len() || out.len() - at < bytes.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < bytes.len() {
+        out[at + k] = bytes[k];
+        k += 1;
+    }
+    Some(at + bytes.len())
+}
+
+/// Writes `n` in decimal to `out` at `at`.
+fn put_number(out: &mut [u8], at: usize, n: u64) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    ensures same { length out.new ≡ length out.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[19 - count] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        count += 1;
+        if rest == 0 {
+            break;
+        }
+    }
+    put(out, at, &digits[20 - count..])
+}
+
+/// The media type of a path, by its extension.
+fn media_type(path: &[u8]) -> &'static [u8]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    // The container registry at dist.segments.rs (dist/registry.sh): a manifest, by tag or by digest, has no
+    // extension to tell its type by, and Docker refuses one served as application/octet-stream.
+    let manifests = b"v2/rattle/manifests/".as_slice();
+    if path.len() > manifests.len() && &path[..manifests.len()] == manifests {
+        return b"application/vnd.oci.image.manifest.v1+json";
+    }
+    let mut dot = path.len();
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if path[i] == b'/' {
+            break;
+        }
+        if path[i] == b'.' {
+            dot = i;
+            break;
+        }
+    }
+    if dot == path.len() {
+        return b"application/octet-stream";
+    }
+    let ext = &path[dot + 1..];
+    if ext == b"html".as_slice() || ext == b"htm".as_slice() {
+        b"text/html; charset=utf-8"
+    } else if ext == b"css".as_slice() {
+        b"text/css; charset=utf-8"
+    } else if ext == b"js".as_slice() || ext == b"mjs".as_slice() {
+        b"text/javascript; charset=utf-8"
+    } else if ext == b"json".as_slice() {
+        b"application/json"
+    } else if ext == b"md".as_slice() {
+        b"text/markdown; charset=utf-8"
+    } else if ext == b"txt".as_slice() || ext == b"sh".as_slice() {
+        b"text/plain; charset=utf-8"
+    } else if ext == b"gz".as_slice() {
+        b"application/gzip"
+    } else if ext == b"svg".as_slice() {
+        b"image/svg+xml"
+    } else if ext == b"png".as_slice() {
+        b"image/png"
+    } else if ext == b"jpg".as_slice() || ext == b"jpeg".as_slice() {
+        b"image/jpeg"
+    } else if ext == b"webp".as_slice() {
+        b"image/webp"
+    } else if ext == b"ico".as_slice() {
+        b"image/x-icon"
+    } else if ext == b"woff2".as_slice() {
+        b"font/woff2"
+    } else if ext == b"mp3".as_slice() {
+        b"audio/mpeg"
+    } else if ext == b"xml".as_slice() {
+        b"application/xml"
+    } else if ext == b"pdf".as_slice() {
+        b"application/pdf"
+    } else if ext == b"wasm".as_slice() {
+        b"application/wasm"
+    } else {
+        b"application/octet-stream"
+    }
+}
+
+fn reason(status: u16) -> &'static [u8]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    match status {
+        200 => b"OK",
+        206 => b"Partial Content",
+        301 => b"Moved Permanently",
+        302 => b"Found",
+        304 => b"Not Modified",
+        400 => b"Bad Request",
+        404 => b"Not Found",
+        405 => b"Method Not Allowed",
+        408 => b"Request Timeout",
+        416 => b"Range Not Satisfiable",
+        431 => b"Request Header Fields Too Large",
+        _ => b"Internal Server Error",
+    }
+}
+
+/// A response head. A 304 has no type and no length, since it has no body. `modified` is the file's time, or
+/// zero for no `Last-Modified`.
+fn response_head(
+    out: &mut [u8],
+    status: u16,
+    media: &[u8],
+    size: u64,
+    close: bool,
+    date: &[u8],
+    modified: u64,
+    alt: &[u8],
+    more: More,
+) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length out.new | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let at = put(out, 0, b"HTTP/1.1 ")?;
+    let at = put_number(out, at, status as u64)?;
+    let at = put(out, at, b" ")?;
+    let at = put(out, at, reason(status))?;
+    let at = put(out, at, b"\r\nDate: ")?;
+    let at = put(out, at, date)?;
+    let at = if status == 304 {
+        at
+    } else {
+        let at = put(out, at, b"\r\nContent-Type: ")?;
+        let at = put(out, at, media)?;
+        let at = put(out, at, b"\r\nContent-Length: ")?;
+        put_number(out, at, size)?
+    };
+    let at = if more.ranges { put(out, at, b"\r\nAccept-Ranges: bytes")? } else { at };
+    let at = if more.range.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nContent-Range: ")?;
+        put(out, at, more.range)?
+    };
+    let at = if modified == 0 {
+        at
+    } else {
+        let at = put(out, at, b"\r\nLast-Modified: ")?;
+        put(out, at, &format(modified))?
+    };
+    let at = if more.location.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nLocation: ")?;
+        put(out, at, more.location)?
+    };
+    let at = if more.hidden { put(out, at, b"\r\nX-Robots-Tag: noindex")? } else { at };
+    let at = if more.link.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nLink: ")?;
+        put(out, at, more.link)?
+    };
+    let at = if more.etag.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nETag: ")?;
+        put(out, at, more.etag)?
+    };
+    let at = if more.cache.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nCache-Control: ")?;
+        put(out, at, more.cache)?
+    };
+    let at = if more.encoding.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nContent-Encoding: ")?;
+        put(out, at, more.encoding)?
+    };
+    let at = if more.vary.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nVary: ")?;
+        put(out, at, more.vary)?
+    };
+    let at = if more.shares.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"\r\nUse-As-Dictionary: ")?;
+        put(out, at, more.shares)?
+    };
+    let at = put(out, at, b"\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains; preload")?;
+    let at = put(out, at, b"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n")?;
+    let at = if alt.is_empty() {
+        at
+    } else {
+        let at = put(out, at, b"Alt-Svc: ")?;
+        let at = put(out, at, alt)?;
+        put(out, at, b"\r\n")?
+    };
+    let at = if close { put(out, at, b"Connection: close\r\n")? } else { at };
+    put(out, at, b"\r\n")
+}
+
+/// Writes all of `bytes`, unless the connection fails.
+fn write_all(bytes: &[u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let n = sys::write(OUTPUT, &bytes[sent..]);
+        if n <= 0 || n as usize > bytes.len() - sent {
+            return false;
+        }
+        sent += n as usize;
+    }
+    true
+}
+
+/// A little-endian word of `bytes` at `at`.
+fn word(bytes: &[u8], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if k < 8 && at < bytes.len() && k < bytes.len() - at {
+            value = (value << 8) | bytes[at + k] as u64;
+        }
+    }
+    value
+}
+
+/// Seconds of a clock, or zero if Linux refuses or the clock is before 1970.
+fn seconds_of(time: &[u8]) -> u64
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let value = word(time, 0, 8);
+    if value >= 0x8000_0000_0000_0000 { 0 } else { value }
+}
+
+fn realtime() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    seconds_of(&time)
+}
+
+fn monotonic() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    seconds_of(&time)
+}
+
+/// One line of the access log on fd 2: status, method, target (at most 300 bytes) and the body's size. The
+/// target holds only VCHAR, as `http_parse` proves, so a line can't be split or forged.
+fn log(status: u16, method: &[u8], target: &[u8], size: u64)
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; 400];
+    let shown = if target.len() > 300 { &target[..300] } else { target };
+    let Some(at) = put_number(&mut line, 0, status as u64) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, method) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, shown) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put_number(&mut line, at, size) else { return; };
+    let Some(end) = put(&mut line, at, b"\n") else { return; };
+    sys::write(LOG, &line[..end]);
+}
+
+/// `log`, and who asked: ` "REFERER" "USER-AGENT"` at the end of the line (`//http/visitor`).
+fn log_request(status: u16, method: &[u8], target: &[u8], size: u64, referer: &[u8], agent: &[u8])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; 400 + HEAD_LIMIT];
+    let Some(at) = put_number(&mut line, 0, status as u64) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put(&mut line, at, method) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = append_target(&mut line, at, target) else { return; };
+    let Some(at) = put(&mut line, at, b" ") else { return; };
+    let Some(at) = put_number(&mut line, at, size) else { return; };
+    let Some(at) = append(&mut line, at, referer, agent) else { return; };
+    let Some(end) = put(&mut line, at, b"\n") else { return; };
+    sys::write(LOG, &line[..end]);
+}
+
+/// `by` seconds after `time`, or `time` if that would overflow.
+fn later(time: u64, by: u64) -> u64
+    requires { by ≤ 0xffff }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if time > 0xffff_ffff_ffff_0000 { time } else { time + by }
+}
+
+/// Waits at most until `deadline` for the next bytes. Each read gets only the time that is left.
+fn read_until(buf: &mut [u8], deadline: u64) -> isize
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let now = monotonic();
+    if now >= deadline {
+        return -110;
+    }
+    let left = deadline - now;
+    let left = if left > 255 { 255 } else { left };
+    let timeout = [left as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_rcvtimeo(INPUT, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+    sys::read(INPUT, buf)
+}
+
+/// Reads exactly `buf.len()` bytes from the connection by `deadline`.
+fn read_exact(buf: &mut [u8], deadline: u64) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut got = 0;
+    while got < buf.len() {
+        let n = read_until(&mut buf[got..], deadline);
+        if n <= 0 || n as usize > buf.len() - got {
+            return false;
+        }
+        got += n as usize;
+    }
+    true
+}
+
+/// One TLS record from the client, its header included. Returns its length, or `None` if the connection
+/// ends, times out, or sends a record longer than TLS allows.
+fn read_record(record: &mut [u8], deadline: u64) -> Option<usize>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    if record.len() < RECORD_MOST || !read_exact(&mut record[..5], deadline) {
+        return None;
+    }
+    // Not a TLS record header (a content type of 20 to 23, version 3.x): hand the header alone to the TLS server,
+    // which answers with a decode_error alert, rather than waiting for a length that means nothing.
+    if record[0] < 20 || record[0] > 23 || record[1] != 3 {
+        return Some(5);
+    }
+    let len = ((record[3] as usize) << 8) | (record[4] as usize);
+    if len > RECORD_MOST - 5 {
+        return None;
+    }
+    if !read_exact(&mut record[5..5 + len], deadline) {
+        return None;
+    }
+    Some(5 + len)
+}
+
+// ---- Credentials: the key and the certificate chain, passed as open files.
+
+/// The first descriptor that may hold a credential, and one past the last. systemd's `OpenFile=` passes files
+/// from fd 3 on, after any sockets it also passes there.
+const CREDENTIAL_FIRST: u32 = 3;
+const CREDENTIAL_END: u32 = 12;
+const KEY_MOST: usize = 256;
+const CHAIN_MOST: usize = 12288;
+/// An ML-DSA-87 key in PKCS#8 is at most about 5 KB; its chain, a leaf and an intermediate, about 15 KB.
+const KEY87_MOST: usize = 6144;
+const PQ_CHAIN_MOST: usize = 24576;
+/// The pinned client root: one ML-DSA-87 certificate, about 7.5 KB.
+const ANCHOR_MOST: usize = 8192;
+/// The longest file of clients to let in, and of revocation lists: for two authorities, about 370 certificates taken
+/// back.
+const CLIENTS_MOST: usize = 4096;
+const LISTS_MOST: usize = 24576;
+
+/// Whether `der` is exactly one DER element, as a single certificate is.
+fn one_element(der: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() < 2 || der[0] != 0x30 {
+        return false;
+    }
+    let first = der[1] as usize;
+    let (header, len) = if first < 0x80 {
+        (2, first)
+    } else if first == 0x81 && der.len() >= 3 {
+        (3, der[2] as usize)
+    } else if first == 0x82 && der.len() >= 4 {
+        (4, ((der[2] as usize) << 8) | (der[3] as usize))
+    } else if first == 0x83 && der.len() >= 5 {
+        (5, ((der[2] as usize) << 16) | ((der[3] as usize) << 8) | (der[4] as usize))
+    } else {
+        return false;
+    };
+    match len.checked_add(header) {
+        Some(total) => total == der.len(),
+        None => false,
+    }
+}
+
+/// Reads a whole regular file of at most `buf.len()` bytes by `pread64`, so `read` stays on the connection. None if
+/// `fd` isn't a regular file; Some(0) if it is one that is empty, too long or unreadable.
+fn slurp(fd: u32, buf: &mut [u8]) -> Option<usize>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    if sys::fstat(fd, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        return None;
+    }
+    let size = word(&stat, 48, 8);
+    if size == 0 || size > buf.len() as u64 {
+        return Some(0);
+    }
+    let size = size as usize;
+    let mut got = 0;
+    while got < size {
+        let n = sys::pread64(fd, &mut buf[got..size], got);
+        if n <= 0 || n as usize > size - got {
+            return Some(0);
+        }
+        got += n as usize;
+    }
+    Some(size)
+}
+
+/// Whether a descriptor is a socket.
+fn is_socket(fd: u32) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut stat = [0u8; 144];
+    sys::fstat(fd, &mut stat) == 0 && word(&stat, 24, 4) & 0xf000 == 0xc000
+}
+
+/// Where `needle` first occurs in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i + length needle.now ≤ length hay.now | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let mut same = true;
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false;
+            }
+        }
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The private scalar of a P-256 key in DER, PKCS#8 or SEC1: the curve's OID must be present, and the key is
+/// the OCTET STRING of 32 bytes after the version, 1, of ECPrivateKey.
+fn private_key(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() > KEY_MOST {
+        return None;
+    }
+    find(der, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])?;
+    let at = find(der, &[0x02, 0x01, 0x01, 0x04, 0x20])?;
+    if at + 5 + 32 > der.len() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        key[i] = der[at + 5 + i];
+    }
+    Some(key)
+}
+
+/// The seed ξ of an ML-DSA-87 key in PKCS#8 (draft-ietf-lamps-dilithium-certificates), as OpenSSL 3.5 writes it:
+/// the seed alone (`[0]`, 32 bytes) or the seed and the expanded key. The algorithm's OID must be present; a key
+/// with only the expanded form is refused, since the key is made from its seed.
+fn mldsa87_seed(der: &[u8]) -> Option<[u8; 32]>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if der.len() > KEY87_MOST {
+        return None;
+    }
+    find(der, &[0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13])?;
+    let at = match find(der, &[0x04, 0x22, 0x80, 0x20]) {
+        Some(a) => a + 4,
+        None => find(der, &[0x30, 0x82, 0x13, 0x46, 0x04, 0x20])? + 6,
+    };
+    if at + 32 > der.len() {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    for i in 0..32 {
+        seed[i] = der[at + i];
+    }
+    Some(seed)
+}
+
+#[derive(Drop)]
+struct Credentials {
+    key: [u8; 32],
+    chain: [u8; CHAIN_MOST],
+    chain_len: usize,
+    /// The ML-DSA-87 key and its chain, or an empty chain.
+    pq_key: [u8; SK87],
+    pq_chain: [u8; PQ_CHAIN_MOST],
+    pq_chain_len: usize,
+    /// Whether another program has the keys, and what it knows them as.
+    apart: bool,
+    key_id: [u8; 32],
+    pq_id: [u8; 32],
+    /// The pinned root of client certificates, or nothing.
+    anchor: [u8; ANCHOR_MOST],
+    anchor_len: usize,
+    /// The clients to let in, and revocation lists in DER, or nothing.
+    clients: [u8; CLIENTS_MOST],
+    clients_len: usize,
+    lists: [u8; LISTS_MOST],
+    lists_len: usize,
+    /// An Alt-Svc value to send, from an open file whose text starts `h3=` (`OpenFile=`): HTTP/3 is offered on UDP
+    /// only when the operator says it is there.
+    alt: [u8; ALT_MOST],
+    alt_len: usize,
+    /// Rules for other host names (`//http/route`), from an open file whose text starts `canonical=`, or nothing; and
+    /// where the canonical name ends in them.
+    rules: [u8; RULES_MOST],
+    rules_len: usize,
+    name_end: usize,
+    /// The folders of the websites that `site` lines give other names, open, or `NO_FOLDER`.
+    sites: [u32; SITES_MOST],
+}
+
+/// Takes the program's settings as rexecd gives them, an `re.qed.servers.v1.HttpsSettings`: the site's names, the Alt-Svc value and
+/// the clients to let in, each of them only if no file said it before. False if anything in them isn't as it has to be.
+fn take_settings(c: &mut Credentials, text: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let Some(mut settings) = Settings::new(text, b"re.qed.servers.v1.HttpsSettings") else {
+        return false;
+    };
+    // Each field has a line of its own.
+    for _ in 0..text.len() {
+        match settings.next() {
+            Next::Open(b"names") => {
+                if c.rules_len != 0 {
+                    return false;
+                }
+                let Some((n, end)) = names(&mut settings, &mut c.rules) else {
+                    return false;
+                };
+                c.rules_len = n;
+                c.name_end = end;
+            }
+            Next::Field(b"alt_svc", value) => {
+                if c.alt_len != 0 {
+                    return false;
+                }
+                let Some(n) = value.unescaped(&mut c.alt) else {
+                    return false;
+                };
+                for i in 0..n {
+                    if c.alt[i] < 0x20 || c.alt[i] > 0x7e {
+                        return false;
+                    }
+                }
+                c.alt_len = n;
+            }
+            Next::Field(b"clients", name) => {
+                let Some(n) = line(&mut c.clients, c.clients_len, b"allow=", name, b'\n') else {
+                    return false;
+                };
+                c.clients_len = n;
+            }
+            Next::End => {
+                return c.clients_len == 0 || c.clients_len <= CLIENTS_MOST && is_rules(&c.clients[..c.clients_len]);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Finds the keys and the chains among the open files: a P-256 key and the chain that holds its public key,
+/// optionally an ML-DSA-87 key and the chain that holds its public key, and optionally the pinned root of client
+/// certificates, a file of one certificate that holds neither public key. Refuses if a key's chain is missing, or if
+/// there is a client root and no ML-DSA-87 key: such a server takes only CNSA 2.0 clients; or a client root and no
+/// clients to let in, or the other way round. It also refuses a file it
+/// can't read or doesn't recognise, such as a client root in PEM: ignoring one would serve without the client
+/// certificates it was meant to require. Under rexecd one of the files has the program's settings (`take_settings`).
+///
+/// If fd 3 is a connection to the program with the keys, a private key among the files is refused too, and a chain is known by the kind of
+/// key that its first certificate has. With clients to let in, an authority's certificate is their root.
+fn credentials(c: &mut Credentials) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    c.apart = is_socket(KEYHOLDER);
+    let mut have_key = false;
+    let mut have_pq_key = false;
+    let mut pq_public = [0u8; PK87];
+    // Up to two chains, assigned to the keys once both are known.
+    let mut first = [0u8; PQ_CHAIN_MOST];
+    let mut first_len = 0;
+    let mut second = [0u8; PQ_CHAIN_MOST];
+    let mut second_len = 0;
+    let mut third = [0u8; PQ_CHAIN_MOST];
+    let mut third_len = 0;
+    let mut file = [0u8; PQ_CHAIN_MOST];
+    let mut unknown = false;
+    for fd in CREDENTIAL_FIRST..CREDENTIAL_END {
+        if let Some(n) = slurp(fd, &mut file) {
+            if n <= PQ_CHAIN_MOST && n > 0 {
+                if let Some(k) = private_key(&file[..n]) {
+                    c.key = k;
+                    have_key = true;
+                } else if let Some(seed) = mldsa87_seed(&file[..n]) {
+                    keygen87(&seed, &mut pq_public, &mut c.pq_key);
+                    have_pq_key = true;
+                } else if file[0] == b'[' {
+                    if c.clients_len != 0 || !take_settings(c, &file[..n]) {
+                        return false;
+                    }
+                } else if file[0] == b'a' {
+                    if n > CLIENTS_MOST || c.clients_len != 0 || !is_rules(&file[..n]) {
+                        return false;
+                    }
+                    for i in 0..n {
+                        if i < CLIENTS_MOST {
+                            c.clients[i] = file[i];
+                        }
+                    }
+                    c.clients_len = n;
+                } else if file[0] == 0x30 && is_lists(&file[..n]) {
+                    if n > LISTS_MOST || c.lists_len != 0 {
+                        return false;
+                    }
+                    for i in 0..n {
+                        if i < LISTS_MOST {
+                            c.lists[i] = file[i];
+                        }
+                    }
+                    c.lists_len = n;
+                } else if file[0] == 0x30 {
+                    if first_len == 0 {
+                        for i in 0..n {
+                            first[i] = file[i];
+                        }
+                        first_len = n;
+                    } else if second_len == 0 {
+                        for i in 0..n {
+                            second[i] = file[i];
+                        }
+                        second_len = n;
+                    } else if third_len == 0 {
+                        for i in 0..n {
+                            third[i] = file[i];
+                        }
+                        third_len = n;
+                    } else {
+                        unknown = true;
+                    }
+                } else if n >= 3 && file[0] == b'h' && file[1] == b'3' && file[2] == b'=' {
+                    // The Alt-Svc value: one line of printable ASCII, the newline after it dropped.
+                    if c.alt_len != 0 {
+                        return false;
+                    }
+                    let mut len = n;
+                    if file[len - 1] == b'\n' {
+                        len -= 1;
+                    }
+                    let mut ok = len <= ALT_MOST;
+                    for i in 0..len {
+                        if file[i] < 0x20 || file[i] > 0x7e {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        for i in 0..len {
+                            if i < ALT_MOST {
+                                c.alt[i] = file[i];
+                            }
+                        }
+                        c.alt_len = len;
+                    }
+                } else if file[0] == b'c' {
+                    // The rules for other host names. A server told to redirect, but not how, doesn't start.
+                    if n > RULES_MOST || c.rules_len != 0 {
+                        return false;
+                    }
+                    match check(&file[..n]) {
+                        Some(end) => c.name_end = end,
+                        None => return false,
+                    }
+                    for i in 0..n {
+                        if i < RULES_MOST {
+                            c.rules[i] = file[i];
+                        }
+                    }
+                    c.rules_len = n;
+                } else {
+                    unknown = true;
+                }
+            } else {
+                unknown = true;
+            }
+        }
+    }
+    if unknown || have_key == c.apart || have_pq_key && c.apart || first_len > PQ_CHAIN_MOST || second_len > PQ_CHAIN_MOST || third_len > PQ_CHAIN_MOST {
+        return false;
+    }
+    let mut public = [0u8; 65];
+    if !c.apart {
+        let Some(point) = public_key(&c.key) else {
+            return false;
+        };
+        public = point;
+    }
+    // Each candidate is the P-256 chain (it holds that public key), the ML-DSA-87 chain (it holds that one), or
+    // the client root (one certificate holding neither). Anything else is refused.
+    let mut have_chain = false;
+    for k in 0..3 {
+        let (file, len) = if k == 0 {
+            (&first, first_len)
+        } else if k == 1 {
+            (&second, second_len)
+        } else {
+            (&third, third_len)
+        };
+        if len > 0 && len <= PQ_CHAIN_MOST {
+            let part = &file[..len];
+            // Whose chain it is: that of the P-256 key, that of the ML-DSA-87 key, or neither.
+            let (own, pq_own) = if c.apart {
+                match leaf(part) {
+                    Some(l) => {
+                        if l.ca && c.clients_len != 0 {
+                            (false, false)
+                        } else if matches!(l.kind, Kind::P256) {
+                            c.key_id = l.id;
+                            (true, false)
+                        } else {
+                            c.pq_id = l.id;
+                            have_pq_key = true;
+                            (false, true)
+                        }
+                    }
+                    None => (false, false),
+                }
+            } else {
+                (find(part, &public).is_some(), have_pq_key && find(part, &pq_public).is_some())
+            };
+            if own {
+                if have_chain || len > CHAIN_MOST {
+                    return false;
+                }
+                for i in 0..len {
+                    c.chain[i] = part[i];
+                }
+                c.chain_len = len;
+                have_chain = true;
+            } else if pq_own {
+                if c.pq_chain_len != 0 {
+                    return false;
+                }
+                for i in 0..len {
+                    c.pq_chain[i] = part[i];
+                }
+                c.pq_chain_len = len;
+            } else if one_element(part) && len <= ANCHOR_MOST && c.anchor_len == 0 {
+                for i in 0..len {
+                    c.anchor[i] = part[i];
+                }
+                c.anchor_len = len;
+            } else {
+                return false;
+            }
+        }
+    }
+    if c.anchor_len == 0 && (c.clients_len != 0 || c.lists_len != 0) || c.anchor_len != 0 && c.clients_len == 0 {
+        return false;
+    }
+    have_chain && (!have_pq_key || c.pq_chain_len != 0) && (c.anchor_len == 0 || have_pq_key)
+}
+
+// ---- Responses through TLS.
+
+/// Seals `bytes` into records of at most 16 KiB and writes them.
+fn send(tls: &mut Server, bytes: &[u8], out: &mut [u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut at = 0;
+    while at < bytes.len() {
+        let end = if bytes.len() - at > PLAIN { at + PLAIN } else { bytes.len() };
+        let Some(n) = tls.send(&bytes[at..end], out) else {
+            return false;
+        };
+        if !write_all(&out[..n]) {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+/// A response with a short text body, and the connection closes or stays as `close` says.
+fn send_status(tls: &mut Server, out: &mut [u8], status: u16, head_only: bool, close: bool, date: &[u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let body = reason(status);
+    let mut response = [0u8; 640];
+    let Some(end) =
+        response_head(&mut response, status, b"text/plain; charset=utf-8", body.len() as u64 + 2, close, date, 0, b"", no_more())
+    else {
+        return false;
+    };
+    if head_only {
+        return send(tls, &response[..end], out);
+    }
+    let Some(end) = put(&mut response, end, body) else {
+        return false;
+    };
+    let Some(end) = put(&mut response, end, b"\r\n") else {
+        return false;
+    };
+    send(tls, &response[..end], out)
+}
+
+/// What one response was: whether the connection may serve another, its status and its body's size.
+#[derive(Clone, Copy, Drop)]
+struct Outcome {
+    keep: bool,
+    status: u16,
+    size: u64,
+}
+
+fn refused(tls: &mut Server, out: &mut [u8], status: u16, head_only: bool, close: bool, date: &[u8]) -> Outcome
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let sent = send_status(tls, out, status, head_only, close, date);
+    Outcome { keep: sent && !close, status, size: if head_only { 0 } else { reason(status).len() as u64 + 2 } }
+}
+
+/// Sends the bytes of `file` from `start` to `end`, read by `pread64` and sealed record by record.
+fn send_file(tls: &mut Server, out: &mut [u8], file: u32, start: u64, end: u64) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut chunk = [0u8; PLAIN];
+    let mut done = start;
+    while done < end {
+        let want = if end - done > PLAIN as u64 { PLAIN } else { (end - done) as usize };
+        let n = sys::pread64(file, &mut chunk[..want], done as usize);
+        if n <= 0 || n as usize > want {
+            return false;
+        }
+        if !send(tls, &chunk[..n as usize], out) {
+            return false;
+        }
+        done += n as u64;
+    }
+    true
+}
+
+/// A file opened for a response: its descriptor, size and modification time.
+#[derive(Clone, Copy, Drop)]
+struct Opened {
+    file: u32,
+    size: u64,
+    modified: u64,
+    /// The nanoseconds of `modified`, for the entity tag.
+    nanos: u64,
+    /// Whether the path named a folder without the `/` at its end, and this is the folder's page.
+    bare_folder: bool,
+}
+
+/// Opens the regular file a request target names, beneath the document root, and gives its path's length in
+/// `path`. A directory gives its `index.html`. Anything else, or anything that fails, is `None`: a 404.
+fn open_target(root: u32, target: &[u8], path: &mut [u8]) -> Option<(Opened, usize)>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if path.len() < 2 {
+        return None;
+    }
+    let last = path.len() - 1;
+    let n = map(target, &mut path[..last])?;
+    if n >= path.len() {
+        return None;
+    }
+    path[n] = 0;
+    if !is_c_string(&path[..n + 1]) {
+        return None;
+    }
+    // struct open_how: flags O_RDONLY | O_NOCTTY | O_CLOEXEC, mode 0, resolve RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS
+    // | RESOLVE_BENEATH.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &path[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return None;
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    if sys::fstat(file, &mut stat) != 0 {
+        close_file(file);
+        return None;
+    }
+    let kind = word(&stat, 24, 4) & 0xf000;
+    if kind == 0x8000 {
+        return Some((Opened { file, size: word(&stat, 48, 8), modified: seconds_of(&stat[88..]), nanos: word(&stat, 96, 8), bare_folder: false }, n));
+    }
+    close_file(file);
+    if kind != 0x4000 {
+        return None;
+    }
+    // A directory: serve its index.html, so `/s/hpack` answers as `/s/hpack/` does. The path stays beneath the
+    // root, since `index.html` is one more safe segment, and the kernel's RESOLVE_BENEATH still applies.
+    let m = append_index(path, n)?;
+    path[m] = 0;
+    if !is_c_string(&path[..m + 1]) {
+        return None;
+    }
+    let file = sys::openat2(root, &path[..m + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return None;
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    if sys::fstat(file, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 {
+        close_file(file);
+        return None;
+    }
+    Some((Opened { file, size: word(&stat, 48, 8), modified: seconds_of(&stat[88..]), nanos: word(&stat, 96, 8), bare_folder: true }, m))
+}
+
+/// Adds `/index.html` after the first `n` bytes of `path`, a directory's path, leaving room for a NUL after it.
+fn append_index(path: &mut [u8], n: usize) -> Option<usize>
+    requires { n ≤ length path.old }
+    ensures { elim result [ Some m ↦ (m < length path.new) | None ↦ ⊤ ] }
+    ensures same { length path.new ≡ length path.old }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let index = b"/index.html";
+    if path.len() - n <= index.len() {
+        return None;
+    }
+    let mut k = 0;
+    while k < index.len() {
+        path[n + k] = index[k];
+        k += 1;
+    }
+    Some(n + index.len())
+}
+
+fn close_file(file: u32)
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    unsafe {
+        sys::close(file);
+    }
+}
+
+/// The file that a request for the page at `path`, `n` bytes long, gets: the page `opened`, or its Markdown twin if the
+/// client's Accept asks for it (`//http/link`) and there is one. Then `path` is the twin's. It takes the descriptor over:
+/// the one in the answer is the only one left open. The last value is whether Accept had a part in it, for Vary.
+fn negotiated(root: u32, opened: Opened, path: &mut [u8], n: usize, accept: &[u8]) -> (Opened, usize, bool)
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if n > path.len() || !is_page(&path[..n]) {
+        return (opened, n, false);
+    }
+    if !wants_markdown(accept) {
+        return (opened, n, true);
+    }
+    let mut target = [0u8; PATH_LIMIT];
+    let Some(t) = twin_of(&path[..n], &mut target) else { return (opened, n, true); };
+    let mut other = [0u8; PATH_LIMIT];
+    let Some((twin, m)) = open_target(root, &target[..t], &mut other) else { return (opened, n, true); };
+    // A folder of that name gives its own page, which isn't the twin.
+    if m <= PATH_LIMIT && !is_page(&other[..m]) {
+        if let Some(len) = put(path, 0, &other[..m]) {
+            close_file(opened.file);
+            return (twin, len, true);
+        }
+    }
+    close_file(twin.file);
+    (opened, n, true)
+}
+
+/// Writes the `Link` header of the file at `path` to `link`, and gives its length: for a page, its Markdown twin and the
+/// site's `llms.txt`, and for a Markdown or JSON twin, the page's canonical URL. The page itself declares them, and they
+/// are read from its head (`//http/link`). 0 for any other file.
+fn link_header(root: u32, path: &[u8], link: &mut [u8]) -> usize
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut page = [0u8; PATH_LIMIT];
+    let html = is_page(path);
+    let found = if html { put(&mut page[..PATH_LIMIT - 1], 0, path) } else { page_of(path, &mut page[..PATH_LIMIT - 1]) };
+    let Some(n) = found else { return 0; };
+    if n >= PATH_LIMIT {
+        return 0;
+    }
+    page[n] = 0;
+    if !is_c_string(&page[..n + 1]) {
+        return 0;
+    }
+    // As in `open_target`: read-only, beneath the root, through no symbolic link.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &page[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return 0;
+    }
+    let file = file as u32;
+    let mut text = [0u8; HEAD_MOST];
+    let got = sys::pread64(file, &mut text, 0);
+    close_file(file);
+    if got <= 0 || got as usize > HEAD_MOST {
+        return 0;
+    }
+    let text = &text[..got as usize];
+    if html {
+        return page_links(text, link);
+    }
+    let Some((start, end)) = canonical(text) else { return 0; };
+    let Some(at) = put(link, 0, b"<") else { return 0; };
+    let Some(at) = put(link, at, &text[start..end]) else { return 0; };
+    put(link, at, b">; rel=\"canonical\"").unwrap_or(0)
+}
+
+/// The headers that only some responses carry; an empty one is left out.
+#[derive(Clone, Copy, Drop)]
+struct More<'a> {
+    /// Where a redirect goes.
+    location: &'a [u8],
+    /// Whether to ask search engines to leave the file out.
+    hidden: bool,
+    /// The `Link` header.
+    link: &'a [u8],
+    etag: &'a [u8],
+    cache: &'a [u8],
+    /// `Content-Encoding`, `Vary` and `Use-As-Dictionary`.
+    encoding: &'a [u8],
+    vary: &'a [u8],
+    shares: &'a [u8],
+    /// Whether to say that ranges are answered, and the `Content-Range` of an answer to one.
+    ranges: bool,
+    range: &'a [u8],
+}
+
+/// None of them.
+fn no_more() -> More<'static>
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    More { location: b"", hidden: false, link: b"", etag: b"", cache: b"", encoding: b"", vary: b"", shares: b"", ranges: false, range: b"" }
+}
+
+/// Those of a redirect. It may be kept for a day, so browsers forget it that long after `hosts.sh withdraw`.
+fn to<'a>(location: &'a [u8]) -> More<'a>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    More { location, cache: b"public, max-age=86400", ..no_more() }
+}
+
+/// Those of a short link: where it leads can change, so it is kept for an hour.
+fn short<'a>(location: &'a [u8]) -> More<'a>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    More { location, cache: b"public, max-age=3600", ..no_more() }
+}
+
+/// What a response sends of a file: the bytes from `start` to `end` of `file`, the file itself or its container.
+#[derive(Clone, Copy, Drop)]
+struct Body {
+    file: u32,
+    start: u64,
+    end: u64,
+    /// Its content coding's number, 0 for the file as it is, and its name.
+    coding: u8,
+    name: &'static [u8],
+}
+
+/// The coding of the file `opened` at `path` that the client gets, by its Accept-Encoding and Available-Dictionary
+/// (`//http/encoding`). It takes the descriptor over: the one in the answer is the only one left open.
+fn encoded(root: u32, path: &[u8], opened: Opened, accept: &[u8], available: &[u8]) -> Body
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let plain = Body { file: opened.file, start: 0, end: opened.size, coding: 0, name: b"" };
+    if accept.is_empty() || !may_vary(path) {
+        return plain;
+    }
+    let mut name = [0u8; PATH_LIMIT + 16];
+    let Some(n) = container_of(path, &mut name[..PATH_LIMIT + 15]) else { return plain; };
+    if n >= PATH_LIMIT + 16 {
+        return plain;
+    }
+    name[n] = 0;
+    if !is_c_string(&name[..n + 1]) {
+        return plain;
+    }
+    // As in `open_target`: read-only, beneath the root, through no symbolic link.
+    let how = [0u8, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0, 0, 0, 0, 0, 0, 0];
+    let file = sys::openat2(root, &name[..n + 1], &how, 24);
+    if file < 0 || file > 0x7fff_ffff {
+        return plain;
+    }
+    let file = file as u32;
+    let mut stat = [0u8; 144];
+    let mut table = [0u8; TABLE];
+    if sys::fstat(file, &mut stat) != 0 || word(&stat, 24, 4) & 0xf000 != 0x8000 || sys::pread64(file, &mut table, 0) != TABLE as isize {
+        close_file(file);
+        return plain;
+    }
+    match choose(&table, opened.size, word(&stat, 48, 8), accept, available) {
+        Some(c) => {
+            close_file(opened.file);
+            Body { file, start: c.start, end: c.start + c.len, coding: c.coding, name: c.name }
+        }
+        None => {
+            close_file(file);
+            plain
+        }
+    }
+}
+
+/// The headers about codings: what the body is in, what the choice hung on, and what the dictionary is for. `page` says that
+/// Accept had a part in it too.
+fn coded<'a>(more: More<'a>, path: &[u8], page: bool, name: &'static [u8]) -> More<'a>
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let vary: &'static [u8] = if page { PAGE_VARY } else if may_vary(path) { VARY } else { b"" };
+    let shares: &'static [u8] = if is_dictionary(path) && more.range.is_empty() { b"match=\"/*\", match-dest=(\"document\")" } else { b"" };
+    More { encoding: name, vary, shares, ..more }
+}
+
+/// What part of a file a response sends, by its place in the file, with the status and the Content-Range that say so.
+#[derive(Clone, Copy, Drop)]
+struct Part {
+    status: u16,
+    start: u64,
+    end: u64,
+    text: [u8; TEXT],
+    len: usize,
+}
+
+/// The part of the bytes from `start` to `end` that `answer` gives.
+fn part_of(answer: Answer, start: u64, end: u64) -> Part
+    ensures { result.len ≤ 72 }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let (text, len) = content_range(answer, end.saturating_sub(start));
+    match answer {
+        Answer::Whole => Part { status: 200, start, end, text, len },
+        Answer::Outside => Part { status: 416, start: end, end, text, len },
+        Answer::Part(from, to) => Part { status: 206, start: start.saturating_add(from), end: start.saturating_add(to), text, len },
+    }
+}
+
+/// What the rules for other host names say of one request.
+#[derive(Clone, Copy, Drop)]
+enum Place {
+    /// Answer it here.
+    Here,
+    /// Answer it here, for programs and not for search engines: a `keep` line has it.
+    Hidden,
+    /// Answer it here, from the folder of another website, which is this descriptor: a `site` line has the name.
+    Site(u32),
+    /// Redirect it: this many bytes of the `Location` written.
+    Gone(usize),
+    /// It is a short link: this many bytes of the `Location` written.
+    Short(usize),
+}
+
+/// Opens the folder of each `site` line of the rules, for `openat2` to open that website's files beneath, as `root` is for
+/// the canonical name's. A folder that isn't there stays `NO_FOLDER`: its website then has no files, and the others go on.
+fn open_sites(c: &mut Credentials)
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    if c.rules_len > RULES_MOST {
+        return;
+    }
+    // O_PATH | O_DIRECTORY | O_CLOEXEC, mode 0, RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS.
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06, 0, 0, 0, 0, 0, 0, 0];
+    for k in 0..SITES_MOST {
+        let mut path = [0u8; PATH_LIMIT];
+        let Some(name) = folder(&c.rules[..c.rules_len], k) else { return; };
+        let Some(n) = put(&mut path[..PATH_LIMIT - 1], 0, name) else { continue; };
+        if n >= PATH_LIMIT || !is_c_string(&path[..n + 1]) {
+            continue;
+        }
+        let file = sys::openat2(AT_FDCWD, &path[..n + 1], &how, 24);
+        if file >= 0 && file <= 0x7fff_ffff {
+            c.sites[k] = file as u32;
+        }
+    }
+}
+
+/// Where a request for `target` at `host` (a Host value or an `:authority`) is answered. A redirect goes to the same
+/// target at the canonical name, or from a short link to the path that its `to` line gives there. `leaves` and `sent`
+/// prove that neither ever redirects the canonical name, and `site` that it never gets another website. There, only a path in
+/// another case than its `case` line has it goes on, to that spelling, and `respelled` proves that it does so once.
+fn place(c: &Credentials, host: &[u8], target: &[u8], location: &mut [u8]) -> Place
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if c.rules_len == 0 || c.rules_len > RULES_MOST || c.name_end < NAME || c.name_end > c.rules_len {
+        return Place::Here;
+    }
+    let rules = &c.rules[..c.rules_len];
+    let canonical = &rules[NAME..c.name_end];
+    let host = &host[..bare(host)];
+    if let Some(k) = site(canonical, rules, host) {
+        return Place::Site(if k < SITES_MOST { c.sites[k] } else { NO_FOLDER });
+    }
+    if let Some((to, rest)) = sent(canonical, rules, host, target) {
+        let Some(at) = put(location, 0, b"https://") else { return Place::Here; };
+        let Some(at) = put(location, at, canonical) else { return Place::Here; };
+        let Some(at) = put(location, at, to) else { return Place::Here; };
+        let Some(at) = put(location, at, rest) else { return Place::Here; };
+        return Place::Short(at);
+    }
+    if !leaves(canonical, rules, host, target) {
+        if kept(rules, host, target) {
+            return Place::Hidden;
+        }
+        let Some((to, rest)) = respelled(rules, target) else { return Place::Here; };
+        let Some(at) = put(location, 0, b"https://") else { return Place::Here; };
+        let Some(at) = put(location, at, canonical) else { return Place::Here; };
+        let Some(at) = put(location, at, to) else { return Place::Here; };
+        let Some(at) = put(location, at, rest) else { return Place::Here; };
+        return Place::Gone(at);
+    }
+    let Some(at) = put(location, 0, b"https://") else { return Place::Here; };
+    let Some(at) = put(location, at, canonical) else { return Place::Here; };
+    let Some(at) = put(location, at, target) else { return Place::Here; };
+    Place::Gone(at)
+}
+
+/// The address of the folder that `target` names at `host`, another website's name, when the target lacks the `/` at its end: a
+/// folder's page then has one address there. `unslashed` proves that the new address has it, so nobody is sent on twice.
+fn with_slash(host: &[u8], target: &[u8], location: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some end ↦ end ≤ length location.new | None ↦ ⊤ ] }
+    ensures same { length location.new ≡ length location.old }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let (path, rest) = unslashed(target)?;
+    let at = put(location, 0, b"https://")?;
+    let at = put(location, at, &host[..bare(host)])?;
+    let at = put(location, at, path)?;
+    let at = put(location, at, b"/")?;
+    put(location, at, rest)
+}
+
+/// A redirect to `location`, with a short text body: permanent, or a short link's.
+fn moved(tls: &mut Server, out: &mut [u8], location: &[u8], is_short: bool, head_only: bool, close: bool, date: &[u8], alt: &[u8]) -> Outcome
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let body: &[u8] = if is_short { b"Found\r\n" } else { b"Moved Permanently\r\n" };
+    let status: u16 = if is_short { 302 } else { 301 };
+    let more = if is_short { short(location) } else { to(location) };
+    let size = body.len() as u64;
+    let mut response = [0u8; 2048];
+    let Some(end) =
+        response_head(&mut response, status, b"text/plain; charset=utf-8", size, close, date, 0, alt, more)
+    else {
+        return Outcome { keep: false, status: 500, size: 0 };
+    };
+    let sent = send(tls, &response[..end], out) && (head_only || send(tls, body, out));
+    Outcome { keep: sent && !close, status, size: if head_only { 0 } else { size } }
+}
+
+/// Answers one request whose head `scan` accepted.
+fn respond(tls: &mut Server, out: &mut [u8], root: u32, buf: &[u8], head: Head, date: &[u8], c: &Credentials) -> Outcome
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let alt = if c.alt_len <= ALT_MOST { &c.alt[..c.alt_len] } else { &c.alt[..0] };
+    let head_only = matches!(head.method, Method::Head);
+    if matches!(head.method, Method::Other) {
+        return refused(tls, out, 405, false, true, date);
+    }
+    if head.target_end > buf.len() || head.target_start > head.target_end {
+        return Outcome { keep: false, status: 500, size: 0 };
+    }
+    let mut hidden = false;
+    let mut is_other = false;
+    let mut root = root;
+    if head.host_end <= buf.len() && head.host_start <= head.host_end {
+        let mut location = [0u8; LOCATION_MOST];
+        let target = &buf[head.target_start..head.target_end];
+        match place(c, &buf[head.host_start..head.host_end], target, &mut location) {
+            Place::Here => {}
+            Place::Hidden => hidden = true,
+            Place::Site(own) => {
+                root = own;
+                is_other = true;
+            }
+            Place::Gone(n) => {
+                if n <= LOCATION_MOST {
+                    return moved(tls, out, &location[..n], false, head_only, head.close, date, alt);
+                }
+            }
+            Place::Short(n) => {
+                if n <= LOCATION_MOST {
+                    return moved(tls, out, &location[..n], true, head_only, head.close, date, alt);
+                }
+            }
+        }
+    }
+    let mut path = [0u8; PATH_LIMIT];
+    let Some((opened, n)) = open_target(root, &buf[head.target_start..head.target_end], &mut path) else {
+        return refused(tls, out, 404, head_only, head.close, date);
+    };
+    if is_other && opened.bare_folder && head.host_end <= buf.len() && head.host_start <= head.host_end {
+        let mut location = [0u8; LOCATION_MOST];
+        if let Some(n) = with_slash(&buf[head.host_start..head.host_end], &buf[head.target_start..head.target_end], &mut location) {
+            close_file(opened.file);
+            return moved(tls, out, &location[..n], false, head_only, head.close, date, alt);
+        }
+    }
+    let whole = head.len <= buf.len();
+    let formats: &[u8] = match if whole { field(&buf[..head.len], b"accept") } else { None } {
+        Some((from, to)) => &buf[from..to],
+        None => b"",
+    };
+    let (opened, n, page) = negotiated(root, opened, &mut path, n, formats);
+    if n > PATH_LIMIT {
+        close_file(opened.file);
+        return Outcome { keep: false, status: 500, size: 0 };
+    }
+    let accept: &[u8] = match if whole { field(&buf[..head.len], b"accept-encoding") } else { None } {
+        Some((from, to)) => &buf[from..to],
+        None => b"",
+    };
+    let available: &[u8] = match if whole { field(&buf[..head.len], b"available-dictionary") } else { None } {
+        Some((from, to)) => &buf[from..to],
+        None => b"",
+    };
+    let sends = encoded(root, &path[..n], opened, accept, available);
+    let file = sends.file;
+    let outcome = {
+        let media = media_type(&path[..n]);
+        let size = sends.end.saturating_sub(sends.start);
+        let modified = opened.modified;
+        // If-Modified-Since in IMF-fixdate. Another format, or a date before the file's, gives the file.
+        let etag = tag(modified, opened.nanos, opened.size, sends.coding);
+        // If-None-Match decides alone when there is one (RFC 9110 section 13.2.2).
+        let named = if whole { field(&buf[..head.len], b"if-none-match") } else { None };
+        let unchanged = match named {
+            Some((from, to)) => matches(&buf[from..to], &etag),
+            None => head.since_start < head.since_end && head.since_end <= buf.len()
+                && match parse(&buf[head.since_start..head.since_end]) {
+                    Some(since) => modified != 0 && modified <= since,
+                    None => false,
+                },
+        };
+        let range: &[u8] = match if whole && !head_only && !unchanged { field(&buf[..head.len], b"range") } else { None } {
+            Some((from, to)) => &buf[from..to],
+            None => b"",
+        };
+        let condition: &[u8] = match if whole { field(&buf[..head.len], b"if-range") } else { None } {
+            Some((from, to)) => &buf[from..to],
+            None => b"",
+        };
+        let part = part_of(part_asked(range, condition, &etag, size), sends.start, sends.end);
+        if part.status == 416 {
+            let more = More { range: &part.text[..part.len], ..no_more() };
+            let mut response = [0u8; 1536];
+            let sent = match response_head(&mut response, 416, b"text/plain; charset=utf-8", 0, head.close, date, 0, alt, more) {
+                None => false,
+                Some(end) => send(tls, &response[..end], out),
+            };
+            close_file(file);
+            return Outcome { keep: sent && !head.close, status: 416, size: 0 };
+        }
+        let size = part.end.saturating_sub(part.start);
+        let status: u16 = if unchanged { 304 } else { part.status };
+        let mut link = [0u8; LINK_MOST];
+        let l = if unchanged || hidden { 0 } else { link_header(root, &path[..n], &mut link) };
+        let link: &[u8] = if l <= LINK_MOST { &link[..l] } else { b"" };
+        let mut response = [0u8; 1536];
+        let more = More { hidden, link, etag: &etag, cache: if is_other { policy_unchanged(&path[..n]) } else { policy(&path[..n]) }, ranges: !unchanged, range: &part.text[..part.len], ..no_more() };
+        match response_head(&mut response, status, media, size, head.close, date, modified, alt, coded(more, &path[..n], page, sends.name)) {
+            None => Outcome { keep: false, status: 500, size: 0 },
+            Some(end) => {
+                let body = !head_only && !unchanged;
+                let sent = send(tls, &response[..end], out) && (!body || send_file(tls, out, file, part.start, part.end));
+                Outcome { keep: sent && !head.close, status, size: if body { size } else { 0 } }
+            }
+        }
+    };
+    close_file(file);
+    outcome
+}
+
+/// Writes what the TLS server asked to send. False if the connection is over.
+fn carry_out(step: Step, out: &[u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    match step {
+        Step::Write(n) => n <= out.len() && write_all(&out[..n]),
+        Step::Nothing => true,
+        Step::Data(_) => true,
+        Step::Fatal(n) => {
+            if n <= out.len() {
+                write_all(&out[..n]);
+            }
+            false
+        }
+        Step::Closed => false,
+    }
+}
+
+/// Gets the signature that the handshake waits for, if it does, and sends what comes after it. False if the connection is over. The
+/// connection to the program with the keys is closed then: a handshake needs one signature.
+fn certify(tls: &mut Server, c: &Credentials, out: &mut [u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let Some(need) = tls.unsigned() else {
+        return true;
+    };
+    let mut answer = [0u8; ANSWER_MOST];
+    let mut got = 0;
+    if need.len <= need.text.len() {
+        let mut asking = [0u8; REQUEST_MOST];
+        let n = request(&mut asking, if need.mldsa87 { &c.pq_id } else { &c.key_id }, &need.text[..need.len]);
+        let timeout = [SIGNING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        sys::setsockopt_rcvtimeo(KEYHOLDER, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout), 16);
+        if sys::write(KEYHOLDER, &asking[..n]) == n as isize {
+            let r = sys::read(KEYHOLDER, &mut answer);
+            if r > 0 && r as usize <= answer.len() {
+                got = r as usize;
+            }
+        }
+    }
+    unsafe {
+        sys::close(KEYHOLDER);
+    }
+    let signed: &[u8] = match signature(&answer[..got]) {
+        Some(s) => s,
+        None => {
+            log(0, b"TLS", b"no-signature", 0);
+            b""
+        }
+    };
+    let step = tls.signed(signed, out);
+    carry_out(step, out)
+}
+
+// ---- HTTP/2.
+
+/// Input waiting to become frames: a whole frame, and a record more.
+const H2_IN: usize = 2 * PLAIN + 64;
+/// The most body bytes in one DATA frame: frame and header fit one TLS record.
+const H2_CHUNK: usize = PLAIN - 9;
+
+/// A response whose body is still going out, as fast as the client's windows let it.
+#[derive(Clone, Copy, Drop)]
+struct Pending {
+    id: u32,
+    file: u32,
+    /// The place in `file` of the next byte to send, and that of the end.
+    done: u64,
+    size: u64,
+    live: bool,
+}
+
+/// Whether the request's If-None-Match names `etag`; None if it has none.
+fn names_tag(fields: &Fields, etag: &[u8]) -> Option<bool>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    for i in 0..LIST_FIELDS {
+        if let Some((n, v)) = fields.field(i) {
+            if n == b"if-none-match".as_slice() {
+                return Some(matches(v, etag));
+            }
+        }
+    }
+    None
+}
+
+/// The value of the header `name` in `fields`, copied to `out`: its length.
+fn header_value(fields: &Fields, name: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    for i in 0..LIST_FIELDS {
+        if let Some((n, v)) = fields.field(i) {
+            if n == name {
+                return put(out, 0, v);
+            }
+        }
+    }
+    None
+}
+
+/// The value of the header `name` in `fields`, or nothing.
+fn value_of<'a>(fields: &'a Fields, name: &[u8]) -> &'a [u8]
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    for i in 0..LIST_FIELDS {
+        if let Some((n, v)) = fields.field(i) {
+            if n == name {
+                return v;
+            }
+        }
+    }
+    b""
+}
+
+/// Whether a target is all visible ASCII, so a log line can hold it as one field.
+fn printable(target: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    for i in 0..target.len() {
+        if target[i] < 0x21 || target[i] > 0x7e {
+            return false;
+        }
+    }
+    true
+}
+
+/// A response's header block: as HTTP/1.1's head says, less what HTTP/2 forbids (Connection).
+fn h2_head(block: &mut [u8], status: u16, media: &[u8], size: u64, date: &[u8], modified: u64, alt: &[u8], more: More) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length block.new | None ↦ ⊤ ] }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let mut digits = [0u8; 24];
+    let d = put_number(&mut digits, 0, status as u64)?;
+    let at = encode(block, 0, b":status", &digits[..d])?;
+    let at = encode(block, at, b"date", date)?;
+    let at = if status == 304 {
+        at
+    } else {
+        let at = encode(block, at, b"content-type", media)?;
+        let d = put_number(&mut digits, 0, size)?;
+        encode(block, at, b"content-length", &digits[..d])?
+    };
+    let at = if more.ranges { encode(block, at, b"accept-ranges", b"bytes")? } else { at };
+    let at = if more.range.is_empty() { at } else { encode(block, at, b"content-range", more.range)? };
+    let at = if modified == 0 { at } else { encode(block, at, b"last-modified", &format(modified))? };
+    let at = if more.location.is_empty() { at } else { encode(block, at, b"location", more.location)? };
+    let at = if more.hidden { encode(block, at, b"x-robots-tag", b"noindex")? } else { at };
+    let at = if more.link.is_empty() { at } else { encode(block, at, b"link", more.link)? };
+    let at = if more.etag.is_empty() { at } else { encode(block, at, b"etag", more.etag)? };
+    let at = if more.cache.is_empty() { at } else { encode(block, at, b"cache-control", more.cache)? };
+    let at = if more.encoding.is_empty() { at } else { encode(block, at, b"content-encoding", more.encoding)? };
+    let at = if more.vary.is_empty() { at } else { encode(block, at, b"vary", more.vary)? };
+    let at = if more.shares.is_empty() { at } else { encode(block, at, b"use-as-dictionary", more.shares)? };
+    let at = encode(block, at, b"strict-transport-security", b"max-age=63072000; includeSubDomains; preload")?;
+    let at = encode(block, at, b"x-content-type-options", b"nosniff")?;
+    let at = if alt.is_empty() { at } else { encode(block, at, b"alt-svc", alt)? };
+    encode(block, at, b"referrer-policy", b"strict-origin-when-cross-origin")
+}
+
+/// Sends a response's headers; `end` ends the stream (no body). False if the connection is over.
+fn h2_headers(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, block: &[u8], end: bool) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut frame = [0u8; 2200];
+    match h2.send_headers(id, block, end, &mut frame) {
+        Some(n) => send(tls, &frame[..n], out),
+        // The stream can't take it (the client reset it): nothing to send.
+        None => true,
+    }
+}
+
+/// Answers a request the HTTP/2 connection decoded into `h2.fields`: the headers now, and the body, if any, as
+/// a pending response. False if the connection is over.
+fn h2_request(tls: &mut Server, out: &mut [u8], h2: &mut Connection, root: u32, id: u32, pending: &mut [Pending], c: &Credentials, date: &[u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut method = [0u8; 16];
+    let mut since = [0u8; 64];
+    let m = header_value(&h2.fields, b":method", &mut method).unwrap_or(0);
+    let s = header_value(&h2.fields, b"if-modified-since", &mut since).unwrap_or(0);
+    if m > method.len() || s > since.len() {
+        return false;
+    }
+    let get = &method[..m] == b"GET".as_slice();
+    let head_only = &method[..m] == b"HEAD".as_slice();
+    let target = value_of(&h2.fields, b":path");
+    let verb: &[u8] = if get { b"GET" } else if head_only { b"HEAD" } else { b"OTHER" };
+    let mut block = [0u8; 2048];
+    let alt = if c.alt_len <= ALT_MOST { &c.alt[..c.alt_len] } else { &c.alt[..0] };
+    if !get && !head_only {
+        let Some(b) = h2_head(&mut block, 405, b"text/plain; charset=utf-8", 0, date, 0, b"", no_more()) else { return false; };
+        log_request(405, verb, target, 0, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+        return h2_headers(tls, out, h2, id, &block[..b], true);
+    }
+    // The authority, or the Host of a client that sends that instead (RFC 9113 section 8.3.1).
+    let mut host = [0u8; HOST_FIELD];
+    let mut h = header_value(&h2.fields, b":authority", &mut host).unwrap_or(0);
+    if h == 0 {
+        h = header_value(&h2.fields, b"host", &mut host).unwrap_or(0);
+    }
+    let mut location = [0u8; LOCATION_MOST];
+    let mut hidden = false;
+    let mut is_other = false;
+    let mut root = root;
+    if h <= HOST_FIELD {
+        match place(c, &host[..h], target, &mut location) {
+            Place::Here => {}
+            Place::Hidden => hidden = true,
+            Place::Site(own) => {
+                root = own;
+                is_other = true;
+            }
+            Place::Gone(n) => {
+                if n <= LOCATION_MOST {
+                    let Some(b) =
+                        h2_head(&mut block, 301, b"text/plain; charset=utf-8", 0, date, 0, alt, to(&location[..n]))
+                    else {
+                        return false;
+                    };
+                    log_request(301, verb, target, 0, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+                    return h2_headers(tls, out, h2, id, &block[..b], true);
+                }
+            }
+            Place::Short(n) => {
+                if n <= LOCATION_MOST {
+                    let Some(b) =
+                        h2_head(&mut block, 302, b"text/plain; charset=utf-8", 0, date, 0, alt, short(&location[..n]))
+                    else {
+                        return false;
+                    };
+                    log_request(302, verb, target, 0, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+                    return h2_headers(tls, out, h2, id, &block[..b], true);
+                }
+            }
+        }
+    }
+    let mut path = [0u8; PATH_LIMIT];
+    let Some((opened, n)) = open_target(root, target, &mut path) else {
+        let Some(b) = h2_head(&mut block, 404, b"text/plain; charset=utf-8", 0, date, 0, b"", no_more()) else { return false; };
+        log_request(404, verb, target, 0, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+        return h2_headers(tls, out, h2, id, &block[..b], true);
+    };
+    if is_other && opened.bare_folder && h <= HOST_FIELD {
+        if let Some(n) = with_slash(&host[..h], target, &mut location) {
+            close_file(opened.file);
+            let Some(b) =
+                h2_head(&mut block, 301, b"text/plain; charset=utf-8", 0, date, 0, alt, to(&location[..n]))
+            else {
+                return false;
+            };
+            log_request(301, verb, target, 0, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+            return h2_headers(tls, out, h2, id, &block[..b], true);
+        }
+    }
+    let (opened, n, page) = negotiated(root, opened, &mut path, n, value_of(&h2.fields, b"accept"));
+    if n > PATH_LIMIT {
+        close_file(opened.file);
+        return false;
+    }
+    let mut accept = [0u8; ACCEPT_MOST];
+    let a = header_value(&h2.fields, b"accept-encoding", &mut accept).unwrap_or(0);
+    let accept: &[u8] = if a <= ACCEPT_MOST { &accept[..a] } else { b"" };
+    let mut available = [0u8; 128];
+    let v = header_value(&h2.fields, b"available-dictionary", &mut available).unwrap_or(0);
+    let available: &[u8] = if v <= 128 { &available[..v] } else { b"" };
+    let sends = encoded(root, &path[..n], opened, accept, available);
+    let size = sends.end.saturating_sub(sends.start);
+    let media = media_type(&path[..n]);
+    let etag = tag(opened.modified, opened.nanos, opened.size, sends.coding);
+    // If-None-Match decides alone when there is one (RFC 9110 section 13.2.2).
+    let unchanged = match names_tag(&h2.fields, &etag) {
+        Some(named) => named,
+        None => s > 0
+            && match parse(&since[..s]) {
+                Some(when) => opened.modified != 0 && opened.modified <= when,
+                None => false,
+            },
+    };
+    let range: &[u8] = if head_only || unchanged { b"" } else { value_of(&h2.fields, b"range") };
+    let part = part_of(part_asked(range, value_of(&h2.fields, b"if-range"), &etag, size), sends.start, sends.end);
+    if part.status == 416 {
+        close_file(sends.file);
+        let more = More { range: &part.text[..part.len], ..no_more() };
+        let Some(b) = h2_head(&mut block, 416, b"text/plain; charset=utf-8", 0, date, 0, alt, more) else { return false; };
+        log_request(416, verb, target, 0, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+        return h2_headers(tls, out, h2, id, &block[..b], true);
+    }
+    let size = part.end.saturating_sub(part.start);
+    let status: u16 = if unchanged { 304 } else { part.status };
+    let body = !head_only && !unchanged && size > 0;
+    let mut link = [0u8; LINK_MOST];
+    let l = if unchanged || hidden { 0 } else { link_header(root, &path[..n], &mut link) };
+    let link: &[u8] = if l <= LINK_MOST { &link[..l] } else { b"" };
+    let more = More { hidden, link, etag: &etag, cache: if is_other { policy_unchanged(&path[..n]) } else { policy(&path[..n]) }, ranges: !unchanged, range: &part.text[..part.len], ..no_more() };
+    let Some(b) = h2_head(&mut block, status, media, size, date, opened.modified, alt, coded(more, &path[..n], page, sends.name)) else {
+        close_file(sends.file);
+        return false;
+    };
+    log_request(status, verb, target, if body { size } else { 0 }, value_of(&h2.fields, b"referer"), value_of(&h2.fields, b"user-agent"));
+    if !h2_headers(tls, out, h2, id, &block[..b], !body) {
+        close_file(sends.file);
+        return false;
+    }
+    if !body || !h2.can_send(id) {
+        close_file(sends.file);
+        return true;
+    }
+    for i in 0..pending.len() {
+        if !pending[i].live {
+            pending[i] = Pending { id, file: sends.file, done: part.start, size: part.end, live: true };
+            return true;
+        }
+    }
+    // No room, which the stream limit rules out: refuse the stream rather than hold the file.
+    close_file(sends.file);
+    let mut frame = [0u8; 64];
+    match h2.send_reset(id, REFUSED_STREAM, &mut frame) {
+        Some(w) => send(tls, &frame[..w], out),
+        None => true,
+    }
+}
+
+/// Sends what the client's windows allow of every pending body. `Some(true)` if any bytes went out, `None` if
+/// the connection is over.
+fn h2_pump(tls: &mut Server, out: &mut [u8], h2: &mut Connection, pending: &mut [Pending]) -> Option<bool>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut chunk = [0u8; H2_CHUNK];
+    let mut frame = [0u8; PLAIN];
+    let mut progress = false;
+    for i in 0..pending.len() {
+        let mut p = pending[i];
+        if p.live {
+            // At most 64 frames each turn, so every stream gets its share.
+            for _ in 0..64 {
+                if p.done >= p.size {
+                    break;
+                }
+                let want = if p.size - p.done > H2_CHUNK as u64 { H2_CHUNK } else { (p.size - p.done) as usize };
+                let n = sys::pread64(p.file, &mut chunk[..want], p.done as usize);
+                if n <= 0 || n as usize > want {
+                    // The file shrank or can't be read: the stream can't be finished.
+                    if let Some(w) = h2.send_reset(p.id, INTERNAL_ERROR, &mut frame) {
+                        if !send(tls, &frame[..w], out) {
+                            return None;
+                        }
+                    }
+                    p.done = p.size;
+                    break;
+                }
+                let n = n as usize;
+                let last = p.done + n as u64 >= p.size;
+                match h2.send_data(p.id, &chunk[..n], last, &mut frame) {
+                    // The client reset the stream.
+                    None => {
+                        p.done = p.size;
+                        break;
+                    }
+                    Some((took, w)) => {
+                        if took == 0 {
+                            break;
+                        }
+                        if w > frame.len() || !send(tls, &frame[..w], out) {
+                            return None;
+                        }
+                        p.done += took as u64;
+                        progress = true;
+                    }
+                }
+            }
+            if p.done >= p.size {
+                close_file(p.file);
+                p.live = false;
+            }
+        }
+        pending[i] = p;
+    }
+    Some(progress)
+}
+
+// ---- gRPC.
+
+/// The most bytes of one call's request body: one message of `grpc::MESSAGE_MOST` and its prefix.
+const CALL_BODY_MOST: usize = grpc::MESSAGE_MOST + 5;
+/// The same in gRPC-Web's text form: base64, with room for the padding of pieces that were encoded apart.
+const TEXT_BODY_MOST: usize = CALL_BODY_MOST / 3 * 4 + 4096;
+
+/// The gRPC state that lives on the heap. Its own allowance (`specs/Allows.antt`) is `fallible_allocations`, which
+/// its types' destructors keep to: freeing memory, and nothing else.
+mod heap_slots {
+    /// How a call came: gRPC, or gRPC-Web in one of its forms.
+    pub type Web = Option<grpc_web::Form>;
+
+    /// A gRPC call whose request is still arriving.
+    #[derive(Drop)]
+    pub struct Incoming {
+        pub id: u32,
+        /// Which service (HEALTH, STATUS or REFLECTION) and which of its methods.
+        pub service: usize,
+        pub method: usize,
+        pub live: bool,
+        pub web: Web,
+        /// When its deadline passes, on the monotonic clock in milliseconds, or 0 for none.
+        pub deadline: u64,
+        pub body: Vec<u8>,
+        pub path: [u8; grpc::PATH_MOST],
+        pub path_len: usize,
+    }
+
+    /// A gRPC reply going out: its message, prefixed, as the windows allow, then its trailers, which end the stream. A
+    /// gRPC-Web reply has its trailers at the end of `data`, which ends the stream itself (`ends`). While it is `open`,
+    /// more messages may join `data`, and nothing ends the stream.
+    #[derive(Drop)]
+    pub struct Reply {
+        pub id: u32,
+        pub live: bool,
+        pub data: Vec<u8>,
+        pub done: usize,
+        pub ends: bool,
+        pub open: bool,
+        pub trailers: Vec<u8>,
+    }
+}
+
+use heap_slots::{Incoming, Reply, Web};
+
+fn monotonic_ms() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(1, &mut time) != 0 {
+        return 0;
+    }
+    let seconds = seconds_of(&time);
+    let nanos = word(&time, 8, 8);
+    if seconds > 0xffff_ffff_ffff || nanos >= 1_000_000_000 {
+        return 0;
+    }
+    seconds * 1000 + nanos / 1_000_000
+}
+
+const HEALTH: usize = 1;
+const STATUS: usize = 2;
+const REFLECTION: usize = 3;
+/// How many bytes of answers may wait on a client that streams requests and doesn't read, before its call is reset.
+const UNREAD_MOST: usize = 256 * 1024;
+/// HTTP/2's ENHANCE_YOUR_CALM: the client takes more than it should.
+const CALM: u32 = 11;
+/// How long a connection may stay quiet while a client watches a stream (Health/Watch): 5 minutes.
+const WATCH_IDLE: u64 = 300;
+
+/// The services that `grpc_start` routes to, by their full names. The status service lists them, and the health
+/// service answers for each of them.
+fn services() -> [&'static [u8]; 4]
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    [
+        b"grpc.health.v1.Health".as_slice(),
+        b"re.qed.status.v1.Status".as_slice(),
+        b"grpc.reflection.v1.ServerReflection".as_slice(),
+        b"grpc.reflection.v1alpha.ServerReflection".as_slice(),
+    ]
+}
+
+/// What a connection knows about itself, for the status service, and the streams it keeps open.
+#[derive(Clone, Copy, Drop)]
+struct Context {
+    /// When the connection's TLS handshake ended, on the monotonic clock in milliseconds.
+    started_ms: u64,
+    /// gRPC calls answered.
+    calls: u64,
+    /// Streams that stay open (Health/Watch), by stream id; 0 for none.
+    watching: [u32; STREAMS_MOST],
+    /// The clocks, read when a call is answered.
+    now_unix_ms: u64,
+    boot_s: u64,
+    /// What the TLS handshake of this connection settled on.
+    chosen: Option<Chosen>,
+}
+
+impl Context {
+    fn watches(&self) -> bool
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        for i in 0..STREAMS_MOST {
+            if self.watching[i] != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn unwatch(&mut self, id: u32)
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        for i in 0..STREAMS_MOST {
+            if self.watching[i] == id {
+                self.watching[i] = 0;
+            }
+        }
+    }
+
+    fn watch(&mut self, id: u32)
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        for i in 0..STREAMS_MOST {
+            if self.watching[i] == 0 {
+                self.watching[i] = id;
+                return;
+            }
+        }
+    }
+}
+
+/// Milliseconds of a `clock_gettime` result, or 0 if it says nothing sensible.
+fn ms_of(time: &[u8]) -> u64
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let seconds = seconds_of(time);
+    let nanos = word(time, 8, 8);
+    if seconds > 0xffff_ffff_ffff || nanos >= 1_000_000_000 {
+        return 0;
+    }
+    seconds * 1000 + nanos / 1_000_000
+}
+
+/// The time of day, in milliseconds since 1970.
+fn realtime_ms() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(0, &mut time) != 0 {
+        return 0;
+    }
+    ms_of(&time)
+}
+
+/// How long the host has run since it booted (CLOCK_BOOTTIME), in milliseconds.
+fn boottime_ms() -> u64
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut time = [0u8; 16];
+    if sys::clock_gettime(7, &mut time) != 0 {
+        return 0;
+    }
+    ms_of(&time)
+}
+
+/// The status service (`re.qed.status.v1.Status`): what the server is, and this connection as it stands.
+fn status(method: usize, request: &[u8], ctx: &Context, age_ms: u64) -> Result<(Vec<u8>, bool), (u32, &'static [u8])>
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if method != status_pb::Status_Get {
+        return Err((grpc::UNIMPLEMENTED, b"unknown method"));
+    }
+    if status_pb::StatusRequestView::parse(request).is_err() {
+        return Err((grpc::INVALID_ARGUMENT, b"malformed StatusRequest"));
+    }
+    // The version, the suite and the group of this connection, as the TLS server reports them.
+    let Some(chosen) = ctx.chosen else {
+        return Err((grpc::INTERNAL, b"no TLS handshake"));
+    };
+    let (Some(software), Some(protocol), Some(tls)) = (
+        vec_of(b"segments-rs"),
+        vec_of(b"h2"),
+        listed(&[chosen.version_name(), chosen.suite_name(), chosen.group_name()]),
+    ) else {
+        return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+    };
+    let mut r = status_pb::StatusResponse::new();
+    r.software = software;
+    r.now_unix_ms = if ctx.now_unix_ms > 0x7fff_ffff_ffff_ffff { 0 } else { ctx.now_unix_ms as i64 };
+    r.host_uptime_s = ctx.boot_s;
+    r.connection_age_ms = age_ms;
+    r.calls_on_connection = ctx.calls;
+    r.protocol = protocol;
+    r.tls = tls;
+    for name in services() {
+        let Some(v) = vec_of(name) else {
+            return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+        };
+        if r.services.try_push(v).is_err() {
+            return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+        }
+    }
+    match r.to_vec() {
+        Some(v) => Ok((v, false)),
+        None => Err((grpc::RESOURCE_EXHAUSTED, b"no memory")),
+    }
+}
+
+/// These words with a comma and a space between them, or none if there is no memory.
+fn listed(words: &[&[u8]]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    for i in 0..words.len() {
+        let word = words[i];
+        if v.try_reserve(word.len().checked_add(2)?).is_err() {
+            return None;
+        }
+        if i > 0 {
+            if v.push_within_capacity(b',').is_err() || v.push_within_capacity(b' ').is_err() {
+                return None;
+            }
+        }
+        for j in 0..word.len() {
+            if v.push_within_capacity(word[j]).is_err() {
+                return None;
+            }
+        }
+    }
+    Some(v)
+}
+
+/// The three, one after another, or none if there is no memory.
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    if v.try_reserve(a.len().checked_add(b.len())?.checked_add(c.len())?).is_err() {
+        return None;
+    }
+    for i in 0..a.len() {
+        if v.push_within_capacity(a[i]).is_err() {
+            return None;
+        }
+    }
+    for i in 0..b.len() {
+        if v.push_within_capacity(b[i]).is_err() {
+            return None;
+        }
+    }
+    for i in 0..c.len() {
+        if v.push_within_capacity(c[i]).is_err() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+/// The base64 of these bytes, as gRPC-Web's text form has a body, or none if there is no memory.
+fn text_of(bytes: Vec<u8>) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let n = grpc_web::text_len(bytes.len())?;
+    let mut v = Vec::new();
+    if v.try_reserve(n).is_err() {
+        return None;
+    }
+    for _ in 0..n {
+        if v.push_within_capacity(0u8).is_err() {
+            return None;
+        }
+    }
+    if grpc_web::encode_text(bytes.as_slice(), v.as_mut_slice())? != n {
+        return None;
+    }
+    Some(v)
+}
+
+/// A copy of bytes in a new `Vec`, or `None` if the heap refuses.
+fn vec_of(bytes: &[u8]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    if v.try_reserve(bytes.len()).is_err() {
+        return None;
+    }
+    for i in 0..bytes.len() {
+        if v.push_within_capacity(bytes[i]).is_err() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+/// Whether the health service answers for this name: one of `services`, or the empty name, which stands for the
+/// server as a whole.
+fn serves(service: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if service.is_empty() {
+        return true;
+    }
+    for name in services() {
+        if service == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// An entry of the health service's list: this name is served. None if there is no memory.
+fn health_entry(name: &[u8]) -> Option<health_pb::HealthListResponse_StatusesEntry>
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let key = vec_of(name)?;
+    let mut status = health_pb::HealthCheckResponse::new();
+    status.status = health_pb::HealthCheckResponse_ServingStatus_SERVING;
+    Some(health_pb::HealthListResponse_StatusesEntry { key, value: Some(status) })
+}
+
+/// The health service (`grpc.health.v1.Health`): its response message for a request, or a status and why.
+fn health(method: usize, request: &[u8]) -> Result<(Vec<u8>, bool), (u32, &'static [u8])>
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let serving = health_pb::HealthCheckResponse_ServingStatus_SERVING;
+    if method == health_pb::Health_Check {
+        let service = match health_pb::HealthCheckRequestView::parse(request) {
+            Ok(v) => v.service(),
+            Err(_) => return Err((grpc::INVALID_ARGUMENT, b"malformed HealthCheckRequest")),
+        };
+        if !serves(service) {
+            return Err((grpc::NOT_FOUND, b"unknown service"));
+        }
+        let mut r = health_pb::HealthCheckResponse::new();
+        r.status = serving;
+        return match r.to_vec() {
+            Some(v) => Ok((v, false)),
+            None => Err((grpc::RESOURCE_EXHAUSTED, b"no memory")),
+        };
+    }
+    if method == health_pb::Health_Watch {
+        // The status now, then nothing more: it never changes here, and the call stays open until the client
+        // leaves. An unknown service is SERVICE_UNKNOWN, in a message, not an error, as the protocol asks.
+        let service = match health_pb::HealthCheckRequestView::parse(request) {
+            Ok(v) => v.service(),
+            Err(_) => return Err((grpc::INVALID_ARGUMENT, b"malformed HealthCheckRequest")),
+        };
+        let mut r = health_pb::HealthCheckResponse::new();
+        r.status = if serves(service) {
+            serving
+        } else {
+            health_pb::HealthCheckResponse_ServingStatus_SERVICE_UNKNOWN
+        };
+        return match r.to_vec() {
+            Some(v) => Ok((v, true)),
+            None => Err((grpc::RESOURCE_EXHAUSTED, b"no memory")),
+        };
+    }
+    if method == health_pb::Health_List {
+        if health_pb::HealthListRequestView::parse(request).is_err() {
+            return Err((grpc::INVALID_ARGUMENT, b"malformed HealthListRequest"));
+        }
+        let mut r = health_pb::HealthListResponse::new();
+        // The server as a whole, then each service.
+        let Some(whole) = health_entry(b"") else {
+            return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+        };
+        if r.statuses.try_push(whole).is_err() {
+            return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+        }
+        for name in services() {
+            let Some(entry) = health_entry(name) else {
+                return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+            };
+            if r.statuses.try_push(entry).is_err() {
+                return Err((grpc::RESOURCE_EXHAUSTED, b"no memory"));
+            }
+        }
+        return match r.to_vec() {
+            Some(v) => Ok((v, false)),
+            None => Err((grpc::RESOURCE_EXHAUSTED, b"no memory")),
+        };
+    }
+    Err((grpc::UNIMPLEMENTED, b"unknown method"))
+}
+
+/// Answers a call with no message: headers and status together, which end the stream.
+fn grpc_status(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, web: Web, status: u32, why: &[u8], path: &[u8]) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut block = [0u8; 1024];
+    let written = match web {
+        None => grpc::trailers_only(&mut block, status, why),
+        Some(form) => grpc_web::trailers_only(&mut block, form, status, why),
+    };
+    let Some(n) = written else {
+        return false;
+    };
+    let code: u16 = if status < 1000 { status as u16 } else { 999 };
+    log(code, b"GRPC", if printable(path) && path.len() <= 300 { path } else { b"-" }, 0);
+    h2_headers(tls, out, h2, id, &block[..n], true)
+}
+
+/// A call whose request has arrived: its one message to the service, and the reply queued.
+fn grpc_finish(tls: &mut Server, out: &mut [u8], h2: &mut Connection, call: &mut Incoming, replies: &mut Vec<Reply>,
+    ctx: &mut Context) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut all = call.body.len();
+    if let Some(grpc_web::Form::Text) = call.web {
+        let Some(n) = grpc_web::decode_text(call.body.as_mut_slice()) else {
+            return grpc_status(tls, out, h2, call.id, call.web, grpc::INTERNAL, b"malformed base64", b"-");
+        };
+        all = n;
+    }
+    let call = &*call;
+    let path = &call.path[..if call.path_len <= grpc::PATH_MOST { call.path_len } else { 0 }];
+    if call.deadline != 0 && monotonic_ms() > call.deadline {
+        return grpc_status(tls, out, h2, call.id, call.web, grpc::DEADLINE_EXCEEDED, b"", path);
+    }
+    let body = call.body.as_slice();
+    if all > body.len() {
+        return false;
+    }
+    let body = &body[..all];
+    let (start, end) = match grpc::next_message(body, 0) {
+        grpc::Next::Message(s, e, false) => (s, e),
+        grpc::Next::Message(_, _, true) => {
+            return grpc_status(tls, out, h2, call.id, call.web, grpc::INTERNAL, b"compressed message without grpc-encoding", path);
+        }
+        grpc::Next::TooLong => return grpc_status(tls, out, h2, call.id, call.web, grpc::RESOURCE_EXHAUSTED, b"message too long", path),
+        _ => {
+            // No message at all is the wrong number of them for a unary call, which gRPC's status codes answer with
+            // UNIMPLEMENTED. A message that was cut short is a broken request.
+            return if body.is_empty() {
+                grpc_status(tls, out, h2, call.id, call.web, grpc::UNIMPLEMENTED, b"no request message", path)
+            } else {
+                grpc_status(tls, out, h2, call.id, call.web, grpc::INTERNAL, b"no whole request message", path)
+            };
+        }
+    };
+    // A unary call has one message, and nothing after it. More is the wrong number too.
+    if end != body.len() || start > end {
+        return grpc_status(tls, out, h2, call.id, call.web, grpc::UNIMPLEMENTED, b"more than one request message", path);
+    }
+    ctx.calls = ctx.calls.saturating_add(1);
+    ctx.now_unix_ms = realtime_ms();
+    ctx.boot_s = boottime_ms() / 1000;
+    let now = monotonic_ms();
+    let age_ms = if now > ctx.started_ms { now - ctx.started_ms } else { 0 };
+    let answer = if call.service == HEALTH {
+        health(call.method, &body[start..end])
+    } else if call.service == STATUS {
+        status(call.method, &body[start..end], ctx, age_ms)
+    } else {
+        Err((grpc::UNIMPLEMENTED, b"unknown method".as_slice()))
+    };
+    let (message, streams) = match answer {
+        Ok(m) => m,
+        Err((status, why)) => return grpc_status(tls, out, h2, call.id, call.web, status, why, path),
+    };
+    let m = message.as_slice();
+    let mut head = [0u8; 256];
+    let mut tail = [0u8; 256];
+    let mut frame = [0u8; grpc_web::TRAILER_MOST];
+    // Where the status goes: after the body in trailers, or, for gRPC-Web, into the body as its last frame. A stream that
+    // stays open gets neither: its reply ends with its message.
+    let (h, t, f) = match call.web {
+        None => (grpc::response_headers(&mut head), grpc::trailers(&mut tail, grpc::OK, b""), Some(0)),
+        Some(form) => (grpc_web::response_headers(&mut head, form), Some(0), grpc_web::trailer(grpc::OK, b"", &mut frame)),
+    };
+    let (Some(h), Some(t), Some(f)) = (h, t, f) else {
+        return false;
+    };
+    let (t, f) = if streams { (0, 0) } else { (t, f) };
+    let pre = grpc::prefix(m.len());
+    let Some(plain) = joined(&pre, m, &frame[..f]) else {
+        return grpc_status(tls, out, h2, call.id, call.web, grpc::RESOURCE_EXHAUSTED, b"no memory", path);
+    };
+    let data = match call.web {
+        Some(grpc_web::Form::Text) => text_of(plain),
+        _ => Some(plain),
+    };
+    let (Some(data), Some(trailers)) = (data, vec_of(&tail[..t])) else {
+        return grpc_status(tls, out, h2, call.id, call.web, grpc::RESOURCE_EXHAUSTED, b"no memory", path);
+    };
+    let ends = call.web.is_some() && !streams;
+    log(200, b"GRPC", if printable(path) && path.len() <= 300 { path } else { b"-" }, m.len() as u64);
+    if !h2_headers(tls, out, h2, call.id, &head[..h], false) {
+        return false;
+    }
+    if streams {
+        ctx.watch(call.id);
+    }
+    let slots = replies.as_mut_slice();
+    for i in 0..slots.len() {
+        if !slots[i].live {
+            slots[i] = Reply { id: call.id, live: true, data, done: 0, ends, open: false, trailers };
+            return true;
+        }
+    }
+    true
+}
+
+/// Whether another call may arrive in pieces.
+fn has_room(calls: &Vec<Incoming>) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let slots = calls.as_slice();
+    for i in 0..slots.len() {
+        if !slots[i].live {
+            return true;
+        }
+    }
+    false
+}
+
+/// The headers of a call that streams both ways. The response starts at once, and its messages follow the client's.
+fn grpc_open(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, path: &[u8], replies: &mut Vec<Reply>,
+    ctx: &mut Context) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut free = STREAMS_MOST;
+    let slots = replies.as_mut_slice();
+    for i in 0..slots.len() {
+        if !slots[i].live {
+            free = i;
+            break;
+        }
+    }
+    if free >= slots.len() {
+        return grpc_status(tls, out, h2, id, None, grpc::RESOURCE_EXHAUSTED, b"too many calls", path);
+    }
+    ctx.calls = ctx.calls.saturating_add(1);
+    let mut head = [0u8; 256];
+    let Some(h) = grpc::response_headers(&mut head) else {
+        return false;
+    };
+    slots[free] = Reply { id, live: true, data: Vec::new(), done: 0, ends: false, open: true, trailers: Vec::new() };
+    log(200, b"GRPC", if printable(path) && path.len() <= 300 { path } else { b"-" }, 0);
+    h2_headers(tls, out, h2, id, &head[..h], false)
+}
+
+/// Ends a call that streams both ways, once what it has to say is sent.
+fn grpc_end(replies: &mut Vec<Reply>, id: u32, status: u32, why: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut tail = [0u8; 256];
+    let Some(t) = grpc::trailers(&mut tail, status, why) else {
+        return false;
+    };
+    let Some(trailers) = vec_of(&tail[..t]) else {
+        return false;
+    };
+    let slots = replies.as_mut_slice();
+    for i in 0..slots.len() {
+        if slots[i].live && slots[i].open && slots[i].id == id {
+            slots[i].open = false;
+            slots[i].trailers = trailers;
+            return true;
+        }
+    }
+    true
+}
+
+/// How many bytes of a call's answers aren't sent yet.
+fn unread(replies: &Vec<Reply>, id: u32) -> usize
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let slots = replies.as_slice();
+    for i in 0..slots.len() {
+        if slots[i].live && slots[i].id == id && slots[i].done <= slots[i].data.len() {
+            return slots[i].data.len() - slots[i].done;
+        }
+    }
+    0
+}
+
+/// Adds a message to what a call that streams both ways has to say. False if there is no memory.
+fn grpc_say(replies: &mut Vec<Reply>, id: u32, message: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let slots = replies.as_mut_slice();
+    for i in 0..slots.len() {
+        if slots[i].live && slots[i].open && slots[i].id == id {
+            let done = slots[i].done;
+            if done > slots[i].data.len() {
+                return false;
+            }
+            // Much that is sent makes room for what is new. Not at each message, which would copy what waits each time.
+            if done == slots[i].data.len() || done > UNREAD_MOST {
+                let Some(waits) = vec_of(&slots[i].data.as_slice()[done..]) else {
+                    return false;
+                };
+                slots[i].data = waits;
+                slots[i].done = 0;
+            }
+            let prefix = grpc::prefix(message.len());
+            let data = &mut slots[i].data;
+            let Some(more) = message.len().checked_add(prefix.len()) else {
+                return false;
+            };
+            if data.try_reserve(more).is_err() {
+                return false;
+            }
+            for part in [prefix.as_slice(), message] {
+                for k in 0..part.len() {
+                    if data.push_within_capacity(part[k]).is_err() {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    true
+}
+
+/// Answers every whole message that a call to server reflection has so far, and ends the call if the client is done.
+fn grpc_reflect(tls: &mut Server, out: &mut [u8], h2: &mut Connection, call: &mut Incoming, end: bool,
+    replies: &mut Vec<Reply>) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let id = call.id;
+    if call.deadline != 0 && monotonic_ms() > call.deadline {
+        call.live = false;
+        return grpc_end(replies, id, grpc::DEADLINE_EXCEEDED, b"");
+    }
+    let files = [
+        health_pb::descriptor(), status_pb::descriptor(), reflection_pb::descriptor(), reflection_v1alpha_pb::descriptor(),
+    ];
+    let mut at = 0;
+    'messages: loop {
+        let (from, to) = match grpc::next_message(call.body.as_slice(), at) {
+            grpc::Next::Message(s, e, false) => (s, e),
+            grpc::Next::Message(_, _, true) => {
+                call.live = false;
+                return grpc_end(replies, id, grpc::INTERNAL, b"compressed message without grpc-encoding");
+            }
+            grpc::Next::More => break 'messages,
+            grpc::Next::TooLong => {
+                call.live = false;
+                return grpc_end(replies, id, grpc::RESOURCE_EXHAUSTED, b"message too long");
+            }
+            grpc::Next::Malformed => {
+                call.live = false;
+                return grpc_end(replies, id, grpc::INTERNAL, b"malformed message prefix");
+            }
+        };
+        let Some(request) = call.body.as_slice().get(from..to) else {
+            return false;
+        };
+        let answered = match grpc_reflection::answer(&files, request) {
+            Ok(message) => grpc_say(replies, id, message.as_slice()),
+            Err(fault) => {
+                call.live = false;
+                let (status, why) = match fault {
+                    grpc_reflection::Fault::Malformed => (grpc::INVALID_ARGUMENT, b"malformed ServerReflectionRequest".as_slice()),
+                    grpc_reflection::Fault::TooLong => (grpc::RESOURCE_EXHAUSTED, b"message too long".as_slice()),
+                    grpc_reflection::Fault::NoMemory => (grpc::RESOURCE_EXHAUSTED, b"no memory".as_slice()),
+                };
+                return grpc_end(replies, id, status, why);
+            }
+        };
+        if !answered {
+            return false;
+        }
+        at = to;
+        // A client that asks and doesn't read may not fill the heap: its call is reset, and what waits is freed.
+        if unread(replies, id) > UNREAD_MOST {
+            if grpc_pump(tls, out, h2, replies).is_none() {
+                return false;
+            }
+            if unread(replies, id) > UNREAD_MOST {
+                call.live = false;
+                let slots = replies.as_mut_slice();
+                for i in 0..slots.len() {
+                    if slots[i].live && slots[i].id == id {
+                        slots[i].live = false;
+                        slots[i].open = false;
+                        slots[i].data = Vec::new();
+                    }
+                }
+                let mut frame = [0u8; 64];
+                let Some(w) = h2.send_reset(id, CALM, &mut frame) else {
+                    return false;
+                };
+                return send(tls, &frame[..w], out);
+            }
+        }
+    }
+    // What is left is the start of a message.
+    let Some(rest) = call.body.as_slice().get(at..) else {
+        return false;
+    };
+    if rest.len() > grpc_reflection::REQUEST_MOST + 5 {
+        call.live = false;
+        return grpc_end(replies, id, grpc::RESOURCE_EXHAUSTED, b"message too long");
+    }
+    let whole = rest.is_empty();
+    let Some(rest) = vec_of(rest) else {
+        return false;
+    };
+    call.body = rest;
+    if end {
+        call.live = false;
+        return if whole {
+            grpc_end(replies, id, grpc::OK, b"")
+        } else {
+            grpc_end(replies, id, grpc::INTERNAL, b"no whole request message")
+        };
+    }
+    true
+}
+
+/// A gRPC call's headers: routed to its method, or answered now.
+fn grpc_start(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, web: Web, call: grpc::Call, end: bool,
+    calls: &mut Vec<Incoming>, replies: &mut Vec<Reply>, ctx: &mut Context) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let path = call.path();
+    let in_health = health_pb::Health_route(path);
+    let in_status = status_pb::Status_route(path);
+    let in_v1 = reflection_pb::ServerReflection_route(path);
+    let in_reflection = if in_v1 != 0 { in_v1 } else { reflection_v1alpha_pb::ServerReflection_route(path) };
+    let (service, method) = if in_health != 0 {
+        (HEALTH, in_health)
+    } else if in_status != 0 {
+        (STATUS, in_status)
+    } else {
+        (REFLECTION, in_reflection)
+    };
+    if method == 0 {
+        return grpc_status(tls, out, h2, id, web, grpc::UNIMPLEMENTED, b"unknown method", path);
+    }
+    let deadline = if call.timeout_ms == 0 { 0 } else { monotonic_ms().saturating_add(call.timeout_ms) };
+    let mut incoming = Incoming { id, service, method, live: true, web, deadline, body: Vec::new(), path: call.path, path_len: call.path_len };
+    if service == REFLECTION {
+        // gRPC-Web has no stream from the client.
+        if web.is_some() {
+            return grpc_status(tls, out, h2, id, web, grpc::UNIMPLEMENTED, b"a stream both ways needs gRPC, not gRPC-Web", path);
+        }
+        if !has_room(calls) {
+            return grpc_status(tls, out, h2, id, web, grpc::RESOURCE_EXHAUSTED, b"too many calls", path);
+        }
+        if !grpc_open(tls, out, h2, id, path, replies, ctx) {
+            return false;
+        }
+        if end {
+            return grpc_end(replies, id, grpc::OK, b"");
+        }
+    }
+    if end {
+        return grpc_finish(tls, out, h2, &mut incoming, replies, ctx);
+    }
+    let slots = calls.as_mut_slice();
+    for i in 0..slots.len() {
+        if !slots[i].live {
+            slots[i] = incoming;
+            return true;
+        }
+    }
+    grpc_status(tls, out, h2, id, web, grpc::RESOURCE_EXHAUSTED, b"too many calls", path)
+}
+
+/// Request body bytes for a call, and the call finished if they end it.
+fn grpc_data(tls: &mut Server, out: &mut [u8], h2: &mut Connection, id: u32, bytes: &[u8], end: bool,
+    calls: &mut Vec<Incoming>, replies: &mut Vec<Reply>, ctx: &mut Context) -> bool
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let slots = calls.as_mut_slice();
+    for i in 0..slots.len() {
+        if slots[i].live && slots[i].id == id {
+            let most = if let Some(grpc_web::Form::Text) = slots[i].web { TEXT_BODY_MOST } else { CALL_BODY_MOST };
+            let body = &mut slots[i].body;
+            if body.len() > most || bytes.len() > most - body.len() || body.try_reserve(bytes.len()).is_err() {
+                slots[i].live = false;
+                let path = &slots[i].path[..if slots[i].path_len <= grpc::PATH_MOST { slots[i].path_len } else { 0 }];
+                return grpc_status(tls, out, h2, id, slots[i].web, grpc::RESOURCE_EXHAUSTED, b"request too long", path);
+            }
+            for k in 0..bytes.len() {
+                if slots[i].body.push_within_capacity(bytes[k]).is_err() {
+                    return false;
+                }
+            }
+            if slots[i].service == REFLECTION {
+                return grpc_reflect(tls, out, h2, &mut slots[i], end, replies);
+            }
+            if end {
+                slots[i].live = false;
+                return grpc_finish(tls, out, h2, &mut slots[i], replies, ctx);
+            }
+            return true;
+        }
+    }
+    true
+}
+
+/// Sends what the client's windows allow of every reply, then its trailers. `Some(true)` if anything went out.
+fn grpc_pump(tls: &mut Server, out: &mut [u8], h2: &mut Connection, replies: &mut Vec<Reply>) -> Option<bool>
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut frame = [0u8; PLAIN];
+    let mut progress = false;
+    let slots = replies.as_mut_slice();
+    for i in 0..slots.len() {
+        if slots[i].live {
+            for _ in 0..64 {
+                let data = slots[i].data.as_slice();
+                let done = slots[i].done;
+                if done >= data.len() {
+                    break;
+                }
+                let end = if data.len() - done > H2_CHUNK { done + H2_CHUNK } else { data.len() };
+                match h2.send_data(slots[i].id, &data[done..end], slots[i].ends && end == data.len(), &mut frame) {
+                    None => {
+                        slots[i].live = false;
+                        break;
+                    }
+                    Some((took, w)) => {
+                        if took == 0 {
+                            break;
+                        }
+                        if w > frame.len() || !send(tls, &frame[..w], out) {
+                            return None;
+                        }
+                        slots[i].done = done + took;
+                        progress = true;
+                    }
+                }
+            }
+            if slots[i].live && !slots[i].open && slots[i].done >= slots[i].data.len() {
+                slots[i].live = false;
+                let id = slots[i].id;
+                if slots[i].trailers.len() > 0 {
+                    if !h2_headers(tls, out, h2, id, slots[i].trailers.as_slice(), true) {
+                        return None;
+                    }
+                }
+                progress = true;
+            }
+        }
+    }
+    Some(progress)
+}
+
+/// Sixteen empty slots, one for each stream the connection may have at once.
+fn incoming_slots() -> Option<Vec<Incoming>>
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    if v.try_reserve(STREAMS_MOST).is_err() {
+        return None;
+    }
+    for _ in 0..STREAMS_MOST {
+        let empty = Incoming { id: 0, service: 0, method: 0, live: false, web: None, deadline: 0, body: Vec::new(), path: [0u8; grpc::PATH_MOST], path_len: 0 };
+        if v.push_within_capacity(empty).is_err() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+fn reply_slots() -> Option<Vec<Reply>>
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut v = Vec::new();
+    if v.try_reserve(STREAMS_MOST).is_err() {
+        return None;
+    }
+    for _ in 0..STREAMS_MOST {
+        if v.push_within_capacity(Reply { id: 0, live: false, data: Vec::new(), done: 0, ends: false, open: false, trailers: Vec::new() }).is_err() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+/// Serves an HTTP/2 connection: frames in, responses out, until the client leaves, fails or goes quiet.
+fn serve_h2(tls: &mut Server, out: &mut [u8], c: &Credentials, root: u32)
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if c.chain_len > CHAIN_MOST {
+        return;
+    }
+    let chain = &c.chain[..c.chain_len];
+    let mut h2 = Connection::new();
+    let mut frame = [0u8; 512];
+    let mut record = [0u8; RECORD_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut input = [0u8; H2_IN];
+    let mut filled: usize = 0;
+    let mut pending = [Pending { id: 0, file: 0, done: 0, size: 0, live: false }; STREAMS_MOST];
+    let Some(mut calls) = incoming_slots() else { return; };
+    let mut ctx = Context {
+        started_ms: monotonic_ms(),
+        calls: 0,
+        watching: [0; STREAMS_MOST],
+        now_unix_ms: 0,
+        boot_s: 0,
+        chosen: tls.chosen(),
+    };
+    let Some(mut replies) = reply_slots() else { return; };
+    let Some(n) = h2.start(&mut frame) else { return; };
+    if !send(tls, &frame[..n], out) {
+        return;
+    }
+    // The cached `Date`: the text of `sec`, starting at the epoch. Most requests reuse it.
+    let mut sec = 0;
+    let mut date = render_date(0);
+    'connection: loop {
+        // Every whole frame received.
+        'frames: loop {
+            if filled > input.len() {
+                return;
+            }
+            match h2.receive(&input[..filled], &mut frame) {
+                http2_server::Step::More => break 'frames,
+                http2_server::Step::Fatal(w) => {
+                    if w <= frame.len() {
+                        send(tls, &frame[..w], out);
+                    }
+                    log(0, b"H2", b"connection-error", 0);
+                    break 'connection;
+                }
+                http2_server::Step::Frame(used, w, event) => {
+                    if w > frame.len() || (w > 0 && !send(tls, &frame[..w], out)) {
+                        return;
+                    }
+                    match event {
+                        Event::Request(id, end) => {
+                            let (web, checked) = match grpc_web::check(&h2.fields) {
+                                grpc_web::Checked::NotWeb => (None, grpc::check(&h2.fields)),
+                                grpc_web::Checked::Call(form, call) => (Some(form), grpc::Checked::Call(call)),
+                                grpc_web::Checked::Status(form, status) => (Some(form), grpc::Checked::Status(status)),
+                                grpc_web::Checked::Http(status) => (None, grpc::Checked::Http(status)),
+                            };
+                            let answered = match checked {
+                                grpc::Checked::NotGrpc => {
+                                    let now = realtime();
+                                    let ticked = tick_date(sec, &date, now);
+                                    let ok = h2_request(tls, out, &mut h2, root, id, &mut pending, c, &ticked.0);
+                                    date = ticked.0;
+                                    sec = ticked.1;
+                                    ok
+                                }
+                                grpc::Checked::Call(call) => {
+                                    grpc_start(tls, out, &mut h2, id, web, call, end, &mut calls, &mut replies, &mut ctx)
+                                }
+                                grpc::Checked::Status(status) => {
+                                    // A wrong encoding, a path that no method has, or a malformed timeout.
+                                    let why = grpc::refusal(&h2.fields, status);
+                                    grpc_status(tls, out, &mut h2, id, web, status, why, b"-")
+                                }
+                                grpc::Checked::Http(_) => {
+                                    let now = realtime();
+                                    let ticked = tick_date(sec, &date, now);
+                                    let mut block = [0u8; 1024];
+                                    let ok = match h2_head(&mut block, 405, b"text/plain; charset=utf-8", 0, &ticked.0, 0, b"", no_more()) {
+                                        Some(b) => h2_headers(tls, out, &mut h2, id, &block[..b], true),
+                                        None => false,
+                                    };
+                                    date = ticked.0;
+                                    sec = ticked.1;
+                                    ok
+                                }
+                            };
+                            if !answered {
+                                return;
+                            }
+                        }
+                        Event::Data(id, at, len, end) => {
+                            if at > filled || len > filled - at {
+                                return;
+                            }
+                            if !grpc_data(tls, out, &mut h2, id, &input[at..at + len], end, &mut calls, &mut replies, &mut ctx) {
+                                return;
+                            }
+                        }
+                        Event::Trailers(id) => {
+                            if !grpc_data(tls, out, &mut h2, id, b"", true, &mut calls, &mut replies, &mut ctx) {
+                                return;
+                            }
+                        }
+                        Event::Reset(id) => {
+                            for i in 0..STREAMS_MOST {
+                                if pending[i].live && pending[i].id == id {
+                                    close_file(pending[i].file);
+                                    pending[i].live = false;
+                                }
+                            }
+                            let slots = calls.as_mut_slice();
+                            for i in 0..slots.len() {
+                                if slots[i].id == id {
+                                    slots[i].live = false;
+                                }
+                            }
+                            let slots = replies.as_mut_slice();
+                            for i in 0..slots.len() {
+                                if slots[i].id == id {
+                                    slots[i].live = false;
+                                }
+                            }
+                            ctx.unwatch(id);
+                        }
+                        // A client's GOAWAY means no new streams; the connection goes on until it closes or
+                        // goes quiet (RFC 9113 section 6.8).
+                        _ => {}
+                    }
+                    if used > filled || used == 0 {
+                        return;
+                    }
+                    let left = filled - used;
+                    for k in 0..left {
+                        let from = used + k;
+                        if from < input.len() {
+                            input[k] = input[from];
+                        }
+                    }
+                    filled = left;
+                }
+            }
+        }
+        // Bodies, until every one waits on the client's windows or is done.
+        'bodies: loop {
+            let files = h2_pump(tls, out, &mut h2, &mut pending);
+            let messages = grpc_pump(tls, out, &mut h2, &mut replies);
+            match (files, messages) {
+                (None, _) => return,
+                (_, None) => return,
+                (Some(false), Some(false)) => break 'bodies,
+                _ => {}
+            }
+        }
+        // More from the client: frames, window updates, or a quiet connection that ends at IDLE.
+        let quiet = if ctx.watches() { WATCH_IDLE } else { IDLE };
+        let Some(n) = read_record(&mut record, later(monotonic(), quiet)) else {
+            break 'connection;
+        };
+        if n > record.len() {
+            return;
+        }
+        let step = tls.receive(&record[..n], chain, &c.key, out, &mut data);
+        if !carry_out(step, out) {
+            return;
+        }
+        if let Step::Data(got) = step {
+            if got > data.len() || filled > input.len() || got > input.len() - filled {
+                break 'connection;
+            }
+            for i in 0..got {
+                input[filled + i] = data[i];
+            }
+            filled += got;
+        }
+    }
+    for i in 0..STREAMS_MOST {
+        if pending[i].live {
+            close_file(pending[i].file);
+        }
+    }
+    if let Some(w) = h2.send_goaway(&mut frame) {
+        send(tls, &frame[..w], out);
+    }
+    if let Some(n) = tls.close(out) {
+        write_all(&out[..n]);
+    }
+    linger(&mut record);
+}
+
+/// Reads and drops what the client still sends, for at most a second and 16 records, before the connection
+/// closes: closing with bytes unread makes the kernel reset it, and a reset can overtake the GOAWAY just sent.
+fn linger(record: &mut [u8])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let deadline = later(monotonic(), 1);
+    for _ in 0..16 {
+        let n = read_until(record, deadline);
+        if n <= 0 {
+            return;
+        }
+    }
+}
+
+/// Serves one connection until it closes, fails or times out: the TLS handshake, then requests.
+fn serve(root: u32, c: &Credentials, random: &[u8; RANDOM_LEN])
+    always io { specs.Own specs.OnConnection io.log }
+    spec { λ run. limited_to (λ _ _ _ _. specs.allowed) this-clauses run }
+{
+    // Each write may wait 10 seconds.
+    let timeout = [10u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    sys::setsockopt_sndtimeo(INPUT, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout), 16);
+    if c.chain_len > CHAIN_MOST {
+        return;
+    }
+    let chain = &c.chain[..c.chain_len];
+    if c.pq_chain_len > PQ_CHAIN_MOST {
+        return;
+    }
+    let pq_chain = &c.pq_chain[..c.pq_chain_len];
+    let mut tls = Server::with_h2(random);
+    // With a pinned client root, every client must present a chain to it, valid now; if that can't be required,
+    // nothing is served.
+    if c.anchor_len > 0 {
+        if c.anchor_len > ANCHOR_MOST || !tls.require_client(&c.anchor[..c.anchor_len], realtime()) {
+            return;
+        }
+    }
+    if c.clients_len > CLIENTS_MOST || c.lists_len > LISTS_MOST {
+        return;
+    }
+    if c.apart {
+        tls.sign_apart();
+    }
+    let clients = Rules { names: &c.clients[..c.clients_len], lists: &c.lists[..c.lists_len] };
+    let mut out = [0u8; OUT_MOST];
+    let mut data = [0u8; PLAIN];
+    let mut record = [0u8; RECORD_MOST];
+    // The handshake has DEADLINE, from the connection's start, to finish.
+    let handshake_deadline = later(monotonic(), DEADLINE);
+    'handshake: while !tls.is_open() {
+        let Some(n) = read_record(&mut record, handshake_deadline) else {
+            log(0, b"TLS", b"handshake", 0);
+            return;
+        };
+        if n > record.len() {
+            return;
+        }
+        let step = tls.receive_from(&record[..n], chain, &c.key, pq_chain, &c.pq_key, &clients, &mut out, &mut data);
+        if !carry_out(step, &out) || !certify(&mut tls, c, &mut out) {
+            log(0, b"TLS", b"refused", 0);
+            return;
+        }
+    }
+    if tls.protocol() == PROTOCOL_H2 {
+        serve_h2(&mut tls, &mut out, c, root);
+        return;
+    }
+    let mut buf = [0u8; HEAD_LIMIT];
+    let mut filled = 0;
+    // The cached `Date`: the text of `sec`, starting at the epoch. Most requests reuse it.
+    let mut sec = 0;
+    let mut date = render_date(0);
+    'requests: loop {
+        // An idle connection waits IDLE for a request, and a request that has begun has DEADLINE to finish its
+        // head. Bytes left from the last request count as begun.
+        let start = monotonic();
+        let mut deadline = if filled == 0 { later(start, IDLE) } else { later(start, DEADLINE) };
+        let head = 'reading: loop {
+            match scan(&buf[..filled], HEAD_LIMIT) {
+                Scan::Done(head) => break 'reading head,
+                Scan::Refuse(status) => {
+                    let date = format(realtime());
+                    send_status(&mut tls, &mut out, status, false, true, &date);
+                    log(status, b"-", b"-", 0);
+                    break 'requests;
+                }
+                Scan::More => {
+                    let Some(n) = read_record(&mut record, deadline) else {
+                        if filled > 0 {
+                            let date = format(realtime());
+                            send_status(&mut tls, &mut out, 408, false, true, &date);
+                            log(408, b"-", b"-", 0);
+                        }
+                        break 'requests;
+                    };
+                    if n > record.len() {
+                        break 'requests;
+                    }
+                    let step = tls.receive(&record[..n], chain, &c.key, &mut out, &mut data);
+                    if !carry_out(step, &out) {
+                        return;
+                    }
+                    if let Step::Data(got) = step {
+                        if got > data.len() || got > HEAD_LIMIT - filled {
+                            let date = format(realtime());
+                            send_status(&mut tls, &mut out, 431, false, true, &date);
+                            log(431, b"-", b"-", 0);
+                            break 'requests;
+                        }
+                        if filled == 0 && got > 0 {
+                            deadline = later(monotonic(), DEADLINE);
+                        }
+                        for i in 0..got {
+                            buf[filled + i] = data[i];
+                        }
+                        filled += got;
+                    }
+                }
+            }
+        };
+        if head.len > filled || head.target_start > head.target_end || head.target_end > filled {
+            break 'requests;
+        }
+        let now = realtime();
+        let ticked = tick_date(sec, &date, now);
+        let outcome = respond(&mut tls, &mut out, root, &buf[..filled], head, &ticked.0, c);
+        date = ticked.0;
+        sec = ticked.1;
+        let method: &[u8] = match head.method {
+            Method::Get => b"GET",
+            Method::Head => b"HEAD",
+            Method::Other => b"OTHER",
+        };
+        let referer: &[u8] = match field(&buf[..head.len], b"referer") {
+            Some((from, to)) => &buf[from..to],
+            None => b"",
+        };
+        let agent: &[u8] = match field(&buf[..head.len], b"user-agent") {
+            Some((from, to)) => &buf[from..to],
+            None => b"",
+        };
+        log_request(outcome.status, method, &buf[head.target_start..head.target_end], outcome.size, referer, agent);
+        if !outcome.keep {
+            break 'requests;
+        }
+        // Keep what the client sent after this request.
+        let mut k = 0;
+        'keep: while head.len + k < filled {
+            buf[k] = buf[head.len + k];
+            k += 1;
+        }
+        filled = k;
+    }
+    // The server ends the connection: close_notify first.
+    if let Some(n) = tls.close(&mut out) {
+        write_all(&out[..n]);
+    }
+}
+
+/// The whole program keeps to `specs.allowed`: it may not panic, spawn threads, abort for lack of memory, or make
+/// a call that the list leaves out, and it reads only from fd 0 and writes only to fd 1 and, for its log, fd 2, but for the
+/// connection to the program with the keys, fd 3.
+fn main() -> u8
+    always io { specs.Own specs.OnConnection io.log }
+    spec {
+        λ run. limited_to (λ _. specs.allowed) this-clauses run
+    }
+{
+    let how = [0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let root = sys::openat2(AT_FDCWD, b".\0".as_slice(), &how, 24);
+    if root < 0 || root > 0x7fff_ffff {
+        return 1;
+    }
+    let mut c = Credentials {
+        key: [0u8; 32],
+        chain: [0u8; CHAIN_MOST],
+        chain_len: 0,
+        pq_key: [0u8; SK87],
+        pq_chain: [0u8; PQ_CHAIN_MOST],
+        pq_chain_len: 0,
+        apart: false,
+        key_id: [0u8; 32],
+        pq_id: [0u8; 32],
+        anchor: [0u8; ANCHOR_MOST],
+        anchor_len: 0,
+        clients: [0u8; CLIENTS_MOST],
+        clients_len: 0,
+        lists: [0u8; LISTS_MOST],
+        lists_len: 0,
+        alt: [0u8; ALT_MOST],
+        alt_len: 0,
+        rules: [0u8; RULES_MOST],
+        rules_len: 0,
+        name_end: 0,
+        sites: [NO_FOLDER; SITES_MOST],
+    };
+    if !credentials(&mut c) {
+        log(0, b"TLS", b"credentials", 0);
+        return 1;
+    }
+    open_sites(&mut c);
+    // The server random, the x25519 key, ML-KEM's encapsulation randomness, the P-256 key and ML-DSA-87's signing
+    // randomness.
+    let mut random = [0u8; RANDOM_LEN];
+    if sys::getrandom(&mut random, 0) != 160 {
+        log(0, b"TLS", b"getrandom", 0);
+        return 1;
+    }
+    serve(root as u32, &c, &random);
+    0
+}
