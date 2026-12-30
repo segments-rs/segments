@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! A DNS stub's two halves (RFC 1035): a query for a name's A or AAAA records, and the addresses in the answer,
+//! following any CNAME chain in it. The resolver is trusted for nothing that matters: TLS checks the server it
+//! leads to.
+//!
+//! Every read goes through `get`, and compressed names are followed at most 32 pointers deep, so no answer, however
+//! made, can index out of bounds, overflow, or loop.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+pub const A: u16 = 1;
+pub const AAAA: u16 = 28;
+const CNAME: usize = 5;
+/// A name in wire form is at most 255 bytes.
+pub const NAME_MOST: usize = 255;
+/// The most addresses kept from one answer.
+pub const ADDRESSES_MOST: usize = 8;
+
+/// Why an answer gave no addresses.
+#[derive(Clone, Copy, Drop)]
+pub enum Refusal {
+    /// Not a well-formed answer to this query.
+    Malformed,
+    /// The answer was cut short (TC): it would need TCP.
+    Truncated,
+    /// The resolver said NXDOMAIN, SERVFAIL or another error.
+    Error(u8),
+    /// A good answer with no address of the type asked.
+    NoAddress,
+}
+
+/// The addresses of one type from an answer: 4 bytes each for A, 16 for AAAA.
+#[derive(Clone, Copy, Drop)]
+pub struct Addresses {
+    pub count: usize,
+    pub bytes: [[u8; 16]; ADDRESSES_MOST],
+}
+
+fn byte(b: &[u8], at: usize) -> Option<usize>
+    ensures { elim result [ Some v ↦ v < 2 ^ 8 | None ↦ ⊤ ] }
+{
+    match b.get(at) {
+        Some(v) => Some(*v as usize),
+        None => None,
+    }
+}
+
+fn two(b: &[u8], at: usize) -> Option<usize> {
+    let hi = byte(b, at)?;
+    let lo = byte(b, at.checked_add(1)?)?;
+    Some((hi << 8) | lo)
+}
+
+fn lower(v: usize) -> usize
+    requires { v < 2 ^ 8 }
+    ensures { result < 2 ^ 8 }
+{
+    if v >= 0x41 && v <= 0x5a { v + 0x20 } else { v }
+}
+
+/// A host name in wire form, lowercased: labels of 1 to 63 letters, digits and hyphens, at most 255 bytes in all.
+/// One trailing dot is allowed.
+fn encode(name: &[u8], out: &mut [u8; NAME_MOST]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ 255 | None ↦ ⊤ ] }
+{
+    let len = if !name.is_empty() && name[name.len() - 1] == b'.' { name.len() - 1 } else { name.len() };
+    if len == 0 || len + 2 > NAME_MOST {
+        return None;
+    }
+    let mut label_at: usize = 0;
+    let mut label_len: usize = 0;
+    for i in 0..len {
+        let c = name[i];
+        if c == b'.' {
+            if label_len == 0 || label_len > 63 || label_at >= NAME_MOST {
+                return None;
+            }
+            out[label_at] = label_len as u8;
+            label_at = i + 1;
+            label_len = 0;
+        } else {
+            let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'-';
+            if !ok || label_len >= 63 || i + 1 >= NAME_MOST {
+                return None;
+            }
+            out[i + 1] = lower(c as usize) as u8;
+            label_len += 1;
+        }
+    }
+    if label_len == 0 || label_len > 63 || label_at >= NAME_MOST || len + 1 >= NAME_MOST {
+        return None;
+    }
+    out[label_at] = label_len as u8;
+    out[len + 1] = 0;
+    Some(len + 2)
+}
+
+/// A recursive query for `name`'s records of `kind` (A or AAAA), with this `id`. No EDNS.
+pub fn query(out: &mut [u8], id: u16, name: &[u8], kind: u16) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut wire = [0u8; NAME_MOST];
+    let n = encode(name, &mut wire)?;
+    let total = 12 + n + 4;
+    if total > out.len() || n > NAME_MOST {
+        return None;
+    }
+    let i = id.to_be_bytes();
+    let header = [i[0], i[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for k in 0..12 {
+        out[k] = header[k];
+    }
+    for k in 0..n {
+        out[12 + k] = wire[k];
+    }
+    let t = kind.to_be_bytes();
+    out[12 + n] = t[0];
+    out[12 + n + 1] = t[1];
+    out[12 + n + 2] = 0;
+    out[12 + n + 3] = 1;
+    Some(total)
+}
+
+/// The name at `at` in wire form, lowercased and decompressed, into `out`: its length there, and where the name
+/// ends in the message. At most 32 pointers are followed.
+fn read_name(msg: &[u8], at: usize, out: &mut [u8; NAME_MOST]) -> Option<(usize, usize)> {
+    let mut p = at;
+    let mut len: usize = 0;
+    let mut end: usize = 0;
+    let mut jumped = false;
+    for _ in 0..160 {
+        if len >= NAME_MOST {
+            return None;
+        }
+        let l = byte(msg, p)?;
+        if l >= 0xc0 {
+            let target = ((l & 0x3f) << 8) | byte(msg, p.checked_add(1)?)?;
+            if !jumped {
+                end = p.checked_add(2)?;
+                jumped = true;
+            }
+            // A pointer must go backwards, which also rules out loops.
+            if target >= p {
+                return None;
+            }
+            p = target;
+        } else if l >= 0x40 {
+            return None;
+        } else if l == 0 {
+            if len >= NAME_MOST {
+                return None;
+            }
+            out[len] = 0;
+            len += 1;
+            if !jumped {
+                end = p.checked_add(1)?;
+            }
+            return Some((len, end));
+        } else {
+            if len + 1 + l + 1 > NAME_MOST {
+                return None;
+            }
+            out[len] = l as u8;
+            for k in 0..l {
+                let c = byte(msg, p.checked_add(1 + k)?)?;
+                out[len + 1 + k] = lower(c) as u8;
+            }
+            len += 1 + l;
+            p = p.checked_add(1 + l)?;
+        }
+    }
+    None
+}
+
+fn same_name(a: &[u8; NAME_MOST], a_len: usize, b: &[u8; NAME_MOST], b_len: usize) -> bool {
+    if a_len != b_len || a_len > NAME_MOST {
+        return false;
+    }
+    for i in 0..a_len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The addresses of `kind` for `name` in an answer to the query with `id`, following the CNAME chain in order.
+pub fn answers(msg: &[u8], id: u16, name: &[u8], kind: u16) -> Result<Addresses, Refusal> {
+    match answers_or_none(msg, id, name, kind) {
+        Some(r) => r,
+        None => Err(Refusal::Malformed),
+    }
+}
+
+fn answers_or_none(msg: &[u8], id: u16, name: &[u8], kind: u16) -> Option<Result<Addresses, Refusal>> {
+    let mut wanted = [0u8; NAME_MOST];
+    let wanted_len = encode(name, &mut wanted)?;
+    if two(msg, 0)? != id as usize {
+        return None;
+    }
+    let flags = two(msg, 2)?;
+    // QR set, a standard query's opcode.
+    if flags & 0x8000 == 0 || (flags >> 11) & 0xf != 0 {
+        return None;
+    }
+    if flags & 0x0200 != 0 {
+        return Some(Err(Refusal::Truncated));
+    }
+    let rcode = flags & 0xf;
+    if rcode != 0 {
+        return Some(Err(Refusal::Error(rcode as u8)));
+    }
+    if two(msg, 4)? != 1 {
+        return None;
+    }
+    let answers = two(msg, 6)?;
+    // The question must be ours.
+    let mut asked = [0u8; NAME_MOST];
+    let (asked_len, after) = read_name(msg, 12, &mut asked)?;
+    if !same_name(&asked, asked_len, &wanted, wanted_len) || two(msg, after)? != kind as usize || two(msg, after.checked_add(2)?)? != 1 {
+        return None;
+    }
+    let mut at = after.checked_add(4)?;
+    let mut current = wanted;
+    let mut current_len = wanted_len;
+    let width: usize = if kind == AAAA { 16 } else { 4 };
+    let mut found = Addresses { count: 0, bytes: [[0u8; 16]; ADDRESSES_MOST] };
+    for i in 0..64 {
+        if i >= answers {
+            break;
+        }
+        let mut owner = [0u8; NAME_MOST];
+        let (owner_len, after_owner) = read_name(msg, at, &mut owner)?;
+        let rtype = two(msg, after_owner)?;
+        let class = two(msg, after_owner.checked_add(2)?)?;
+        let rdlen = two(msg, after_owner.checked_add(8)?)?;
+        let rdata = after_owner.checked_add(10)?;
+        let next = rdata.checked_add(rdlen)?;
+        if next > msg.len() {
+            return None;
+        }
+        if class == 1 && same_name(&owner, owner_len, &current, current_len) {
+            if rtype == CNAME {
+                let mut target = [0u8; NAME_MOST];
+                let (target_len, _) = read_name(msg, rdata, &mut target)?;
+                current = target;
+                current_len = target_len;
+            } else if rtype == kind as usize && rdlen == width && found.count < ADDRESSES_MOST {
+                let mut a = [0u8; 16];
+                for k in 0..16 {
+                    if k < width {
+                        a[k] = byte(msg, rdata.checked_add(k)?)? as u8;
+                    }
+                }
+                found.bytes[found.count] = a;
+                found.count += 1;
+            }
+        }
+        at = next;
+    }
+    // The authority and additional records aren't used, but the answer must be whole: each must parse, and the
+    // message must end where the last one does.
+    let others = two(msg, 8)?.checked_add(two(msg, 10)?)?;
+    for i in 0..64 {
+        if i >= others {
+            break;
+        }
+        let mut owner = [0u8; NAME_MOST];
+        let (_, after_owner) = read_name(msg, at, &mut owner)?;
+        let rdlen = two(msg, after_owner.checked_add(8)?)?;
+        at = after_owner.checked_add(10)?.checked_add(rdlen)?;
+    }
+    if answers > 64 || others > 64 || at != msg.len() {
+        return None;
+    }
+    if found.count == 0 {
+        return Some(Err(Refusal::NoAddress));
+    }
+    Some(Ok(found))
+}
