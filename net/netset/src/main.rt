@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! netset gives network interfaces their addresses, takes them up and makes routes, as its settings say, and ends. It talks to the kernel
+//! itself, over netlink (`rtnetlink`), so `ip` isn't needed.
+//!
+//! It makes no interface: rexecd makes one for a tunnel, since that takes an ioctl. rexecd also starts netset, with `opens: NETWORK`, and
+//! gives it these descriptors and the one right that it needs, CAP_NET_ADMIN, whichever user it runs as.
+//!
+//! - 2: the log.
+//! - 3: a netlink socket of the family NETLINK_ROUTE.
+//! - 4: a file with an `re.qed.network.v1.Settings` (`proto/re/qed/network/v1/settings.proto`) in the form that rexecd writes.
+//!
+//! It reads all of its settings before it changes anything, and exits with 1 if they are wrong. If the kernel refuses a step, it says why and
+//! exits with 2. What came before that stays, and it does no harm to run it again: what is there already is no fault.
+//!
+//! `main`'s allowlist (`specs.allowed`) has the few calls for that and no more: it can open no file and no socket. It never
+//! panics, whatever its settings are and whatever the kernel says.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod steps;
+#[cfg(test)]
+mod tests;
+
+use rtnetlink::{change_address, change_route, link_named, set_link, Address, Change, Message, Messages, Next};
+use std::os::linux as sys;
+use steps::{Route, Step, Steps};
+
+const LOG: u32 = 2;
+const SOCKET: u32 = 3;
+const SETTINGS: u32 = 4;
+const TEXT_MOST: usize = 65536;
+
+/// MSG_DONTWAIT. The kernel answers before `sendto` returns, so there is nothing to wait for.
+const NOW: u32 = 0x40;
+
+/// What it knows no number of errno for: the kernel said nothing, or something else.
+const SILENT: u32 = 0;
+
+/// Writes the parts as one line on fd 2.
+fn say(parts: &[&[u8]])
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = [0u8; 256];
+    let mut n = 0;
+    for part in parts {
+        for b in *part {
+            if n < 255 {
+                line[n] = *b;
+                n += 1;
+            }
+        }
+    }
+    line[n] = b'\n';
+    sys::write(LOG, &line[..n + 1]);
+}
+
+/// What a number of errno means here.
+fn reason(errno: u32) -> &'static [u8] {
+    match errno {
+        SILENT => b"the kernel gave no answer",
+        1 => b"it isn't allowed: netset needs CAP_NET_ADMIN",
+        17 => b"it is there already",
+        19 => b"there is no such interface",
+        22 => b"the kernel takes no such value (EINVAL)",
+        95 => b"this kernel can't do that",
+        99 => b"the interface can't have that address",
+        100 => b"the interface is down",
+        101 => b"no interface has the router's network",
+        113 => b"no interface has the router's network (EHOSTUNREACH)",
+        _ => b"the kernel refused it",
+    }
+}
+
+/// Sends a message, and gives the number of the interface that the answer is about, or 0 if it only says that it is done. Else a number of
+/// errno, or `SILENT`.
+fn ask(message: &Message) -> Result<u32, u32>
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let bytes = message.bytes();
+    if bytes.is_empty() || sys::sendto(SOCKET, bytes, NOW, None, 0) != bytes.len() as isize {
+        return Err(SILENT);
+    }
+    let mut buffer = [0u8; 16384];
+    let n = sys::recvfrom_no_address(SOCKET, &mut buffer, NOW, 0);
+    if n <= 0 {
+        return Err(SILENT);
+    }
+    let Some(read) = buffer.get(..n as usize) else { return Err(SILENT) };
+    match Messages::new(read).next() {
+        Next::Link(link) => Ok(link.index),
+        Next::Answer(_, 0) => Ok(0),
+        Next::Answer(_, errno) => Err(errno),
+        _ => Err(SILENT),
+    }
+}
+
+/// The number of the interface with this name.
+fn index_of(name: &[u8]) -> Result<u32, u32>
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(message) = link_named(1, name) else { return Err(19) };
+    match ask(&message) {
+        Ok(0) => Err(SILENT),
+        other => other,
+    }
+}
+
+fn add_route(it: &Route) -> Result<u32, u32>
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let mut route = it.route;
+    if !it.interface.is_empty() {
+        route.index = index_of(it.interface)?;
+    }
+    match change_route(1, Change::Replace, &route) {
+        Some(message) => ask(&message),
+        None => Err(22),
+    }
+}
+
+/// Why the settings aren't good, if they aren't.
+fn fault(text: &[u8]) -> Option<&'static [u8]> {
+    let Some(steps) = Steps::new(text) else { return Some(b"they aren't an re.qed.network.v1.Settings as rexecd writes it") };
+    let mut steps = steps;
+    loop {
+        match steps.next() {
+            Step::End => return None,
+            Step::Wrong(why) => return Some(why),
+            _ => {}
+        }
+    }
+}
+
+/// Does all the steps, or those up to the first that the kernel refuses.
+fn perform(text: &[u8]) -> bool
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _ _. specs.allowed) this-clauses run }
+{
+    let Some(steps) = Steps::new(text) else { return false };
+    let mut steps = steps;
+    let mut name: &[u8] = &[];
+    let mut index = 0;
+    loop {
+        let step = steps.next();
+        // What the step is about, and what came of it.
+        let (what, result): (&[u8], Result<u32, u32>) = match step {
+            Step::End => return true,
+            Step::Wrong(_) => return false,
+            Step::Interface(it) => {
+                name = it;
+                let found = index_of(it);
+                index = found.unwrap_or(0);
+                (b"", found)
+            }
+            Step::Mtu(mtu) => (b": mtu", ask(&set_link(1, index, None, mtu))),
+            Step::Address(ip, prefix, written) => {
+                let result = match change_address(1, Change::Replace, &Address { index, ip, prefix }) {
+                    Some(message) => ask(&message),
+                    None => Err(22),
+                };
+                (written, result)
+            }
+            Step::Up => (b": up", ask(&set_link(1, index, Some(true), 0))),
+            Step::Route(it) => {
+                name = b"route to ";
+                (it.to, add_route(&it))
+            }
+        };
+        if let Err(errno) = result {
+            let gap: &[u8] = if let Step::Address(_, _, _) = step { b": " } else { b"" };
+            say(&[b"netset: ", name, gap, what, b": ", reason(errno)]);
+            return false;
+        }
+    }
+}
+
+fn main() -> u8
+    always io { specs.Own specs.OnItsOwn io.log }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut text = [0u8; TEXT_MOST];
+    let n = sys::pread64(SETTINGS, &mut text, 0);
+    let read = if n <= 0 { None } else { text.get(..n as usize) };
+    let Some(read) = read else {
+        say(&[b"netset: it has no settings (fd 4)"]);
+        return 1;
+    };
+    if let Some(why) = fault(read) {
+        say(&[b"netset: its settings (fd 4) aren't good: ", why]);
+        return 1;
+    }
+    if perform(read) { 0 } else { 2 }
+}
