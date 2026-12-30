@@ -1,0 +1,421 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Ed25519 signatures (RFC 8032, FIPS 186-5): making keys, signing and checking, with the two variants that take a
+//! context or a hash.
+//!
+//! **A signature has one valid form.** The number S must be below the group's order and both points must be written the
+//! one right way, so nobody can turn a signature into another that is right too. A public key of order 8 or less is
+//! refused: such a key would accept a signature for almost any message.
+//!
+//! No branch or memory address depends on a private key or on a one-time secret. Checking a signature handles only
+//! public data, and is faster for not hiding it.
+//!
+//! The field's arithmetic is `x25519`'s. Points are in extended coordinates, and the addition formula has no special
+//! cases. Numbers modulo the order are four 64-bit limbs in Montgomery form.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+use sha512::Sha512;
+use x25519::field::{add, decode, encode, invert, mul, pow, square, sub, Fe};
+
+/// The length of a private key: the 32 random bytes that RFC 8032 starts from.
+pub const PRIVATE: usize = 32;
+/// The length of a public key.
+pub const PUBLIC: usize = 32;
+/// The length of a signature.
+pub const SIGNATURE: usize = 64;
+/// The longest context.
+pub const CONTEXT: usize = 255;
+
+type Scalar = [u64; 4];
+
+const ZERO: Fe = [0, 0, 0, 0, 0];
+const ONE: Fe = [1, 0, 0, 0, 0];
+/// The curve's d = -121665/121666, and twice that.
+const D: Fe = [0x34dca135978a3, 0x1a8283b156ebd, 0x5e7a26001c029, 0x739c663a03cbb, 0x52036cee2b6ff];
+const TWO_D: Fe = [0x69b9426b2f159, 0x35050762add7a, 0x3cf44c0038052, 0x6738cc7407977, 0x2406d9dc56dff];
+/// A square root of -1.
+const ROOT: Fe = [0x61b274a0ea0b0, 0x0d5a5fc8f189d, 0x7ef5e9cbd0c60, 0x78595a6804c9e, 0x2b8324804fc1d];
+/// The base point: x, y and their product.
+const BX: Fe = [0x62d608f25d51a, 0x412a4b4f6592a, 0x75b7171a4b31d, 0x1ff60527118fe, 0x216936d3cd6e5];
+const BY: Fe = [0x6666666666658, 0x4cccccccccccc, 0x1999999999999, 0x3333333333333, 0x6666666666666];
+const BT: Fe = [0x68ab3a5b7dda3, 0x00eea2a5eadbb, 0x2af8df483c27e, 0x332b375274732, 0x67875f0fd78b7];
+/// The base point's order L = 2^252 + 27742317777372353535851937790883648493, its lowest limb first.
+const L: Scalar = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0x0000000000000000, 0x1000000000000000];
+/// -1/L modulo 2^64.
+const L_INV: u64 = 0xd2b51da312547e1b;
+/// 2^512 modulo L, which takes a number to Montgomery form.
+const L_R2: Scalar = [0xa40611e3449c0f01, 0xd00e1ba768859347, 0xceec73d217f5be65, 0x0399411b7c309a3d];
+
+/// The three kinds of signature in RFC 8032. One kind is never valid as another.
+#[derive(Clone, Copy, Drop)]
+enum Kind {
+    Plain,
+    Context,
+    Hashed,
+}
+
+/// The point (x/z, y/z), with t = xy/z.
+#[derive(Clone, Copy, Drop)]
+struct Point {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+const BASE: Point = Point { x: BX, y: BY, z: ONE, t: BT };
+const NEUTRAL: Point = Point { x: ZERO, y: ONE, z: ONE, t: ZERO };
+
+/// p + q, for any two points.
+fn plus(p: &Point, q: &Point) -> Point {
+    let a = mul(&sub(&p.y, &p.x), &sub(&q.y, &q.x));
+    let b = mul(&add(&p.y, &p.x), &add(&q.y, &q.x));
+    let c = mul(&mul(&p.t, &TWO_D), &q.t);
+    let zz = mul(&p.z, &q.z);
+    let d = add(&zz, &zz);
+    let e = sub(&b, &a);
+    let f = sub(&d, &c);
+    let g = add(&d, &c);
+    let h = add(&b, &a);
+    Point { x: mul(&e, &f), y: mul(&g, &h), z: mul(&f, &g), t: mul(&e, &h) }
+}
+
+/// 2p, for any point.
+fn double(p: &Point) -> Point {
+    let a = square(&p.x);
+    let b = square(&p.y);
+    let zz = square(&p.z);
+    let c = add(&zz, &zz);
+    let h = add(&a, &b);
+    let e = sub(&h, &square(&add(&p.x, &p.y)));
+    let g = sub(&a, &b);
+    let f = add(&c, &g);
+    Point { x: mul(&e, &f), y: mul(&g, &h), z: mul(&f, &g), t: mul(&e, &h) }
+}
+
+/// -p.
+fn minus(p: &Point) -> Point {
+    Point { x: sub(&ZERO, &p.x), y: p.y, z: p.z, t: sub(&ZERO, &p.t) }
+}
+
+/// `a` where `mask` has ones, `b` where it has zeros.
+fn select(mask: u64, a: &Fe, b: &Fe) -> Fe {
+    let mut r = ZERO;
+    for i in 0..5usize {
+        r[i] = (a[i] & mask) | (b[i] & !mask);
+    }
+    r
+}
+
+/// k times the base point, for k below 2^253. It adds at every bit and keeps the sum by a mask.
+fn times_base(k: &Scalar) -> Point {
+    let mut r = NEUTRAL;
+    for i in 0..253usize {
+        let bit = 252 - i;
+        r = double(&r);
+        let s = plus(&r, &BASE);
+        let keep = ((k[bit / 64] >> (bit % 64)) & 1).wrapping_neg();
+        r = Point { x: select(keep, &s.x, &r.x), y: select(keep, &s.y, &r.y), z: select(keep, &s.z, &r.z), t: select(keep, &s.t, &r.t) };
+    }
+    r
+}
+
+/// s times the base point plus k times q, for public s and k below 2^253.
+fn times_both(s: &Scalar, k: &Scalar, q: &Point) -> Point {
+    let sum = plus(&BASE, q);
+    let mut r = NEUTRAL;
+    for i in 0..253usize {
+        let bit = 252 - i;
+        r = double(&r);
+        let first = (s[bit / 64] >> (bit % 64)) & 1 == 1;
+        let second = (k[bit / 64] >> (bit % 64)) & 1 == 1;
+        if first && second {
+            r = plus(&r, &sum);
+        } else if first {
+            r = plus(&r, &BASE);
+        } else if second {
+            r = plus(&r, q);
+        }
+    }
+    r
+}
+
+/// The 32 bytes of a point: y, with the lowest bit of x in the top bit.
+fn compress(p: &Point) -> [u8; PUBLIC] {
+    let z = invert(&p.z);
+    let x = encode(&mul(&p.x, &z));
+    let mut out = encode(&mul(&p.y, &z));
+    out[31] = out[31] | ((x[0] & 1) << 7);
+    out
+}
+
+/// The point that these bytes stand for, if there is one and they are the one right way to write it.
+fn decompress(bytes: &[u8; PUBLIC]) -> Option<Point> {
+    let mut plain = *bytes;
+    plain[31] = plain[31] & 0x7f;
+    let y = decode(&plain);
+    if encode(&y) != plain {
+        return None;
+    }
+    // x² = u/v with u = y² - 1 and v = dy² + 1. The candidate is u·v³·(u·v⁷)^((p-5)/8), or that times √-1.
+    let yy = square(&y);
+    let u = sub(&yy, &ONE);
+    let v = add(&mul(&D, &yy), &ONE);
+    let v3 = mul(&square(&v), &v);
+    let v7 = mul(&square(&v3), &v);
+    let mut power = [0xffu8; 32];
+    power[0] = 0xfd;
+    power[31] = 0x0f;
+    let mut x = mul(&mul(&u, &v3), &pow(&mul(&u, &v7), &power));
+    let square_x = encode(&mul(&v, &square(&x)));
+    if square_x != encode(&u) {
+        if square_x != encode(&sub(&ZERO, &u)) {
+            return None;
+        }
+        x = mul(&x, &ROOT);
+    }
+    let own = encode(&x);
+    let odd = bytes[31] >> 7;
+    if own[0] & 1 != odd {
+        if own == [0u8; 32] {
+            return None;
+        }
+        x = sub(&ZERO, &x);
+    }
+    Some(Point { x, y, z: ONE, t: mul(&x, &y) })
+}
+
+/// Whether 8p is the neutral point.
+fn is_small(p: &Point) -> bool {
+    encode(&double(&double(&double(p))).x) == [0u8; 32]
+}
+
+/// 32 bytes as a number, the lowest first.
+fn number(bytes: &[u8]) -> Scalar
+    requires { length bytes.now ≡ 32 }
+{
+    let mut r = [0u64; 4];
+    for i in 0..32usize {
+        r[i / 8] = r[i / 8] | ((bytes[i] as u64) << (8 * (i % 8)));
+    }
+    r
+}
+
+/// a - b and whether that is below 0, 1 or 0.
+fn less(a: &Scalar, b: &Scalar) -> (Scalar, u64) {
+    let mut r = [0u64; 4];
+    let mut borrow = false;
+    for i in 0..4usize {
+        let (d, o) = a[i].borrowing_sub(b[i], borrow);
+        r[i] = d;
+        borrow = o;
+    }
+    (r, borrow as u64)
+}
+
+/// a, or a - L if a isn't below L, for a below 2L.
+fn once(a: &Scalar) -> Scalar {
+    let (d, below) = less(a, &L);
+    let mut r = [0u64; 4];
+    for i in 0..4usize {
+        r[i] = (a[i] & below.wrapping_neg()) | (d[i] & below.wrapping_sub(1));
+    }
+    r
+}
+
+/// a·b/2^256 modulo L, for b below L and any a (Montgomery).
+fn times(a: &Scalar, b: &Scalar) -> Scalar {
+    let mut t = [0u64; 6];
+    for i in 0..4usize {
+        let mut c = 0u64;
+        for j in 0..4usize {
+            let (l, h) = b[j].carrying_mul_add(a[i], c, t[j]);
+            t[j] = l;
+            c = h;
+        }
+        let (l, o) = t[4].carrying_add(c, false);
+        t[4] = l;
+        t[5] = o as u64;
+        let q = t[0].wrapping_mul(L_INV);
+        let (_, first) = q.carrying_mul_add(L[0], 0, t[0]);
+        c = first;
+        for j in 1..4usize {
+            let (l, h) = q.carrying_mul_add(L[j], c, t[j]);
+            t[j - 1] = l;
+            c = h;
+        }
+        let (l, o) = t[4].carrying_add(c, false);
+        t[3] = l;
+        t[4] = t[5].wrapping_add(o as u64);
+    }
+    // The sum is below 2L, which fits in four limbs.
+    once(&[t[0], t[1], t[2], t[3]])
+}
+
+/// (a + b) modulo L, for both below L.
+fn sum(a: &Scalar, b: &Scalar) -> Scalar {
+    let mut r = [0u64; 4];
+    let mut carry = false;
+    for i in 0..4usize {
+        let (s, o) = a[i].carrying_add(b[i], carry);
+        r[i] = s;
+        carry = o;
+    }
+    once(&r)
+}
+
+/// A SHA-512 digest as a number modulo L.
+fn reduce(digest: &[u8; 64]) -> Scalar {
+    let low = times(&number(&digest[..32]), &L_R2);
+    let high = times(&times(&number(&digest[32..]), &L_R2), &L_R2);
+    times(&[1, 0, 0, 0], &sum(&low, &high))
+}
+
+/// The hash of a signature of this kind, before anything is in it but the kind and the context.
+fn started(kind: Kind, context: &[u8]) -> Sha512 {
+    let mut h = Sha512::new();
+    let flag = match kind {
+        Kind::Plain => return h,
+        Kind::Context => 0u8,
+        Kind::Hashed => 1u8,
+    };
+    h.update(b"SigEd25519 no Ed25519 collisions");
+    h.update(&[flag, (context.len() % 256) as u8]);
+    h.update(context);
+    h
+}
+
+/// A private key, ready to sign.
+#[derive(Clone, Copy, Drop)]
+pub struct PrivateKey {
+    scalar: Scalar,
+    prefix: [u8; 32],
+    public: [u8; PUBLIC],
+}
+
+impl PrivateKey {
+    /// The key of these 32 bytes, which have to come from the system's random generator when the key is made. Any 32
+    /// bytes are a key.
+    pub fn new(seed: &[u8; PRIVATE]) -> PrivateKey {
+        let mut h = sha512::sha512(seed);
+        h[0] = h[0] & 0xf8;
+        h[31] = (h[31] & 0x7f) | 0x40;
+        // The base point's order is L, so the number can be taken modulo L.
+        let scalar = times(&[1, 0, 0, 0], &times(&number(&h[..32]), &L_R2));
+        let mut prefix = [0u8; 32];
+        for i in 0..32usize {
+            prefix[i] = h[32 + i];
+        }
+        PrivateKey { scalar, prefix, public: compress(&times_base(&scalar)) }
+    }
+
+    /// Its public key.
+    pub fn public_key(&self) -> [u8; PUBLIC] {
+        self.public
+    }
+
+    fn sign_as(&self, kind: Kind, context: &[u8], message: &[u8]) -> [u8; SIGNATURE] {
+        let mut h = started(kind, context);
+        h.update(&self.prefix);
+        h.update(message);
+        let once = reduce(&h.finish());
+        let point = compress(&times_base(&once));
+        let mut h = started(kind, context);
+        h.update(&point);
+        h.update(&self.public);
+        h.update(message);
+        let k = reduce(&h.finish());
+        let s = sum(&once, &times(&times(&k, &L_R2), &self.scalar));
+        let mut out = [0u8; SIGNATURE];
+        for i in 0..32usize {
+            out[i] = point[i];
+            out[32 + i] = ((s[i / 8] >> (8 * (i % 8))) & 255) as u8;
+        }
+        out
+    }
+
+    /// Signs a message: Ed25519 as certificates and signed files have it. The same message always gives the same
+    /// signature, so no random bytes are needed.
+    pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE] {
+        self.sign_as(Kind::Plain, b"", message)
+    }
+
+    /// Signs a message with a context, the name of the protocol for instance (Ed25519ctx). The same context is needed
+    /// to check it. `None` if the context is empty or longer than `CONTEXT`.
+    pub fn sign_in(&self, context: &[u8], message: &[u8]) -> Option<[u8; SIGNATURE]> {
+        if context.is_empty() || context.len() > CONTEXT {
+            return None;
+        }
+        Some(self.sign_as(Kind::Context, context, message))
+    }
+
+    /// Signs the SHA-512 digest of a message (Ed25519ph), with a context that may be empty. `None` if the context is
+    /// longer than `CONTEXT`.
+    pub fn sign_digest(&self, context: &[u8], digest: &[u8; 64]) -> Option<[u8; SIGNATURE]> {
+        if context.len() > CONTEXT {
+            return None;
+        }
+        Some(self.sign_as(Kind::Hashed, context, digest))
+    }
+}
+
+/// A public key that is a point of the curve, and not one of the eight of small order.
+#[derive(Clone, Copy, Drop)]
+pub struct PublicKey {
+    bytes: [u8; PUBLIC],
+    minus: Point,
+}
+
+impl PublicKey {
+    /// The key that these bytes stand for. `None` if they don't stand for one.
+    pub fn new(bytes: &[u8; PUBLIC]) -> Option<PublicKey> {
+        let point = decompress(bytes)?;
+        if is_small(&point) {
+            return None;
+        }
+        Some(PublicKey { bytes: *bytes, minus: minus(&point) })
+    }
+
+    fn verify_as(&self, kind: Kind, context: &[u8], message: &[u8], signature: &[u8; SIGNATURE]) -> bool {
+        let mut h = started(kind, context);
+        h.update(&signature[..32]);
+        h.update(&self.bytes);
+        h.update(message);
+        self.verify_hashed(&h.finish(), signature)
+    }
+
+    /// Whether this is the key's signature of a message that the caller has hashed, for one that comes in parts: `hash` has
+    /// to be the SHA-512 digest of the signature's first 32 bytes, this public key's bytes and the message, in that order.
+    /// This is Ed25519 itself, and not Ed25519ph, which `verify_digest` checks.
+    pub fn verify_hashed(&self, hash: &[u8; 64], signature: &[u8; SIGNATURE]) -> bool {
+        let s = number(&signature[32..]);
+        let (_, below) = less(&s, &L);
+        if below == 0 {
+            return false;
+        }
+        let k = reduce(hash);
+        // R = sB - kA. Comparing bytes also refuses an R that isn't written the right way.
+        compress(&times_both(&s, &k, &self.minus)) == signature[..32]
+    }
+
+    /// Whether this is the key's signature of the message.
+    pub fn verify(&self, message: &[u8], signature: &[u8; SIGNATURE]) -> bool {
+        self.verify_as(Kind::Plain, b"", message, signature)
+    }
+
+    /// Whether this is the key's signature of the message with this context (Ed25519ctx).
+    pub fn verify_in(&self, context: &[u8], message: &[u8], signature: &[u8; SIGNATURE]) -> bool {
+        !context.is_empty() && context.len() <= CONTEXT && self.verify_as(Kind::Context, context, message, signature)
+    }
+
+    /// Whether this is the key's signature of a message with this SHA-512 digest and this context (Ed25519ph).
+    pub fn verify_digest(&self, context: &[u8], digest: &[u8; 64], signature: &[u8; SIGNATURE]) -> bool {
+        context.len() <= CONTEXT && self.verify_as(Kind::Hashed, context, digest, signature)
+    }
+}
