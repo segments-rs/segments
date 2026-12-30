@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! The secret that both sides make: elliptic curves (RFC 5656, RFC 8731), and ML-KEM-768 with X25519 (RFC 10042). A client calls
+//! `begin` and `finish`, and a server `answer`.
+
+use crate::pool::Pool;
+use ecdsa::Curve;
+use hashes::{Hash, Hasher};
+use ssh_wire::{put_mpint, put_string};
+
+const EK: usize = 1184;
+const CT: usize = 1088;
+/// The longest half that a side sends.
+pub const SHARE_MOST: usize = EK + 32;
+/// The longest secret, as it is hashed.
+pub const SECRET_MOST: usize = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Method {
+    MlKem768X25519,
+    X25519,
+    Nist(Curve),
+}
+
+/// A method, and one side's secrets for it. They are for one exchange only.
+#[derive(Clone, Copy, Drop)]
+pub struct Exchange {
+    method: Method,
+    /// Our secret on the curve, whose last bytes may not be used.
+    scalar: [u8; 66],
+    /// What ML-KEM's keys are made from.
+    d: [u8; 32],
+    z: [u8; 32],
+}
+
+/// The secret of a hybrid: a hash of both, as a string (RFC 10042 section 2.4).
+fn joined(lattice: &[u8; 32], curve: &[u8; 32], out: &mut [u8; SECRET_MOST]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ types.share-SECRET_MOST | None ↦ ⊤ ] }
+{
+    let mut both = Hasher::new(Hash::Sha256);
+    both.update(lattice);
+    both.update(curve);
+    let both = both.finish();
+    put_string(out, 0, both.bytes())
+}
+
+impl Exchange {
+    /// The method with this name. Its secrets come with `begin`.
+    pub fn new(name: &[u8]) -> Option<Exchange> {
+        let method = if name == b"mlkem768x25519-sha256" {
+            Method::MlKem768X25519
+        } else if name == b"curve25519-sha256" || name == b"curve25519-sha256@libssh.org" {
+            Method::X25519
+        } else if name == b"ecdh-sha2-nistp256" {
+            Method::Nist(Curve::P256)
+        } else if name == b"ecdh-sha2-nistp384" {
+            Method::Nist(Curve::P384)
+        } else if name == b"ecdh-sha2-nistp521" {
+            Method::Nist(Curve::P521)
+        } else {
+            return None;
+        };
+        Some(Exchange { method, scalar: [0; 66], d: [0; 32], z: [0; 32] })
+    }
+
+    /// The hash of the method, which makes the keys too.
+    pub fn hash(&self) -> Hash {
+        match self.method {
+            Method::MlKem768X25519 | Method::X25519 => Hash::Sha256,
+            Method::Nist(Curve::P384) => Hash::Sha384,
+            Method::Nist(Curve::P521) => Hash::Sha512,
+            Method::Nist(_) => Hash::Sha256,
+        }
+    }
+
+    fn x25519(&self) -> [u8; 32] {
+        let mut scalar = [0u8; 32];
+        for i in 0..32 {
+            scalar[i] = self.scalar[i];
+        }
+        scalar
+    }
+
+    /// The client's part: makes our secrets, writes our half, and says how long it is.
+    pub fn begin(&mut self, pool: &mut Pool, share: &mut [u8; SHARE_MOST]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ types.share-SHARE_MOST | None ↦ ⊤ ] }
+    {
+        pool.fill(&mut self.d);
+        pool.fill(&mut self.z);
+        // A number that isn't below the curve's order is no key. That is rare for any of them, once P-521's has 521 bits.
+        for _ in 0..64 {
+            pool.fill(&mut self.scalar);
+            if self.method == Method::Nist(Curve::P521) {
+                self.scalar[0] = self.scalar[0] % 2;
+            }
+            if let Some(len) = self.share(share) {
+                return Some(len);
+            }
+        }
+        None
+    }
+
+    /// Our half, from our secrets.
+    fn share(&self, share: &mut [u8; SHARE_MOST]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ types.share-SHARE_MOST | None ↦ ⊤ ] }
+    {
+        match self.method {
+            Method::Nist(curve) => {
+                let size = curve.size();
+                let len = 2 * size + 1;
+                if curve.public_key(&self.scalar[..size], &mut share[..len]) { Some(len) } else { None }
+            }
+            Method::X25519 => {
+                let public = x25519::public_key(&self.x25519());
+                for i in 0..32 {
+                    share[i] = public[i];
+                }
+                Some(32)
+            }
+            Method::MlKem768X25519 => {
+                let mut ek = [0u8; EK];
+                let mut dk = [0u8; mlkem::DK768];
+                mlkem::keygen768(&self.d, &self.z, &mut ek, &mut dk);
+                let public = x25519::public_key(&self.x25519());
+                for i in 0..EK {
+                    share[i] = ek[i];
+                }
+                for i in 0..32 {
+                    share[EK + i] = public[i];
+                }
+                Some(EK + 32)
+            }
+        }
+    }
+
+    /// Adds our half to the exchange's hash.
+    pub fn hash_share(&self, hasher: &mut Hasher) {
+        let mut share = [0u8; SHARE_MOST];
+        if let Some(len) = self.share(&mut share) {
+            crate::hash_string(hasher, &share[..len]);
+        }
+    }
+
+    /// The secret from the server's half, in the form that is hashed. `None` if that half is none, or gives a secret that
+    /// anybody knows.
+    pub fn finish(&self, theirs: &[u8], out: &mut [u8; SECRET_MOST]) -> Option<usize>
+        ensures { elim result [ Some n ↦ n ≤ types.share-SECRET_MOST | None ↦ ⊤ ] }
+    {
+        match self.method {
+            Method::Nist(curve) => {
+                let size = curve.size();
+                let mut secret = [0u8; 66];
+                if !curve.agree(&self.scalar[..size], theirs, &mut secret[..size]) {
+                    return None;
+                }
+                put_mpint(out, 0, &secret[..size])
+            }
+            Method::X25519 => {
+                let secret = self.on_x25519(theirs)?;
+                put_mpint(out, 0, &secret)
+            }
+            Method::MlKem768X25519 => {
+                if theirs.len() != CT + 32 {
+                    return None;
+                }
+                let mut ct = [0u8; CT];
+                for i in 0..CT {
+                    ct[i] = theirs[i];
+                }
+                let mut ek = [0u8; EK];
+                let mut dk = [0u8; mlkem::DK768];
+                mlkem::keygen768(&self.d, &self.z, &mut ek, &mut dk);
+                let lattice = mlkem::decaps768(&dk, &ct)?;
+                let curve = self.on_x25519(&theirs[CT..])?;
+                joined(&lattice, &curve, out)
+            }
+        }
+    }
+
+    /// The server's part: from the client's half, makes our secrets, writes our half, and the secret in the form that is hashed.
+    /// Says how long both are. `None` if the client's half is none, or gives a secret that anybody knows.
+    pub fn answer(
+        &mut self, pool: &mut Pool, theirs: &[u8], share: &mut [u8; SHARE_MOST], secret: &mut [u8; SECRET_MOST],
+    ) -> Option<(usize, usize)>
+        ensures { elim result [ Some r ↦ (r.0 ≤ types.share-SHARE_MOST) × (r.1 ≤ types.share-SECRET_MOST) | None ↦ ⊤ ] }
+    {
+        if self.method != Method::MlKem768X25519 {
+            let len = self.begin(pool, share)?;
+            let size = self.finish(theirs, secret)?;
+            return Some((len, size));
+        }
+        if theirs.len() != EK + 32 {
+            return None;
+        }
+        let mut ek = [0u8; EK];
+        for i in 0..EK {
+            ek[i] = theirs[i];
+        }
+        let mut message = [0u8; 32];
+        pool.fill(&mut message);
+        pool.fill(&mut self.scalar);
+        let mut ct = [0u8; CT];
+        let lattice = mlkem::encaps768(&ek, &message, &mut ct)?;
+        let curve = self.on_x25519(&theirs[EK..])?;
+        let public = x25519::public_key(&self.x25519());
+        for i in 0..CT {
+            share[i] = ct[i];
+        }
+        for i in 0..32 {
+            share[CT + i] = public[i];
+        }
+        let size = joined(&lattice, &curve, secret)?;
+        Some((CT + 32, size))
+    }
+
+    fn on_x25519(&self, theirs: &[u8]) -> Option<[u8; 32]> {
+        if theirs.len() != 32 {
+            return None;
+        }
+        let mut u = [0u8; 32];
+        for i in 0..32 {
+            u[i] = theirs[i];
+        }
+        let secret = x25519::x25519(&self.x25519(), &u);
+        if x25519::is_zero(&secret) { None } else { Some(secret) }
+    }
+}

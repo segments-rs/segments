@@ -1,0 +1,260 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What both sides of SSH's key exchange do (RFC 4253 section 7): the lists of algorithms and the choice from them, the shared
+//! secret, and the keys that come from it. `ssh_transport` is the client's side on top of it, and `ssh_server_transport` the
+//! server's.
+//!
+//! | | |
+//! |---|---|
+//! | Key exchange | `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256`, `-nistp384`, `-nistp521` |
+//! | Packets | what `ssh_cipher` has; no compression |
+//!
+//! Finite-field groups, with fixed or exchanged primes, aren't here, and neither is anything with SHA-1. What is proved is that
+//! nothing here panics or fails to end. That both sides get the same keys is tested, against OpenSSH and a server in Python.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod pool;
+mod share;
+#[cfg(test)]
+mod tests;
+
+pub use pool::Pool;
+pub use share::{Exchange, SECRET_MOST, SHARE_MOST};
+
+use hashes::{Hash, Hasher};
+use ssh_cipher::{Kind, Mac, Way};
+use ssh_wire::{byte, choose, four, has, put, put_string, string, u32_of};
+
+/// What we say first, on both sides, without the end of the line.
+pub const VERSION: &[u8] = b"SSH-2.0-segments_0.1";
+/// Room for a version, without the end of the line (RFC 4253 section 4.2).
+pub const VERSION_MOST: usize = 255;
+/// Room for our own KEXINIT.
+pub const INIT_MOST: usize = 2048;
+/// New keys are due after this many bytes, or so many packets, in both directions together (RFC 4253 section 9).
+pub const BYTES_PER_KEY: u64 = 0x4000_0000;
+pub const PACKETS_PER_KEY: u64 = 0x1000_0000;
+
+/// Strict key exchange (draft-ietf-sshm-strict-kex): a side says with its name that it does it.
+pub const STRICT_CLIENT: &[u8] = b"kex-strict-c-v00@openssh.com";
+pub const STRICT_SERVER: &[u8] = b"kex-strict-s-v00@openssh.com";
+
+/// The algorithms to offer, each a list of names with commas between them, the best first.
+#[derive(Clone, Copy, Drop)]
+pub struct Offer<'a> {
+    pub exchanges: &'a [u8],
+    /// The kinds of the server's key. A client puts those first that `known_hosts` has for the host, which
+    /// `ssh_keys::known_hosts::offer` does. A server names what its key can sign with.
+    pub keys: &'a [u8],
+    pub ciphers: &'a [u8],
+    /// For the ciphers that have no MAC of their own.
+    pub macs: &'a [u8],
+}
+
+pub const EXCHANGES: &[u8] = b"mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521";
+pub const CIPHERS: &[u8] = b"chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr";
+pub const MACS: &[u8] = b"hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com";
+
+/// Why a connection can't go on.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Fault {
+    /// Something that isn't SSH, or breaks its rules.
+    Protocol,
+    /// The other side speaks another version than 2.
+    Version,
+    /// No algorithm that both sides have: of the key exchange, of the server's key, of the ciphers or of their MACs.
+    NoExchange,
+    NoKey,
+    NoCipher,
+    NoMac,
+    /// The server's signature isn't of the key that it shows.
+    Signature,
+    /// A packet isn't what the other side sealed.
+    Packet,
+    /// The server shows another key than at first.
+    OtherKey,
+    /// `receive` was called before the server's key was judged.
+    NotJudged,
+    /// The caller's buffer is too short.
+    Room,
+}
+
+/// The cipher with this name, and its MAC if it needs one.
+fn cipher(name: &[u8], mac: &[u8]) -> Result<Kind, Fault> {
+    if name == b"chacha20-poly1305@openssh.com" {
+        return Ok(Kind::ChaCha20Poly1305);
+    }
+    if name == b"aes256-gcm@openssh.com" {
+        return Ok(Kind::Aes256Gcm);
+    }
+    if name == b"aes128-gcm@openssh.com" {
+        return Ok(Kind::Aes128Gcm);
+    }
+    let mac = if mac == b"hmac-sha2-256-etm@openssh.com" {
+        Mac::Sha256
+    } else if mac == b"hmac-sha2-512-etm@openssh.com" {
+        Mac::Sha512
+    } else {
+        return Err(Fault::NoMac);
+    };
+    if name == b"aes256-ctr" {
+        Ok(Kind::Aes256Ctr(mac))
+    } else if name == b"aes128-ctr" {
+        Ok(Kind::Aes128Ctr(mac))
+    } else {
+        Err(Fault::NoCipher)
+    }
+}
+
+/// The lists of a KEXINIT that count here, and whether a guess follows it.
+#[derive(Clone, Copy, Drop)]
+pub struct Lists<'a> {
+    pub exchanges: &'a [u8],
+    pub keys: &'a [u8],
+    pub to_server: &'a [u8],
+    pub to_client: &'a [u8],
+    pub macs_to_server: &'a [u8],
+    pub macs_to_client: &'a [u8],
+    pub none_to_server: &'a [u8],
+    pub none_to_client: &'a [u8],
+    pub guess: bool,
+}
+
+/// Reads a KEXINIT. `None` if it isn't well formed.
+pub fn lists<'a>(payload: &'a [u8]) -> Option<Lists<'a>> {
+    // The number and the cookie.
+    if payload.len() < 17 || payload[0] != ssh_wire::KEXINIT {
+        return None;
+    }
+    let (exchanges, rest) = string(&payload[17..])?;
+    let (keys, rest) = string(rest)?;
+    let (to_server, rest) = string(rest)?;
+    let (to_client, rest) = string(rest)?;
+    let (macs_to_server, rest) = string(rest)?;
+    let (macs_to_client, rest) = string(rest)?;
+    let (none_to_server, rest) = string(rest)?;
+    let (none_to_client, rest) = string(rest)?;
+    let (_languages, rest) = string(rest)?;
+    let (_languages, rest) = string(rest)?;
+    let (guess, rest) = byte(rest)?;
+    let (_reserved, rest) = u32_of(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(Lists {
+        exchanges, keys, to_server, to_client, macs_to_server, macs_to_client, none_to_server, none_to_client, guess: guess != 0,
+    })
+}
+
+/// The first name of a list.
+fn first<'a>(list: &'a [u8]) -> &'a [u8] {
+    for i in 0..list.len() {
+        if list[i] == b',' {
+            return &list[..i];
+        }
+    }
+    list
+}
+
+/// Writes a KEXINIT with a cookie, which has to be random. `also` follows the names of the exchanges: a comma, and the names
+/// that stand for no exchange, such as `STRICT_CLIENT`.
+pub fn write_init(offer: &Offer, also: &[u8], cookie: &[u8; 16], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some n ↦ n ≤ length out.new | None ↦ ⊤ ] }
+{
+    let mut exchanges = [0u8; INIT_MOST];
+    let to = put(&mut exchanges, 0, offer.exchanges)?;
+    let to = put(&mut exchanges, to, also)?;
+    let at = put(out, 0, &[ssh_wire::KEXINIT])?;
+    let at = put(out, at, cookie)?;
+    let at = put_string(out, at, &exchanges[..to])?;
+    let at = put_string(out, at, offer.keys)?;
+    let at = put_string(out, at, offer.ciphers)?;
+    let at = put_string(out, at, offer.ciphers)?;
+    let at = put_string(out, at, offer.macs)?;
+    let at = put_string(out, at, offer.macs)?;
+    let at = put_string(out, at, b"none")?;
+    let at = put_string(out, at, b"none")?;
+    let at = put_string(out, at, b"")?;
+    let at = put_string(out, at, b"")?;
+    // No guess, and the reserved number.
+    put(out, at, &[0; 5])
+}
+
+/// What both sides use.
+#[derive(Clone, Copy, Drop)]
+pub struct Agreed<'a> {
+    pub exchange: &'a [u8],
+    /// The algorithm of the server's key.
+    pub key: &'a [u8],
+    pub to_server: Kind,
+    pub to_client: Kind,
+    /// Whether the first names of both sides differ, so that a guess was wrong (RFC 4253 section 7).
+    pub differs: bool,
+}
+
+/// Agrees on algorithms: of each list, the client's first name that the server has too.
+pub fn agree<'a>(client: &Lists<'a>, server: &Lists) -> Result<Agreed<'a>, Fault> {
+    let exchange = choose(client.exchanges, server.exchanges).ok_or(Fault::NoExchange)?;
+    if Exchange::new(exchange).is_none() {
+        return Err(Fault::NoExchange);
+    }
+    let key = choose(client.keys, server.keys).ok_or(Fault::NoKey)?;
+    let to_server = choose(client.to_server, server.to_server).ok_or(Fault::NoCipher)?;
+    let to_client = choose(client.to_client, server.to_client).ok_or(Fault::NoCipher)?;
+    let none: &[u8] = b"";
+    let to_server = cipher(to_server, choose(client.macs_to_server, server.macs_to_server).unwrap_or(none))?;
+    let to_client = cipher(to_client, choose(client.macs_to_client, server.macs_to_client).unwrap_or(none))?;
+    if choose(client.none_to_server, server.none_to_server) != Some(b"none".as_slice())
+        || choose(client.none_to_client, server.none_to_client) != Some(b"none".as_slice())
+    {
+        return Err(Fault::Protocol);
+    }
+    let differs = first(client.exchanges) != first(server.exchanges) || first(client.keys) != first(server.keys);
+    Ok(Agreed { exchange, key, to_server, to_client, differs })
+}
+
+/// Adds a string to a hash: its length, and its bytes.
+pub fn hash_string(hasher: &mut Hasher, bytes: &[u8]) {
+    // None is longer than a packet.
+    hasher.update(&four(bytes.len().min(0xffff_ffff) as u32));
+    hasher.update(bytes);
+}
+
+/// One of the six values that an exchange makes (RFC 4253 section 7.2).
+fn value(hash: Hash, secret: &[u8], digest: &[u8], letter: u8, session: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut len = 0;
+    // The shortest hash has 32 bytes.
+    for round in 0..2 {
+        let mut hasher = Hasher::new(hash);
+        hasher.update(secret);
+        hasher.update(digest);
+        if round == 0 {
+            hasher.update(&[letter]);
+            hasher.update(session);
+        } else {
+            hasher.update(&out[..len]);
+        }
+        let more = hasher.finish();
+        let more = more.bytes();
+        for i in 0..more.len() {
+            if len < 64 {
+                out[len] = more[i];
+                len += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A direction's cipher, whose first number, key and MAC's key have these letters.
+pub fn keys(hash: Hash, secret: &[u8], digest: &[u8], session: &[u8], kind: Kind, letters: &[u8; 3]) -> Option<Way> {
+    let (key, number, mac) = kind.sizes();
+    let first = value(hash, secret, digest, letters[0], session);
+    let cipher = value(hash, secret, digest, letters[1], session);
+    let proof = value(hash, secret, digest, letters[2], session);
+    Way::keyed(kind, &cipher[..key], &first[..number], &proof[..mac])
+}
