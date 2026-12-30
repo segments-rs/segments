@@ -1,0 +1,385 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Makes a new PDF file from plain text: pages with text, headings, lines and boxes.
+//!
+//! ```
+//! let layout = Layout { title: b"A letter", date: b"2026-12-31", ..Layout::of(A4) };
+//! match create(b"# Dear reader\n\nThis is all.\n", &layout)? {
+//!     Ok(created) => created.whole,                   // the file
+//!     Err(refusal) => …                               // refusal.why.text(), and refusal.line
+//! }
+//! ```
+//!
+//! **The text looks as it does in an editor.** Each of its lines begins a new one on the page, and one that is too long is broken between
+//! words. When a page is full, the next one begins. What a line begins with says what it is, if it isn't text:
+//!
+//! | A line | What it becomes |
+//! |---|---|
+//! | `# Heading`, `## Heading` | A large heading, or a smaller one. It never stands last on a page |
+//! | `---` | A line across the page |
+//! | `\| text` | Text in a box. Such lines that follow each other share one |
+//! | A form feed, as other programs write it | The next page, and what follows it on the line |
+//! | `\# text` | The text `# text`. A `\` before any of these takes away what it means |
+//!
+//! **Letters are drawn as `look` does it:** in Helvetica if the text has Latin ones only, and otherwise in `arimo`, which has Greek and
+//! Cyrillic too and goes along in the file. `create_with` takes another font instead. A text with a letter that can't be drawn is refused,
+//! and the answer says on which line it is.
+//!
+//! **The same text always gives the same file,** byte for byte. No time is in it but the date that you give.
+//!
+//! **What the text says can't become a part of the file's own language,** since it goes in as hexadecimal digits. `look::put_letters` and
+//! `edit::put_text` do that, and it is proved there. The new file is read again, and only given out if it says what it should.
+//!
+//! Proved: the file begins with `%PDF-1.7`. Nothing here panics, whatever the text is.
+//!
+//! It has no pictures, no bold letters, no compression, and nothing for screen readers but the text itself.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod mark;
+mod pages;
+#[cfg(test)]
+mod tests;
+
+use append::{put, put_hex, Addition};
+use document::{Document, Trouble, Value, What};
+use edit::{put_text, read_date, reference};
+use font::{Font, Used};
+use form::Form;
+use look::{spell, Carried, Face, Heights, FONT};
+use mark::{next, plain, Kind};
+use pages::Pages;
+use sha256::Sha256;
+
+/// Papers: how wide they are and how high, in thousandths of a point.
+pub const A4: (u64, u64) = (595_276, 841_890);
+pub const LETTER: (u64, u64) = (612_000, 792_000);
+
+/// The largest page that programs agree on, 200 inches.
+const LARGEST: u64 = 14_400_000;
+
+/// What the file looks like. All lengths are in thousandths of a point, of which 72,000 make an inch.
+#[derive(Clone, Copy, Drop)]
+pub struct Layout<'a> {
+    pub width: u64,
+    pub height: u64,
+    /// What stays empty at each side.
+    pub margin: u64,
+    /// Of the text, from 4 to 72 points. Headings are larger.
+    pub size: u64,
+    /// In UTF-8. Programs show it above the page. Empty for none.
+    pub title: &'a [u8],
+    /// `2026-12-31`. Empty for none.
+    pub date: &'a [u8],
+    /// Whether each page has its number below the text.
+    pub is_numbered: bool,
+}
+
+impl<'a> Layout<'a> {
+    /// Text of 11 points on this paper, with an inch around it.
+    pub fn of(paper: (u64, u64)) -> Layout<'a> {
+        Layout { width: paper.0, height: paper.1, margin: 72_000, size: 11_000, title: b"", date: b"", is_numbered: false }
+    }
+}
+
+/// Why there is no file.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Why {
+    /// The text has a letter that can't be drawn, or bytes that are no text.
+    Letter,
+    /// The font has no digits for the numbers of the pages.
+    Digits,
+    /// The title isn't text in UTF-8.
+    Title,
+    /// The date isn't one, or isn't written as it has to be.
+    Date,
+    /// The text is smaller or larger than it may be.
+    Size,
+    /// The page is larger than it may be, or too little of it is left between the margins.
+    Room,
+    /// There would be more pages than `MOST`.
+    TooLong,
+    /// The new file didn't say what it should when it was read again, so nobody gets it.
+    Different,
+}
+
+impl Why {
+    /// For a person to read.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Why::Letter => b"only Latin, Greek and Cyrillic letters can be drawn, and the text has another one",
+            Why::Digits => b"the font has no digits for the numbers of the pages",
+            Why::Title => b"the title isn't text in UTF-8",
+            Why::Date => b"the date has to be written like 2026-12-31",
+            Why::Size => b"text can be from 4 to 72 points large",
+            Why::Room => b"the page has too little room between its margins, or is larger than 200 inches",
+            Why::TooLong => b"the text would take more than 10000 pages",
+            Why::Different => b"the new file didn't say what it should",
+        }
+    }
+}
+
+/// Why there is no file, and the line of the text where that was seen, counted from 1. 0 if it is about no line.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Refusal {
+    pub why: Why,
+    pub line: usize,
+}
+
+fn refused<T: Drop>(why: Why) -> Result<Result<T, Refusal>, Trouble>
+    ensures { elim result [ Ok (Ok _) ↦ ⊥ | _ ↦ ⊤ ] }
+{
+    Ok(Err(Refusal { why, line: 0 }))
+}
+
+/// How many pages a file may have here.
+pub const MOST: usize = 10_000;
+
+#[derive(Drop)]
+pub struct Created {
+    pub whole: Vec<u8>,
+    pub pages: usize,
+    /// Whether a font goes along in the file.
+    pub has_font: bool,
+}
+
+/// The first line of the text that has a letter which this font lacks, or Helvetica if there is none.
+fn lacking(text: &[u8], font: Option<&Font>) -> Result<Option<usize>, Trouble> {
+    let mut rest = text;
+    let mut count = 0usize;
+    for _ in 0..text.len() {
+        if rest.is_empty() {
+            break;
+        }
+        let (own, after) = next(rest);
+        rest = after;
+        count = count.saturating_add(1);
+        if spell(plain(own.text)?.as_slice(), false, font)?.is_err() {
+            return Ok(Some(count));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether this can be the size of a page and what is on it.
+fn unfit(layout: &Layout, face: Face) -> Option<Why> {
+    if layout.size < 4_000 || layout.size > 72_000 {
+        return Some(Why::Size);
+    }
+    if layout.width > LARGEST || layout.height > LARGEST || layout.is_numbered && layout.margin < pages::FOOT {
+        return Some(Why::Room);
+    }
+    let edges = layout.margin.saturating_mul(2);
+    let (across, high) = (layout.width.saturating_sub(edges), layout.height.saturating_sub(edges));
+    if across < pages::narrowest(layout) || high < pages::lowest(layout, face) { Some(Why::Room) } else { None }
+}
+
+/// `D:20261231120000` for `2026-12-31`. `None` if it isn't a day. A day alone would be midnight to some programs, and midnight in Greenwich is
+/// the day before in America. Noon is the same day in nearly all of the world.
+fn day(date: &[u8]) -> Option<[u8; 16]> {
+    let [a, b, c, d, b'-', e, f, b'-', g, h] = date else { return None };
+    let out = [b'D', b':', *a, *b, *c, *d, *e, *f, *g, *h, b'1', b'2', b'0', b'0', b'0', b'0'];
+    for own in [*a, *b, *c, *d, *e, *f, *g, *h] {
+        if !own.is_ascii_digit() {
+            return None;
+        }
+    }
+    match read_date(&out) {
+        Some(_) => Some(out),
+        None => None,
+    }
+}
+
+/// What the file says about itself: its title and its date. `None` if that isn't as it should be.
+fn about(layout: &Layout) -> Result<Result<Vec<u8>, Why>, Trouble> {
+    let mut out = Vec::new();
+    put(&mut out, b"<<")?;
+    if !layout.title.is_empty() {
+        put(&mut out, b"/Title")?;
+        match put_text(&mut out, layout.title) {
+            Ok(()) => {}
+            Err(why) if why.what == What::Text => return Ok(Err(Why::Title)),
+            Err(why) => return Err(why),
+        }
+    }
+    if !layout.date.is_empty() {
+        let Some(own) = day(layout.date) else { return Ok(Err(Why::Date)) };
+        for name in [b"/CreationDate(".as_slice(), b"/ModDate("] {
+            put(&mut out, name)?;
+            put(&mut out, &own)?;
+            put(&mut out, b")")?;
+        }
+    }
+    put(&mut out, b">>")?;
+    Ok(Ok(out))
+}
+
+const CATALOG: u32 = 1;
+const TREE: u32 = 2;
+const LETTERS: u32 = 3;
+const ABOUT: u32 = 4;
+
+/// The whole file, how many pages it has, and what is on all of them, as one number.
+fn write(text: &[u8], layout: &Layout, face: Face, font: Option<&Font>) -> Result<Result<(Vec<u8>, usize, [u8; 32]), Refusal>, Trouble>
+    ensures { elim result [ Ok (Ok (new, _, _)) ↦ specs.IsNew new | _ ↦ ⊤ ] }
+{
+    let about = match about(layout)? {
+        Ok(about) => about,
+        Err(why) => return refused(why),
+    };
+    let mut more = Addition::first();
+    for _ in 0..4u32 {
+        more.new_number()?;
+    }
+    let used = match font {
+        Some(font) => Some(Used::new(font)?),
+        None => None,
+    };
+    let mut pages = Pages::new(more, *layout, face, used);
+    let mut rest = text;
+    let mut count = 0usize;
+    for _ in 0..text.len() {
+        if rest.is_empty() {
+            break;
+        }
+        let (own, after) = next(rest);
+        rest = after;
+        count = count.saturating_add(1);
+        for _ in 0..own.breaks {
+            if let Some(why) = pages.turn(font)? {
+                return refused(why);
+            }
+            if pages.count > MOST {
+                return refused(Why::TooLong);
+            }
+        }
+        // What follows a form feed at the end of the text is nothing, and needs no page.
+        if own.breaks > 0 && own.text.is_empty() && own.kind == Kind::Text && rest.is_empty() {
+            break;
+        }
+        let letters = match spell(plain(own.text)?.as_slice(), false, font)? {
+            Ok(letters) => letters,
+            Err(_) => return Ok(Err(Refusal { why: Why::Letter, line: count })),
+        };
+        if let Some(why) = pages.line(own.kind, letters.as_slice(), font)? {
+            return Ok(Err(Refusal { why, line: count }));
+        }
+        if pages.count > MOST {
+            return refused(Why::TooLong);
+        }
+    }
+    if let Some(why) = pages.end(font)? {
+        return refused(why);
+    }
+
+    let Pages { mut more, used, kids, count, seen, .. } = pages;
+    match (font, &used) {
+        (Some(font), Some(used)) => {
+            if !font.write(&mut more, LETTERS, used)? {
+                return Err(Trouble { what: What::Object, at: 0 });
+            }
+        }
+        _ => {
+            more.object(LETTERS, 0, &[FONT])?;
+        }
+    }
+    more.object(ABOUT, 0, &[about.as_slice()])?;
+    let mut size = Vec::new();
+    look::put_length(&mut size, layout.width)?;
+    put(&mut size, b" ")?;
+    look::put_length(&mut size, layout.height)?;
+    let mut number = Vec::new();
+    append::put_number(&mut number, count, 1)?;
+    // What is the same for all pages stands here once.
+    more.object(TREE, 0, &[
+        b"<</Type/Pages/Count ", number.as_slice(), b"/MediaBox[0 0 ", size.as_slice(), b"]/Resources<</Font<</F ",
+        reference(LETTERS, 0)?.as_slice(), b">>>>/Kids[", kids.as_slice(), b"]>>",
+    ])?;
+    let shows = if layout.title.is_empty() { b"".as_slice() } else { b"/ViewerPreferences<</DisplayDocTitle true>>" };
+    more.object(CATALOG, 0, &[b"<</Type/Catalog/Pages ", reference(TREE, 0)?.as_slice(), shows, b">>"])?;
+
+    // The file's own mark comes from all that is in it, so two files with the same one are the same.
+    let mark = sha256::digest(more.added());
+    let mark = mark.split_at(16).0;
+    let mut entries = Vec::new();
+    put(&mut entries, b"/Root ")?;
+    put(&mut entries, reference(CATALOG, 0)?.as_slice())?;
+    put(&mut entries, b"/Info ")?;
+    put(&mut entries, reference(ABOUT, 0)?.as_slice())?;
+    put(&mut entries, b"/ID[<")?;
+    put_hex(&mut entries, mark)?;
+    put(&mut entries, b"><")?;
+    put_hex(&mut entries, mark)?;
+    put(&mut entries, b">]")?;
+    Ok(Ok((more.whole(entries.as_slice())?, count, seen.finish())))
+}
+
+/// Reads the new file, and says whether it has these pages and this title.
+fn is_right(whole: &[u8], layout: &Layout, count: usize, seen: &[u8; 32]) -> Result<bool, Trouble> {
+    let file = Document::open(whole)?;
+    let form = Form::read(&file)?;
+    let mut own = Sha256::new();
+    for page in &form.pages {
+        match file.at(&page.dict, b"Contents")?.data {
+            Some(data) => own.update(data),
+            None => return Ok(false),
+        }
+    }
+    let Some(Value::Ref(about, 0)) = file.trailer().get(b"Info")? else { return Ok(false) };
+    let Value::Dict(about) = file.object(about, 0)?.value else { return Ok(false) };
+    let is_titled = match file.at(&about, b"Title")?.value.text()? {
+        Some(title) => title.as_slice() == layout.title,
+        None => layout.title.is_empty(),
+    };
+    Ok(is_titled && form.pages.len() == count && own.finish() == *seen)
+}
+
+fn made(text: &[u8], layout: &Layout, face: Face, font: Option<&Font>) -> Result<Result<Created, Refusal>, Trouble>
+    ensures { elim result [ Ok (Ok created) ↦ specs.IsNew created.whole | _ ↦ ⊤ ] }
+{
+    if let Some(why) = unfit(layout, face) {
+        return refused(why);
+    }
+    let (whole, pages, seen) = match write(text, layout, face, font)? {
+        Ok(own) => own,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if !is_right(whole.as_slice(), layout, pages, &seen)? {
+        return refused(Why::Different);
+    }
+    Ok(Ok(Created { whole, pages, has_font: font.is_some() }))
+}
+
+/// The text without the mark that some programs put before it.
+fn unmarked(text: &[u8]) -> &[u8] {
+    text.strip_prefix(b"\xef\xbb\xbf".as_slice()).unwrap_or(text)
+}
+
+/// Makes a file from a text in UTF-8.
+///
+/// **This is proved:** what comes out begins with `%PDF-1.7` and the end of that line, as a PDF file does.
+pub fn create(text: &[u8], layout: &Layout) -> Result<Result<Created, Refusal>, Trouble>
+    ensures { elim result [ Ok (Ok created) ↦ specs.IsNew created.whole | _ ↦ ⊤ ] }
+{
+    let text = unmarked(text);
+    if lacking(text, None)?.is_none() {
+        return made(text, layout, Face::Helvetica, None);
+    }
+    let Some(arimo) = arimo::font() else { return Err(Trouble { what: What::NoMemory, at: 0 }) };
+    let Some(font) = Font::read_distinct(arimo.as_slice()) else { return Err(Trouble { what: What::NoMemory, at: 0 }) };
+    made(text, layout, Face::Embedded(Heights::HELVETICA), Some(&font))
+}
+
+/// The same with a font of your choice for all of the text. A text with a letter that this font doesn't have is refused, and `Why::Letter`
+/// says so.
+///
+/// Ask `font.embedding()` first whether its maker allows to put it into files. That isn't checked here.
+///
+/// **This is proved:** what comes out begins with `%PDF-1.7` and the end of that line, as a PDF file does.
+pub fn create_with(text: &[u8], layout: &Layout, font: &Font) -> Result<Result<Created, Refusal>, Trouble>
+    ensures { elim result [ Ok (Ok created) ↦ specs.IsNew created.whole | _ ↦ ⊤ ] }
+{
+    made(unmarked(text), layout, Face::Embedded(Heights::of(font)), Some(font))
+}
