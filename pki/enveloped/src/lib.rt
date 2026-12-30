@@ -1,0 +1,1112 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Encrypted documents: CMS's EnvelopedData (RFC 5652 section 6) and AuthEnvelopedData (RFC 5083).
+//!
+//! The document is encrypted with a new key. For each recipient that key is encrypted once more, in the way of the recipient's own key:
+//! - DSTU 4145, in the format of Ukraine's rules for protected messages (order 687 of 2020). Both sides' keys agree on a secret, which
+//!   encrypts the document's key.
+//! - Elliptic curves, NIST's, Brainpool's and France's, in the same manner (RFC 5753).
+//! - RSA, with OAEP (RFC 8017). The older PKCS#1 v1.5 is only read.
+//!
+//! ```
+//! let sealed = enveloped::seal(enveloped::DATA, document, &[To { certificate, random }], Suite::Kupyna, &secrets)?;
+//!
+//! let message = enveloped::read(&der)?;
+//! let document = message.open(&key, &certificates)?;
+//! ```
+//!
+//! **An encrypted document isn't a signed one.** Anybody can encrypt something for a recipient and claim to be anyone. And only with
+//! AES-GCM does it show whether the encrypted bytes were changed on their way (`Enveloped::shows_changes`). With the others, whoever
+//! changes a bit of them can change the same bit of the document. So sign first, encrypt what is signed, and check the signature after
+//! opening it. A program that answers strangers shouldn't tell them why something couldn't be opened, and should only take AES-GCM.
+//!
+//! `seal` makes a key of its own for each message and recipient, so nothing in the message says who sent it. Older programs use the
+//! sender's own key, and then `open` needs the sender's certificate, from the message or from `certificates`.
+//!
+//! In Ukraine's format, the way that the shared secret becomes a key is named in the rules and not described there. It is done here as in
+//! UAPKI (Copyright (c) 2016-2021 The UAPKI Authors, BSD 2-Clause License), which reads the messages of other Ukrainian programs too.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+mod write;
+
+pub use write::{seal, usage, Suite, To};
+
+use aes::Aes;
+use certificate::Certificate;
+use des::Des3;
+use ecdsa::Curve;
+use gost28147::Gost28147;
+use hashes::{Hash, Hasher};
+use kalyna::Kalyna;
+use pkcs8::Key;
+use refusals::{one, only, Id, Refusal};
+use rsa::Oaep;
+use signature::{algorithm, hash_in, PublicKey};
+
+/// The kinds of content: plain data, and a signed message.
+pub const DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01";
+pub const SIGNED_DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02";
+/// What the message itself is.
+pub const ENVELOPED_DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x03";
+/// The same with a check of the encrypted bytes.
+pub const AUTH_ENVELOPED_DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x01\x17";
+/// The attribute that repeats what kind of content is encrypted.
+const CONTENT_TYPE: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x03";
+
+/// How many recipients a message may have.
+pub const MOST: usize = 1024;
+/// How often `open` tries the key, on recipients and senders' certificates together. Each time takes a private key's arithmetic, and whoever
+/// makes a message decides how much there is to try. Recipients that a certificate at hand names come first.
+pub const TRIES: usize = 128;
+/// The same for RSA's older padding in a message that shows changes, where the whole document is decrypted each time.
+pub const OLD_TRIES: usize = 16;
+/// How many certificates `open` looks through for the sender's.
+const SENDERS: usize = 64;
+
+/// 1.2.804.2.1.1.1.1, under which Ukraine's algorithms are.
+const ARC: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01";
+const NULL: &[u8] = b"\x05\x00";
+/// The key wraps.
+const KALYNA_WRAP: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x03\x0b";
+const GOST_WRAP: &[u8] = b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x01\x05";
+/// 2.16.840.1.101.3.4.1, under which AES's modes are, each with a number for each length of the key.
+const AES: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x01";
+const DES3_CBC: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x03\x07";
+/// 1.3.132.1, under which are the agreements on keys whose hash is SHA-2, and 1.3.133.16.840.63.0, those with SHA-1.
+const AGREEMENTS: &[u8] = b"\x2b\x81\x04\x01";
+const OLD_AGREEMENTS: &[u8] = b"\x2b\x81\x05\x10\x86\x48\x3f\x00";
+const EC_KEY: &[u8] = b"\x2a\x86\x48\xce\x3d\x02\x01";
+const RSA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+const RSA_OAEP: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x07";
+const MGF1: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08";
+const LABEL: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x09";
+
+/// How the document is encrypted.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Cipher {
+    /// Kalyna-256/256 (DSTU 7624) in the feedback mode, and in the output feedback mode.
+    KalynaCfb,
+    KalynaOfb,
+    /// GOST 28147 in the feedback mode, and in the counter mode.
+    GostCfb,
+    GostCtr,
+    /// AES in the chaining mode, with a key of so many bytes: 16, 24 or 32.
+    AesCbc(usize),
+    /// AES in Galois/Counter Mode, the only one here that shows changes.
+    AesGcm(usize),
+    /// Triple DES, which `seal` doesn't write.
+    Des3Cbc,
+}
+
+impl Cipher {
+    /// The length of its key in bytes.
+    pub fn key(self) -> usize {
+        match self {
+            Cipher::AesCbc(n) | Cipher::AesGcm(n) => n,
+            Cipher::Des3Cbc => 24,
+            _ => 32,
+        }
+    }
+
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Cipher::AesCbc(16) => b"AES-128 CBC",
+            Cipher::AesCbc(24) => b"AES-192 CBC",
+            Cipher::AesCbc(_) => b"AES-256 CBC",
+            Cipher::AesGcm(16) => b"AES-128 GCM",
+            Cipher::AesGcm(24) => b"AES-192 GCM",
+            Cipher::AesGcm(_) => b"AES-256 GCM",
+            Cipher::Des3Cbc => b"Triple DES",
+            Cipher::KalynaCfb => b"Kalyna-256/256 CFB",
+            Cipher::KalynaOfb => b"Kalyna-256/256 OFB",
+            Cipher::GostCfb => b"GOST 28147 CFB",
+            Cipher::GostCtr => b"GOST 28147 CTR",
+        }
+    }
+
+    fn id(self) -> &'static [u8] {
+        match self {
+            Cipher::KalynaCfb => b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x03\x03\x02",
+            Cipher::KalynaOfb => b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x03\x06\x02",
+            Cipher::GostCfb => b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x01\x03",
+            Cipher::GostCtr => b"\x2a\x86\x24\x02\x01\x01\x01\x01\x01\x01\x02",
+            Cipher::AesCbc(16) => b"\x60\x86\x48\x01\x65\x03\x04\x01\x02",
+            Cipher::AesCbc(24) => b"\x60\x86\x48\x01\x65\x03\x04\x01\x16",
+            Cipher::AesCbc(_) => b"\x60\x86\x48\x01\x65\x03\x04\x01\x2a",
+            Cipher::AesGcm(16) => b"\x60\x86\x48\x01\x65\x03\x04\x01\x06",
+            Cipher::AesGcm(24) => b"\x60\x86\x48\x01\x65\x03\x04\x01\x1a",
+            Cipher::AesGcm(_) => b"\x60\x86\x48\x01\x65\x03\x04\x01\x2e",
+            Cipher::Des3Cbc => DES3_CBC,
+        }
+    }
+
+    fn named(id: &[u8]) -> Option<Cipher> {
+        let all = [Cipher::KalynaCfb, Cipher::KalynaOfb, Cipher::GostCfb, Cipher::GostCtr, Cipher::AesCbc(16), Cipher::AesCbc(24), Cipher::AesCbc(32),
+            Cipher::AesGcm(16), Cipher::AesGcm(24), Cipher::AesGcm(32), Cipher::Des3Cbc];
+        for c in all {
+            if id == c.id() {
+                return Some(c);
+            }
+        }
+        None
+    }
+}
+
+/// How Ukraine's format encrypts a key for a recipient.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Wrap {
+    Kalyna,
+    Gost,
+}
+
+/// The length of the key with which AES encrypts another one (RFC 3394).
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum AesWrap {
+    Aes128,
+    Aes192,
+    Aes256,
+}
+
+impl AesWrap {
+    /// The same in bytes.
+    pub fn size(self) -> usize
+        ensures { (16 ≤ result) × (result ≤ 32) }
+    {
+        match self {
+            AesWrap::Aes128 => 16,
+            AesWrap::Aes192 => 24,
+            AesWrap::Aes256 => 32,
+        }
+    }
+}
+
+/// How a key gets to a recipient.
+#[derive(Clone, Copy, Drop)]
+pub enum Way {
+    /// Both sides' DSTU 4145 keys agree on a secret, with the curve's cofactor or without it. The hash makes a key of that.
+    Dstu { hash: dstu4145::Hash, cofactor: bool, wrap: Wrap },
+    /// The same on another curve. None of those has a cofactor.
+    Ec { hash: Hash, wrap: AesWrap },
+    /// RSA with OAEP, and with the older padding, PKCS#1 v1.5.
+    Rsa(Oaep),
+    OldRsa,
+    /// Another algorithm, which `open` doesn't know.
+    Other(Id),
+    /// A key or a password that both have already. `open` doesn't know these either.
+    Shared,
+    /// It is written in a way that isn't known here, or not as its standard says. The other recipients don't mind (RFC 5652 section 6.2).
+    Unknown,
+}
+
+/// What a message calls a certificate.
+#[derive(Clone, Copy, Drop)]
+pub enum Name<'a> {
+    /// The contents of the issuer's Name, and the serial number, the contents of an INTEGER.
+    Issuer(&'a [u8], &'a [u8]),
+    /// The key's identifier.
+    Key(&'a [u8]),
+}
+
+impl<'a> Name<'a> {
+    /// Whether this certificate is called so. Anybody can make another one of that name.
+    pub fn is(&self, c: &Certificate) -> bool {
+        match self {
+            Name::Issuer(issuer, serial) => *serial == c.serial && certificate::name::same(issuer, c.issuer),
+            Name::Key(id) => c.has_key_id(id),
+        }
+    }
+}
+
+/// Whose key the sender used.
+#[derive(Clone, Copy, Drop)]
+pub enum Sender<'a> {
+    /// A key made for this message, the contents of its SubjectPublicKeyInfo. It says nothing about the sender.
+    Fresh(&'a [u8]),
+    /// The sender's own.
+    Own(Name<'a>),
+    /// It isn't said, or there is none in this way.
+    Nobody,
+}
+
+/// One recipient.
+#[derive(Clone, Copy, Drop)]
+pub struct Recipient<'a> {
+    /// `None` if the message has no certificate's name for this one.
+    pub to: Option<Name<'a>>,
+    pub way: Way,
+    pub sender: Sender<'a>,
+    /// Random bytes that are hashed with the secret.
+    shared: Option<&'a [u8]>,
+    /// What the secret's key is for, all of an AlgorithmIdentifier. It is hashed too.
+    wrap: &'a [u8],
+    /// The document's key, encrypted.
+    key: &'a [u8],
+}
+
+/// An encrypted message. The slices are parts of its DER.
+#[derive(Clone, Copy, Drop)]
+pub struct Enveloped<'a> {
+    /// The certificates that the sender put there, one after another. **Whoever made the message chose them.**
+    pub certificates: &'a [u8],
+    /// The kind of what is encrypted, an identifier. Nobody signed it.
+    pub kind: &'a [u8],
+    /// How the document is encrypted, the contents of an AlgorithmIdentifier.
+    pub algorithm: &'a [u8],
+    recipients: &'a [u8],
+    /// The encrypted document. `None` if it is somewhere else.
+    content: Option<Content<'a>>,
+    /// What shows changes, and the attributes that it protects together with the content.
+    mac: Option<&'a [u8]>,
+    attributes: Option<&'a [u8]>,
+}
+
+/// The encrypted bytes, whole or in parts.
+#[derive(Clone, Copy, Drop)]
+enum Content<'a> {
+    Whole(&'a [u8]),
+    /// OCTET STRINGs, one after another.
+    Parts(&'a [u8]),
+}
+
+/// Why a message can't be opened.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Fault {
+    /// It isn't for this key, or it was damaged.
+    NotForKey,
+    /// The key is of a kind for which nothing can be encrypted, or not in a way that is known here.
+    KeyKind,
+    /// The document's key is encrypted with RSA's older padding, which doesn't show whether a key is the right one, and neither does the
+    /// message. The certificate that it names does, and isn't at hand.
+    NoOwn,
+    /// It has so many recipients that the key wasn't tried on all of them.
+    TooMany,
+    /// The sender's key is a compressed point, which isn't read here.
+    Compressed,
+    /// AES-GCM's first block is made in another way than from 12 bytes, which isn't read here.
+    Nonce,
+    /// The key opens nothing that is known here, and some recipient's key is encrypted in a way that isn't.
+    OtherWay,
+    /// No single message can be for both Ukrainian keys and others.
+    Mixed,
+    /// The sender's certificate is needed and isn't at hand.
+    NoSender,
+    /// The encrypted document isn't in the message.
+    NoContent,
+    /// The certificate says that its key isn't for this.
+    Usage,
+    /// The certificate names what its key is for, and that is only something else.
+    Purpose,
+    Refused(Refusal),
+}
+
+impl Fault {
+    /// The reason in words, to follow the name of what is refused and a colon.
+    pub fn text(&self) -> &'static [u8] {
+        match self {
+            Fault::NotForKey => b"it isn't encrypted for this key, or it was damaged",
+            Fault::KeyKind => b"keys of this kind can't be used for encryption here. RSA, elliptic curves and DSTU 4145 can",
+            Fault::OtherWay => b"none of its recipients that are known here has this key, and some are named in a way that isn't",
+            Fault::Mixed => b"Ukrainian keys and others have different ciphers. Make one message for each kind",
+            Fault::NoOwn => b"it is encrypted in an old way that doesn't show whether this is the right key. The certificate that it names shows it, and isn't at hand",
+            Fault::NoSender => b"it was made with the sender's own key. Without the sender's certificate nothing shows whether it is for this key",
+            Fault::NoContent => b"the encrypted document isn't in it",
+            Fault::Usage => b"the certificate says that its key is for signatures and not for encryption. Its owner may have another one for that",
+            Fault::Purpose => b"the certificate says that its key is only for something else, such as websites or time stamps",
+            Fault::TooMany => b"it has too many recipients to try this key on all of them. The certificate that it names shows which one is meant",
+            Fault::Compressed => b"the sender's key is written in a short form that isn't known here",
+            Fault::Nonce => b"its first block isn't made from 12 bytes as usual, and no other way is known here",
+            Fault::Refused(r) => r.text(),
+        }
+    }
+}
+
+fn refused<T>(r: Result<T, Refusal>) -> Result<T, Fault>
+    where T: Drop
+{
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(Fault::Refused(e)),
+    }
+}
+
+/// Takes a message apart: a ContentInfo with EnvelopedData or AuthEnvelopedData in it.
+pub fn read<'a>(der: &'a [u8]) -> Result<Enveloped<'a>, Refusal> {
+    let (id, rest) = one(only(der, der::SEQUENCE)?, der::OBJECT_IDENTIFIER)?;
+    let is_checked = id == AUTH_ENVELOPED_DATA;
+    if id != ENVELOPED_DATA && !is_checked {
+        return Err(Refusal::Unsupported(Id::new(id)));
+    }
+    let (version, rest) = one(only(only(rest, der::context(0, true))?, der::SEQUENCE)?, der::INTEGER)?;
+    // 2 with an agreement on keys. The others differ in what else is there, which is seen from that itself.
+    match der::small(version) {
+        Some(0) | Some(2) | Some(3) | Some(4) => {}
+        _ => return Err(Refusal::Malformed),
+    }
+    let mut certificates: &'a [u8] = &[];
+    let mut rest = rest;
+    if let Some((about, after)) = der::expect(rest, der::context(0, true)) {
+        if let Some((list, _)) = der::expect(about, der::context(0, true)) {
+            certificates = list;
+        }
+        rest = after;
+    }
+    let (recipients, rest) = one(rest, der::SET)?;
+    let (encrypted, rest) = one(rest, der::SEQUENCE)?;
+    let mut mac = None;
+    let mut attributes = None;
+    let mut rest = rest;
+    if is_checked {
+        if let Some((list, after)) = der::expect(rest, der::context(1, true)) {
+            attributes = Some(list);
+            rest = after;
+        }
+        let (own, after) = one(rest, der::OCTET_STRING)?;
+        mac = Some(own);
+        rest = after;
+    }
+    // Attributes that nobody protected say nothing.
+    if !rest.is_empty() {
+        only(rest, der::context(if is_checked { 2 } else { 1 }, true))?;
+    }
+    let (kind, rest) = one(encrypted, der::OBJECT_IDENTIFIER)?;
+    let (algorithm, rest) = one(rest, der::SEQUENCE)?;
+    let content = if rest.is_empty() {
+        None
+    } else if der::expect(rest, der::context(0, true)).is_some() {
+        Some(Content::Parts(only(rest, der::context(0, true))?))
+    } else {
+        Some(Content::Whole(only(rest, der::context(0, false))?))
+    };
+    let is_named = match attributes {
+        Some(list) => same_kind(list, kind)?,
+        None => false,
+    };
+    // Otherwise anybody on the way could call plain data something else (RFC 5083 section 2.1).
+    if is_checked && kind != DATA && !is_named {
+        return Err(Refusal::Malformed);
+    }
+    Ok(Enveloped { certificates, kind, algorithm, recipients, content, mac, attributes })
+}
+
+/// Whether the protected attributes name the kind of content. It has to be the same as the message's.
+fn same_kind(list: &[u8], kind: &[u8]) -> Result<bool, Refusal> {
+    let mut is_named = false;
+    let mut rest = list;
+    for _ in 0..MOST {
+        if rest.is_empty() {
+            return Ok(is_named);
+        }
+        let (this, after) = one(rest, der::SEQUENCE)?;
+        let (id, values) = one(this, der::OBJECT_IDENTIFIER)?;
+        if id == CONTENT_TYPE {
+            if only(only(values, der::SET)?, der::OBJECT_IDENTIFIER)? != kind {
+                return Err(Refusal::Malformed);
+            }
+            is_named = true;
+        }
+        rest = after;
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// An IssuerAndSerialNumber's contents.
+fn issuer<'a>(both: &'a [u8]) -> Result<Name<'a>, Refusal> {
+    let (issuer, serial) = one(both, der::SEQUENCE)?;
+    Ok(Name::Issuer(issuer, only(serial, der::INTEGER)?))
+}
+
+/// What `id` has after `arc`, if that is one byte, and 0 if not.
+fn last(id: &[u8], arc: &[u8]) -> u8 {
+    if id.len() == arc.len() + 1 && &id[..arc.len()] == arc { id[arc.len()] } else { 0 }
+}
+
+/// How a key gets to a recipient by an agreement, from the contents of an AlgorithmIdentifier. The second value is all of the key wrap's.
+fn agreement<'a>(contents: &'a [u8]) -> Result<(Way, &'a [u8]), Refusal> {
+    let (id, parameters) = algorithm(contents)?;
+    let other = Ok((Way::Other(Id::new(id)), parameters));
+    let ukrainian = if id.len() == 10 && &id[..8] == ARC && id[8] == 3 {
+        match id[9] {
+            4 => Some((dstu4145::Hash::Gost34311, true)),
+            5 => Some((dstu4145::Hash::Gost34311, false)),
+            7 => Some((dstu4145::Hash::Kupyna256, true)),
+            8 => Some((dstu4145::Hash::Kupyna256, false)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // With the cofactor or without it is the same on curves that have none.
+    let hash = if id.len() == 6 && &id[..4] == AGREEMENTS && (id[4] == 11 || id[4] == 14) {
+        match id[5] {
+            0 => Some(Hash::Sha224),
+            1 => Some(Hash::Sha256),
+            2 => Some(Hash::Sha384),
+            3 => Some(Hash::Sha512),
+            _ => None,
+        }
+    } else if last(id, OLD_AGREEMENTS) == 2 || last(id, OLD_AGREEMENTS) == 3 {
+        Some(Hash::Sha1)
+    } else {
+        None
+    };
+    if ukrainian.is_none() && hash.is_none() {
+        return other;
+    }
+    let (name, end) = algorithm(only(parameters, der::SEQUENCE)?)?;
+    if !end.is_empty() && end != NULL {
+        return Err(Refusal::Malformed);
+    }
+    let unknown = Ok((Way::Other(Id::new(name)), parameters));
+    if let Some((hash, cofactor)) = ukrainian {
+        let wrap = if name == KALYNA_WRAP {
+            Wrap::Kalyna
+        } else if name == GOST_WRAP {
+            Wrap::Gost
+        } else {
+            return unknown;
+        };
+        return Ok((Way::Dstu { hash, cofactor, wrap }, parameters));
+    }
+    let wrap = match last(name, AES) {
+        5 => AesWrap::Aes128,
+        25 => AesWrap::Aes192,
+        45 => AesWrap::Aes256,
+        _ => return unknown,
+    };
+    match hash {
+        Some(hash) => Ok((Way::Ec { hash, wrap }, parameters)),
+        None => other,
+    }
+}
+
+/// How a key is encrypted with the recipient's own, from the contents of an AlgorithmIdentifier.
+fn transport(contents: &[u8]) -> Result<Way, Refusal> {
+    let (id, parameters) = algorithm(contents)?;
+    if id == RSA {
+        return if parameters.is_empty() || parameters == NULL { Ok(Way::OldRsa) } else { Err(Refusal::Malformed) };
+    }
+    if id != RSA_OAEP {
+        return Ok(Way::Other(Id::new(id)));
+    }
+    // RFC 4055 section 4.1. What isn't there is SHA-1, or an empty label.
+    let mut out = Oaep::new(Hash::Sha1);
+    let mut rest: &[u8] = if parameters.is_empty() { &[] } else { only(parameters, der::SEQUENCE)? };
+    if let Some((inside, after)) = der::expect(rest, der::context(0, true)) {
+        out.hash = hash_in(only(inside, der::SEQUENCE)?)?;
+        rest = after;
+    }
+    if let Some((inside, after)) = der::expect(rest, der::context(1, true)) {
+        let (id, own) = algorithm(only(inside, der::SEQUENCE)?)?;
+        if id != MGF1 {
+            return Err(Refusal::Unsupported(Id::new(id)));
+        }
+        out.mask = hash_in(only(own, der::SEQUENCE)?)?;
+        rest = after;
+    }
+    if let Some((inside, after)) = der::expect(rest, der::context(2, true)) {
+        let (id, label) = algorithm(only(inside, der::SEQUENCE)?)?;
+        if id != LABEL || !only(label, der::OCTET_STRING)?.is_empty() {
+            return Err(Refusal::Unsupported(Id::new(id)));
+        }
+        rest = after;
+    }
+    if rest.is_empty() { Ok(Way::Rsa(out)) } else { Err(Refusal::Malformed) }
+}
+
+/// Adds the recipients that one KeyAgreeRecipientInfo has.
+fn add_agreement<'a>(inside: &'a [u8], out: &mut Vec<Recipient<'a>>) -> Result<(), Refusal> {
+    let (version, rest) = one(inside, der::INTEGER)?;
+    if der::small(version) != Some(3) {
+        return Err(Refusal::Malformed);
+    }
+    let (from, rest) = one(rest, der::context(0, true))?;
+    let sender = if let Some((spki, end)) = der::expect(from, der::context(1, true)) {
+        if !end.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        Sender::Fresh(spki)
+    } else if let Some((id, end)) = der::expect(from, der::context(0, false)) {
+        if !end.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        Sender::Own(Name::Key(id))
+    } else {
+        Sender::Own(issuer(only(from, der::SEQUENCE)?)?)
+    };
+    let mut shared = None;
+    let mut rest = rest;
+    if let Some((bytes, after)) = der::expect(rest, der::context(1, true)) {
+        shared = Some(only(bytes, der::OCTET_STRING)?);
+        rest = after;
+    }
+    let (how, rest) = one(rest, der::SEQUENCE)?;
+    let (way, wrap) = agreement(how)?;
+    let mut keys = only(rest, der::SEQUENCE)?;
+    // One round more than there can be keys, to see that nothing follows.
+    for _ in 0..MOST + 1 {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (this, after) = one(keys, der::SEQUENCE)?;
+        let (to, rest) = if let Some((about, rest)) = der::expect(this, der::context(0, true)) {
+            // A date and other things may follow the identifier.
+            (Name::Key(one(about, der::OCTET_STRING)?.0), rest)
+        } else {
+            let (both, rest) = one(this, der::SEQUENCE)?;
+            (issuer(both)?, rest)
+        };
+        push(out, Recipient { to: Some(to), way, sender, shared, wrap, key: only(rest, der::OCTET_STRING)? })?;
+        keys = after;
+    }
+    Err(Refusal::TooLarge)
+}
+
+/// Adds what one RecipientInfo has: one recipient, or several.
+fn add_recipient<'a>(tag: der::Tag, contents: &'a [u8], out: &mut Vec<Recipient<'a>>) -> Result<(), Refusal> {
+    let nobody = Recipient { to: None, way: Way::Shared, sender: Sender::Nobody, shared: None, wrap: &[], key: &[] };
+    if tag == der::context(1, true) {
+        return add_agreement(contents, out);
+    }
+    if tag == der::SEQUENCE {
+        // The key is encrypted with the recipient's own, as with RSA.
+        let (_, inside) = one(contents, der::INTEGER)?;
+        let (to, inside) = match der::expect(inside, der::context(0, false)) {
+            Some((id, inside)) => (Name::Key(id), inside),
+            None => {
+                let (both, inside) = one(inside, der::SEQUENCE)?;
+                (issuer(both)?, inside)
+            }
+        };
+        let (how, inside) = one(inside, der::SEQUENCE)?;
+        let way = match transport(how) {
+            Err(Refusal::Unsupported(id)) => Way::Other(id),
+            other => other?,
+        };
+        return push(out, Recipient { to: Some(to), way, sender: Sender::Nobody, shared: None, wrap: &[], key: only(inside, der::OCTET_STRING)? });
+    }
+    // A key that both have, or one from a password.
+    if tag == der::context(2, true) || tag == der::context(3, true) {
+        return push(out, nobody);
+    }
+    // Newer kinds, such as those of RFC 9629, say by an identifier what they are.
+    if tag == der::context(4, true) {
+        let (id, _) = one(contents, der::OBJECT_IDENTIFIER)?;
+        return push(out, Recipient { way: Way::Other(Id::new(id)), ..nobody });
+    }
+    Err(Refusal::Malformed)
+}
+
+fn push<'a>(out: &mut Vec<Recipient<'a>>, one: Recipient<'a>) -> Result<(), Refusal> {
+    if out.len() >= MOST {
+        return Err(Refusal::TooLarge);
+    }
+    if out.try_reserve(1).is_err() || out.push_within_capacity(one).is_err() {
+        return Err(Refusal::NoMemory);
+    }
+    Ok(())
+}
+
+/// What is hashed with the secret (RFC 5753's ECC-CMS-SharedInfo): what the key is for, the sender's random bytes, and its length,
+/// which is `size` in bytes and in bits here.
+fn shared_info(name: &[u8], size: usize, shared: Option<&[u8]>) -> Option<Vec<u8>>
+    requires { size ≤ 32 }
+{
+    let mut out = Vec::new();
+    let mut right = der::append(&mut out, name);
+    if let Some(bytes) = shared {
+        let start = out.len();
+        right = right && der::write(&mut out, der::OCTET_STRING, bytes) && der::enclose(&mut out, start, der::context(0, true));
+    }
+    let start = out.len();
+    right = right && der::write(&mut out, der::OCTET_STRING, &((8 * size) as u32).to_be_bytes()) && der::enclose(&mut out, start, der::context(2, true))
+        && der::enclose(&mut out, 0, der::SEQUENCE);
+    if right { Some(out) } else { None }
+}
+
+/// The key of a wrap, from what both sides agree on (X9.63's derivation, SEC 1 section 3.6.1).
+fn derived(hash: Hash, secret: &[u8], info: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let size = hash.size();
+    for n in 0..2u8 {
+        let mut h = Hasher::new(hash);
+        h.update(secret);
+        h.update(&[0, 0, 0, n + 1]);
+        h.update(info);
+        let part = h.finish();
+        let part = part.bytes();
+        for i in 0..32usize {
+            // A digest has 20 bytes or more, so two are enough.
+            if n == 0 && i < part.len() {
+                out[i] = part[i];
+            }
+            if n == 1 && i >= size && i - size < part.len() {
+                out[i] = part[i - size];
+            }
+        }
+    }
+    out
+}
+
+/// The key on which both sides agree. `None` if their curves differ, or if there is no memory.
+fn agreed_dstu(own: &dstu4145::PrivateKey, theirs: &dstu4145::PublicKey, hash: dstu4145::Hash, cofactor: bool, info: &[u8]) -> Option<[u8; 32]> {
+    let mut secret = [0u8; dstu4145::KEY];
+    let size = own.curve().size();
+    let secret = &mut secret[..size];
+    if !own.agree(theirs, cofactor, secret) {
+        return None;
+    }
+    Some(dstu4145::derive(hash, secret, info))
+}
+
+fn agreed_ec(curve: Curve, own: &[u8], theirs: &[u8], hash: Hash, info: &[u8]) -> Option<[u8; 32]> {
+    let mut secret = [0u8; 66];
+    let size = curve.size();
+    if size > 66 || !curve.agree(own, theirs, &mut secret[..size]) {
+        return None;
+    }
+    Some(derived(hash, &secret[..size], info))
+}
+
+/// The document's key, as long as its cipher wants it: the first bytes of `Secret::0`.
+#[derive(Clone, Copy, Drop)]
+struct Secret([u8; 32], usize);
+
+impl<'a> Enveloped<'a> {
+    /// Everybody for whom the message is encrypted.
+    pub fn recipients(&self) -> Result<Vec<Recipient<'a>>, Refusal> {
+        let mut out = Vec::new();
+        let mut rest = self.recipients;
+        for _ in 0..MOST {
+            if rest.is_empty() {
+                return Ok(out);
+            }
+            let Some(e) = der::read(rest) else { return Err(Refusal::Malformed) };
+            let before = out.len();
+            match add_recipient(e.tag, e.contents, &mut out) {
+                Ok(()) => {}
+                Err(Refusal::TooLarge) => return Err(Refusal::TooLarge),
+                Err(Refusal::NoMemory) => return Err(Refusal::NoMemory),
+                // What is wrong with one doesn't matter to the others.
+                Err(_) => {
+                    out.truncate(before);
+                    push(&mut out, Recipient { to: None, way: Way::Unknown, sender: Sender::Nobody, shared: None, wrap: &[], key: &[] })?;
+                }
+            }
+            rest = e.rest;
+        }
+        if rest.is_empty() { Ok(out) } else { Err(Refusal::TooLarge) }
+    }
+
+    /// How the document is encrypted.
+    pub fn cipher(&self) -> Result<Cipher, Refusal> {
+        let (id, _) = algorithm(self.algorithm)?;
+        let Some(c) = Cipher::named(id) else { return Err(Refusal::Unsupported(Id::new(id))) };
+        // A cipher that shows changes belongs in the message that has room for that, and no other does.
+        let is_checked = match c {
+            Cipher::AesGcm(_) => true,
+            _ => false,
+        };
+        if is_checked == self.mac.is_some() { Ok(c) } else { Err(Refusal::Malformed) }
+    }
+
+    /// Whether opening it shows if the encrypted document was changed by somebody who can't read it. **That is all it shows.** Such a
+    /// person can still put another message in its place, and take recipients out of the list. And every recipient has the key, with
+    /// which they can write another document for the others.
+    pub fn shows_changes(&self) -> bool {
+        match self.cipher() {
+            Ok(Cipher::AesGcm(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// What the cipher starts with, and GOST 28147's substitution, if it is named. Everything that is wrong with the message for every key
+    /// is found here, before any key is tried. Otherwise the reason would show a stranger whether a key is the right one.
+    fn start(&self, cipher: Cipher) -> Result<(&'a [u8], &'a [u8]), Fault> {
+        let wrong = Err(Fault::Refused(Refusal::Malformed));
+        match self.content {
+            None => return Err(Fault::NoContent),
+            Some(Content::Whole(_)) => {}
+            Some(Content::Parts(parts)) => {
+                let mut rest = parts;
+                for _ in 0..parts.len() {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    rest = refused(one(rest, der::OCTET_STRING))?.1;
+                }
+            }
+        }
+        let (_, parameters) = refused(algorithm(self.algorithm))?;
+        match cipher {
+            Cipher::AesCbc(_) | Cipher::Des3Cbc => {
+                let start = refused(only(parameters, der::OCTET_STRING))?;
+                let size = if cipher == Cipher::Des3Cbc { 8 } else { 16 };
+                if start.len() == size { Ok((start, &[])) } else { wrong }
+            }
+            Cipher::AesGcm(_) => {
+                let (nonce, rest) = refused(one(refused(only(parameters, der::SEQUENCE))?, der::OCTET_STRING))?;
+                let length = if rest.is_empty() { Some(12) } else { der::small(refused(only(rest, der::INTEGER))?) };
+                // `cipher` has seen that it is there.
+                let mac = self.mac.unwrap_or(&[]);
+                if length != Some(mac.len() as u64) || mac.len() < 12 || mac.len() > 16 {
+                    return wrong;
+                }
+                if nonce.len() == 12 { Ok((nonce, &[])) } else { Err(Fault::Nonce) }
+            }
+            _ => {
+                let (start, table) = refused(one(refused(only(parameters, der::SEQUENCE))?, der::OCTET_STRING))?;
+                let is_right = if let Cipher::KalynaCfb | Cipher::KalynaOfb = cipher {
+                    start.len() == 32 && table.is_empty()
+                } else {
+                    start.len() == 8 && substitution(table).is_some()
+                };
+                if is_right { Ok((start, table)) } else { wrong }
+            }
+        }
+    }
+
+    /// Decrypts the document with a recipient's private key. `certificates` are any that may be the sender's, which are needed if the
+    /// sender used a key of their own and the message doesn't have its certificate, and the recipient's.
+    ///
+    /// The key is tried on the recipients that these certificates name, and then on all others, for it may have a newer certificate than
+    /// the one named. Only with RSA's older padding has the message to name a certificate of this key, unless it shows changes: that
+    /// padding doesn't tell a wrong key from the right one, on purpose, and what comes out would be garbage.
+    pub fn open(&self, key: &Key, certificates: &[Certificate]) -> Result<Vec<u8>, Fault> {
+        let cipher = refused(self.cipher())?;
+        let _ = self.start(cipher)?;
+        let recipients = refused(self.recipients())?;
+        let mut why = Fault::NotForKey;
+        for r in recipients.as_slice() {
+            if let Way::Other(_) | Way::Unknown = r.way {
+                why = Fault::OtherWay;
+            }
+        }
+        if let Key::Rsa(own) = key {
+            return self.open_rsa(own, cipher, recipients.as_slice(), certificates, why);
+        }
+        let is_dstu = match key {
+            Key::Dstu(_) => true,
+            Key::Ec(_) => false,
+            _ => return Err(Fault::KeyKind),
+        };
+        let inside = refused(certificate::read_all(self.certificates))?;
+        if inside.len() > SENDERS {
+            return Err(Fault::Refused(Refusal::TooLarge));
+        }
+        let mut left = TRIES;
+        for is_named in [true, false] {
+            for r in recipients.as_slice() {
+                match r.way {
+                    Way::Dstu { .. } => if !is_dstu { continue },
+                    Way::Ec { .. } => if is_dstu { continue },
+                    _ => continue,
+                }
+                if r.is_among(certificates) != is_named {
+                    continue;
+                }
+                let mut found = false;
+                if let Sender::Fresh(spki) = r.sender {
+                    found = true;
+                    if left == 0 {
+                        return Err(Fault::TooMany);
+                    }
+                    left = left - 1;
+                    if let Some(secret) = r.unwrapped(key, spki, cipher) {
+                        return self.decrypted(cipher, &secret);
+                    }
+                    if let (false, Some(Some(2 | 3))) = (is_dstu, point(spki).map(first_byte)) {
+                        why = Fault::Compressed;
+                    }
+                }
+                if let Sender::Own(name) = r.sender {
+                    for list in [inside.as_slice(), certificates] {
+                        for c in list {
+                            if name.is(c) {
+                                found = true;
+                                if left == 0 {
+                                    return Err(Fault::TooMany);
+                                }
+                                left = left - 1;
+                                if let Some(secret) = r.unwrapped(key, c.key, cipher) {
+                                    return self.decrypted(cipher, &secret);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !found {
+                    why = Fault::NoSender;
+                }
+            }
+        }
+        Err(why)
+    }
+
+    /// The same with an RSA key. The older padding doesn't show whether the key is the right one, on purpose: see `rsa::decrypt_pkcs1`.
+    /// Without AES-GCM a wrong one could give garbage. `none` is the answer if the key opens nothing.
+    fn open_rsa(&self, own: &rsa::PrivateKey, cipher: Cipher, recipients: &[Recipient<'a>], certificates: &[Certificate], none: Fault) -> Result<Vec<u8>, Fault> {
+        let len = cipher.key();
+        if len > 32 {
+            return Err(Fault::NotForKey);
+        }
+        // First those where it shows whether the key is the right one.
+        let mut left = TRIES;
+        for is_named in [true, false] {
+            for r in recipients {
+                let Way::Rsa(oaep) = r.way else { continue };
+                if r.is_among(certificates) != is_named {
+                    continue;
+                }
+                if left == 0 {
+                    return Err(Fault::TooMany);
+                }
+                left = left - 1;
+                let mut out = [0u8; rsa::LONGEST];
+                if own.decrypt_oaep(&oaep, r.key, &mut out) == Some(len) {
+                    let mut secret = Secret([0; 32], len);
+                    secret.0[..len].copy_from_slice(&out[..len]);
+                    return self.decrypted(cipher, &secret);
+                }
+            }
+        }
+        let mut why = none;
+        let mut left = OLD_TRIES;
+        for is_named in [true, false] {
+            for r in recipients {
+                let Way::OldRsa = r.way else { continue };
+                if is_of(r, own, certificates) != is_named {
+                    continue;
+                }
+                if !is_named && !self.shows_changes() {
+                    why = Fault::NoOwn;
+                    continue;
+                }
+                if left == 0 {
+                    return Err(Fault::TooMany);
+                }
+                left = left - 1;
+                let mut secret = Secret([0; 32], len);
+                if own.decrypt_pkcs1(r.key, &mut secret.0[..len]) {
+                    let answer = self.decrypted(cipher, &secret);
+                    // Where changes show, a wrong key does too, and the next recipient may be the one.
+                    if !self.shows_changes() || answer.is_ok() {
+                        return answer;
+                    }
+                }
+            }
+        }
+        Err(why)
+    }
+
+    /// The document, with its key.
+    fn decrypted(&self, cipher: Cipher, key: &Secret) -> Result<Vec<u8>, Fault> {
+        let (start, table) = self.start(cipher)?;
+        let mut out = Vec::new();
+        match self.content {
+            None => return Err(Fault::NoContent),
+            Some(Content::Whole(bytes)) => {
+                if !der::append(&mut out, bytes) {
+                    return Err(Fault::Refused(Refusal::NoMemory));
+                }
+            }
+            Some(Content::Parts(parts)) => {
+                let mut rest = parts;
+                for _ in 0..parts.len() {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    let (bytes, after) = refused(one(rest, der::OCTET_STRING))?;
+                    if !der::append(&mut out, bytes) {
+                        return Err(Fault::Refused(Refusal::NoMemory));
+                    }
+                    rest = after;
+                }
+            }
+        }
+        match cipher {
+            Cipher::AesCbc(_) => {
+                let Some(cipher) = aes(key) else { return Err(Fault::NotForKey) };
+                match cipher.decrypt_cbc_padded(&first::<16>(start), out.as_mut_slice()) {
+                    Some(len) => out.truncate(len),
+                    None => return Err(Fault::NotForKey),
+                }
+            }
+            Cipher::Des3Cbc => {
+                let Some(cipher) = Des3::new(&key.0[..24]) else { return Err(Fault::NotForKey) };
+                match cipher.decrypt_cbc_padded(&first::<8>(start), out.as_mut_slice()) {
+                    Some(len) => out.truncate(len),
+                    None => return Err(Fault::NotForKey),
+                }
+            }
+            Cipher::AesGcm(_) => {
+                let mac = self.mac.unwrap_or(&[]);
+                let mut attributes = Vec::new();
+                if let Some(list) = self.attributes {
+                    if !der::write(&mut attributes, der::SET, list) {
+                        return Err(Fault::Refused(Refusal::NoMemory));
+                    }
+                }
+                let Some(cipher) = gcm(key) else { return Err(Fault::NotForKey) };
+                if start.len() != 12 || mac.len() < 12 || mac.len() > 16 {
+                    return Err(Fault::Refused(Refusal::Malformed));
+                }
+                if !cipher.open_gcm(start, attributes.as_slice(), out.as_mut_slice(), mac) {
+                    return Err(Fault::NotForKey);
+                }
+            }
+            cipher => {
+                if !crypt(cipher, &key.0, start, table, out.as_mut_slice(), true) {
+                    return Err(Fault::Refused(Refusal::Malformed));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whether one of the certificates is of this key, and the message names it as this recipient.
+fn is_of(r: &Recipient, own: &rsa::PrivateKey, certificates: &[Certificate]) -> bool {
+    let Some(name) = &r.to else { return false };
+    for c in certificates {
+        if let Ok(PublicKey::Rsa(key, _)) = PublicKey::read(c.key) {
+            let (mut a, mut b) = ([0u8; rsa::LONGEST], [0u8; rsa::LONGEST]);
+            key.write_modulus(&mut a);
+            own.public_key().write_modulus(&mut b);
+            if a == b && name.is(c) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn first_byte(bytes: &[u8]) -> Option<u8> {
+    bytes.first().copied()
+}
+
+/// The first N bytes, and zeros if there are fewer.
+fn first<const N: usize>(from: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    for i in 0..N {
+        if i < from.len() {
+            out[i] = from[i];
+        }
+    }
+    out
+}
+
+fn aes(key: &Secret) -> Option<Aes> {
+    if key.1 <= 32 { Aes::new(&key.0[..key.1]) } else { None }
+}
+
+fn gcm(key: &Secret) -> Option<ciphers::Cipher> {
+    if key.1 <= 32 { ciphers::Kind::Aes.key(&key.0[..key.1]) } else { None }
+}
+
+impl<'a> Recipient<'a> {
+    /// Whether the message calls this one by the name of a certificate at hand.
+    fn is_among(&self, certificates: &[Certificate]) -> bool {
+        let Some(name) = &self.to else { return false };
+        for c in certificates {
+            if name.is(c) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The document's key, if `own` is the recipient's private key and `spki` the sender's public one.
+    fn unwrapped(&self, own: &Key, spki: &[u8], cipher: Cipher) -> Option<Secret> {
+        let size = cipher.key();
+        let mut out = Secret([0; 32], size);
+        match (own, self.way) {
+            (Key::Dstu(own), Way::Dstu { hash, cofactor, wrap }) => {
+                let Ok(PublicKey::Dstu4145(theirs, _)) = PublicKey::read(spki) else { return None };
+                let with = agreed_dstu(own.key(), &theirs, hash, cofactor, &shared_info(self.wrap, 32, self.shared)?)?;
+                if size != 32 {
+                    return None;
+                }
+                out.0 = match wrap {
+                    Wrap::Kalyna => {
+                        if self.key.len() != kalyna::WRAPPED {
+                            return None;
+                        }
+                        kalyna::unwrap_key(&with, &first::<{ kalyna::WRAPPED }>(self.key))?
+                    }
+                    Wrap::Gost => {
+                        if self.key.len() != gost28147::WRAPPED {
+                            return None;
+                        }
+                        Gost28147::new(&with, own.sbox()).unwrap(&first::<{ gost28147::WRAPPED }>(self.key))?
+                    }
+                };
+            }
+            (Key::Ec(own), Way::Ec { hash, wrap }) => {
+                let long = wrap.size();
+                let with = agreed_ec(own.curve(), own.private(), point(spki)?, hash, &shared_info(self.wrap, long, self.shared)?)?;
+                if size > 32 || self.key.len() != size + 8 || !Aes::new(&with[..long])?.unwrap(self.key, &mut out.0[..size]) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+}
+
+/// The point in the contents of an elliptic curve's SubjectPublicKeyInfo. In a message it needn't name the curve, which is the
+/// recipient's.
+fn point(spki: &[u8]) -> Option<&[u8]> {
+    let (how, rest) = der::expect(spki, der::SEQUENCE)?;
+    let (id, _) = der::expect(how, der::OBJECT_IDENTIFIER)?;
+    let (bits, rest) = der::expect(rest, der::BIT_STRING)?;
+    if id != EC_KEY || !rest.is_empty() || bits.first() != Some(&0) {
+        return None;
+    }
+    bits.get(1..)
+}
+
+/// Encrypts or decrypts `data` with one of Ukraine's ciphers. False if `start` or `table`, GOST 28147's substitution, isn't as it should be.
+fn crypt(cipher: Cipher, key: &[u8; 32], start: &[u8], table: &[u8], data: &mut [u8], is_back: bool) -> bool {
+    match cipher {
+        Cipher::KalynaCfb => {
+            let k = Kalyna::new_256_256(key);
+            table.is_empty() && if is_back { k.decrypt_cfb(start, 32, data) } else { k.encrypt_cfb(start, 32, data) }
+        }
+        Cipher::KalynaOfb => table.is_empty() && Kalyna::new_256_256(key).ofb(start, data),
+        Cipher::GostCfb | Cipher::GostCtr => {
+            let Some(sbox) = substitution(table) else { return false };
+            if start.len() != 8 {
+                return false;
+            }
+            let start = first::<8>(start);
+            let g = Gost28147::new(key, &sbox);
+            if let Cipher::GostCtr = cipher {
+                g.ctr(&start, data);
+            } else if is_back {
+                g.decrypt_cfb(&start, data);
+            } else {
+                g.encrypt_cfb(&start, data);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The substitution in an OCTET STRING, or Ukraine's usual one if there is nothing.
+fn substitution(table: &[u8]) -> Option<gost28147::Sbox> {
+    if table.is_empty() {
+        return Some(gost28147::Sbox::ukraine());
+    }
+    let (bytes, rest) = der::expect(table, der::OCTET_STRING)?;
+    if bytes.len() != 64 || !rest.is_empty() {
+        return None;
+    }
+    gost28147::Sbox::from_bytes(&first::<64>(bytes))
+}
