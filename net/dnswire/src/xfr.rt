@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Zone transfers (RFC 5936 AXFR, RFC 1995 IXFR), message by message: how much of a message can be read, and where
+//! a transfer ends, both as BIND 9.20's dig judges them. No IO and no heap.
+//!
+//! dig is lenient, since it only shows what came: it reads a malformed message as far as it goes, and any SOA after
+//! the first ends an AXFR, whatever its name or serial.
+
+use crate::rdata::typed;
+use crate::tsig::{CLASS_ANY, TYPE_TSIG};
+use crate::{byte, four, header, name_text, question, record, skip_name, Record, HEADER_LEN, TYPE_OPT};
+
+const TYPE_SOA: u16 = 6;
+
+/// How much of a message can be read: the questions and records before its first fault.
+#[derive(Clone, Copy, Drop)]
+pub struct Reading {
+    pub questions: usize,
+    pub answers: usize,
+    pub authority: usize,
+    pub additional: usize,
+    /// Where the first record starts.
+    pub records_at: usize,
+    /// Something is wrong with the message, whether or not reading went on after it.
+    pub malformed: bool,
+    /// It broke off in the question.
+    pub malformed_question: bool,
+}
+
+/// Whether the name at `at` stops where the message does, rather than at a byte no name has.
+fn runs_out(msg: &[u8], at: usize) -> bool {
+    let mut p = at;
+    for _ in 0..128 {
+        let Some(l) = byte(msg, p) else { return true };
+        if l >= 0xc0 {
+            return byte(msg, p.saturating_add(1)).is_none();
+        }
+        if l >= 0x40 || l == 0 {
+            return false;
+        }
+        p = p.saturating_add(l).saturating_add(1);
+    }
+    false
+}
+
+/// Whether the name at `at` is one, followed through its pointers.
+fn is_name(msg: &[u8], at: usize) -> bool {
+    let mut scratch = [0u8; 1024];
+    name_text(msg, at, &mut scratch, 0).is_some()
+}
+
+/// Whether a record's data can't be its type's. Asked only of the oldest types, which any reader knows alike: a
+/// newer type's odd data is shown in the generic form instead.
+fn broken(msg: &[u8], r: &Record) -> bool {
+    match r.kind {
+        1 | 2 | 5 | 6 | 12 | 15 | 16 | 28 => {
+            let mut scratch = [0u8; 1];
+            typed(msg, r, &mut scratch, 0).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Reads a message through, as far as it goes. `None` if it has no whole header, or a name in it is not one. With
+/// `class`, a record of another class, an OPT record out of place and data that isn't its type's are faults too; the
+/// last ends the reading.
+pub fn read_through(msg: &[u8], class: Option<u16>) -> Option<Reading> {
+    let h = header(msg)?;
+    let mut got = Reading { questions: 0, answers: 0, authority: 0, additional: 0, records_at: HEADER_LEN, malformed: false, malformed_question: false };
+    let mut p = HEADER_LEN;
+    for _ in 0..h.questions {
+        let Some(q) = question(msg, p) else {
+            if skip_name(msg, p).is_none() && !runs_out(msg, p) {
+                return None;
+            }
+            got.malformed = true;
+            got.malformed_question = true;
+            return Some(got);
+        };
+        if !is_name(msg, p) {
+            return None;
+        }
+        got.questions = got.questions.saturating_add(1);
+        p = q.end;
+        got.records_at = p;
+    }
+    let mut opts: usize = 0;
+    for section in 0..3 {
+        let count = match section {
+            0 => h.answers,
+            1 => h.authority,
+            _ => h.additional,
+        };
+        for k in 0..count {
+            let Some(r) = record(msg, p) else {
+                if skip_name(msg, p).is_none() && !runs_out(msg, p) {
+                    return None;
+                }
+                got.malformed = true;
+                return Some(got);
+            };
+            if !is_name(msg, p) {
+                return None;
+            }
+            if let Some(c) = class {
+                if broken(msg, &r) {
+                    got.malformed = true;
+                    return Some(got);
+                }
+                if r.kind == TYPE_OPT {
+                    opts = opts.saturating_add(1);
+                    if section != 2 || opts > 1 {
+                        got.malformed = true;
+                    }
+                } else if r.kind == TYPE_TSIG && r.class == CLASS_ANY {
+                    // It must be the message's last record.
+                    if section != 2 || k.saturating_add(1) != count {
+                        got.malformed = true;
+                    }
+                } else if r.class != c {
+                    got.malformed = true;
+                }
+            }
+            let so_far = k.saturating_add(1);
+            match section {
+                0 => got.answers = so_far,
+                1 => got.authority = so_far,
+                _ => got.additional = so_far,
+            }
+            p = r.end;
+        }
+    }
+    Some(got)
+}
+
+/// Whether `a` is `b` or after it, in serial number arithmetic (RFC 1982).
+fn not_before(a: u32, b: u32) -> bool {
+    a == b || (a.wrapping_sub(b) != 0 && a.wrapping_sub(b) < 0x8000_0000)
+}
+
+/// An SOA's serial.
+fn serial_of(msg: &[u8], r: &Record) -> Option<u32> {
+    let at = skip_name(msg, skip_name(msg, r.data)?)?;
+    four(msg, at)
+}
+
+/// A transfer under way.
+#[derive(Clone, Copy, Drop)]
+pub struct Xfr {
+    /// For IXFR, the serial we have.
+    have: Option<u32>,
+    /// The first SOA's serial.
+    first: Option<u32>,
+    /// The zone comes whole: an AXFR, or an IXFR answered as one.
+    whole: bool,
+    /// For IXFR in steps: the second SOA was read, and then the newest serial again (its deletions are done).
+    second: bool,
+    repeated: bool,
+    /// Counted as dig counts them: records up to the one that ends the transfer, messages and their bytes.
+    pub records: u64,
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+/// What a message did for a transfer.
+#[derive(Clone, Copy, Drop)]
+pub enum Took {
+    /// More is to come.
+    More,
+    /// It ends here.
+    Done,
+    /// The message has no answers: the server refused.
+    Empty,
+    /// The first record isn't an SOA.
+    NotSoa,
+}
+
+impl Xfr {
+    /// An AXFR, or an IXFR from the serial `have`.
+    pub fn new(have: Option<u32>) -> Xfr {
+        Xfr { have, first: None, whole: have.is_none(), second: false, repeated: false, records: 0, messages: 0, bytes: 0 }
+    }
+
+    /// Takes the next message, read through as `reading`.
+    pub fn take(&mut self, msg: &[u8], reading: &Reading) -> Took {
+        self.messages = self.messages.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(msg.len() as u64);
+        if reading.answers == 0 {
+            return Took::Empty;
+        }
+        let mut p = reading.records_at;
+        for _ in 0..reading.answers {
+            let Some(r) = record(msg, p) else { return Took::More };
+            p = r.end;
+            self.records = self.records.saturating_add(1);
+            let soa = if r.kind == TYPE_SOA { serial_of(msg, &r) } else { None };
+            match (self.first, soa) {
+                (None, None) => return Took::NotSoa,
+                (None, Some(serial)) => {
+                    self.first = Some(serial);
+                    if let Some(have) = self.have {
+                        if not_before(have, serial) {
+                            // Nothing newer.
+                            return Took::Done;
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    if !self.second {
+                        self.whole = true;
+                    }
+                }
+                (Some(first), Some(serial)) => {
+                    if self.whole {
+                        return Took::Done;
+                    }
+                    if !self.second {
+                        if serial == first {
+                            // A zone of nothing but its SOA.
+                            return Took::Done;
+                        }
+                        self.second = true;
+                    } else if serial == first {
+                        if self.repeated {
+                            return Took::Done;
+                        }
+                        self.repeated = true;
+                    }
+                }
+            }
+        }
+        Took::More
+    }
+}
