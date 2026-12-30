@@ -1,0 +1,401 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! Containers: a ZIP file with documents, and signatures over them beside. This is ASiC (ETSI EN 319 162-1), which the files
+//! `.asice`, `.sce`, `.asics`, `.scs` and Estonia's and Latvia's `.bdoc` and `.edoc` are.
+//!
+//! ```
+//! let held = Container::read(bytes, 1 << 30)?;
+//! for place in held.signatures().iter() {
+//!     match place.over {
+//!         Over::File(n) => …            // CMS over the only document
+//!         Over::Manifest(n) => …        // CMS over a list of documents with their hashes: `held.listed(n)`
+//!         Over::Names => …              // XML, whose references name the documents: `held.named(uri)`
+//!         Over::Unknown => …            // nothing says what it is over
+//!     }
+//! }
+//! ```
+//!
+//! **A document in a container isn't signed because it is there.** Anybody can put another file next to the signed ones, or an empty
+//! signature next to a file. So a program has to compare what the signatures are over with `documents`, and say which of those nobody
+//! signed.
+//!
+//! - Two files with one name, a name with `..`, and bytes that belong to no file are refused, by the crate `zip`.
+//! - Evidence records (RFC 4998 and 6283) are found, but not checked: `records`.
+//! - `write` makes a container, whose files aren't packed.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod manifest;
+#[cfg(test)]
+mod tests;
+mod write;
+
+pub use manifest::{manifest, unescape, Listed, Manifest};
+use manifest::{is_contents, is_evidence};
+pub use write::{contents, list, write, Kind, New};
+
+use refusals::Refusal;
+use zip::{Error, Method};
+
+/// How many files a container may have.
+const FILES_MOST: usize = 4096;
+
+/// The folder with everything that isn't a document.
+const META: &[u8] = b"META-INF/";
+const MIMETYPE: &[u8] = b"mimetype";
+/// The names of all files and what they are, for programs. Some containers have it, and no signature needs it.
+const CONTENTS: &[u8] = b"META-INF/manifest.xml";
+
+/// Why a container can't be read.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Trouble {
+    /// It isn't a ZIP file, or it is damaged.
+    Damaged,
+    /// It is packed in a way that isn't supported.
+    Unsupported,
+    /// Two files have one name, or a name leads out of the container.
+    Unsafe,
+    /// It has more than is allowed.
+    TooLarge,
+    NoMemory,
+}
+
+impl Trouble {
+    /// For a person to read, after the name of the file and a colon.
+    pub fn text(self) -> &'static [u8] {
+        match self {
+            Trouble::Damaged => b"it isn't a ZIP file, or it is damaged",
+            Trouble::Unsupported => b"it is packed in a way that isn't supported",
+            Trouble::Unsafe => b"two files in it have one name, or a name leads out of it",
+            Trouble::TooLarge => b"it is too large when unpacked",
+            Trouble::NoMemory => b"there isn't enough memory",
+        }
+    }
+}
+
+pub(crate) fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Refusal>
+    where T: Drop
+{
+    if list.try_reserve(1).is_err() || list.push_within_capacity(item).is_err() { Err(Refusal::NoMemory) } else { Ok(()) }
+}
+
+/// A file in a container.
+#[derive(Drop)]
+pub struct File<'a> {
+    pub name: &'a [u8],
+    pub data: Vec<u8>,
+    sort: Sort,
+}
+
+/// What a file is there for, by its name.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Sort {
+    Document,
+    Mimetype,
+    Cms,
+    Xml,
+    Stamp,
+    /// A list of files with their hashes, for a signature or a time stamp.
+    Manifest,
+    Record,
+    /// Something in the folder for signatures that isn't known.
+    Other,
+}
+
+/// How a signature is written.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Form {
+    /// A signed message, CAdES.
+    Cms,
+    /// A file with signatures in XML, XAdES.
+    Xml,
+    /// A time stamp, which says when but not who.
+    Stamp,
+}
+
+/// What a signature is over.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Over {
+    /// The file with this number.
+    File(usize),
+    /// The list in the file with this number, which names documents.
+    Manifest(usize),
+    /// What its references name.
+    Names,
+    /// Nothing says it: there is no list for it, and more than one document.
+    Unknown,
+}
+
+/// A signature in a container.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub struct Place {
+    /// The number of its file.
+    pub file: usize,
+    pub form: Form,
+    pub over: Over,
+}
+
+/// A container, unpacked.
+#[derive(Drop)]
+pub struct Container<'a> {
+    files: Vec<File<'a>>,
+    signatures: Vec<Place>,
+}
+
+fn has(text: &[u8], part: &[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for i in 0..=text.len() - part.len() {
+        if text.get(i..).unwrap_or(&[]).starts_with(part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sort(name: &[u8]) -> Sort {
+    if name == MIMETYPE {
+        return Sort::Mimetype;
+    }
+    let Some(own) = name.strip_prefix(META) else { return Sort::Document };
+    if own.starts_with(b"ASiCEvidenceRecordManifest") || (own.starts_with(b"evidencerecord") && (own.ends_with(b".ers") || own.ends_with(b".xml"))) {
+        return Sort::Record;
+    }
+    if (own.starts_with(b"ASiCManifest") || own.starts_with(b"ASiCArchiveManifest")) && own.ends_with(b".xml") {
+        return Sort::Manifest;
+    }
+    if has(own, b"signature") && own.ends_with(b".p7s") {
+        return Sort::Cms;
+    }
+    if has(own, b"signatures") && own.ends_with(b".xml") {
+        return Sort::Xml;
+    }
+    if has(own, b"timestamp") && own.ends_with(b".tst") {
+        return Sort::Stamp;
+    }
+    Sort::Other
+}
+
+/// Whether a text is the name of a kind of file, such as `application/pdf`, and nothing more.
+fn is_kind(text: &[u8]) -> bool {
+    let mut points = 0usize;
+    for c in text {
+        match *c {
+            b'/' => points = points.saturating_add(1),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'+' | b'-' => {}
+            _ => return false,
+        }
+    }
+    points == 1 && text.len() < 128
+}
+
+fn trouble(e: Error) -> Trouble {
+    match e {
+        Error::Unsupported => Trouble::Unsupported,
+        Error::Unsafe => Trouble::Unsafe,
+        Error::TooLong => Trouble::TooLarge,
+        Error::NoMemory => Trouble::NoMemory,
+        _ => Trouble::Damaged,
+    }
+}
+
+impl<'a> Container<'a> {
+    /// Unpacks a container of at most `most` bytes, and finds its signatures. A ZIP file without any gives no signatures.
+    pub fn read(bytes: &'a [u8], most: usize) -> Result<Container<'a>, Trouble> {
+        let entries = match zip::open(bytes) {
+            Ok(entries) => entries,
+            Err(e) => return Err(trouble(e)),
+        };
+        let mut files = Vec::new();
+        let mut left = most;
+        for entry in &entries {
+            // Data in other formats isn't unpacked here, and `packed` only says that it isn't in DEFLATE's.
+            let method = entry.method();
+            if method != Method::Stored && method != Method::Deflated {
+                return Err(Trouble::Unsupported);
+            }
+            if entry.is_folder {
+                continue;
+            }
+            if files.len() >= FILES_MOST {
+                return Err(Trouble::TooLarge);
+            }
+            let (packed, is_deflated, crc, size) = entry.packed();
+            if size > left {
+                return Err(Trouble::TooLarge);
+            }
+            left = left.saturating_sub(size);
+            let data = if is_deflated {
+                match undeflate::raw(packed, size) {
+                    Ok((data, used)) => if used == packed.len() { data } else { return Err(Trouble::Damaged) },
+                    Err(undeflate::Error::NoMemory) => return Err(Trouble::NoMemory),
+                    Err(_) => return Err(Trouble::Damaged),
+                }
+            } else {
+                let mut data = Vec::new();
+                if !der::append(&mut data, packed) {
+                    return Err(Trouble::NoMemory);
+                }
+                data
+            };
+            if data.len() != size || write::crc32(data.as_slice()) != crc {
+                return Err(Trouble::Damaged);
+            }
+            if push(&mut files, File { name: entry.path, data, sort: sort(entry.path) }).is_err() {
+                return Err(Trouble::NoMemory);
+            }
+        }
+        let mut out = Container { files, signatures: Vec::new() };
+        if out.find().is_err() {
+            return Err(Trouble::NoMemory);
+        }
+        Ok(out)
+    }
+
+    pub fn files(&self) -> &[File<'a>] {
+        self.files.as_slice()
+    }
+
+    /// The signatures and the time stamps, in the order of the files.
+    pub fn signatures(&self) -> &[Place] {
+        self.signatures.as_slice()
+    }
+
+    fn sort_of(&self, n: usize) -> Sort {
+        match self.files.get(n) {
+            Some(file) => file.sort,
+            None => Sort::Other,
+        }
+    }
+
+    /// Whether a file is a document, and not there for a signature. Whoever writes a container should have all of them signed.
+    pub fn is_document(&self, n: usize) -> bool {
+        self.sort_of(n) == Sort::Document
+    }
+
+    /// Whether a file is an evidence record, or a list for one. Those aren't checked.
+    pub fn is_record(&self, n: usize) -> bool {
+        self.sort_of(n) == Sort::Record && !self.is_unknown(n)
+    }
+
+    /// Whether a file isn't a document, and isn't what a container has under its name either. Nobody signed it, and somebody could take
+    /// it for something that was signed.
+    pub fn is_unknown(&self, n: usize) -> bool {
+        let Some(file) = self.files.get(n) else { return false };
+        match file.sort {
+            Sort::Other => file.name != CONTENTS || !is_contents(file.data.as_slice()),
+            Sort::Mimetype => !is_kind(file.data.as_slice()),
+            Sort::Record => !is_evidence(file.data.as_slice()),
+            // A list that no signature or time stamp is over.
+            Sort::Manifest => {
+                for place in &self.signatures {
+                    if place.over == Over::Manifest(n) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Sort::Document | Sort::Cms | Sort::Xml | Sort::Stamp => false,
+        }
+    }
+
+    /// What the container says that it is, such as `application/vnd.etsi.asic-e+zip`.
+    pub fn says(&self) -> Option<&[u8]> {
+        for file in &self.files {
+            if file.sort == Sort::Mimetype {
+                return Some(file.data.as_slice());
+            }
+        }
+        None
+    }
+
+    /// The number of the file that a name in a signature or a list means. Names there are written like web addresses, though some
+    /// programs write them as they are.
+    pub fn named(&self, uri: &[u8]) -> Option<usize> {
+        let decoded = unescape(uri);
+        let mut plain = None;
+        for n in 0..self.files.len() {
+            let Some(file) = self.files.get(n) else { break };
+            if let Some(decoded) = &decoded {
+                if file.name == decoded.as_slice() {
+                    return Some(n);
+                }
+            }
+            if file.name == uri {
+                plain = Some(n);
+            }
+        }
+        plain
+    }
+
+    /// The only document, if there is only one.
+    fn only(&self) -> Option<usize> {
+        let mut found = None;
+        for n in 0..self.files.len() {
+            if self.is_document(n) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(n);
+            }
+        }
+        found
+    }
+
+    fn find(&mut self) -> Result<(), Refusal> {
+        // Each list, and the signature that it names. A list is read once here, however many signatures there are.
+        let mut lists = Vec::new();
+        for n in 0..self.files.len() {
+            if self.sort_of(n) != Sort::Manifest {
+                continue;
+            }
+            let by = match self.listed(n) {
+                Ok(list) => self.named(list.by.as_slice()),
+                Err(Refusal::NoMemory) => return Err(Refusal::NoMemory),
+                Err(_) => None,
+            };
+            push(&mut lists, (n, by))?;
+        }
+        for n in 0..self.files.len() {
+            let form = match self.sort_of(n) {
+                Sort::Cms => Form::Cms,
+                Sort::Xml => Form::Xml,
+                Sort::Stamp => Form::Stamp,
+                _ => continue,
+            };
+            let over = if form == Form::Xml { Over::Names } else { self.over(n, lists.as_slice()) };
+            push(&mut self.signatures, Place { file: n, form, over })?;
+        }
+        Ok(())
+    }
+
+    /// The list that names a signature, or else the only document.
+    fn over(&self, signature: usize, lists: &[(usize, Option<usize>)]) -> Over {
+        let mut found = None;
+        for (n, by) in lists {
+            if *by == Some(signature) {
+                if found.is_some() {
+                    return Over::Unknown;
+                }
+                found = Some(*n);
+            }
+        }
+        match (found, self.only()) {
+            (Some(n), _) => Over::Manifest(n),
+            // A container with lists is of the kind where each signature has one.
+            (None, Some(n)) => if lists.is_empty() { Over::File(n) } else { Over::Unknown },
+            (None, None) => Over::Unknown,
+        }
+    }
+
+    /// The list in a file.
+    pub fn listed(&self, n: usize) -> Result<Manifest, Refusal> {
+        match self.files.get(n) {
+            Some(file) => manifest(file.data.as_slice()),
+            None => Err(Refusal::Malformed),
+        }
+    }
+}
