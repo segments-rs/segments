@@ -1,6 +1,8 @@
 <!-- SPDX-FileCopyrightText: 2026 Andrii Co. -->
 <!-- SPDX-License-Identifier: PolyForm-Small-Business-1.0.0 -->
 
+<a href="https://segments.rs"><img src="art/logo.svg" align="right" width="72" height="72" alt="segments.rs"></a>
+
 # Segments
 
 Reusable, formally proved libraries and programs for [Rattle](https://github.com/anthropics/rattle), a Rust-like language
@@ -42,13 +44,14 @@ Rattle is a research preview. It hasn't had a security audit, and Anthropic does
 
 - **Bugs:** [open an issue](https://github.com/segments-rs/segments/issues/new/choose).
 - **Security problems:** report them privately, as the [security policy](SECURITY.md) says.
-- **Code:** we don't take pull requests yet. [CONTRIBUTING.md](CONTRIBUTING.md) says why.
+- **Code:** contributions are welcome, under Apache-2.0. [CONTRIBUTING.md](CONTRIBUTING.md) has the details.
 - **Anything else:** [where to get help](https://github.com/segments-rs/.github/blob/main/SUPPORT.md).
 
 ## License
 
-The code is source-available, not open source. It is under the [PolyForm Small Business License 1.0.0](LICENSE), which is
-free for individuals and small companies. Larger companies need a commercial license: write to
-[license@andrii.net](mailto:license@andrii.net). [NOTICE](NOTICE) lists the parts that come from others.
+The code is source-available under the [PolyForm Small Business License 1.0.0](https://segments.rs/policies/licenses#commercial).
+Most people can use it for free. Businesses over a certain size need a commercial license.
+
+The full text is in [LICENSE](LICENSE). Parts that come from others keep their own terms, which are in [NOTICE](NOTICE).
 
 segments.rs is an independent project by Andrii Co. It isn't affiliated with or endorsed by Anthropic.
