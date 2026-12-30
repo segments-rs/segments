@@ -1,0 +1,619 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! netprobe asks the network: whether a host answers, over which routers packets go there, how large they may be, and how long a TCP
+//! connection takes.
+//!
+//!     rexecd once FILE netprobe ping example.org
+//!     rexecd once FILE netprobe trace --names 2001:db8::7
+//!     rexecd once FILE netprobe trace --tcp 443 example.org
+//!     rexecd once FILE netprobe mtu example.org
+//!     netprobe connect example.org 443
+//!     netprobe resolve example.org
+//!
+//! Echo requests need raw sockets, and a Rattle program can't open one. So `ping`, `trace` and `mtu` want to be started with them, as rexecd
+//! does (rexec/README.md): one for ICMP and one for ICMPv6, among the descriptors from 3 to 7. `connect` and `resolve` need none.
+//!
+//! With `--json` each line is an object. It exits with 0 if the target answered, with 1 if it didn't, and with 2 if it was
+//! called wrongly or can't work here.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod line;
+mod table;
+
+use args::{Matches, Picked, Slot as Given};
+use dnsclient::{say, write_all, Address, STDOUT};
+use line::Line;
+use prober::{Pinging, Sizing, Tracing, Turn, Way, Wire};
+use probing::{summary, Reply, Search, Slot, Trace, What, Why};
+use std::vec::Vec;
+use table::{Hosts, VERBS};
+
+ghost { use Rattle.std.specs.System.Linux as linux };
+
+/// The value of an option that is a number. The table has its limits.
+fn number_of(m: &Matches<'_>, option: usize, default: u64, most: u64) -> u64
+    ensures { default ≤ most → result ≤ most }
+{
+    match m.value(option) {
+        Some(v) => match args::number(v) {
+            Some(n) => if n > most { default } else { n },
+            None => default,
+        },
+        None => default,
+    }
+}
+
+/// The positional at `index`.
+fn positional(m: &Matches<'static>, index: usize) -> &'static [u8] {
+    for k in 0..args::ARGS_MOST {
+        let Some(found) = m.get(k) else { break };
+        if let Given::Positional(at) = found.slot {
+            if at == index {
+                return found.value;
+            }
+        }
+    }
+    b""
+}
+
+/// Why there is no answer, or what the answer says.
+fn words(what: What) -> &'static [u8] {
+    match what {
+        What::Reply => b"reply",
+        What::Late => b"time to live exceeded",
+        What::Unreachable(Why::Network) => b"network unreachable",
+        What::Unreachable(Why::Host) => b"host unreachable",
+        What::Unreachable(Why::Port) => b"port unreachable",
+        What::Unreachable(Why::Protocol) => b"protocol unreachable",
+        What::Unreachable(Why::Prohibited) => b"prohibited",
+        What::Unreachable(Why::Other(_)) => b"unreachable",
+        What::TooBig(_) => b"packet too big",
+        What::Unsent => b"not sent",
+    }
+}
+
+/// Whom a verb is about, and how to ask.
+#[derive(Clone, Copy, Drop)]
+struct Asked {
+    host: &'static [u8],
+    to: Address,
+    raw: Option<u32>,
+    /// In microseconds.
+    patience: u64,
+    json: bool,
+}
+
+/// An answer in a line of JSON, without what is around it.
+fn put_reply(line: &mut Line, reply: &Reply, v6: bool) {
+    if reply.has_sender() {
+        line.put(b"\"from\":\"");
+        line.address(&Address { bytes: reply.from, v6 });
+        line.put(b"\",");
+    }
+    line.put(b"\"ms\":");
+    line.millis(reply.micros);
+    line.put(b",\"what\":\"");
+    line.put(words(reply.what));
+    line.byte(b'"');
+    if let Some(left) = reply.left {
+        line.put(b",\"ttl\":");
+        line.number(left as u64);
+    }
+}
+
+/// What became of one probe of ping or connect.
+fn put_probe(line: &mut Line, asked: &Asked, number: u32, slot: Slot, way: Way) {
+    let count = number as u64 + 1;
+    if asked.json {
+        line.put(b"{\"probe\":");
+        line.number(count);
+        if let Slot::Done(reply) = slot {
+            line.byte(b',');
+            put_reply(line, &reply, asked.to.v6);
+        }
+        line.byte(b'}');
+        return;
+    }
+    line.number(count);
+    line.put(b"  ");
+    let Slot::Done(reply) = slot else {
+        line.put(b"no answer");
+        return;
+    };
+    match reply.what {
+        What::Reply => {
+            line.millis(reply.micros);
+            line.put(if way == Way::Stream { b" ms  connected" } else { b" ms" });
+        }
+        What::Unsent => line.put(b"not sent: this machine has no way there, or may not use it"),
+        what => {
+            if way == Way::Stream && what == What::Unreachable(Why::Port) {
+                line.millis(reply.micros);
+                line.put(b" ms  refused");
+            } else {
+                if reply.has_sender() {
+                    line.address(&Address { bytes: reply.from, v6: asked.to.v6 });
+                    line.put(b" says: ");
+                }
+                line.put(words(what));
+            }
+        }
+    }
+    if let Some(left) = reply.left {
+        line.put(b"  ttl ");
+        line.number(left as u64);
+    }
+}
+
+/// `ping` and `connect`: a number of probes, then what they come to.
+fn ping(asked: &Asked, m: &Matches<'static>, way: Way, port: u16) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let count = number_of(m, table::COUNT, 5, 65_536) as u32;
+    let interval = number_of(m, table::INTERVAL, 1000, 3_600_000) * 1000;
+    let size = if way == Way::Echo { number_of(m, table::SIZE, 84, 9216) } else { 0 } as usize;
+    let Some(mut wire) = Wire::new(way, asked.to, port, asked.raw) else { return needs_sockets() };
+    let mut line = Line::new();
+    if !asked.json {
+        line.put(asked.host);
+        line.put(b" (");
+        line.address(&asked.to);
+        line.put(if way == Way::Echo { b"): " } else { b"), port " });
+        if way == Way::Echo {
+            line.number(size as u64);
+            line.put(b" bytes a packet");
+        } else {
+            line.number(port as u64);
+        }
+        if !line.write() {
+            return 1;
+        }
+    }
+    let mut job = Pinging::new(count, interval, asked.patience, size);
+    let mut times: Vec<u32> = Vec::new();
+    loop {
+        match job.turn(&mut wire, None) {
+            Turn::Settled(number) => {
+                let slot = match job.flight.slots.get(number as usize) {
+                    Some(slot) => *slot,
+                    None => Slot::Lost,
+                };
+                if let Slot::Done(reply) = slot {
+                    if answered(reply.what, way) && times.len() < 65_536 && times.try_push(reply.micros).is_err() {
+                        return no_memory();
+                    }
+                }
+                put_probe(&mut line, asked, number, slot, way);
+                if !line.write() {
+                    return 1;
+                }
+            }
+            Turn::Over => break,
+            Turn::Other => {}
+            Turn::Broken => return no_waiting(),
+        }
+    }
+    wire.close();
+    if times.len() >= 0x1_0000_0000 {
+        return 1;
+    }
+    let all = summary(&times);
+    let sent = job.flight.slots.len() as u64;
+    if asked.json {
+        line.put(b"{\"sent\":");
+        line.number(sent);
+        line.put(b",\"answered\":");
+        line.number(all.answered as u64);
+        if all.answered > 0 {
+            line.put(b",\"least_ms\":");
+            line.millis(all.least);
+            line.put(b",\"mean_ms\":");
+            line.millis(all.mean);
+            line.put(b",\"most_ms\":");
+            line.millis(all.most);
+            line.put(b",\"spread_ms\":");
+            line.millis(all.spread);
+        }
+        line.byte(b'}');
+    } else {
+        line.number(all.answered as u64);
+        line.put(b" of ");
+        line.number(sent);
+        line.put(b" answered");
+        if all.answered > 0 {
+            line.put(b": least ");
+            line.millis(all.least);
+            line.put(b" ms, mean ");
+            line.millis(all.mean);
+            line.put(b" ms, most ");
+            line.millis(all.most);
+            line.put(b" ms, spread ");
+            line.millis(all.spread);
+            line.put(b" ms");
+        }
+    }
+    line.write();
+    if all.answered > 0 { 0 } else { 1 }
+}
+
+/// Whether the target itself answered. One that refuses a connection does.
+fn answered(what: What, way: Way) -> bool {
+    what == What::Reply || (way == Way::Stream && what == What::Unreachable(Why::Port))
+}
+
+/// The routers of one hop: each with the times that it took, its name if there is one, and what it says if that isn't usual.
+fn put_hop(line: &mut Line, asked: &Asked, hop: u32, slots: &[Slot], names: bool)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    if asked.json {
+        line.put(b"{\"hop\":");
+        line.number(hop as u64);
+        line.put(b",\"probes\":[");
+    } else {
+        line.number(hop as u64);
+    }
+    let mut last: Option<[u8; 16]> = None;
+    let mut first = true;
+    for &slot in slots {
+        if asked.json && !first {
+            line.byte(b',');
+        }
+        first = false;
+        let Slot::Done(reply) = slot else {
+            line.put(if asked.json { b"{}" } else { b"  *" });
+            continue;
+        };
+        let new = last != Some(reply.from) && reply.has_sender();
+        last = Some(reply.from);
+        let from = Address { bytes: reply.from, v6: asked.to.v6 };
+        let mut name = [0u8; 1024];
+        let long = if names && new { prober::name_of(&from, 2, &mut name) } else { None };
+        let name = match long {
+            Some(n) => name.get(..n).unwrap_or(b""),
+            None => b"",
+        };
+        if asked.json {
+            line.byte(b'{');
+            put_reply(line, &reply, asked.to.v6);
+            if !name.is_empty() {
+                line.put(b",\"name\":\"");
+                line.quoted(name);
+                line.byte(b'"');
+            }
+            line.byte(b'}');
+            continue;
+        }
+        if new {
+            line.put(b"  ");
+            line.address(&from);
+            if !name.is_empty() {
+                line.put(b" (");
+                line.put(name);
+                line.byte(b')');
+            }
+        }
+        line.put(b"  ");
+        if reply.what != What::Unsent {
+            line.millis(reply.micros);
+            line.put(b" ms");
+        }
+        if reply.what != What::Reply && reply.what != What::Late {
+            line.put(b" ");
+            line.put(words(reply.what));
+        }
+    }
+    if asked.json {
+        line.put(b"]}");
+    }
+}
+
+fn trace(asked: &Asked, m: &Matches<'static>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let hops = number_of(m, table::HOPS, 30, 64) as u32;
+    let tries = number_of(m, table::TRIES, 3, 10) as u32;
+    let names = m.has(table::NAMES);
+    let tcp = number_of(m, table::TCP, 0, 65_535) as u16;
+    let (way, port) = if tcp != 0 { (Way::Stream, tcp) } else if m.has(table::UDP) { (Way::Datagram, prober::PORT) } else { (Way::Echo, 0) };
+    // Routers answer over ICMP, whatever the probes are.
+    if asked.raw.is_none() {
+        return needs_sockets();
+    }
+    let Some(plan) = Trace::new(hops, tries) else { return 2 };
+    let Some(mut wire) = Wire::new(way, asked.to, port, asked.raw) else { return needs_sockets() };
+    let mut line = Line::new();
+    if !asked.json {
+        line.put(asked.host);
+        line.put(b" (");
+        line.address(&asked.to);
+        line.put(b"), at most ");
+        line.number(hops as u64);
+        line.put(b" hops");
+        if !line.write() {
+            return 1;
+        }
+    }
+    let mut job = Tracing::new(plan, asked.patience, 60);
+    let mut last: u32 = 0;
+    let mut there = false;
+    loop {
+        match job.turn(&mut wire, None) {
+            Turn::Settled(hop) => {
+                last = hop;
+                let slots = of_hop(&job.trace.flight().slots, hop, tries);
+                for &slot in slots {
+                    if let Slot::Done(reply) = slot {
+                        if reply.from == asked.to.bytes && reply.what != What::Late {
+                            there = true;
+                        }
+                    }
+                }
+                // Looking up a name takes time, in which answers would wait and seem slow.
+                if !names {
+                    put_hop(&mut line, asked, hop, slots, false);
+                    if !line.write() {
+                        return 1;
+                    }
+                }
+            }
+            Turn::Over => break,
+            Turn::Other => {}
+            Turn::Broken => return no_waiting(),
+        }
+    }
+    wire.close();
+    if names {
+        for k in 0..last {
+            put_hop(&mut line, asked, k + 1, of_hop(&job.trace.flight().slots, k + 1, tries), true);
+            if !line.write() {
+                return 1;
+            }
+        }
+    }
+    if there { 0 } else { 1 }
+}
+
+/// The probes of a hop, counted from 1.
+fn of_hop(slots: &[Slot], hop: u32, tries: u32) -> &[Slot] {
+    let start = (hop.saturating_sub(1) as usize).saturating_mul(tries as usize);
+    slots.get(start..start.saturating_add(tries as usize)).unwrap_or(&[])
+}
+
+fn mtu(asked: &Asked, m: &Matches<'static>) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    let most = number_of(m, table::MOST, 1500, 9216) as u32;
+    // What every link has to take (RFC 8200), and what every IPv4 host does (RFC 791).
+    let Some(search) = Search::new(if asked.to.v6 { 1280 } else { 576 }, most) else { return 2 };
+    let Some(mut wire) = Wire::new(Way::Echo, asked.to, 0, asked.raw) else { return needs_sockets() };
+    let mut line = Line::new();
+    let mut job = Sizing::new(search, asked.patience);
+    loop {
+        match job.turn(&mut wire, None) {
+            Turn::Settled(size) => {
+                if asked.json {
+                    line.put(b"{\"size\":");
+                    line.number(size as u64);
+                    if let Slot::Done(reply) = job.last {
+                        line.byte(b',');
+                        put_reply(&mut line, &reply, asked.to.v6);
+                        if let What::TooBig(says) = reply.what {
+                            line.put(b",\"next\":");
+                            line.number(says as u64);
+                        }
+                    }
+                    line.byte(b'}');
+                } else {
+                    line.number(size as u64);
+                    line.put(b"  ");
+                    match job.last {
+                        Slot::Done(reply) => match reply.what {
+                            What::Reply => line.put(b"gets there"),
+                            What::TooBig(0) => line.put(b"too big for this machine's own link"),
+                            What::TooBig(says) => {
+                                line.address(&Address { bytes: reply.from, v6: asked.to.v6 });
+                                line.put(b" says: at most ");
+                                line.number(says as u64);
+                            }
+                            what => line.put(words(what)),
+                        },
+                        _ => line.put(b"no answer"),
+                    }
+                }
+                if !line.write() {
+                    return 1;
+                }
+            }
+            Turn::Over => break,
+            Turn::Other => {}
+            Turn::Broken => return no_waiting(),
+        }
+    }
+    wire.close();
+    if !job.reached {
+        if !asked.json {
+            line.put(b"No packet of ");
+            line.number(job.search.fits as u64);
+            line.put(b" bytes was answered, so nothing is known about larger ones.");
+        } else {
+            line.put(b"{\"mtu\":null}");
+        }
+        line.write();
+        return 1;
+    }
+    line.put(if asked.json { b"{\"mtu\":" } else { b"The largest packet that gets there has " });
+    line.number(job.search.fits as u64);
+    line.put(if asked.json { b"}" } else { b" bytes." });
+    line.write();
+    0
+}
+
+fn resolve(host: &'static [u8], only: Option<bool>, seconds: u64, json: bool) -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _ _ _. specs.allowed) this-clauses run }
+{
+    let mut line = Line::new();
+    if let Some(address) = dnsclient::address_of(host) {
+        let mut name = [0u8; 1024];
+        let Some(n) = prober::name_of(&address, seconds, &mut name) else {
+            say(b"netprobe: this address has no name, or no resolver said it\n");
+            return 1;
+        };
+        let name = name.get(..n).unwrap_or(b"");
+        if json {
+            line.put(b"{\"name\":\"");
+            line.quoted(name);
+            line.put(b"\"}");
+        } else {
+            line.put(name);
+        }
+        line.write();
+        return 0;
+    }
+    let found = prober::addresses(host, only, seconds);
+    for k in 0..prober::NAMES_MOST {
+        if k < found.count {
+            if json {
+                line.put(b"{\"address\":\"");
+                line.address(&found.addresses[k]);
+                line.put(b"\"}");
+            } else {
+                line.address(&found.addresses[k]);
+            }
+            if !line.write() {
+                return 1;
+            }
+        }
+    }
+    if found.count > 0 {
+        return 0;
+    }
+    not_found(host, found.rcode);
+    1
+}
+
+fn not_found(host: &[u8], rcode: Option<u16>)
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _ _ _. specs.allowed) this-clauses run }
+{
+    say(b"netprobe: ");
+    say(host);
+    say(match rcode {
+        Some(0) => b" has no such address\n",
+        Some(3) => b": there is no such name\n",
+        Some(_) => b": the resolver can't tell\n",
+        None => b": no resolver answers\n",
+    });
+}
+
+fn needs_sockets() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    say(b"netprobe: this needs a raw socket, and a Rattle program can't open one. rexecd can: rexecd once FILE netprobe ..\n");
+    2
+}
+
+fn no_waiting() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    say(b"netprobe: the system can't wait for answers\n");
+    2
+}
+
+fn no_memory() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    say(b"netprobe: no memory is left\n");
+    2
+}
+
+fn main() -> u8
+    always io { ⊤ }
+    spec { λ run. limited_to (λ _. specs.allowed) this-clauses run }
+{
+    let mut argv = std::env::args();
+    let _program = argv.next_bytes();
+    let mut list: [&'static [u8]; args::ARGS_MOST] = [b""; args::ARGS_MOST];
+    let mut count: usize = 0;
+    let mut text = [0u8; 8192];
+    for _ in 0..args::ARGS_MOST {
+        let Some(a) = argv.next_bytes() else { break };
+        if count < args::ARGS_MOST {
+            list[count] = a;
+            count += 1;
+        }
+    }
+    if argv.next_bytes().is_some() {
+        say(b"netprobe: too many arguments\n");
+        return 2;
+    }
+    let Some(given) = list.get(..count) else { return 2 };
+    let verb = match args::verb(&VERBS, given) {
+        Picked::Verb(verb) => verb,
+        problem => {
+            if let Some(first) = given.first() {
+                if *first == b"-h".as_slice() || *first == b"--help".as_slice() {
+                    let n = args::help_verbs(&VERBS, &mut text);
+                    let _ = write_all(STDOUT, text.get(..n).unwrap_or(b""));
+                    return 0;
+                }
+            }
+            let n = args::explain_verb(&VERBS, problem, &mut text);
+            say(text.get(..n).unwrap_or(b""));
+            return 2;
+        }
+    };
+    let Some(picked) = VERBS.verbs.get(verb) else { return 2 };
+    let command = picked.command;
+    let m = match args::parse(&command, given.get(1..).unwrap_or(&[]), &Hosts) {
+        Ok(m) => m,
+        Err(problem) => {
+            let n = args::explain(&command, problem, &mut text);
+            say(text.get(..n).unwrap_or(b""));
+            return 2;
+        }
+    };
+    if m.has(table::HELP) {
+        let n = args::help(&command, &mut text);
+        let _ = write_all(STDOUT, text.get(..n).unwrap_or(b""));
+        return 0;
+    }
+    let json = m.has(table::JSON);
+    let only = if m.has(table::V6) { Some(true) } else if m.has(table::V4) { Some(false) } else { None };
+    let wait = number_of(&m, table::TIMEOUT, 2000, 60_000);
+    let seconds = wait / 1000 + 1;
+    let host = positional(&m, 0);
+    if verb > table::CONNECT {
+        return resolve(host, only, seconds, json);
+    }
+    let found = prober::addresses(host, only, seconds);
+    if found.count == 0 {
+        not_found(host, found.rcode);
+        return 1;
+    }
+    let to = found.addresses[0];
+    let (v4, v6) = prober::raw_sockets();
+    let asked = Asked { host, to, raw: if to.v6 { v6 } else { v4 }, patience: wait * 1000, json };
+    match verb {
+        table::PING => ping(&asked, &m, Way::Echo, 0),
+        table::TRACE => trace(&asked, &m),
+        table::MTU => mtu(&asked, &m),
+        _ => {
+            let port = match args::number(positional(&m, 1)) {
+                Some(n) => if n < 65_536 { n as u16 } else { 0 },
+                None => 0,
+            };
+            ping(&asked, &m, Way::Stream, port)
+        }
+    }
+}
