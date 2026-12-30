@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+
+//! What each byte of the samples costs with a dictionary, more or less as Zstandard and Brotli would write it: the cheapest way to
+//! make each sample of literals and copies. Costs are in 64ths of a bit.
+
+use crate::small::{at, bits, byte, four, log, put, same, sum, zeros};
+use crate::text::Text;
+use std::vec::Vec;
+
+/// What a literal costs at most
+const LITERAL: u64 = 576;
+/// What a copy costs beside its distance
+const COPY: u64 = 576;
+/// What a copy costs that has the distance of the last one
+const AGAIN: u64 = 384;
+/// How many earlier places are tried for each byte
+const TRIES: usize = 8;
+/// Of longer copies, only the full length is tried, and one less.
+const LONG: usize = 48;
+
+/// A dictionary, in the order of the samples that it comes from
+#[derive(Drop)]
+pub(crate) struct Draft {
+    pub bytes: Vec<u8>,
+    /// Where the text of each sample starts
+    pub starts: Vec<usize>,
+}
+
+/// What the dictionary did for the samples
+#[derive(Drop)]
+pub(crate) struct Use {
+    /// What each of its bytes saved
+    pub gains: Vec<u32>,
+    /// How many copies start at each of its bytes
+    pub copies: Vec<u32>,
+}
+
+/// The cheapest ways to make the first bytes of a sample, by how many they are
+#[derive(Drop)]
+pub(crate) struct Parser {
+    costs: Vec<u64>,
+    /// How long the last step is, and its distance, or 0 for a literal
+    lens: Vec<u32>,
+    distances: Vec<u32>,
+    /// The last two distances
+    last: Vec<u32>,
+    older: Vec<u32>,
+    /// For each hash of four bytes one more than the last place, and for each place the one before: of the dictionary, and of the
+    /// sample
+    heads: Vec<u32>,
+    links: Vec<u32>,
+    own_heads: Vec<u32>,
+    own_links: Vec<u32>,
+    /// The dictionary, and the sample behind it
+    window: Vec<u8>,
+    literals: [u16; 256],
+}
+
+#[inline(always)]
+fn hash(raw: &[u8], i: usize) -> usize {
+    (four(raw, i).wrapping_mul(0x9e37_79b1) >> 16) as usize
+}
+
+/// How far a copy from `p` may go that doesn't use the sample's own text in the dictionary
+#[inline(always)]
+fn reach(p: usize, own: (usize, usize)) -> usize {
+    if own.0 >= own.1 || p >= own.1 {
+        usize::MAX
+    } else if p < own.0 {
+        own.0 - p
+    } else {
+        0
+    }
+}
+
+impl Parser {
+    pub fn new(text: &Text) -> Option<Parser> {
+        let mut most: usize = 0;
+        for j in 0..text.samples() {
+            let (from, to) = text.span(j);
+            let len = to.saturating_sub(from);
+            most = if len > most { len } else { most };
+        }
+        let n = most.saturating_add(1);
+        let mut costs: Vec<u64> = Vec::new();
+        if costs.try_resize(n, 0).is_err() {
+            return None;
+        }
+        Some(Parser {
+            costs,
+            lens: zeros(n)?,
+            distances: zeros(n)?,
+            last: zeros(n)?,
+            older: zeros(n)?,
+            heads: zeros(65536)?,
+            links: Vec::new(),
+            own_heads: zeros(65536)?,
+            own_links: zeros(n)?,
+            window: Vec::new(),
+            literals: [384; 256],
+        })
+    }
+
+    /// Takes a step of `len` bytes from `i` if that is the cheapest way there so far.
+    #[inline(always)]
+    fn offer(&mut self, i: usize, len: usize, cost: u64, distance: usize) {
+        let to = i.wrapping_add(len);
+        if to < self.costs.len() && cost < self.costs[to] {
+            self.costs[to] = cost;
+            put(&mut self.lens, to, len);
+            put(&mut self.distances, to, distance);
+        }
+    }
+
+    /// Offers a copy of this length, and shorter ones.
+    #[inline(always)]
+    fn offer_all(&mut self, i: usize, least: usize, len: usize, cost: u64, distance: usize) {
+        for n in if len > LONG { len - 1 } else { least }..len.saturating_add(1) {
+            self.offer(i, n, cost, distance);
+        }
+    }
+
+    /// The longest copy of the bytes at `place`, from the dictionary or from the sample itself: its length and where it starts.
+    #[inline(always)]
+    fn longest(&self, lent: usize, place: usize, own: (usize, usize), from_lent: bool) -> (usize, usize) {
+        let (mut len, mut start) = (3usize, 0usize);
+        let h = hash(&self.window, place);
+        let mut link = if from_lent { at(&self.heads, h) } else { at(&self.own_heads, h) };
+        'tries: for _ in 0..TRIES {
+            if link == 0 {
+                break 'tries;
+            }
+            let p = if from_lent { link - 1 } else { lent.wrapping_add(link - 1) };
+            link = if from_lent { at(&self.links, link - 1) } else { at(&self.own_links, link - 1) };
+            // A longer one has to be the same where the best one ends.
+            if byte(&self.window, p.wrapping_add(len)) == byte(&self.window, place.wrapping_add(len)) {
+                let most = reach(p, own);
+                let most = if from_lent && most > lent.saturating_sub(p) { lent.saturating_sub(p) } else { most };
+                let n = same(&self.window, p, place, most);
+                if n > len {
+                    len = n;
+                    start = p;
+                }
+            }
+        }
+        (len, start)
+    }
+
+    /// The costs of all bytes of the samples go to `costs`. `alone` is what they cost without a dictionary. No sample may use its own
+    /// text in the dictionary. Gives the sum of the costs, or None if there is no memory.
+    pub fn run(&mut self, text: &Text, draft: &Draft, alone: &[u16], costs: &mut [u16], used: &mut Use) -> Option<u64> {
+        let lent = draft.bytes.len();
+        self.window.clear();
+        self.links.clear();
+        used.gains.clear();
+        used.copies.clear();
+        if self.window.try_extend_from_copies(&draft.bytes).is_err()
+            || self.links.try_resize(lent, 0).is_err()
+            || used.gains.try_resize(lent, 0).is_err()
+            || used.copies.try_resize(lent, 0).is_err()
+        {
+            return None;
+        }
+        self.heads.fill(0);
+        for p in 0..lent.saturating_sub(3) {
+            let h = hash(&self.window, p);
+            put(&mut self.links, p, at(&self.heads, h));
+            put(&mut self.heads, h, p.wrapping_add(1));
+        }
+        let mut counts: [u64; 256] = [1; 256];
+        let mut all: u64 = 0;
+        for j in 0..text.samples() {
+            let (from, to) = text.span(j);
+            let own = (start(draft, j), start(draft, j.wrapping_add(1)));
+            self.window.truncate(lent);
+            let Some(sample) = text.raw.get(from..to) else {
+                continue;
+            };
+            if self.window.try_extend_from_copies(sample).is_err() {
+                return None;
+            }
+            self.ways(lent, sample.len(), own);
+            all = all.wrapping_add(sum(&self.costs, sample.len()));
+            self.account(sample, from, lent, alone, costs, used, &mut counts);
+        }
+        let mut total: u64 = 0;
+        for i in 0..256 {
+            total = total.wrapping_add(counts[i]);
+        }
+        for i in 0..256 {
+            let cost = log(total).saturating_sub(log(counts[i])).saturating_add(6);
+            self.literals[i] = (if cost < LITERAL { cost } else { LITERAL }) as u16;
+        }
+        Some(all)
+    }
+
+    /// Finds the cheapest way to each place of the sample that stands at the window's end.
+    fn ways(&mut self, lent: usize, n: usize, own: (usize, usize)) {
+        for i in 1..n.saturating_add(1) {
+            if i < self.costs.len() {
+                self.costs[i] = u64::MAX;
+            }
+        }
+        if self.costs.len() > 0 {
+            self.costs[0] = 0;
+        }
+        put(&mut self.last, 0, 1);
+        put(&mut self.older, 0, 4);
+        let mut skip: usize = 0;
+        for i in 0..n {
+            let place = lent.wrapping_add(i);
+            if i > 0 {
+                let distance = at(&self.distances, i);
+                let before = i.saturating_sub(at(&self.lens, i));
+                let (last, older) = (at(&self.last, before), at(&self.older, before));
+                let is_same = distance == 0 || distance == last;
+                put(&mut self.last, i, if is_same { last } else { distance });
+                put(&mut self.older, i, if is_same { older } else { last });
+            }
+            let here = sum(&self.costs, i);
+            let literal = self.literals[byte(&self.window, place) % 256] as u64;
+            self.offer(i, 1, here.saturating_add(literal), 0);
+            if i >= skip {
+                let mut most: usize = 3;
+                for r in 0..2 {
+                    let distance = if r == 0 { at(&self.last, i) } else { at(&self.older, i) };
+                    if distance > 0 && distance <= place {
+                        let p = place - distance;
+                        let len = same(&self.window, p, place, reach(p, own));
+                        if len >= 3 {
+                            self.offer_all(i, 3, len, here.saturating_add(AGAIN + 64 * r), distance);
+                            most = if len > most { len } else { most };
+                        }
+                    }
+                }
+                if n - i >= 4 {
+                    for from_lent in [false, true] {
+                        let (len, p) = self.longest(lent, place, own, from_lent);
+                        if len > 3 {
+                            let distance = place.saturating_sub(p);
+                            self.offer_all(i, 4, len, here.saturating_add(COPY).saturating_add(log(distance as u64)), distance);
+                            most = if len > most { len } else { most };
+                        }
+                    }
+                }
+                // Inside a very long copy there is nothing to look for, but near its end.
+                if most > 200 {
+                    skip = i.saturating_add(most - 64);
+                }
+            }
+            if n - i >= 4 {
+                let h = hash(&self.window, place);
+                put(&mut self.own_links, i, at(&self.own_heads, h));
+                put(&mut self.own_heads, h, i.wrapping_add(1));
+            }
+        }
+        for i in 0..n.saturating_sub(3) {
+            let h = hash(&self.window, lent.wrapping_add(i));
+            put(&mut self.own_heads, h, 0);
+        }
+    }
+
+    /// Goes the cheapest way back, and notes what each byte cost and what each byte of the dictionary saved.
+    fn account(&self, sample: &[u8], from: usize, lent: usize, alone: &[u16], costs: &mut [u16], used: &mut Use, counts: &mut [u64; 256]) {
+        let mut end = sample.len();
+        for _ in 0..sample.len() {
+            let len = at(&self.lens, end);
+            if len == 0 || len > end {
+                break;
+            }
+            let start = end - len;
+            let cost = sum(&self.costs, end).saturating_sub(sum(&self.costs, start)) / len as u64;
+            let cost = if cost < 65535 { cost } else { 65535 };
+            for i in start..end {
+                let place = from.wrapping_add(i);
+                if place < costs.len() {
+                    costs[place] = cost as u16;
+                }
+            }
+            let distance = at(&self.distances, end);
+            if distance == 0 {
+                let literal = byte(sample, start) % 256;
+                counts[literal] = counts[literal].wrapping_add(4);
+            } else {
+                let p = lent.wrapping_add(start).wrapping_sub(distance);
+                if p < lent {
+                    let copies = at(&used.copies, p).wrapping_add(1);
+                    put(&mut used.copies, p, copies);
+                    let most = if len < lent - p { len } else { lent - p };
+                    for i in 0..most {
+                        let saved = bits(alone, from.wrapping_add(start).wrapping_add(i)).saturating_sub(cost) as usize;
+                        let gain = at(&used.gains, p.wrapping_add(i)).wrapping_add(saved);
+                        put(&mut used.gains, p.wrapping_add(i), gain);
+                    }
+                }
+            }
+            end = start;
+        }
+    }
+}
+
+/// Where a sample's text starts in the dictionary
+fn start(draft: &Draft, j: usize) -> usize {
+    if j < draft.starts.len() { draft.starts[j] } else { draft.bytes.len() }
+}
