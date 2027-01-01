@@ -29,6 +29,14 @@ bazel_dep(name = "segments.sha256", version = "0.1.0", repo_name = "sha256")
 deps = ["@rattle//library/std", "@sha256//:sha256"]
 ```
 
+A project from `rattle-new` already knows where our packages are. In another Bazel project, add this line
+to `.bazelrc`:
+
+```python
+# .bazelrc
+common --registry=https://segments.rs/bazel/ --registry=https://bcr.bazel.build/
+```
+
 [Use a package](https://segments.rs/learn/use-a-package) shows every file. New to Rattle? Start with
 [Hello, proved](https://segments.rs/learn/hello).
 
